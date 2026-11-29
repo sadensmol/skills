@@ -1,0 +1,112 @@
+// Package testslot keeps the one test slot of a device in a file that every autopilot service of the device
+// shares, so the services start one PR stack at a time.
+package testslot
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"syscall"
+
+	"github.com/sadensmol/autopilot/internal/domain"
+)
+
+const (
+	slotFile = "test-slot.json"
+	lockFile = "test-slot.lock"
+)
+
+// Store keeps the slot in dir; an flock on a file next to it orders the services.
+type Store struct {
+	dir string
+}
+
+func New(dir string) *Store {
+	return &Store{dir: dir}
+}
+
+// Claim takes the slot when it is free. When it is taken, it returns the holder and false.
+func (s *Store) Claim(slot domain.TestSlot) (domain.TestSlot, bool, error) {
+	var holder domain.TestSlot
+	claimed := false
+	err := s.locked(func() error {
+		current, ok, err := s.read()
+		if err != nil || ok {
+			holder = current
+			return err
+		}
+		raw, err := json.Marshal(slot)
+		if err != nil {
+			return fmt.Errorf("cannot encode the test slot: %w", err)
+		}
+		tmp := filepath.Join(s.dir, fmt.Sprintf("%s.tmp", slotFile))
+		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+			return fmt.Errorf("cannot write the test slot: %w", err)
+		}
+		if err := os.Rename(tmp, filepath.Join(s.dir, slotFile)); err != nil {
+			return fmt.Errorf("cannot write the test slot: %w", err)
+		}
+		holder, claimed = slot, true
+		return nil
+	})
+	return holder, claimed, err
+}
+
+// Current returns the holder of the slot, and false when the slot is free.
+func (s *Store) Current() (domain.TestSlot, bool, error) {
+	var holder domain.TestSlot
+	var ok bool
+	err := s.locked(func() error {
+		var err error
+		holder, ok, err = s.read()
+		return err
+	})
+	return holder, ok, err
+}
+
+// Release frees the slot when it holds the test of the repo of a run in the workspace; any other holder stays.
+func (s *Store) Release(workspace string, key domain.IssueKey, repo string) error {
+	return s.locked(func() error {
+		current, ok, err := s.read()
+		if err != nil || !ok || !current.Of(workspace, key, repo) {
+			return err
+		}
+		if err := os.Remove(filepath.Join(s.dir, slotFile)); err != nil {
+			return fmt.Errorf("cannot free the test slot: %w", err)
+		}
+		return nil
+	})
+}
+
+func (s *Store) read() (domain.TestSlot, bool, error) {
+	raw, err := os.ReadFile(filepath.Join(s.dir, slotFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return domain.TestSlot{}, false, nil
+	}
+	if err != nil {
+		return domain.TestSlot{}, false, fmt.Errorf("cannot read the test slot: %w", err)
+	}
+	var slot domain.TestSlot
+	if err := json.Unmarshal(raw, &slot); err != nil {
+		return domain.TestSlot{}, false, fmt.Errorf("cannot decode the test slot %s: %w", filepath.Join(s.dir, slotFile), err)
+	}
+	return slot, true, nil
+}
+
+func (s *Store) locked(fn func() error) error {
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return fmt.Errorf("cannot make the test slot folder %s: %w", s.dir, err)
+	}
+	f, err := os.OpenFile(filepath.Join(s.dir, lockFile), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("cannot open the test slot lock: %w", err)
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return fmt.Errorf("cannot lock the test slot: %w", err)
+	}
+	return fn()
+}

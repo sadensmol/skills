@@ -61,8 +61,12 @@ type IPRGit interface {
 // IPRSessions is the part of the agterm client that the PR watch uses.
 type IPRSessions interface {
 	State(ctx context.Context, sessionID string) (agterm.SessionState, error)
-	Type(ctx context.Context, sessionID, text string) error
 	Close(ctx context.Context, sessionID string) error
+}
+
+// IPRTests closes the test that the device runs for a run, also one that still starts.
+type IPRTests interface {
+	CloseFor(ctx context.Context, run domain.Run, repo string) (bool, error)
 }
 
 // IPRAsks closes the asks of a run that ends.
@@ -81,12 +85,15 @@ type PRWatchData struct {
 	Runs     IPRWatchRuns
 	Asks     IPRAsks
 	Sessions IPRSessions
+	Waker    IRunWaker
 	GH       IPRGit
 	// Worktrees and RepoPath remove the worktree and the local branch of a merged repo.
 	Worktrees IWorktrees
 	RepoPath  func(repo string) string
 	Guard     IRunGuard
-	Now       func() time.Time
+	// Tests, when set, closes the test of a PR that was merged or closed.
+	Tests IPRTests
+	Now   func() time.Time
 	// Sleep pauses between two polls; it returns the context's error when the context ends.
 	Sleep func(ctx context.Context, d time.Duration) error
 }
@@ -203,16 +210,26 @@ func (w *PRWatch) pollPR(ctx context.Context, run domain.Run, repo domain.RunRep
 	if err := w.d.Runs.SetPRWatch(ctx, run.IssueKey, repo.Repo, watch, w.d.Now()); err != nil {
 		return "", fmt.Errorf("cannot store the PR state of %s in run %s: %w", repo.Repo, run.IssueKey, err)
 	}
+	if w.d.Tests != nil {
+		// before the card: closing a test draws the card with its buttons
+		if _, err := w.d.Tests.CloseFor(ctx, run, repo.Repo); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot close the test of %s in run %s", repo.Repo, run.IssueKey)
+			line := slackpost.Escape(fmt.Sprintf("Could not close the test of %s: %s", repo.Repo, err))
+			if err := w.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, line); err != nil {
+				log.Warn().Ctx(ctx).Err(err).Msgf("cannot post to the thread of run %s", run.IssueKey)
+			}
+		}
+	}
 	cardState := prCardMerged
 	if state == prClosed {
 		cardState = prCardClosed
 	}
-	prCards{slack: w.d.Slack, ownerID: w.d.OwnerID}.redraw(ctx, run, repo, cardState)
+	prCards{slack: w.d.Slack, ownerID: w.d.OwnerID}.redraw(ctx, run, repo, cardState, "")
 	return state, nil
 }
 
-// followUp types the pointer line when the PR has feedback newer than the last one pointed at. The line goes
-// only to a live session that does not work: the feedback waits for the next poll otherwise.
+// followUp sends the pointer line when the PR has feedback newer than the last one pointed at. The feedback waits for
+// the next poll while the session works or has no terminal yet; a session that is gone is started again.
 func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunRepo, ref gh.PRRef, pr gh.PullRequest) error {
 	inline, err := w.d.GH.ReviewComments(ctx, ref)
 	if err != nil {
@@ -223,16 +240,16 @@ func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunR
 	watch := domain.PRWatch{State: prOpen, LastCommentID: repo.Watch.LastCommentID, CheckedAt: w.d.Now()}
 	if !newest.IsZero() {
 		state, err := w.d.Sessions.State(ctx, run.SessionID)
-		if err != nil {
+		gone := errors.Is(err, agterm.ErrNoSession)
+		if err != nil && !gone {
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the session of run %s: PR feedback waits", run.IssueKey)
 			return nil
 		}
-		if !state.Realized || state.Status == statusActive {
+		if !gone && (!state.Realized || state.Status == statusActive) {
 			return nil
 		}
-		line := fmt.Sprintf("PR feedback on %s: run the follow-up loop\n", repo.PRURL)
-		if err := w.d.Sessions.Type(ctx, run.SessionID, line); err != nil {
-			return fmt.Errorf("cannot type the PR feedback pointer into the session of run %s: %w", run.IssueKey, err)
+		if err := w.d.Waker.Deliver(ctx, run.IssueKey, fmt.Sprintf("PR feedback on %s: run the follow-up loop", repo.PRURL)); err != nil {
+			return fmt.Errorf("cannot send the PR feedback pointer to run %s: %w", run.IssueKey, err)
 		}
 		watch.LastCommentID = newest.UTC().Format(time.RFC3339)
 	}
@@ -290,7 +307,7 @@ func (w *PRWatch) end(ctx context.Context, run domain.Run, merged bool) error {
 	if err != nil || !ended {
 		return err
 	}
-	w.closeSessions(ctx, run)
+	closeRunSessions(ctx, w.d.Sessions, run)
 	switch {
 	case !merged:
 		clearWorking(ctx, w.d.Slack, run)
@@ -373,11 +390,6 @@ func (w *PRWatch) endLocked(ctx context.Context, run domain.Run, done bool) (boo
 	return true, nil
 }
 
-// closeSessions closes the sessions of the run that ended.
-func (w *PRWatch) closeSessions(ctx context.Context, run domain.Run) {
-	closeRunSessions(ctx, w.d.Sessions, run)
-}
-
 // clearWorking takes the working reaction off the request of a run that ended. The run has ended, so a failure is
 // only logged.
 func clearWorking(ctx context.Context, slack IReactSlack, run domain.Run) {
@@ -391,25 +403,20 @@ type ISessionCloser interface {
 	Close(ctx context.Context, sessionID string) error
 }
 
-// closeRunSessions closes the part sessions of the run, then the run session. The run has ended, so a session
-// that is already gone only gets a warning.
+// closeRunSessions closes the item rows of a run, then its session. The run has ended, so a failure is only logged.
 func closeRunSessions(ctx context.Context, sessions ISessionCloser, run domain.Run) {
+	items, err := engine.LoadItems(run.WorktreeBase)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the rows of run %s", run.IssueKey)
+	}
 	var ids []string
-	state, err := engine.LoadState(run.WorktreeBase)
-	if err != nil && !errors.Is(err, domain.ErrNotFound) {
-		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the part sessions of run %s", run.IssueKey)
+	for _, item := range items {
+		ids = append(ids, item.RowID)
 	}
-	for _, wave := range state.Waves {
-		for _, part := range wave.Parts {
-			if part.SessionID != "" {
-				ids = append(ids, part.SessionID)
-			}
+	for _, id := range append(ids, run.SessionID) {
+		if id == "" {
+			continue
 		}
-	}
-	if run.SessionID != "" {
-		ids = append(ids, run.SessionID)
-	}
-	for _, id := range ids {
 		if err := sessions.Close(ctx, id); err != nil {
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot close session %s of run %s", id, run.IssueKey)
 		}

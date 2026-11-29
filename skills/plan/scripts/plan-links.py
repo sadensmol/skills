@@ -11,7 +11,8 @@ A reference is an item id in brackets: [S3], [U14], [T2]. A bare S3 stays text: 
 mean something else (AWS S3). An id is defined by a heading that starts with it, by the
 first cell of a table row, or by a struck line `~~S4 — …~~`. The anchor is the
 plannotator 0.28.3 heading id of that heading, or of the nearest heading above the row or
-the struck line. Fenced code, headings, code spans, URLs, other links, escaped brackets
+the struck line. Items inside <details> target the nearest visible heading above the
+block. Fenced code, headings, code spans, URLs, other links, escaped brackets
 and the user's words (`- asked:`, `- question:`, `- answer:` and their indented
 continuation lines) are never changed.
 """
@@ -58,6 +59,7 @@ class Plan:
         self.heads: dict[int, str] = {}
         self.defs: dict[str, list[tuple[int, str]]] = {}
         in_code, seen, current = False, {}, ""
+        details_depth = 0
         for n, line in enumerate(lines):
             if FENCE.match(line):
                 in_code = not in_code
@@ -67,8 +69,19 @@ class Plan:
             if in_code:
                 continue
             text = line.strip()
+            if re.match(r"<details(?:\s|>)", text):
+                details_depth += 1
+                continue
+            if text == "</details>":
+                details_depth = max(0, details_depth - 1)
+                continue
             if text.startswith("#"):
                 title = re.sub(r"^#+\s*", "", text)
+                if details_depth:
+                    m = HEAD_ID.match(title)
+                    if m:
+                        self.defs.setdefault(m.group(1), []).append((n, current))
+                    continue
                 base = slug(title)
                 if base:
                     k = seen.get(base, 0)

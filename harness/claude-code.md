@@ -39,12 +39,22 @@ Chrome, WebFetch, `curl` or another browser.
 
 `Bash` with `run_in_background: true`. It keeps running across turns and re-invokes you when
 it exits, so never poll it with `sleep`. Collect output with `TaskOutput`, wait on a
-condition with `Monitor`, and kill it with `TaskStop`.
+condition with `Monitor`, and kill it with `TaskStop`. A background shell has no timeout
+(a run of 660 s passed the 600000 ms foreground limit). A `Monitor` is capped at
+`timeout_ms` 1800000 and wakes you at expiry. So a wait that must never wake you on a
+timeout (the pair `wait`) is a background shell that exits on its event.
 
 `Bash` runs zsh. Quote every word that starts with `=` or holds a glob (`echo '==='`,
 `--include='*.go'`): unquoted, `===` fails with `=== not found`, and `--include=*.go` fails
 with `no matches found`, so a search returns nothing without an error. macOS has no GNU `timeout`:
 use the tool's `timeout` parameter. In zsh, `cmd 2>&1 >/dev/null | x` also sends stdout into the pipe.
+An unquoted `$var` does not split into words in zsh: loop over an array
+(`repos=(a b); for r in "${repos[@]}"`) or write `${=var}`. Never name a variable `path`:
+zsh ties it to `PATH`. Foreground `sleep` is blocked, and `Monitor` is deferred: load it
+with `ToolSearch` (`select:Monitor`) before the first call.
+
+A permission or auto-mode classifier denial is final. Never send the same command again,
+and never reach the same target another way (a temporary pod, another tool). Ask the user.
 
 ## spawn-subagent
 
@@ -60,7 +70,10 @@ lane or branch; give a fresh agent a brief instead.
 
 ## cheap-subagent
 
-`Agent` with `subagent_type: "general-purpose"`, `model: "sonnet"` and `effort: "high"`.
+`Agent` with `subagent_type: "general-purpose"`, `model: "haiku"` and `effort: "high"`.
+Use it for exact commands, bounded log extraction and completion reporting. Prefer a
+background shell when no reasoning is needed. A failed command alone never justifies
+starting a larger-model agent; return its exit code and relevant log lines first.
 
 ## planner-subagent
 

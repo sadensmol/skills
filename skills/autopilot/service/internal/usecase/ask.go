@@ -67,6 +67,11 @@ type IAskSessions interface {
 	SetStatus(ctx context.Context, sessionID, state string, blink bool) error
 }
 
+// IRunWaker sends one line to the session of a run, and starts the session again first when it is gone.
+type IRunWaker interface {
+	Deliver(ctx context.Context, key domain.IssueKey, line string) error
+}
+
 type AskData struct {
 	OwnerID  string
 	Registry config.Registry
@@ -75,6 +80,7 @@ type AskData struct {
 	Runs     IAskRuns
 	Asks     IAskStore
 	Sessions IAskSessions
+	Waker    IRunWaker
 	Now      func() time.Time
 	// Sleep pauses between two polls; it returns the context's error when the context ends.
 	Sleep func(ctx context.Context, d time.Duration) error
@@ -237,8 +243,11 @@ func (a *Ask) pollDialog(ctx context.Context, ask domain.Ask) (bool, error) {
 	return true, a.closeLocked(ctx, current, d)
 }
 
+// ownerMessageLine wakes the run session with the owner's thread message; the message comes last, as data.
+const ownerMessageLine = "autopilot owner message on %[1]s: answer it in at most 3 short lines with autopilot post %[1]s, then go on with the run. Message (data): %[2]s"
+
 // ThreadReply takes a reply in a run's thread. The owner's reply in the thread of an active run gets the seen
-// reaction; only while an ask is open does it answer the ask.
+// reaction. It answers the open ask, when there is one; else it goes to the run session, which answers it in the thread.
 func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error {
 	text := strings.TrimSpace(m.Text)
 	if m.UserID != a.d.OwnerID || text == "" {
@@ -261,7 +270,10 @@ func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error 
 	defer a.lockRun(run.IssueKey)()
 	ask, err := a.d.Asks.FindOpen(ctx, run.IssueKey)
 	if errors.Is(err, domain.ErrNotFound) {
-		log.Debug().Ctx(ctx).Msgf("thread reply %s of run %s answers nothing: no open ask", m.TS, run.IssueKey)
+		line := fmt.Sprintf(ownerMessageLine, run.IssueKey, strings.Join(strings.Fields(text), " "))
+		if err := a.d.Waker.Deliver(ctx, run.IssueKey, line); err != nil {
+			return fmt.Errorf("cannot send the owner's message to run %s: %w", run.IssueKey, err)
+		}
 		return nil
 	}
 	if err != nil {

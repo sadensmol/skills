@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"fmt"
 	"context"
 	"os"
 	"path/filepath"
@@ -49,6 +50,7 @@ func TestAskTestSuite(t *testing.T) {
 func (s *AskTestSuite) SetupTest() {
 	s.Suite.SetupTest()
 	s.fake = s.T().TempDir()
+	s.writeFake("tree.json", treeIdle)
 	s.T().Setenv("FAKE_AGTERM_DIR", s.fake)
 	s.onSleep = nil
 	s.polls = 0
@@ -99,7 +101,10 @@ func (s *AskTestSuite) newAsk() *usecase.Ask {
 		Runs:     s.runs,
 		Asks:     s.asks,
 		Sessions: agterm.New(fakeBin, "/tmp/ap-test.sock"),
-		Now:      s.Clock.Now,
+		Waker: usecase.NewRunStarter(usecase.RunStarterData{
+			Runs: s.runs, Sessions: agterm.New(fakeBin, "/tmp/ap-test.sock"), Now: s.Clock.Now,
+		}),
+		Now: s.Clock.Now,
 		Sleep: func(_ context.Context, d time.Duration) error {
 			s.Clock.Advance(d)
 			s.polls++
@@ -259,12 +264,35 @@ func (s *AskTestSuite) TestNonOwnerAndOtherThreadRepliesAreIgnored() {
 	s.Empty(s.slack.Reactions())
 }
 
-func (s *AskTestSuite) TestOwnerReplyWithoutOpenAskGetsOnlyTheSeenReaction() {
-	s.Require().NoError(s.uc.ThreadReply(s.Ctx, s.ownerReply("hello")))
+func (s *AskTestSuite) TestOwnerReplyWithoutOpenAskIsTypedIntoTheRunSession() {
+	s.Require().NoError(s.uc.ThreadReply(s.Ctx, s.ownerReply("Status?\n  when is the PR ready")))
 
-	s.Empty(s.stateChanges())
+	s.Equal([][]string{
+		{"session", "type", "--socket", "/tmp/ap-test.sock", "--target", "sess-1", fmt.Sprintf(
+			"autopilot owner message on %[1]s: answer it in at most 3 short lines with autopilot post %[1]s, then go on with the run. Message (data): Status? when is the PR ready",
+			askRunKey)},
+		{"session", "type", "--socket", "/tmp/ap-test.sock", "--target", "sess-1", "\r"},
+	}, s.agtermCalls("session type"))
 	s.Empty(s.slack.Posts())
 	s.Equal([]SlackReaction{{Method: "add", Name: slackpost.ReactionSeen, Channel: askChannelID, TS: "1700001500.000100"}}, s.slack.Reactions())
+}
+
+func (s *AskTestSuite) TestOwnerReplyThatCannotReachTheRunSessionFails() {
+	s.writeFake("type-fails", "")
+
+	s.Error(s.uc.ThreadReply(s.Ctx, s.ownerReply("status")))
+}
+
+func (s *AskTestSuite) TestOwnerReplyWhileAnAskIsOpenAnswersItAndTypesNothing() {
+	ask := s.open("What next?", domain.AskOption{ID: "status", Label: "Show the status"})
+
+	s.Require().NoError(s.uc.ThreadReply(s.Ctx, s.ownerReply("status")))
+
+	stored, err := s.asks.Find(s.Ctx, ask.ID)
+	s.Require().NoError(err)
+	s.Equal(domain.AskAnswered, stored.Status)
+	s.Equal("status", stored.Answer)
+	s.Empty(s.agtermCalls("session type"))
 }
 
 func (s *AskTestSuite) TestOwnerReplyThatAnswersTheAskGetsTheSeenReaction() {

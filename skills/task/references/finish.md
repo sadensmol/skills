@@ -13,8 +13,9 @@ Where the workspace file is more specific, it wins.
 
 When `finish` starts (the user's command or the end of implementation) and your conversation did not start with the `Finish:`
 prompt, do nothing else first. Run `python3 <sadensmol-task-skill-dir>/scripts/pair.py
-fresh --base <worktree-base> --then finish` (`references/fresh.md`). Tell the user in one
-line that both sessions restart with a clean context for `finish`, then end the turn.
+fresh --base <worktree-base> --then finish` (`references/fresh.md`). It restarts the
+writer with a clean context. In pair mode the reviewer keeps its conversation. Tell the
+user in one line that the writer restarts with a clean context for `finish`, then end the turn.
 The restarted writer starts with the `Finish:` prompt and runs `finish` from its start,
 without this step. The `Finish:` prompt skips only this one step of this one run: a later `finish` start runs `fresh` again. The `Finish:` prompt never approves a
 diff: the approval gate below still applies.
@@ -36,6 +37,10 @@ diff: the approval gate below still applies.
   not an exception. When in doubt, show the diff and wait. The earlier approved diff plus
   an approved delta review cover the exact diff. A review that was only opened, closed
   without feedback, or annotated is not approval.
+- **A pin-only re-pin is not behaviour-changing.** A change that only moves a dependency
+  pin (`go.mod`/`go.sum`, a lock file) to the merged commit of a sibling PR that the user
+  already approved needs no gate, when the merged tree equals the approved tree (`git
+  diff --quiet <approved-commit> <merged-commit>` exits 0). List it in the report (§8).
 - **Open the gate without asking first.** Start preparation without a review-mode
   question. Ask before a critical action. Prior exact-diff approval meets §4b only when
   it also authorizes commit, push and PR creation.
@@ -132,20 +137,34 @@ side" are not passes. **[hook]** the exact commands per repo and language.
   `node_modules`, so CI will validate it" is not acceptable.
 - **Never commit red or unrun.** Red, or could not run → stop and fix it or make it
   runnable. Never commit and "watch CI" for a check this gate runs locally.
-- **Fan it out as session branches, launched together** — one per changed repo (and per
-  language/side where the workspace skill says so), plus the code-review branch. Serialize only
-  lanes that contend for the same local stack (`references/infra.md`). Wait for every
-  branch before touching a file; the commit stays in the main session.
+- **Reuse content evidence, not timestamps.** Run local commands with `scripts/run-check.py`
+  (`references/checks.md`). A successful receipt for identical inputs satisfies this
+  gate. Include local dependency repositories and toolchain/environment identity.
+  A stash/apply or staging change alone never invalidates a green result.
+- **Sequential local checks.** Run build, typecheck, lint and test commands one at a
+  time, across repos and tasks. Every command shares the host-wide `local-tests`
+  resource. Use Go `-p 1 -parallel 1` for tests, or equivalent single-worker settings.
+  The gate owns lint and passes its receipts to reviewers. Read-only review may run
+  alongside a check. Wait for all checks and findings before editing. CI/CD keeps its
+  parallel execution; these flags and locks apply only locally.
+- **Design check before the local code review (MUST FOLLOW).** Before the review starts,
+  send the user one `ask-user` with the design delta in 5–10 lines: new tables, columns
+  and migrations, new API fields, new files, and the lines changed per repo. Start the
+  review only after the user says that it matches. The suites can run while the question
+  waits. The delta has no persisted or contract change (no table, column, migration or
+  API field) → do not ask; start the review at once.
 - **Local code-review gate** (SKILL.md → *Pre-PR diff gate*): runs here, before §4b.
   Run `sadensmol-code-review` in Local mode over every changed repo's diff, concurrently
-  with the suites, with `docs: 'skip'` (docs come once, in §6a); do not ask the mode. Fix every P0/P1 at once, with no finding gate:
-  the user sees the fixes and the report at §4b. It is local:
+  with the suites, using its compact default, `lint owner: gate` and `docs: 'skip'`
+  (docs come once, in §6a); do not ask the mode. Fix every P0/P1 at once, with no finding gate:
+  the user sees the fixes and the report at §4b, as tables in the chat reply; never open
+  the report as a page or an `annotate` document unless the user asks. It is local:
   no PR comments, no reliance on GitHub review state. Re-run after fixes until no P0/P1
   remains.
 - **Fixes stay in scope.** Apply fixes only within approved scope. Ask before any
   critical fix. Continue independent work while that fix waits.
 - **Rework re-triggers the gate, scoped.** Any code written after the full run (a review
-  fix, lint fix, CI-driven fix, re-pin, conflict resolution) is re-verified before it is
+  fix, lint fix, CI-driven fix, behaviour-changing re-pin, conflict resolution) is re-verified before it is
   committed: re-run the suites of what changed and of what depends on it — not a second
   full sweep — and take it back through `review`.
 
@@ -177,8 +196,9 @@ the comment through the workspace's tracker skill; the task is the one the branc
 
 ## 4b. Pre-PR diff gate — the user approves the exact diff (MUST FOLLOW)
 
-This is the second user point of `SKILL.md` → *Autonomy*. Open `review`
-(`references/review.md`): the whole diff the first time, else the delta since the last
+This is the second user point of `SKILL.md` → *Autonomy*. The docs of §6a are already in
+the diff. Open `review`, markdown included, never one `annotate` page per `.md` file
+(`sadensmol-review` → `references/diff.md`): the whole diff the first time, else the delta since the last
 opened review; also show earlier changes that still await approval. In the same
 message, tell the user in chat:
 
@@ -187,10 +207,18 @@ message, tell the user in chat:
   both positions;
 - the task-scope result: in scope, or the deviations (their `ask-user` is due now, §4a).
 
-Approved = the tool reports an explicit Approve, or the user says so in chat
-("approved", "lgtm", "go", "ship"). A closed page, `REVIEW_SESSION_CLOSED` or annotations
-are not approval: address the annotations (targeted gate, then this gate again).
+Approved = the gate returns JSON `decision: "approved"`, or the user says so in chat
+("approved", "lgtm", "go", "ship"). Launch with `review --gate --json` through the review
+helper. Consume the complete result as `sadensmol-review` → `references/plannotator.md`
+specifies; its legacy plaintext approval also counts. Never require the literal word
+`Approve` in the rendered message or ask for the same approval again. A closed page,
+`REVIEW_SESSION_CLOSED` or annotations are not approval: address the annotations
+(targeted gate, then this gate again).
 Approved → §5 at once; do not ask again.
+
+Never reopen the gate when nothing changed since the user's last review. While the user
+still asks questions at an open gate, collect the changes and reopen the gate once, after
+the last answer.
 
 ## 5. Commit, push, open the PR — per changed repo
 
@@ -220,14 +248,14 @@ exception. The PR assignee is not a hook: it is always the operator (step 3).
    GITHUB" (append to an existing stack with `…/stacks/<n>/add`).
    A stacked PR is never merged before its base PR.
 
-## 6. Babysit each PR — one runner per PR
+## 6. Watch PRs — passive waits, reasoning only for findings
 
-Each PR is watched in its own runner lane, `run ci <repo> PR <n>` (SKILL.md → *Session
-branches*); PRs with no dependency edge run in parallel. The runner polls and reports
-verdicts and findings; a fix goes to a fixer; commit, push and merge stay in the main
-session. Close the runner (`stop-subagent`) once its PR is done or blocked on the
-operator. **[hook]** the review bot, how to trigger it, the severity/reply policy, and
-whether `finish` merges.
+Watch independent PRs through logged background shell commands (`references/checks.md`),
+not one model agent per PR. If the harness needs a cheap runner for completion delivery,
+use one for the independent batch and reuse it after retries. A failure that needs
+judgment gets a diagnostic branch; a fix goes to a fixer. Commit, push and merge stay
+in the main session. **[hook]** the review bot, how to trigger it, the severity/reply
+policy, and whether `finish` merges.
 
 The loop, per PR:
 
@@ -262,22 +290,25 @@ The loop, per PR:
 6. **Repeat** after each push until every finding is fixed or answered and every check
    is settled.
 
-## 6a. Docs — the last change before the merge (MUST FOLLOW)
+## 6a. Docs — written before the diff gate, in the PR before the merge (MUST FOLLOW)
 
-The user's rule (2026-11-12): "why not just update it at the end when all changes are
-done!" Docs are updated once, after the last code change, so they never chase a moving
-implementation. Do not touch docs during implementation or the earlier `finish` steps.
+The user's rules: "why not just update it at the end when all changes are done!"
+(2026-11-12) and "you should update docs before you're merging. if you have some code
+review feedback - then you show only diffs again and update PR." (2026-11-19). Docs are
+written once, after the code is final, and ship in the same diff and PR as the code.
 
-1. **Start when the code is final:** every PR's findings are fixed or answered and every
-   check is green (§6). A code change after this step runs this step again.
+1. **When:** at the end of §4, after the local code-review fixes, before §4a and §4b. Do not
+   touch docs during implementation.
 2. **Find the docs with one agent:** run the `documentation` reviewer agent once over the
    final diff of every repo (one session branch). Give it the hints of `PLAN.md` →
-   `## Docs` and the workspace's doc map (**[hook]**). Its findings are the list.
+   `## Documentation` and the workspace's doc map (**[hook]**). Its findings are the list.
 3. **Update every listed doc in one pass**, in plain words (`sadensmol-plan` → *Write
    simply*). Do not re-run the agent on the docs diff.
-4. **The user approves the docs diff** through `review` (§4b; a markdown-only delta opens
-   `annotate`). Then commit and push (§5). A docs repo with no PR yet gets one now.
-5. **Wait for the checks again**, then merge (§7).
+4. **They go through the diff gate with the code** (§4b, one `review`, no per-file
+   `annotate`), then into the PRs (§5). A docs repo gets its PR in the same batch.
+5. **Later code changes** (§6 findings, CI fixes): update the affected docs in the same
+   fix, show the diff with the guide of the changes since the last review at the diff
+   gate, then push to the PR.
 
 **Guard: no merge and no `cleanup` before this step is done.** A PR merged first leaves
 its docs behind. Nothing to change → say `docs: none — <why>` in the report, and record

@@ -12,7 +12,7 @@ Load `sadensmol-plan` and the programming skills the brief names before planning
 For a read-only PLAN-stage liaison brief, discuss only that decision and write no file.
 Read the relevant code and project conventions. Write only the requested plan file.
 For a task, preserve the user's decisions and follow the task's plan structure and approval rules.
-Finish the whole plan. Put unresolved questions and assumed answers in `## Questions to clarify`.
+Finish the whole plan. Put unresolved questions and assumed answers in `## Open questions`.
 Return the plan path, key decisions and open questions to the parent. The parent handles user questions and approval.
 
 Never write product code or tests, commit, launch a review gate, or call the Autopilot CLI.

@@ -12,4 +12,13 @@ set -u
 name="$1"; shift
 : "${AGTERM_SESSION_ID:?child-session.sh: not inside an agterm session}"
 
+# no --cwd: the companion opens in the workspace's base directory, never in $HOME
+case " $* " in
+  *" --cwd "*) ;;
+  *)
+    here="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    base="$(python3 -I "$here/../../workspace/scripts/workspace.py" base 2>/dev/null)" || base="$PWD"
+    set -- --cwd "$base" "$@" ;;
+esac
+
 exec agtermctl session new --parent "$AGTERM_SESSION_ID" --name "$name" "$@"

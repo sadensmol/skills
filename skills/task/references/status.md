@@ -144,7 +144,7 @@ One repo with one PR, or no PRs → no diagram. Validate every block with
 - Self-contained HTML: inline CSS, `<table>`s, the state word bold and coloured; ticket
   id, PR numbers and a blocker naming one of them are `<a href>` links; nothing else is
   a link. Escape every value that came from git, `gh` or the tracker.
-- Colours from the plannotator theme (`references/plannotator.md` → *Theme*): background,
+- Colours from the plannotator theme (`sadensmol-review` → `references/plannotator.md` → *Theme*): background,
   text and borders from its palette (`--bg`, `--fg`, `--line`); red = `--partial`, yellow =
   `--mark`, plus a fixed green and cyan that read well on that background. No ANSI or
   `--agterm-*` slots. green = done / green checks / in sync; red = blocked, failing job,

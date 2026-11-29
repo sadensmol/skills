@@ -8,12 +8,14 @@ description: "Review code changes for defects, missing docs, over-engineering, a
 **Start only on an explicit user request, inside `task finish`, or in an autopilot run's review phase (MUST FOLLOW)**, also
 when the task flow starts `finish` itself (`sadensmol-task` → *Autonomy*). Finished code, green tests or a skill's checkpoint never start it.
 
-Six review areas examine one change, each on a single concern. They are fanned out, one
-reviewer per area, by whatever mechanism the harness offers — never reviewed serially in
-your own context. Security is the exception in size: two hunters map and hunt the whole
-security surface the change touches, and a verifier tries to refute every candidate. Both
-run Cloudflare's `security-audit` skill, which must be installed from upstream:
-`npx skills add https://github.com/cloudflare/security-audit-skill --skill security-audit --global`.
+**Use a compact review by default.** One primary reviewer covers implementation, quality,
+simplicity and tests. In pair mode the existing read-only pair reviewer owns this pass;
+do not spawn another primary reviewer. Add a specialist only for a concrete unresolved
+concern. Read `references/compact.md` for the brief, coverage and escalation rules.
+
+The full six-area fan-out is opt-in: run it when the user or calling workflow explicitly
+requests a full multi-agent review. A full security audit keeps its own trigger below.
+Review depth changes the dispatch, never the required coverage or finding priorities.
 
 ## Priority Levels
 
@@ -31,7 +33,8 @@ the workflow, mapped from verdict and severity (`references/security.md`).
 
 ## How the reviewers are dispatched
 
-One reviewer per area (two hunters and a verifier for Security), each in its own context.
+Compact dispatch follows `references/compact.md`. The rest of this section describes
+the explicit full fan-out only: one reviewer per area, each in its own context.
 **Fan out** — in parallel where the harness allows — and pass each one the **command** that
 produces the diff, never the diff text. Inlining it sends the whole diff once into your own
 context and once more per reviewer, and overflows on a large branch.
@@ -160,6 +163,9 @@ the **PR review** path — offer to switch.
 
 ### 2. Run the review workflow
 
+Default: follow `references/compact.md`, then go to step 3. Use the full workflow below
+only for an explicit full multi-agent review.
+
 Fan the reviewers out as your harness's dispatch reference describes, passing these
 inputs:
 
@@ -180,12 +186,26 @@ Pass `args` as a real JSON object, never as a JSON-encoded string. Then wait for
 completion notification and collect the returned reports.
 
 **Pair mode** — the worktree base has `.pair/config.json` and your start brief made you
-the WRITER. Then each subagent's findings go to the pair reviewer as that subagent
-returns, and you present the report only after every finding has a common decision.
+the WRITER. The pair reviewer owns the compact review. For a full review, collect the
+specialist reports into one batch for it; send an urgent P0 immediately. Present the
+report only after every finding has a common decision.
 Follow the *Code review* section of the task skill's `pair.md` (its path is in your start
 brief). Your harness's dispatch reference says how to get the findings per subagent.
 
 ### 3. Present results
+
+**In the task flow (`task finish`), the report is chat only (MUST FOLLOW).** The user sees
+only the plan gate and the diff gate (`sadensmol-task` → *The user sees two things only*):
+print the tables below in the chat reply at the diff gate and open no page. Open a report
+document only when the user asks for one.
+
+**Show requested review documents in Plannotator (MUST FOLLOW).** Outside the task flow,
+or when the user asks, write the full report as Markdown
+under the task scratch dir and open it with Plannotator `annotate`, using the task
+helper and its result-delivery path (`sadensmol-review` → `references/plannotator.md`).
+Never generate or open a custom HTML review report. This overrides the general HTML-page
+rule for review documents. Keep all findings and disposition tables in the Markdown
+report. Keep the chat notice short. Code-diff approval still uses Plannotator `review`.
 
 Assemble one report from the workflow's return value plus your own **[Hygiene]**
 findings, grouped by priority.
@@ -284,7 +304,7 @@ again, which is the exact failure this section exists to prevent.
 
 ## The review workflow
 
-The fan-out itself is harness-specific: use `references/dispatch-claude-code.md` or
+The explicit full fan-out is harness-specific: use `references/dispatch-claude-code.md` or
 `references/dispatch-opencode.md`. Both produce the same thing — one set of findings per
 area, built from the same briefs — and the sections below format the result identically.
 
@@ -299,8 +319,9 @@ you write, review or answer. The summary in this skill is not the full rule.
 
 | When | Read |
 |------|------|
-| You are in Claude Code, before the fan-out | `references/dispatch-claude-code.md` |
-| You are in OpenCode, before the fan-out | `references/dispatch-opencode.md` |
+| A normal review starts | `references/compact.md` |
+| A full multi-agent review runs in Claude Code | `references/dispatch-claude-code.md` |
+| A full multi-agent review runs in OpenCode | `references/dispatch-opencode.md` |
 | You judge, decline or file a comment finding | `references/comments.md` |
 | A PR is attached (Local step 1b) or you are in PR mode | `references/pr-conventions.md` |
 | The user chose **PR** in step 0 | `references/pr-review.md` |

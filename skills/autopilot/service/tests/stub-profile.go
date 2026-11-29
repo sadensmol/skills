@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sadensmol/autopilot/internal/gate"
 	"github.com/sadensmol/autopilot/internal/gate/profile"
@@ -36,8 +37,28 @@ type StubProfile struct {
 	mu            sync.Mutex
 	compareRefs   []string
 	mutationFiles [][]string
+	mutationDirs  []profile.Dirs
 	testRuns      map[string]int
 	testOuts      []string
+	// outsBeforeMutation are the test report folders that existed when the first mutation run started.
+	outsBeforeMutation []string
+}
+
+// StubTestDuration is how long every stub test run reports it took.
+const StubTestDuration = 7 * time.Second
+
+// MutationDirs are the folders and inputs of each mutation run.
+func (p *StubProfile) MutationDirs() []profile.Dirs {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]profile.Dirs(nil), p.mutationDirs...)
+}
+
+// OutsBeforeMutation are the test report folders written before the first mutation run.
+func (p *StubProfile) OutsBeforeMutation() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.outsBeforeMutation...)
 }
 
 func (p *StubProfile) Detect(string, map[string]string) (gate.Detected, error) {
@@ -128,7 +149,7 @@ func (p *StubProfile) Tests(ctx context.Context, d profile.Dirs) (profile.TestRu
 	if err != nil {
 		return profile.TestRun{}, err
 	}
-	run := profile.TestRun{ExitCode: exit, JUnit: filepath.Join(d.Out, "junit.xml")}
+	run := profile.TestRun{ExitCode: exit, JUnit: filepath.Join(d.Out, "junit.xml"), Duration: StubTestDuration}
 	if err := os.WriteFile(run.JUnit, body, 0o644); err != nil {
 		return profile.TestRun{}, err
 	}
@@ -217,12 +238,23 @@ func (p *StubProfile) DiffCoverage(_ context.Context, d profile.Dirs, coverage, 
 	return result, nil
 }
 
-func (p *StubProfile) Mutation(_ context.Context, d profile.Dirs, files []string) (profile.Mutation, error) {
+func (p *StubProfile) Mutation(ctx context.Context, d profile.Dirs, files []string) (profile.Mutation, error) {
 	p.mu.Lock()
+	if p.mutationFiles == nil {
+		p.outsBeforeMutation = append([]string(nil), p.testOuts...)
+	}
 	p.mutationFiles = append(p.mutationFiles, append([]string(nil), files...))
+	p.mutationDirs = append(p.mutationDirs, d)
 	p.mu.Unlock()
+	if stubExists(d.Repo, ".stub/mutation-slow") {
+		select {
+		case <-ctx.Done():
+			return profile.Mutation{}, fmt.Errorf("mutation stopped: %w", ctx.Err())
+		case <-time.After(1500 * time.Millisecond):
+		}
+	}
 	if stubExists(d.Repo, ".stub/mutation-timeout") {
-		return profile.Mutation{Status: profile.StatusTimeBoxHit, Killed: 5}, nil
+		return profile.Mutation{Status: profile.StatusTimeBoxHit, Killed: 5, TimeBox: profile.DefaultFloors.MutationTimeout}, nil
 	}
 	var out struct {
 		Killed   int `json:"killed"`

@@ -246,6 +246,17 @@ func (s *GateTestSuite) TestGate_PassBindsToTheHeadSHA() {
 	s.Equal([][]string{{".stub/coverage.xml", ".stub/diff-cover.json", ".stub/mutation.json", "src/add.txt", addTestFile}}, s.stub.MutationFiles())
 }
 
+func (s *GateTestSuite) TestGate_MutationGetsTheCompareCommitAndTheTestRunTime() {
+	head := s.provenRed(nil)
+
+	s.runGate(head)
+
+	mutation := s.stub.MutationDirs()
+	s.Require().Len(mutation, 1)
+	s.Equal(s.mainSHA, mutation[0].Base)
+	s.Equal(tests.StubTestDuration, mutation[0].Baseline)
+}
+
 func (s *GateTestSuite) TestGate_FailingTestFails() {
 	head := s.provenRed(map[string]string{"tests/broken_test.stub": "acme.core TestBroken fail\n"})
 
@@ -331,6 +342,41 @@ func (s *GateTestSuite) TestGate_MutationScoreBelowFloorFails() {
 	s.requireOnlyFailing(s.runGate(head), gate.CheckMutation, "10.0%")
 }
 
+func (s *GateTestSuite) useManualQARepo() {
+	s.registry.Projects[0].Repos[0].Test = config.RepoTest{Start: "make run", URL: "http://box.local:8000"}
+	s.uc = s.newGate(gateTimeout)
+}
+
+func (s *GateTestSuite) TestGate_ManualQARepoSkipsMutation() {
+	s.useManualQARepo()
+	head := s.provenRed(map[string]string{".stub/mutation.json": `{"killed":1,"survived":9}`})
+
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	s.Equal(domain.CheckNotApplicable, checkOf(verdict, gate.CheckMutation).Status)
+	s.Empty(s.stub.MutationFiles())
+}
+
+func (s *GateTestSuite) TestGate_ManualQARepoHasTheLowerDiffCoverageFloor() {
+	s.useManualQARepo()
+	head := s.provenRed(map[string]string{".stub/diff-cover.json": `{"lines":10,"missing":4,"percent":60}`})
+
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	s.Contains(checkOf(verdict, gate.CheckDiffCoverage).Detail, "floor 50%")
+}
+
+// the stub profile ignores overrides and keeps the default floor of 80%, which stands for the repo's own floor
+func (s *GateTestSuite) TestGate_ManualQARepoWithADiffCoverageOverrideKeepsTheProfileFloor() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"diff_coverage_min": "80"}
+	s.useManualQARepo()
+	head := s.provenRed(map[string]string{".stub/diff-cover.json": `{"lines":10,"missing":4,"percent":60}`})
+
+	s.requireOnlyFailing(s.runGate(head), gate.CheckDiffCoverage, "below the floor of 80%")
+}
+
 func (s *GateTestSuite) TestGate_NothingMutableIsNotApplicable() {
 	files := implFiles()
 	delete(files, ".stub/mutation.json")
@@ -349,6 +395,23 @@ func (s *GateTestSuite) TestMutation_TimeboxHitFails() {
 	head := s.provenRed(map[string]string{".stub/mutation-timeout": "x\n"})
 
 	s.requireOnlyFailing(s.runGate(head), gate.CheckMutation, "mutation timed out")
+}
+
+func (s *GateTestSuite) TestGate_MutationHasItsOwnTimeBoxAfterTheGateTimeBox() {
+	head := s.provenRed(map[string]string{".stub/mutation-slow": "x\n"})
+	s.uc = s.newGate(time.Second)
+
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+}
+
+func (s *GateTestSuite) TestGate_TestCountRunsBeforeMutation() {
+	head := s.provenRed(nil)
+
+	s.runGate(head)
+
+	s.Contains(s.stub.OutsBeforeMutation(), "base")
 }
 
 func (s *GateTestSuite) TestGate_FewerTestsThanMainFails() {

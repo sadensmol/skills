@@ -43,6 +43,88 @@ func (h *Handler) BlockActions(ctx context.Context, cb slack.InteractionCallback
 					log.Ctx(workCtx).Error().Err(err).Msgf("cannot merge %s of %s", click.PRURL, click.IssueKey)
 				}
 			})
+		case slackpost.TestAction:
+			key, prURL, ok := strings.Cut(action.Value, " ")
+			if !ok {
+				continue
+			}
+			click := TestClick{IssueKey: key, PRURL: prURL, ChannelID: cb.Channel.ID}
+			h.pending.Go(func() {
+				workCtx, cancel := context.WithTimeout(h.background, workTimeout)
+				defer cancel()
+				if err := h.tester.Test(workCtx, click); err != nil {
+					log.Ctx(workCtx).Error().Err(err).Msgf("cannot test %s of %s", click.PRURL, click.IssueKey)
+				}
+			})
+		case slackpost.ReplaceTestAction:
+			key, prURL, ok := strings.Cut(action.Value, " ")
+			if !ok {
+				continue
+			}
+			click := TestClick{IssueKey: key, PRURL: prURL, ChannelID: cb.Channel.ID}
+			h.pending.Go(func() {
+				workCtx, cancel := context.WithTimeout(h.background, workTimeout)
+				defer cancel()
+				if err := h.tester.ReplaceClick(workCtx, click); err != nil {
+					log.Ctx(workCtx).Error().Err(err).Msgf("cannot replace the running test with %s of %s", click.PRURL, click.IssueKey)
+				}
+			})
+		case slackpost.ReplaceMainTestAction:
+			threadTS, repo, ok := strings.Cut(action.Value, " ")
+			if !ok {
+				continue
+			}
+			click := ReplaceMainTestClick{ThreadTS: threadTS, Repo: repo, ChannelID: cb.Channel.ID}
+			h.pending.Go(func() {
+				workCtx, cancel := context.WithTimeout(h.background, workTimeout)
+				defer cancel()
+				if err := h.intake.ReplaceMainTest(workCtx, click); err != nil {
+					log.Ctx(workCtx).Error().Err(err).Msgf("cannot replace the running test with the default branch test of %s in thread %s", click.Repo, click.ThreadTS)
+				}
+			})
+		case slackpost.StopTestAction:
+			key, repo, ok := strings.Cut(action.Value, " ")
+			if !ok {
+				continue
+			}
+			click := StopTestClick{IssueKey: key, Repo: repo, ChannelID: cb.Channel.ID}
+			h.pending.Go(func() {
+				workCtx, cancel := context.WithTimeout(h.background, workTimeout)
+				defer cancel()
+				if err := h.tester.StopClick(workCtx, click); err != nil {
+					log.Ctx(workCtx).Error().Err(err).Msgf("cannot stop the test of %s in %s", click.Repo, click.IssueKey)
+				}
+			})
+		case slackpost.FixBugsAction, slackpost.CancelBugsAction:
+			threadTS, key, ok := strings.Cut(action.Value, " ")
+			if !ok {
+				continue
+			}
+			click := BugClick{ThreadTS: threadTS, IssueKey: key, ChannelID: cb.Channel.ID, MessageTS: cb.Message.Timestamp, CardText: cb.Message.Text}
+			act, name := h.intake.FixBugs, "fix"
+			if action.ActionID == slackpost.CancelBugsAction {
+				act, name = h.intake.CancelBugs, "cancel"
+			}
+			h.pending.Go(func() {
+				workCtx, cancel := context.WithTimeout(h.background, workTimeout)
+				defer cancel()
+				if err := act(workCtx, click); err != nil {
+					log.Ctx(workCtx).Error().Err(err).Msgf("cannot %s the bugs of %s in thread %s", name, click.IssueKey, click.ThreadTS)
+				}
+			})
+		case slackpost.StopMainTestAction:
+			threadTS, repo, ok := strings.Cut(action.Value, " ")
+			if !ok {
+				continue
+			}
+			click := StopMainTestClick{ThreadTS: threadTS, Repo: repo, ChannelID: cb.Channel.ID}
+			h.pending.Go(func() {
+				workCtx, cancel := context.WithTimeout(h.background, workTimeout)
+				defer cancel()
+				if err := h.tester.StopMainClick(workCtx, click); err != nil {
+					log.Ctx(workCtx).Error().Err(err).Msgf("cannot stop the default branch test of %s in thread %s", click.Repo, click.ThreadTS)
+				}
+			})
 		}
 	}
 }

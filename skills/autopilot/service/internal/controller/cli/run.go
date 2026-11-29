@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"slices"
-	"time"
 
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 )
@@ -23,10 +22,8 @@ const (
 type Env struct {
 	Getenv func(string) string
 	Getwd  func() (string, error)
-	// AgtermBin is the agtermctl program of the engine commands; empty means agtermctl from PATH.
+	// AgtermBin is the agtermctl program of the item commands; empty means agtermctl from PATH.
 	AgtermBin string
-	// PollInterval is the pause between polls of a new session in the engine commands; zero means one second.
-	PollInterval time.Duration
 }
 
 // IsVerb reports whether name is a verb this CLI sends to the service.
@@ -38,7 +35,7 @@ func IsVerb(name string) bool {
 // Run sends one verb to the service and returns the exit code.
 func Run(args []string, env Env, stdout, stderr io.Writer) int {
 	if len(args) == 0 || !IsVerb(args[0]) {
-		fmt.Fprintln(stderr, "usage: autopilot ping | post | status | ask | red | gate | comment | pr | manual | runs | cancel | resume | merge-fix")
+		fmt.Fprintln(stderr, "usage: autopilot ping | post | status | ask | red | gate | comment | pr | rework | manual | runs | cancel | resume | merge-fix | test-answer | test-bug")
 		return ExitUsage
 	}
 	spec := specs[args[0]]

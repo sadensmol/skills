@@ -84,8 +84,12 @@ continue the same planner for a revision. The definition in `agents/task/task-pl
 serves the task flow and standalone plans. If it is missing, report the installation
 fault; never substitute an Autopilot agent or ask permission to use `general` instead.
 
-Autopilot workers use distinct `autopilot-*` agent ids from `agents/autopilot/`.
+Autopilot roles use distinct `autopilot-*` agent ids from `agents/autopilot/`.
 Their mission protocol never applies to a task-flow planner.
+An autopilot run is one `opencode --auto --prompt ...` session. Its roles run as `task`
+subagents of that session; pass the `task_id` of a role to continue it. The rows under the
+session show the state of each item only: there is no Claude Code transcript to follow.
+The remote box installs OpenCode, uses its own provider login, and keeps the caller's harness.
 
 ## main-subagent
 

@@ -5,11 +5,14 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/slack-go/slack"
 	"github.com/slack-go/slack/slackevents"
 	"github.com/stretchr/testify/suite"
 
@@ -38,7 +41,26 @@ type startedRun struct {
 type runStarter struct {
 	mu      sync.Mutex
 	started []startedRun
+	revived []startedRun
 	err     error
+	// live makes Revive find a live session and do nothing.
+	live bool
+}
+
+func (r *runStarter) Revive(_ context.Context, run domain.Run, product config.Project) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.live {
+		return false, nil
+	}
+	r.revived = append(r.revived, startedRun{Run: run, Product: product})
+	return true, nil
+}
+
+func (r *runStarter) Revived() []startedRun {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]startedRun(nil), r.revived...)
 }
 
 func (r *runStarter) Start(_ context.Context, run domain.Run, product config.Project) error {
@@ -54,11 +76,88 @@ func (r *runStarter) Started() []startedRun {
 	return append([]startedRun(nil), r.started...)
 }
 
+// mainTests stands in for the default branch tests of the test commands.
+type mainTests struct {
+	mu      sync.Mutex
+	started []usecase.MainTest
+	stopped []string
+	// busy refuses every start until StopCurrent frees the device.
+	busy bool
+}
+
+func (m *mainTests) TestMain(_ context.Context, t usecase.MainTest) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.busy {
+		return false, nil
+	}
+	m.started = append(m.started, t)
+	return true, nil
+}
+
+func (m *mainTests) StopMain(_ context.Context, _, threadTS, repo string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopped = append(m.stopped, threadTS+" "+repo)
+	return true, nil
+}
+
+func (m *mainTests) StopCurrent(_ context.Context) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.stopped = append(m.stopped, "current")
+	m.busy = false
+	return true, nil
+}
+
+func (m *mainTests) Started() []usecase.MainTest {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]usecase.MainTest(nil), m.started...)
+}
+
+func (m *mainTests) Stopped() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.stopped...)
+}
+
+// controlRoom stands in for the agterm control room session: it keeps the lines typed into it.
+type controlRoom struct {
+	mu    sync.Mutex
+	typed []string
+	err   error
+}
+
+func (c *controlRoom) SessionByName(_ context.Context, _, name string) (string, error) {
+	if c.err != nil {
+		return "", c.err
+	}
+	return name, nil
+}
+
+func (c *controlRoom) Type(_ context.Context, _, text string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.typed = append(c.typed, text)
+	return nil
+}
+
+func (c *controlRoom) Typed() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.typed...)
+}
+
 type IntakeTestSuite struct {
 	Suite
+	control       *controlRoom
+	filesDir      string
 	linear        *FakeLinear
 	slack         *FakeSlack
 	starter       *runStarter
+	replies       *countedReplies
+	tests         *mainTests
 	runs          *repository.Run
 	product       config.Project
 	repoRoot      string
@@ -94,6 +193,10 @@ func (s *IntakeTestSuite) SetupTest() {
 	s.linear = NewFakeLinear(s.T())
 	s.slack = NewFakeSlack(s.T())
 	s.starter = &runStarter{}
+	s.replies = &countedReplies{}
+	s.tests = &mainTests{}
+	s.control = &controlRoom{}
+	s.filesDir = s.T().TempDir()
 	s.runs = repository.NewRun(s.DB)
 	s.created = nil
 	s.repoRoot = s.T().TempDir()
@@ -132,7 +235,8 @@ func (s *IntakeTestSuite) registry() config.Registry {
 	var b config.Registry
 	b.Linear.Team = "ACM"
 	b.Linear.DefaultLabel = "autopilot"
-	b.Linear.Statuses = map[string]string{"todo": "Todo"}
+	b.Linear.Statuses = map[string]string{"todo": "Todo", "canceled": "Canceled"}
+	b.Projects = []config.Project{s.product}
 	return b
 }
 
@@ -146,7 +250,8 @@ func (s *IntakeTestSuite) onLinear(extra map[string]func(map[string]any) LinearR
 	})
 	s.linear.On("WorkflowStates", func(map[string]any) LinearReply {
 		return LinearReply{Data: map[string]any{"workflowStates": map[string]any{
-			"nodes":    []map[string]any{{"id": "st-backlog", "name": "Backlog", "type": "backlog"}, {"id": "st-todo", "name": "Todo", "type": "unstarted"}},
+			"nodes": []map[string]any{{"id": "st-backlog", "name": "Backlog", "type": "backlog"}, {"id": "st-todo", "name": "Todo", "type": "unstarted"},
+				{"id": "st-canceled", "name": "Canceled", "type": "canceled"}},
 			"pageInfo": map[string]any{"hasNextPage": false},
 		}}}
 	})
@@ -169,15 +274,32 @@ func (s *IntakeTestSuite) onLinear(extra map[string]func(map[string]any) LinearR
 	s.linear.On("Comment", func(map[string]any) LinearReply {
 		return LinearReply{Data: map[string]any{"commentCreate": map[string]any{"success": true}}}
 	})
+	s.linear.On("SetState", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"issueUpdate": map[string]any{"success": true}}}
+	})
 	for op, fn := range extra {
 		s.linear.On(op, fn)
 	}
 }
 
-// noReplies stands in for the asks, which these tests do not use.
-type noReplies struct{}
+// countedReplies stands in for the asks: it counts the replies handed to them.
+type countedReplies struct {
+	mu    sync.Mutex
+	count int
+}
 
-func (noReplies) ThreadReply(context.Context, controllerslack.Message) error { return nil }
+func (r *countedReplies) ThreadReply(context.Context, controllerslack.Message) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.count++
+	return nil
+}
+
+func (r *countedReplies) Count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.count
+}
 
 func (s *IntakeTestSuite) newHandler() *controllerslack.Handler {
 	client := linear.NewClient(s.linear.URL(), "fake-key", nil)
@@ -191,8 +313,12 @@ func (s *IntakeTestSuite) newHandler() *controllerslack.Handler {
 		Runs:            s.runStore(),
 		Requests:        repository.NewIntakeRequest(s.DB),
 		Starter:         s.starter,
-		Replies:         noReplies{},
+		Replies:         s.replies,
+		Tests:           s.tests,
 		Usable:          profile.Usable,
+		AgtermWorkspace: "acme",
+		Sessions:        s.control,
+		FilesDir:        s.filesDir,
 		Now:             s.Clock.Now,
 	})
 	return controllerslack.NewHandler(s.Ctx, controllerslack.HandlerData{OwnerID: ownerID, ChannelIDs: []string{channelID}, Intake: s.intake})
@@ -205,6 +331,28 @@ func (s *IntakeTestSuite) send(e slackevents.MessageEvent) {
 
 func ownerMessage(ts, text string) slackevents.MessageEvent {
 	return slackevents.MessageEvent{User: ownerID, Channel: channelID, Text: text, TimeStamp: ts}
+}
+
+// fileMessage is an owner message with files attached, as Slack sends it.
+func fileMessage(ts, text string, files ...slack.File) slackevents.MessageEvent {
+	e := ownerMessage(ts, text)
+	e.SubType = "file_share"
+	e.Message = &slack.Msg{Files: files}
+	return e
+}
+
+func (s *IntakeTestSuite) onFileUpload(asset string) *[]map[string]any {
+	var uploads []map[string]any
+	s.onLinear(map[string]func(map[string]any) LinearReply{
+		"FileUpload": func(vars map[string]any) LinearReply {
+			uploads = append(uploads, vars)
+			return LinearReply{Data: map[string]any{"fileUpload": map[string]any{"success": true, "uploadFile": map[string]any{
+				"uploadUrl": s.linear.AssetURL(asset), "assetUrl": s.linear.AssetURL(asset),
+				"headers": []map[string]any{{"key": "x-goog-meta", "value": "v"}},
+			}}}}
+		},
+	})
+	return &uploads
 }
 
 func (s *IntakeTestSuite) countOps(op string) int {
@@ -253,6 +401,47 @@ func (s *IntakeTestSuite) TestIntake_OwnerRequest_CreatesIssueCardAndRun() {
 	s.Equal(domain.IssueKey("ACM-7"), started[0].Run.IssueKey)
 	s.Equal("widgets", started[0].Product.SlackChannel)
 	s.Equal(0, s.countOps("Comment"))
+}
+
+func (s *IntakeTestSuite) TestIntake_AttachedImage_IsUploadedAndShownInTheIssue() {
+	png := []byte("\x89PNG\r\n\x1a\nscreenshot")
+	link := s.slack.AddFile("shot.png", png)
+	uploads := s.onFileUpload("up-1")
+
+	s.send(fileMessage("1700000150.000150", "fix the order of the list", slack.File{Name: "shot.png", Mimetype: "image/png", URLPrivateDownload: link}))
+
+	s.Require().Len(s.created, 1)
+	s.Contains(s.created[0]["description"], "![shot.png]("+s.linear.AssetURL("up-1")+")")
+	s.Equal(png, s.linear.Asset("up-1"))
+	s.Require().Len(*uploads, 1)
+	s.Equal("shot.png", (*uploads)[0]["filename"])
+	s.Equal("image/png", (*uploads)[0]["contentType"])
+	s.EqualValues(len(png), (*uploads)[0]["size"])
+	s.Len(s.starter.Started(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_AttachedFile_IsALinkInTheIssue() {
+	link := s.slack.AddFile("log.txt", []byte("panic: boom"))
+	s.onFileUpload("up-2")
+
+	s.send(fileMessage("1700000160.000160", "fix the crash", slack.File{Name: "log.txt", Mimetype: "text/plain", URLPrivateDownload: link}))
+
+	s.Require().Len(s.created, 1)
+	s.Contains(s.created[0]["description"], "- [log.txt]("+s.linear.AssetURL("up-2")+")")
+	s.Equal([]byte("panic: boom"), s.linear.Asset("up-2"))
+}
+
+func (s *IntakeTestSuite) TestIntake_AttachmentSlackWillNotServe_IssueStillStartsAndNamesIt() {
+	// without the files:read scope slack answers a file link with its login page
+	link := s.slack.AddFile("shot.png", []byte("<!DOCTYPE html><html><body>sign in</body></html>"))
+	uploads := s.onFileUpload("up-3")
+
+	s.send(fileMessage("1700000170.000170", "fix the order of the list", slack.File{Name: "shot.png", Mimetype: "image/png", URLPrivateDownload: link}))
+
+	s.Require().Len(s.created, 1)
+	s.Contains(s.created[0]["description"], "- shot.png: not copied from Slack")
+	s.Empty(*uploads)
+	s.Len(s.starter.Started(), 1)
 }
 
 func (s *IntakeTestSuite) TestIntake_NoLinearProject_IssueHasNoProject() {
@@ -685,4 +874,437 @@ func (s *IntakeTestSuite) TestIntake_StartedRunGetsTheWorkingReaction() {
 	s.send(ownerMessage("1700000100.000100", "Add a health endpoint"))
 
 	s.Equal([]SlackReaction{{Method: "add", Name: slackpost.ReactionWorking, Channel: channelID, TS: "1700000100.000100"}}, s.slack.Reactions())
+}
+
+func threadReply(ts, threadTS, text string) slackevents.MessageEvent {
+	e := ownerMessage(ts, text)
+	e.ThreadTimeStamp = threadTS
+	return e
+}
+
+func (s *IntakeTestSuite) TestIntake_RetryReply_RevivesTheStuckRun() {
+	s.send(ownerMessage("1700001000.001000", "Add a health endpoint"))
+
+	s.send(threadReply("1700001000.002000", "1700001000.001000", " Retry "))
+
+	revived := s.starter.Revived()
+	s.Require().Len(revived, 1)
+	s.Equal(domain.IssueKey("ACM-7"), revived[0].Run.IssueKey)
+	s.Equal("widgets", revived[0].Product.SlackChannel)
+	s.Zero(s.replies.Count())
+}
+
+func (s *IntakeTestSuite) TestIntake_RetryReplyWhileTheSessionLives_GoesToTheAsks() {
+	s.send(ownerMessage("1700001000.001000", "Add a health endpoint"))
+	s.starter.live = true
+
+	s.send(threadReply("1700001000.002000", "1700001000.001000", "retry"))
+
+	s.Empty(s.starter.Revived())
+	s.Equal(1, s.replies.Count())
+}
+
+func (s *IntakeTestSuite) TestIntake_OtherThreadReply_RevivesNothing() {
+	s.send(ownerMessage("1700001000.001000", "Add a health endpoint"))
+
+	s.send(threadReply("1700001000.002000", "1700001000.001000", "please retry later"))
+
+	s.Empty(s.starter.Revived())
+	s.Equal(1, s.replies.Count())
+}
+
+func (s *IntakeTestSuite) TestIntake_RetryReplyOnAnEndedRun_RevivesNothing() {
+	s.send(ownerMessage("1700001000.001000", "Add a health endpoint"))
+	s.Require().NoError(s.runs.End(s.Ctx, "ACM-7", s.Clock.Now()))
+
+	s.send(threadReply("1700001000.002000", "1700001000.001000", "retry"))
+
+	s.Empty(s.starter.Revived())
+	s.Equal(1, s.replies.Count())
+}
+
+const testThreadTS = "1700003000.000100"
+
+// testable gives the repos a test key, so a test command can start them.
+func (s *IntakeTestSuite) testable(repos ...string) {
+	for n, r := range s.product.Repos {
+		for _, name := range repos {
+			if r.Name == name {
+				s.product.Repos[n].Test = config.RepoTest{Start: "make up", Stop: "make down", URL: "http://127.0.0.1:1"}
+			}
+		}
+	}
+	s.handler = s.newHandler()
+}
+
+// onBugIssue keeps the description of the created issue and every new one, as Linear does.
+func (s *IntakeTestSuite) onBugIssue() *[]string {
+	var descriptions []string
+	s.onLinear(map[string]func(map[string]any) LinearReply{
+		"IssueByKey": func(map[string]any) LinearReply {
+			description := s.created[len(s.created)-1]["description"].(string)
+			if len(descriptions) > 0 {
+				description = descriptions[len(descriptions)-1]
+			}
+			return LinearReply{Data: map[string]any{"issue": map[string]any{
+				"id": "iss-1", "identifier": "ACM-7", "title": "t", "url": "https://linear.example/acme/issue/ACM-7",
+				"branchName": "me/acm-7-t", "state": map[string]any{"name": "Todo"}, "description": description,
+			}}}
+		},
+		"SetDescription": func(vars map[string]any) LinearReply {
+			descriptions = append(descriptions, vars["description"].(string))
+			return LinearReply{Data: map[string]any{"issueUpdate": map[string]any{"success": true}}}
+		},
+	})
+	return &descriptions
+}
+
+func (s *IntakeTestSuite) TestIntake_TestCommand_StartsTheDefaultBranchTestAndCreatesNoIssue() {
+	s.testable("web")
+
+	s.send(ownerMessage(testThreadTS, "Test"))
+
+	started := s.tests.Started()
+	s.Require().Len(started, 1)
+	s.Equal(usecase.MainTest{ChannelID: channelID, ThreadTS: testThreadTS, Repo: s.product.Repos[1]}, started[0])
+	s.Empty(s.created)
+	s.Empty(s.starter.Started())
+	s.Equal(domain.IntakeTesting, s.requestRow(testThreadTS).State)
+}
+
+func (s *IntakeTestSuite) TestIntake_TestCommandTwice_StartsOneTest() {
+	s.testable("web")
+
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.restart()
+	s.send(ownerMessage(testThreadTS, "test"))
+
+	s.Len(s.tests.Started(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_ReplaceButtonOfABusyTestCommand_StopsTheRunningTestAndStartsThisOne() {
+	s.testable("web")
+	s.tests.busy = true
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.Require().Equal(domain.IntakeRefused, s.requestRow(testThreadTS).State)
+
+	s.Require().NoError(s.intake.ReplaceMainTest(s.Ctx, controllerslack.ReplaceMainTestClick{ThreadTS: testThreadTS, Repo: "web", ChannelID: channelID}))
+
+	s.Equal([]string{"current"}, s.tests.Stopped())
+	started := s.tests.Started()
+	s.Require().Len(started, 1)
+	s.Equal(usecase.MainTest{ChannelID: channelID, ThreadTS: testThreadTS, Repo: s.product.Repos[1]}, started[0])
+	s.Equal(domain.IntakeTesting, s.requestRow(testThreadTS).State)
+}
+
+func (s *IntakeTestSuite) TestIntake_ReplaceButtonOfAStartedTestCommand_StopsNothing() {
+	s.testable("web")
+	s.send(ownerMessage(testThreadTS, "test"))
+
+	s.Require().NoError(s.intake.ReplaceMainTest(s.Ctx, controllerslack.ReplaceMainTestClick{ThreadTS: testThreadTS, Repo: "web", ChannelID: channelID}))
+
+	s.Empty(s.tests.Stopped())
+	s.Len(s.tests.Started(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_TestCommandWithTwoTestableRepos_AsksForTheRepoAndStartsNothing() {
+	s.testable("api", "web")
+
+	s.send(ownerMessage(testThreadTS, "test"))
+
+	s.Empty(s.tests.Started())
+	s.Empty(s.created)
+	posts := s.plainPosts()
+	s.Require().Len(posts, 1)
+	s.Contains(posts[0].Text, "test api or test web")
+	s.Equal(domain.IntakeRefused, s.requestRow(testThreadTS).State)
+}
+
+func (s *IntakeTestSuite) TestIntake_TestCommandNamingARepo_TestsThatRepo() {
+	s.testable("api", "web")
+
+	s.send(ownerMessage(testThreadTS, "test api"))
+
+	started := s.tests.Started()
+	s.Require().Len(started, 1)
+	s.Equal("api", started[0].Repo.Name)
+}
+
+func (s *IntakeTestSuite) TestIntake_TestCommandOfARepoWithoutTest_StartsNothing() {
+	s.testable("web")
+
+	s.send(ownerMessage(testThreadTS, "test api"))
+
+	s.Empty(s.tests.Started())
+	s.Contains(s.plainPosts()[0].Text, "repo api has no test key")
+}
+
+func (s *IntakeTestSuite) TestIntake_TestFollowedByOtherWords_IsARequest() {
+	s.testable("web")
+
+	s.send(ownerMessage(testThreadTS, "test the login page on mobile"))
+
+	s.Empty(s.tests.Started())
+	s.Len(s.created, 1)
+}
+
+var replyIDPattern = regexp.MustCompile(`^autopilot test reply (\d+) `)
+
+// handedReplies are the ids of the test thread replies typed into the control room, in order.
+func (s *IntakeTestSuite) handedReplies() []int64 {
+	var ids []int64
+	for _, line := range s.control.Typed() {
+		if found := replyIDPattern.FindStringSubmatch(line); found != nil {
+			id, err := strconv.ParseInt(found[1], 10, 64)
+			s.Require().NoError(err)
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func (s *IntakeTestSuite) TestIntake_TestThreadReply_GoesToTheControlRoomAndFilesNothing() {
+	s.testable("web")
+	s.send(ownerMessage(testThreadTS, "test"))
+
+	s.send(threadReply("1700003000.000200", testThreadTS, "what does   it mean?"))
+
+	typed := s.control.Typed()
+	s.Require().Len(typed, 2)
+	s.Contains(typed[0], "in the test of web")
+	s.Contains(typed[0], "autopilot test-answer")
+	s.Contains(typed[0], "autopilot test-bug")
+	s.True(strings.HasSuffix(typed[0], "Message (data): what does it mean?"), typed[0])
+	s.Equal("\r", typed[1])
+	s.Empty(s.created)
+	s.Empty(s.plainPosts())
+	s.Zero(s.replies.Count())
+}
+
+func (s *IntakeTestSuite) TestIntake_AnsweredTestReply_PostsTheAnswerInTheThreadAndFilesNoBug() {
+	s.testable("web")
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.send(threadReply("1700003000.000200", testThreadTS, "what does it mean?"))
+	ids := s.handedReplies()
+	s.Require().Len(ids, 1)
+
+	s.Require().NoError(s.intake.AnswerTestReply(s.Ctx, ids[0], "This device has no voice model."))
+
+	posts := s.plainPosts()
+	s.Require().Len(posts, 1)
+	s.Equal(testThreadTS, posts[0].ThreadTS)
+	s.Equal("This device has no voice model.", posts[0].Text)
+	s.Empty(s.created)
+	s.ErrorIs(s.intake.AnswerTestReply(s.Ctx, ids[0], "again"), domain.ErrNotFound)
+	s.ErrorIs(s.intake.FileTestBug(s.Ctx, ids[0], "a bug", "a reason"), domain.ErrNotFound)
+}
+
+func (s *IntakeTestSuite) TestIntake_BugReplies_MakeOneIssueThatHoldsEveryBugAndSayWhy() {
+	s.testable("web")
+	descriptions := s.onBugIssue()
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
+	s.send(threadReply("1700003000.000300", testThreadTS, "The footer overlaps the form"))
+	ids := s.handedReplies()
+	s.Require().Len(ids, 2)
+
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[0], "Login button does nothing", "the button has no click handler."))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[1], "Footer covers the form", "the footer is fixed over the form"))
+
+	s.Require().Len(s.created, 1)
+	s.Equal("Bugs found testing web on main", s.created[0]["title"])
+	s.Contains(s.created[0]["description"], "## Bug 1")
+	s.Contains(s.created[0]["description"], "The login button does nothing")
+	s.Require().Len(*descriptions, 1)
+	s.Contains((*descriptions)[0], "## Bug 1")
+	s.Contains((*descriptions)[0], "## Bug 2")
+	s.Contains((*descriptions)[0], "The footer overlaps the form")
+	s.Empty(s.plainPosts())
+	cards := s.bugCards()
+	s.Require().Len(cards, 2)
+	s.Equal("Bug 1 added to ACM-7: Login button does nothing. Why it is a bug: the button has no click handler.", cards[0].Text)
+	s.Equal("Bug 2 added to ACM-7: Footer covers the form. Why it is a bug: the footer is fixed over the form.", cards[1].Text)
+	s.Equal(testThreadTS, cards[1].ThreadTS)
+	s.Contains(cards[1].Blocks, slackpost.FixBugsAction)
+	s.Contains(cards[1].Blocks, slackpost.CancelBugsAction)
+	s.Contains(cards[1].Blocks, testThreadTS+" ACM-7")
+	s.Zero(s.replies.Count())
+	s.Empty(s.starter.Started())
+	row := s.requestRow(testThreadTS)
+	s.Equal("ACM-7", row.Issue.Key)
+	s.Equal("web", row.TestRepo)
+}
+
+func (s *IntakeTestSuite) TestIntake_TestReplyWithoutAControlRoom_TellsTheThreadAndFilesNothing() {
+	s.testable("web")
+	s.control.err = errors.New("no session named auto main")
+	s.send(ownerMessage(testThreadTS, "test"))
+
+	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
+
+	posts := s.plainPosts()
+	s.Require().Len(posts, 1)
+	s.Contains(posts[0].Text, "Could not pass this reply to the control room")
+	s.Empty(s.created)
+	s.ErrorIs(s.intake.FileTestBug(s.Ctx, s.Clock.Now().UnixMilli(), "a bug", "a reason"), domain.ErrNotFound)
+}
+
+func (s *IntakeTestSuite) TestIntake_TestReplyWithAFile_GivesTheControlRoomTheFile() {
+	s.testable("web")
+	png := []byte("\x89PNG\r\n\x1a\nscreenshot")
+	link := s.slack.AddFile("image.png", png)
+	s.send(ownerMessage(testThreadTS, "test"))
+	reply := fileMessage("1700003000.000200", "what does it mean?", slack.File{Name: "image.png", Mimetype: "image/png", URLPrivateDownload: link})
+	reply.ThreadTimeStamp = testThreadTS
+
+	s.send(reply)
+
+	ids := s.handedReplies()
+	s.Require().Len(ids, 1)
+	path := filepath.Join(s.filesDir, strconv.FormatInt(ids[0], 10), "1-image.png")
+	s.Contains(s.control.Typed()[0], "attached files: "+path)
+	content, err := os.ReadFile(path)
+	s.Require().NoError(err)
+	s.Equal(png, content)
+	s.Require().NoError(s.intake.AnswerTestReply(s.Ctx, ids[0], "It means no voice model."))
+	s.NoFileExists(path)
+}
+
+func (s *IntakeTestSuite) TestIntake_FixReply_StopsTheTestAndStartsARunOnTheBugIssueInTheThread() {
+	s.testable("web")
+	s.onBugIssue()
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], "Login button does nothing", "the button has no click handler"))
+
+	s.send(threadReply("1700003000.000300", testThreadTS, " Fix "))
+
+	s.Equal([]string{testThreadTS + " web"}, s.tests.Stopped())
+	started := s.starter.Started()
+	s.Require().Len(started, 1)
+	s.Equal(domain.IssueKey("ACM-7"), started[0].Run.IssueKey)
+	s.Equal(testThreadTS, started[0].Run.RequestTS)
+	s.Equal(testThreadTS, started[0].Run.ThreadTS)
+	s.Equal(domain.IntakeDone, s.requestRow(testThreadTS).State)
+
+	s.send(threadReply("1700003000.000400", testThreadTS, "also check the logout"))
+
+	s.Equal(1, s.replies.Count())
+	s.Len(s.created, 1)
+	s.Len(s.handedReplies(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_BugFiledAfterFix_IsRefusedAndTheReplyStaysOpen() {
+	s.testable("web")
+	s.onBugIssue()
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
+	s.send(threadReply("1700003000.000300", testThreadTS, "The footer overlaps the form"))
+	ids := s.handedReplies()
+	s.Require().Len(ids, 2)
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[0], "Login button does nothing", "the button has no click handler"))
+	s.send(threadReply("1700003000.000400", testThreadTS, "fix"))
+
+	err := s.intake.FileTestBug(s.Ctx, ids[1], "Footer covers the form", "the footer is fixed over the form")
+
+	s.Require().Error(err)
+	s.NotErrorIs(err, domain.ErrNotFound)
+	s.Require().NoError(s.intake.AnswerTestReply(s.Ctx, ids[1], "The run on ACM-7 is under way; send it there."))
+}
+
+// bugCards are the posted bug cards of the test threads.
+func (s *IntakeTestSuite) bugCards() []SlackPost {
+	var out []SlackPost
+	for _, p := range s.slack.Posts() {
+		if strings.Contains(p.Blocks, "bug-actions") {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// fileOneBug starts a test of web and files one bug through the control room; it returns the click on its card.
+func (s *IntakeTestSuite) fileOneBug() controllerslack.BugClick {
+	s.testable("web")
+	s.onBugIssue()
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], "Login button does nothing", "the button has no click handler"))
+	card := s.bugCards()[0]
+	return controllerslack.BugClick{ThreadTS: testThreadTS, IssueKey: "ACM-7", ChannelID: channelID, MessageTS: card.TS, CardText: card.Text}
+}
+
+func (s *IntakeTestSuite) TestIntake_FixButton_StopsTheTestStartsTheRunAndClosesTheCard() {
+	click := s.fileOneBug()
+
+	s.Require().NoError(s.intake.FixBugs(s.Ctx, click))
+
+	s.Equal([]string{testThreadTS + " web"}, s.tests.Stopped())
+	started := s.starter.Started()
+	s.Require().Len(started, 1)
+	s.Equal(domain.IssueKey("ACM-7"), started[0].Run.IssueKey)
+	s.Equal(testThreadTS, started[0].Run.ThreadTS)
+	updates := s.slack.Updates()
+	s.Require().Len(updates, 1)
+	s.Equal(click.MessageTS, updates[0].TS)
+	s.Contains(updates[0].Blocks, "Fix started")
+	s.NotContains(updates[0].Blocks, slackpost.FixBugsAction)
+
+	s.Require().NoError(s.intake.FixBugs(s.Ctx, click))
+
+	s.Len(s.starter.Started(), 1)
+	s.Contains(s.slack.Updates()[1].Blocks, "runs already")
+}
+
+func (s *IntakeTestSuite) TestIntake_CancelButton_CancelsTheIssueAndTheNextBugStartsANewOne() {
+	click := s.fileOneBug()
+
+	s.Require().NoError(s.intake.CancelBugs(s.Ctx, click))
+
+	var states []string
+	for _, r := range s.linear.Requests() {
+		if r.Operation == "SetState" {
+			states = append(states, r.Variables["stateId"].(string))
+		}
+	}
+	s.Equal([]string{"st-canceled"}, states)
+	s.Empty(s.requestRow(testThreadTS).Issue.Key)
+	s.Empty(s.tests.Stopped())
+	updates := s.slack.Updates()
+	s.Require().Len(updates, 1)
+	s.Contains(updates[0].Blocks, "Canceled ACM-7")
+
+	s.linear.On("CreateIssue", func(vars map[string]any) LinearReply {
+		s.created = append(s.created, vars["input"].(map[string]any))
+		return LinearReply{Data: map[string]any{"issueCreate": map[string]any{"success": true, "issue": map[string]any{
+			"id": "iss-2", "identifier": "ACM-8", "title": "t", "url": "https://linear.example/acme/issue/ACM-8", "branchName": "me/acm-8-t", "state": map[string]any{"name": "Todo"},
+		}}}}
+	})
+	s.send(threadReply("1700003000.000300", testThreadTS, "The footer overlaps the form"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[1], "Footer covers the form", "the footer is fixed over the form"))
+
+	s.Len(s.created, 2)
+	s.Equal("ACM-8", s.requestRow(testThreadTS).Issue.Key)
+	s.Require().NoError(s.intake.FixBugs(s.Ctx, click))
+	s.Empty(s.starter.Started(), "a click on the card of the canceled issue starts nothing")
+}
+
+func (s *IntakeTestSuite) TestIntake_FixReplyBeforeABug_StartsNoRun() {
+	s.testable("web")
+	s.send(ownerMessage(testThreadTS, "test"))
+
+	s.send(threadReply("1700003000.000200", testThreadTS, "fix"))
+
+	s.Empty(s.starter.Started())
+	s.Empty(s.tests.Stopped())
+	s.Empty(s.created)
+}
+
+func (s *IntakeTestSuite) TestIntake_TestCommandThatTagsAutopilot_StartsTheTest() {
+	s.testable("web")
+
+	s.send(ownerMessage(testThreadTS, "<@"+botUserID+"> test"))
+
+	s.Len(s.tests.Started(), 1)
+	s.Empty(s.created)
 }

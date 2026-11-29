@@ -3,11 +3,12 @@
 Read this when the user runs `task fresh`, or when `plan` or `finish` tells you to run
 `fresh`.
 
-`fresh` restarts the writer, and the reviewer in pair mode, in new conversations. The
-task, the worktree, the agterm session and the pair stay the same. Run:
+`fresh` restarts the writer, and the reviewer in pair mode, in new conversations.
+`--then finish` is the exception: only the writer starts a new conversation (*When it
+runs*). The task, the worktree, the agterm session and the pair stay the same. Run:
 
 ```bash
-python3 <sadensmol-task-skill-dir>/scripts/pair.py fresh --base <worktree-base> [--then plan|impl|finish|reviews] [--single]
+python3 <sadensmol-task-skill-dir>/scripts/pair.py fresh --base <worktree-base> [--then impl|finish|reviews] [--single]
 ```
 
 **Resolve the live session mode first.** A `.pair/` directory does not prove this session
@@ -18,9 +19,8 @@ instead of the current single session. Apply this check to every `fresh` purpose
 
 | Argument | Stage | First prompt of the writer |
 |---|---|---|
-| `--then plan` | PLAN | `Plan discussion:` — load the task skill, read `PLAN.md`, open the plan gate. Refused on IMPL |
 | `--then impl` | IMPL | `Implementation:` — load the task skill, read `PLAN.md`, the decisions logs and the git diff, then implement |
-| `--then reviews` | PLAN | `Plan review:` — load the task skill, read `PLAN.md`, the decisions logs and the git diff, then walk the plan steps with the user. Reopens an approved plan (`references/reviews.md`) |
+| `--then reviews` | PLAN | `Plan review:` — load the task skill, read `PLAN.md`, the decisions logs and the git diff, then walk the plan steps with the user. Reopens an approved plan (`sadensmol-review` → `references/plan-steps.md`) |
 | `--then finish` | IMPL | `Finish:` — the same reads, then run `finish` from its start, without its clean-context step |
 | no `--then` | the recorded stage | `Fresh start:` — load no skill, read nothing, wait for the user |
 
@@ -50,43 +50,19 @@ too. A later `stage` resumes the conversation with the plugin as installed.
 
 ## When it runs
 
-- **After the planner writes the first `PLAN.md`** — `--then plan`, once
-  (`references/plan.md`, step 6).
+- **Never during the plan discussion**: it stays in one session until the user approves
+  the plan (`references/plan.md`, step 6).
 - **After the user explicitly approves `PLAN.md`** — `--then impl` (`references/plan.md`,
   step 7).
-- **When the user runs `reviews` on IMPL** — `--then reviews` (`references/reviews.md`).
+- **When the user runs `reviews` on IMPL** — `--then reviews` (`sadensmol-review` → `references/plan-steps.md`).
 - **At the start of `finish`** — the user's command or the end of implementation — `--then finish` (`references/finish.md`).
+  It restarts the writer only. In pair mode the reviewer keeps its conversation: it
+  resumes its recorded conversation in the new split.
 - **By hand** — the user says `task fresh`. Add `--then` only when the user names the
   next step.
 
 `fresh` is never an approval. `--then impl` runs only after an explicit approval, and
 `--then finish` never approves a diff.
-
-## Verified plan handoff (MUST FOLLOW)
-
-For `--then plan`, the handoff ends with a working plan review, not a detached launch.
-
-1. Before restarting, check the recorded task session against `agtermctl tree --json`.
-   Confirm its identity and worktree. Never assume a saved session id still exists.
-   If it is missing, do not launch against it or guess another session id.
-   Continue the plan gate in the current task session (`references/plan.md`, step 6).
-2. Check the task's existing review with `plannotator-session.sh --status`.
-   Reuse a current plan gate. Do not restart or close it merely to clear context.
-   Preserve notes before replacing a stale review (`references/plannotator.md`).
-3. With a valid target and no live review, request the restart once.
-   `restart: started` means launch requested, not restart completed. Read the returned log
-   and confirm the replacement writer received the `Plan discussion:` prompt.
-   If this session survives while startup runs, keep a background watcher through the
-   harness. Do not leave an unobserved handoff or claim completion.
-4. A missing target, failed launcher, or exited startup without a replacement is a failed
-   handoff. Keep the plan and its logs. Continue the gate in the current session without
-   asking the user to repeat the command. Do not retry the same stale target.
-5. The replacement writer, or the recovering writer, owns the gate until its page loads.
-   Keep the pair review and explicit approval rules. Never infer approval from recovery.
-   Verify the loaded review companion before telling the user the plan review is open.
-
-This recovery is specific to the plan handoff. It does not authorize implementation
-before approval or bypass the model change required for the implementation stage.
 
 ## Verified implementation handoff (MUST FOLLOW)
 
@@ -106,18 +82,18 @@ If recovery genuinely needs user action, name that specific blocker instead of g
 ## What it does
 
 - It refuses with exit 5 while a pair thread is open, and with exit 1 without an agterm
-  session or a recorded launcher. On IMPL `--then plan` refuses with exit 1 before these
-  checks (`references/stages.md`). No `--then`, `--then impl` and `--then finish` stay
-  allowed on IMPL. A refusal changes nothing.
+  session or a recorded launcher. A refusal changes nothing.
 - It drops the recorded conversations: the Claude session ids and the OpenCode session.
-  It never resumes an old one, and never the newest OpenCode session of the base.
+  It never resumes an old one, and never the newest OpenCode session of the base. With
+  `--then finish` it drops only the writer's conversation, and the reviewer resumes its
+  recorded one.
 - In pair mode it marks every unread message and every held `FYI:` as read. The new
   agents never get the old backlog. The reviewer starts with a catch-up for the purpose.
 - The decisions log is `.pair/decisions.md` in pair mode and `.task-decisions.md` in a
-  single session. User decisions are in `PLAN.md` on PLAN and in `.task-user-decisions.md`
-  on IMPL, in both modes. Before you run `fresh`, make sure these logs hold every decision:
-  the new conversations know nothing else.
-- The restart runs detached. For `--then plan`, follow *Verified plan handoff* before
-  ending the turn. For `--then impl`, follow *Verified implementation handoff*.
+  single session, in every stage; the Q&A log is `.task-qa.md`. User decisions are in
+  `PLAN.md` on PLAN and in `.task-user-decisions.md` on IMPL, in both modes. Before you
+  run `fresh`, make sure these logs hold every decision: the new conversations know
+  nothing else.
+- The restart runs detached. For `--then impl`, follow *Verified implementation handoff*.
   For other purposes, report only the restart state the output proves.
 - A later `stage` resumes the new conversations.

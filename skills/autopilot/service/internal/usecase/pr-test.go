@@ -1,0 +1,737 @@
+package usecase
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/rs/zerolog/log"
+
+	"github.com/sadensmol/autopilot/internal/config"
+	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
+	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/gh"
+	"github.com/sadensmol/autopilot/internal/slackpost"
+)
+
+const (
+	testsFolder = ".autopilot-tests"
+	// minTestMemory is the free memory a test start needs: a board that runs out of memory stops answering.
+	minTestMemory = 3 << 30
+)
+
+// TestPhase is where the test of a PR is.
+type TestPhase string
+
+const (
+	TestStarting TestPhase = "starting"
+	TestReady    TestPhase = "ready"
+	TestFailed   TestPhase = "failed"
+	// TestBusy means another test holds the device, so this one did not start.
+	TestBusy    TestPhase = "busy"
+	TestStopped TestPhase = "stopped"
+)
+
+// TestState is what the test page shows for the PR of a run's repo.
+type TestState struct {
+	Phase TestPhase
+	// Detail says what the test does now, or why it did not start.
+	Detail string
+	// URL is the app, once Phase is TestReady.
+	URL string
+}
+
+// ErrTestStarting refuses a stop while the start of the test still runs.
+var ErrTestStarting = errors.New("the test is still starting; stop it when it is up or has failed")
+
+// TestPages builds the address of the test page of a run's repo.
+type TestPages struct {
+	base     string
+	registry config.Registry
+}
+
+// NewTestPages takes base, the test page address of the settings; an empty base gives no test page.
+func NewTestPages(base string, registry config.Registry) TestPages {
+	return TestPages{base: strings.TrimRight(base, "/"), registry: registry}
+}
+
+// URL is the test page of the repo of a run, or "" when the repo has no test.
+func (p TestPages) URL(run domain.Run, repo string) string {
+	if p.base == "" {
+		return ""
+	}
+	project, ok := p.registry.Project(run.Product)
+	if !ok {
+		return ""
+	}
+	if r, ok := project.Repo(repo); !ok || !r.Test.Enabled() {
+		return ""
+	}
+	return fmt.Sprintf("%s/test/%s/%s", p.base, run.IssueKey, repo)
+}
+
+// ITestGit checks out a ref of origin, such as the head of a pull request or the default branch.
+type ITestGit interface {
+	CheckoutRef(ctx context.Context, repo, dir, ref string) (string, error)
+}
+
+// ITestShell runs a registry command in a folder.
+type ITestShell interface {
+	RunIn(ctx context.Context, dir, logPath, command string) error
+}
+
+// ITestSlots holds the one test slot of the device, which every service of the device shares.
+type ITestSlots interface {
+	Claim(slot domain.TestSlot) (domain.TestSlot, bool, error)
+	Current() (domain.TestSlot, bool, error)
+	Release(workspace string, key domain.IssueKey, repo string) error
+}
+
+// ITestSlack posts the lines of a test to a thread, shows a PR test on the PR card and a default branch test on its
+// own card, and offers to replace the test that holds the device.
+type ITestSlack interface {
+	IStatusSlack
+	IPRCardSlack
+	BusyCard(ctx context.Context, channelID string, c slackpost.BusyCard) error
+	TestCard(ctx context.Context, channelID string, c slackpost.TestCard) (string, error)
+	UpdateTestCard(ctx context.Context, channelID, ts string, c slackpost.TestCard) error
+}
+
+// ITestRuns is the part of the run store that a test uses.
+type ITestRuns interface {
+	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
+	Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error)
+}
+
+type PRTestData struct {
+	// Workspace is the agterm workspace of this service; the device slot names it.
+	Workspace       string
+	WorkspaceFolder string
+	Registry        config.Registry
+	RepoPath        func(repo string) string
+	Git             ITestGit
+	Shell           ITestShell
+	Slots           ITestSlots
+	Slack           ITestSlack
+	// OwnerID and TestPages redraw the PR card, which shows the running test.
+	OwnerID   string
+	TestPages TestPages
+	Runs      ITestRuns
+	HTTP      *http.Client
+	// AppURLs maps a repo to the public address of its test app, such as a tunnel; a repo without one shows its
+	// test URL.
+	AppURLs map[string]string
+	// FreeMemory returns the bytes the system can still give.
+	FreeMemory func() (uint64, error)
+	// Background is the parent of a test, which outlives the click.
+	Background   context.Context
+	Timeout      time.Duration
+	PollInterval time.Duration
+	Sleep        func(ctx context.Context, d time.Duration) error
+	Now          func() time.Time
+}
+
+// PRTest starts the PR of a run's repo on the owner's click, so the owner can try it before the merge, and the
+// default branch of a repo on the owner's test command. A device runs one test at a time: a start while the slot is
+// taken tells who holds it and offers a button that stops that test and starts this one.
+type PRTest struct {
+	d      PRTestData
+	mu     sync.Mutex
+	states map[string]TestState
+	// cards are the posted cards of the running default branch tests, by test key.
+	cards map[string]postedTestCard
+	// starts are the tests that still start, by test key.
+	starts  map[string]*testStart
+	pending sync.WaitGroup
+}
+
+// testStart is the start of one test. closing is set when its task no longer needs it; done closes when it ended.
+type testStart struct {
+	cancel  context.CancelFunc
+	closing bool
+	done    chan struct{}
+}
+
+type postedTestCard struct {
+	channelID string
+	ts        string
+	card      slackpost.TestCard
+}
+
+func NewPRTest(d PRTestData) *PRTest {
+	return &PRTest{d: d, states: map[string]TestState{}, cards: map[string]postedTestCard{}, starts: map[string]*testStart{}}
+}
+
+// Wait blocks until the started tests have finished starting.
+func (t *PRTest) Wait() {
+	t.pending.Wait()
+}
+
+// begin runs the start of the test key k in the background; CloseFor can end it early.
+func (t *PRTest) begin(k string, start func(ctx context.Context)) {
+	ctx, cancel := context.WithTimeout(t.d.Background, t.d.Timeout)
+	st := &testStart{cancel: cancel, done: make(chan struct{})}
+	t.mu.Lock()
+	t.starts[k] = st
+	t.mu.Unlock()
+	t.pending.Go(func() {
+		defer close(st.done)
+		defer cancel()
+		start(ctx)
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		delete(t.starts, k)
+	})
+}
+
+// ready marks the test key k as up; false means the test is being closed.
+func (t *PRTest) ready(k, appURL string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if st := t.starts[k]; st != nil && st.closing {
+		return false
+	}
+	t.states[k] = TestState{Phase: TestReady, Detail: "the app answers", URL: appURL}
+	return true
+}
+
+func (t *PRTest) closing(k string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st := t.starts[k]
+	return st != nil && st.closing
+}
+
+// CloseFor closes the test of the repo that the device runs for the run: its PR test, or the default branch test of
+// its thread. A test that still starts is ended first. It reports false when no such test runs.
+func (t *PRTest) CloseFor(ctx context.Context, run domain.Run, repo string) (bool, error) {
+	slot, ok, err := t.d.Slots.Current()
+	if err != nil {
+		return false, fmt.Errorf("cannot read the test slot: %w", err)
+	}
+	if !ok {
+		return false, nil
+	}
+	if !slot.OfThread(t.d.Workspace, run.ThreadTS, repo) && !slot.Of(t.d.Workspace, run.IssueKey, repo) {
+		return false, nil
+	}
+	return t.closeSlot(ctx, slot, run.ChannelID)
+}
+
+// closeSlot closes the test of this service that holds the slot; a test that still starts is ended first.
+// channelID is where the card of a default branch test is.
+func (t *PRTest) closeSlot(ctx context.Context, slot domain.TestSlot, channelID string) (bool, error) {
+	k := testKey(slot.IssueKey, slot.Repo)
+	if slot.IssueKey == "" {
+		k = mainTestKey(slot.ThreadTS, slot.Repo)
+	}
+	t.mu.Lock()
+	st := t.starts[k]
+	if st != nil {
+		st.closing = true
+		st.cancel()
+	}
+	t.mu.Unlock()
+	if st != nil {
+		select {
+		case <-st.done:
+		case <-ctx.Done():
+			return false, fmt.Errorf("the start of the test of %s did not end: %w", slot.Label(), ctx.Err())
+		}
+	}
+	stop := func() (bool, error) { return t.Stop(ctx, slot.IssueKey, slot.Repo) }
+	if slot.IssueKey == "" {
+		stop = func() (bool, error) { return t.StopMain(ctx, channelID, slot.ThreadTS, slot.Repo) }
+	}
+	stopped, err := stop()
+	return stopped || (st != nil && err == nil), err
+}
+
+// StopCurrent stops the test that holds the device slot, whichever service or thread started it, and frees the
+// slot. It reports false when the slot is free.
+func (t *PRTest) StopCurrent(ctx context.Context) (bool, error) {
+	slot, ok, err := t.d.Slots.Current()
+	if err != nil {
+		return false, fmt.Errorf("cannot read the test slot: %w", err)
+	}
+	if !ok {
+		return false, nil
+	}
+	if slot.Workspace == t.d.Workspace {
+		t.mu.Lock()
+		channelID := t.cards[mainTestKey(slot.ThreadTS, slot.Repo)].channelID
+		t.mu.Unlock()
+		return t.closeSlot(ctx, slot, channelID)
+	}
+	// the test of another service: only its checkout and stop command are known here
+	if err := t.d.Shell.RunIn(ctx, slot.Dir, fmt.Sprintf("%s.log", slot.Dir), slot.Stop); err != nil {
+		return false, fmt.Errorf("cannot stop the test of %s: %w", slot.Label(), err)
+	}
+	if err := t.d.Slots.Release(slot.Workspace, slot.IssueKey, slot.Repo); err != nil {
+		return false, fmt.Errorf("cannot free the test slot of %s: %w", slot.Label(), err)
+	}
+	log.Info().Ctx(ctx).Msgf("stopped the test of %s of workspace %s", slot.Label(), slot.Workspace)
+	return true, nil
+}
+
+// State is the test state of a run's repo; false when no test was clicked since the service started.
+func (t *PRTest) State(key domain.IssueKey, repo string) (TestState, bool) {
+	return t.stateOf(testKey(key, repo))
+}
+
+func (t *PRTest) stateOf(k string) (TestState, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s, ok := t.states[k]
+	return s, ok
+}
+
+// Test takes a click on the Test button of a PR card. The click counts only when the run of the issue key is
+// active, lives in the channel of the card, has a PR with that URL, and its repo has a test. The test starts only
+// when the device slot is free; it runs after this call returns, and the test page shows how far it got.
+func (t *PRTest) Test(ctx context.Context, click controllerslack.TestClick) error {
+	run, err := t.d.Runs.FindByKey(ctx, domain.IssueKey(click.IssueKey))
+	if errors.Is(err, domain.ErrNotFound) {
+		log.Info().Ctx(ctx).Msgf("ignored a test of unknown run %s", click.IssueKey)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot find run %s: %w", click.IssueKey, err)
+	}
+	if !run.EndedAt.IsZero() || run.ChannelID != click.ChannelID {
+		log.Info().Ctx(ctx).Msgf("ignored a test of run %s from channel %s", click.IssueKey, click.ChannelID)
+		return nil
+	}
+	repos, err := t.d.Runs.Repos(ctx, run.IssueKey)
+	if err != nil {
+		return fmt.Errorf("cannot read the repos of run %s: %w", run.IssueKey, err)
+	}
+	i := slices.IndexFunc(repos, func(r domain.RunRepo) bool { return r.PRURL == click.PRURL })
+	if i < 0 {
+		log.Info().Ctx(ctx).Msgf("ignored a test of %s: not a PR of run %s", click.PRURL, run.IssueKey)
+		return nil
+	}
+	ref, err := gh.ParsePRURL(click.PRURL)
+	if err != nil {
+		return fmt.Errorf("cannot test the PR of run %s: %w", run.IssueKey, err)
+	}
+	project, err := runProject(t.d.Registry, run)
+	if err != nil {
+		return err
+	}
+	repo, ok := project.Repo(ref.Repo)
+	if !ok || !repo.Test.Enabled() {
+		log.Info().Ctx(ctx).Msgf("ignored a test of %s: repo %s has no test", click.PRURL, ref.Repo)
+		return nil
+	}
+	dir := filepath.Join(t.d.WorkspaceFolder, testsFolder, fmt.Sprintf("%s-test", repo.Name))
+	slot := domain.TestSlot{Workspace: t.d.Workspace, IssueKey: run.IssueKey, Repo: repo.Name, Dir: dir, Stop: repo.Test.Stop, At: t.d.Now()}
+	holder, claimed, err := t.d.Slots.Claim(slot)
+	if err != nil {
+		return fmt.Errorf("cannot claim the test slot for %s of run %s: %w", repo.Name, run.IssueKey, err)
+	}
+	if !claimed {
+		return t.busy(ctx, run, repo.Name, click.PRURL, holder)
+	}
+	t.setState(testKey(run.IssueKey, repo.Name), TestState{Phase: TestStarting, Detail: "checking out the PR"})
+	t.begin(testKey(run.IssueKey, repo.Name), func(testCtx context.Context) {
+		t.run(testCtx, run, repo, startData{slot: slot, ref: fmt.Sprintf("pull/%d/head", ref.Number), card: repos[i]})
+	})
+	return nil
+}
+
+// busy tells in the thread that the device runs another test, with a button that stops it and starts this one. A
+// click on the test that already runs keeps its state, so its page still opens the app.
+func (t *PRTest) busy(ctx context.Context, run domain.Run, repo, prURL string, holder domain.TestSlot) error {
+	if holder.Of(t.d.Workspace, run.IssueKey, repo) {
+		line := fmt.Sprintf("The test of %s already runs since %s. Stop it before you start it again.", repo, holder.At.UTC().Format(time.RFC3339))
+		if err := t.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, line); err != nil {
+			return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
+		}
+		return nil
+	}
+	line := busyLine(repo, holder)
+	t.setState(testKey(run.IssueKey, repo), TestState{Phase: TestBusy, Detail: line})
+	card := slackpost.BusyCard{ThreadTS: run.ThreadTS, Text: line, Action: slackpost.ReplaceTestAction,
+		Value: fmt.Sprintf("%s %s", run.IssueKey, prURL)}
+	if err := t.d.Slack.BusyCard(ctx, run.ChannelID, card); err != nil {
+		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
+	}
+	return nil
+}
+
+func busyLine(repo string, holder domain.TestSlot) string {
+	return fmt.Sprintf("Did not start the test of %s: %s is under test on this device since %s.",
+		repo, holder.Label(), holder.At.UTC().Format(time.RFC3339))
+}
+
+// ReplaceClick takes a click on the button of a PR test that found the device busy: it stops the test that holds
+// the device and starts this one. A stop that did not happen is told in the run's thread.
+func (t *PRTest) ReplaceClick(ctx context.Context, click controllerslack.TestClick) error {
+	run, err := t.d.Runs.FindByKey(ctx, domain.IssueKey(click.IssueKey))
+	if errors.Is(err, domain.ErrNotFound) {
+		log.Info().Ctx(ctx).Msgf("ignored a test replace of unknown run %s", click.IssueKey)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot find run %s: %w", click.IssueKey, err)
+	}
+	if !run.EndedAt.IsZero() || run.ChannelID != click.ChannelID {
+		log.Info().Ctx(ctx).Msgf("ignored a test replace of run %s from channel %s", click.IssueKey, click.ChannelID)
+		return nil
+	}
+	ref, err := gh.ParsePRURL(click.PRURL)
+	if err != nil {
+		return fmt.Errorf("cannot test the PR of run %s: %w", run.IssueKey, err)
+	}
+	slot, held, err := t.d.Slots.Current()
+	if err != nil {
+		return fmt.Errorf("cannot read the test slot: %w", err)
+	}
+	if held && !slot.Of(t.d.Workspace, run.IssueKey, ref.Repo) {
+		if _, err := t.StopCurrent(ctx); err != nil {
+			line := fmt.Sprintf("Could not stop the test of %s: %s", slot.Label(), err)
+			if err := t.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, line); err != nil {
+				return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
+			}
+			return nil
+		}
+	}
+	return t.Test(ctx, click)
+}
+
+type startData struct {
+	slot domain.TestSlot
+	// ref is what the test checks out from origin: the head of the PR or the default branch.
+	ref string
+	// card is the run's repo row of the PR, whose card shows the test once it is up.
+	card domain.RunRepo
+}
+
+// run starts the claimed test and waits until its URL answers. A failure stops what started, frees the slot, is
+// shown on the test page and is told in the run's thread.
+func (t *PRTest) run(ctx context.Context, run domain.Run, repo config.Repo, d startData) {
+	k := testKey(run.IssueKey, repo.Name)
+	logPath := fmt.Sprintf("%s.log", d.slot.Dir)
+	_, err := t.start(ctx, k, repo, d, logPath)
+	appURL := repo.Test.URL
+	if u, ok := t.d.AppURLs[repo.Name]; ok {
+		appURL = u
+	}
+	if t.closing(k) || (err == nil && !t.ready(k, appURL)) {
+		t.closeStart(ctx, k, d.slot, logPath)
+		return
+	}
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("test of %s in run %s failed", repo.Name, run.IssueKey)
+		t.setState(k, TestState{Phase: TestFailed, Detail: fmt.Sprintf("%s; log: %s", err, logPath)})
+		t.abort(ctx, d.slot, logPath)
+		line := fmt.Sprintf("Test of %s failed: %s. Log: %s", repo.Name, err, logPath)
+		if err := t.d.Slack.Thread(t.d.Background, run.ChannelID, run.ThreadTS, line); err != nil {
+			log.Error().Ctx(ctx).Err(err).Msgf("cannot post the test failure to the thread of run %s", run.IssueKey)
+		}
+		return
+	}
+	log.Info().Ctx(ctx).Msgf("test of %s in run %s is up at %s", repo.Name, run.IssueKey, appURL)
+	prCards{slack: t.d.Slack, ownerID: t.d.OwnerID, testPages: t.d.TestPages}.redraw(t.d.Background, run, d.card, "", appURL)
+}
+
+// closeStart ends a start whose task no longer needs the test.
+func (t *PRTest) closeStart(ctx context.Context, k string, slot domain.TestSlot, logPath string) {
+	t.abort(ctx, slot, logPath)
+	t.setState(k, TestState{Phase: TestStopped, Detail: "the test was stopped"})
+	log.Info().Ctx(ctx).Msgf("closed the start of the test of %s", slot.Label())
+}
+
+// abort stops what a failed start left in the checkout of the slot and frees the slot.
+func (t *PRTest) abort(ctx context.Context, slot domain.TestSlot, logPath string) {
+	if _, err := os.Stat(slot.Dir); err == nil {
+		if err := t.d.Shell.RunIn(t.d.Background, slot.Dir, logPath, slot.Stop); err != nil {
+			log.Error().Ctx(ctx).Err(err).Msgf("cannot stop the failed test of %s", slot.Label())
+		}
+	}
+	if err := t.d.Slots.Release(t.d.Workspace, slot.IssueKey, slot.Repo); err != nil {
+		log.Error().Ctx(ctx).Err(err).Msgf("cannot free the test slot of %s", slot.Label())
+	}
+}
+
+// start checks out the ref of the test, runs its start command and waits until the app answers. It returns the
+// commit it started; each step is the state of the test key k.
+func (t *PRTest) start(ctx context.Context, k string, repo config.Repo, d startData, logPath string) (string, error) {
+	if err := os.MkdirAll(filepath.Dir(d.slot.Dir), 0o700); err != nil {
+		return "", fmt.Errorf("cannot make the tests folder: %w", err)
+	}
+	sha, err := t.d.Git.CheckoutRef(ctx, t.d.RepoPath(repo.Name), d.slot.Dir, d.ref)
+	if err != nil {
+		return "", fmt.Errorf("cannot check out %s: %w", d.ref, err)
+	}
+	free, err := t.d.FreeMemory()
+	if err != nil {
+		return "", fmt.Errorf("cannot read the free memory: %w", err)
+	}
+	if free < minTestMemory {
+		return "", fmt.Errorf("only %d MiB of memory is free, a test needs %d MiB: stop the other stack first", free>>20, minTestMemory>>20)
+	}
+	t.setState(k, TestState{Phase: TestStarting, Detail: "building and starting the app"})
+	if err := t.d.Shell.RunIn(ctx, d.slot.Dir, logPath, repo.Test.Start); err != nil {
+		return "", fmt.Errorf("the start command failed: %w", err)
+	}
+	t.setState(k, TestState{Phase: TestStarting, Detail: "waiting for the app to answer"})
+	for {
+		if t.answers(ctx, repo.Test.Probe()) {
+			return sha, nil
+		}
+		if err := t.d.Sleep(ctx, t.d.PollInterval); err != nil {
+			return "", fmt.Errorf("the app at %s did not answer in time", repo.Test.Probe())
+		}
+	}
+}
+
+// MainTest is an owner's test command: the default branch of a repo, told in the thread of the command.
+type MainTest struct {
+	ChannelID string
+	ThreadTS  string
+	Repo      config.Repo
+}
+
+// TestMain starts the default branch of the repo of a test command. It reports false when the device runs another
+// test, which it tells in the thread with a button that stops that test and starts this one. The test runs after this call returns: the thread gets a card with the app
+// and a Stop test button once the app answers, or the failure.
+func (t *PRTest) TestMain(ctx context.Context, m MainTest) (bool, error) {
+	dir := filepath.Join(t.d.WorkspaceFolder, testsFolder, fmt.Sprintf("%s-test", m.Repo.Name))
+	slot := domain.TestSlot{Workspace: t.d.Workspace, Repo: m.Repo.Name, ThreadTS: m.ThreadTS, Dir: dir, Stop: m.Repo.Test.Stop, At: t.d.Now()}
+	holder, claimed, err := t.d.Slots.Claim(slot)
+	if err != nil {
+		return false, fmt.Errorf("cannot claim the test slot for %s: %w", m.Repo.Name, err)
+	}
+	if !claimed && holder.OfThread(t.d.Workspace, m.ThreadTS, m.Repo.Name) {
+		// a redelivered command whose test already holds the slot
+		return true, nil
+	}
+	if !claimed {
+		card := slackpost.BusyCard{ThreadTS: m.ThreadTS, Text: busyLine(m.Repo.Name, holder), Action: slackpost.ReplaceMainTestAction,
+			Value: fmt.Sprintf("%s %s", m.ThreadTS, m.Repo.Name)}
+		if err := t.d.Slack.BusyCard(ctx, m.ChannelID, card); err != nil {
+			return false, fmt.Errorf("cannot post to the thread of the test of %s: %w", m.Repo.Name, err)
+		}
+		return false, nil
+	}
+	t.setState(mainTestKey(m.ThreadTS, m.Repo.Name), TestState{Phase: TestStarting, Detail: "checking out the default branch"})
+	line := fmt.Sprintf("🧪 Starting the test of %s on %s. Reply with each bug you find; reply fix to start the work on them.",
+		m.Repo.Name, m.Repo.DefaultBranch)
+	if err := t.d.Slack.Thread(ctx, m.ChannelID, m.ThreadTS, line); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot post the start of the test of %s to thread %s", m.Repo.Name, m.ThreadTS)
+	}
+	t.begin(mainTestKey(m.ThreadTS, m.Repo.Name), func(testCtx context.Context) {
+		t.runMain(testCtx, m, slot)
+	})
+	return true, nil
+}
+
+// runMain starts the claimed default branch test and posts its card once the app answers. A failure stops what
+// started, frees the slot and is told in the thread.
+func (t *PRTest) runMain(ctx context.Context, m MainTest, slot domain.TestSlot) {
+	k := mainTestKey(m.ThreadTS, m.Repo.Name)
+	logPath := fmt.Sprintf("%s.log", slot.Dir)
+	sha, err := t.start(ctx, k, m.Repo, startData{slot: slot, ref: m.Repo.DefaultBranch}, logPath)
+	appURL := m.Repo.Test.URL
+	if u, ok := t.d.AppURLs[m.Repo.Name]; ok {
+		appURL = u
+	}
+	if t.closing(k) || (err == nil && !t.ready(k, appURL)) {
+		t.closeStart(ctx, k, slot, logPath)
+		return
+	}
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("test of %s on %s failed", m.Repo.Name, m.Repo.DefaultBranch)
+		t.setState(k, TestState{Phase: TestFailed, Detail: fmt.Sprintf("%s; log: %s", err, logPath)})
+		t.abort(ctx, slot, logPath)
+		line := fmt.Sprintf("Test of %s failed: %s. Log: %s", m.Repo.Name, err, logPath)
+		if err := t.d.Slack.Thread(t.d.Background, m.ChannelID, m.ThreadTS, line); err != nil {
+			log.Error().Ctx(ctx).Err(err).Msgf("cannot post the test failure to thread %s", m.ThreadTS)
+		}
+		return
+	}
+	log.Info().Ctx(ctx).Msgf("test of %s on %s is up at %s", m.Repo.Name, m.Repo.DefaultBranch, appURL)
+	card := slackpost.TestCard{ThreadTS: m.ThreadTS, Repo: m.Repo.Name, AppURL: appURL,
+		Text: fmt.Sprintf("🧪 Test of %s on %s (%s) is up: %s", m.Repo.Name, m.Repo.DefaultBranch, domain.ShortSHA(sha), appURL)}
+	ts, err := t.d.Slack.TestCard(t.d.Background, m.ChannelID, card)
+	if err != nil {
+		log.Error().Ctx(ctx).Err(err).Msgf("cannot post the card of the test of %s to thread %s", m.Repo.Name, m.ThreadTS)
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.cards[k] = postedTestCard{channelID: m.ChannelID, ts: ts, card: card}
+}
+
+// StopMain stops the default branch test that the test command in the thread started, frees the device slot and
+// shows the stop on its card. It reports false when the slot holds no such test; a test that still starts is
+// refused with ErrTestStarting.
+func (t *PRTest) StopMain(ctx context.Context, channelID, threadTS, repo string) (bool, error) {
+	slot, ok, err := t.d.Slots.Current()
+	if err != nil {
+		return false, fmt.Errorf("cannot read the test slot: %w", err)
+	}
+	if !ok || !slot.OfThread(t.d.Workspace, threadTS, repo) {
+		return false, nil
+	}
+	k := mainTestKey(threadTS, repo)
+	if state, _ := t.stateOf(k); state.Phase == TestStarting {
+		return false, ErrTestStarting
+	}
+	if err := t.d.Shell.RunIn(ctx, slot.Dir, fmt.Sprintf("%s.log", slot.Dir), slot.Stop); err != nil {
+		return false, fmt.Errorf("cannot stop the test of %s: %w", slot.Label(), err)
+	}
+	if err := t.d.Slots.Release(t.d.Workspace, "", repo); err != nil {
+		return false, fmt.Errorf("cannot free the test slot of %s: %w", slot.Label(), err)
+	}
+	t.setState(k, TestState{Phase: TestStopped, Detail: "the test was stopped"})
+	log.Info().Ctx(ctx).Msgf("stopped the test of %s from thread %s", slot.Label(), threadTS)
+	t.mu.Lock()
+	posted, ok := t.cards[k]
+	delete(t.cards, k)
+	t.mu.Unlock()
+	if ok {
+		posted.card.State = fmt.Sprintf("Stopped the test of %s.", repo)
+		if err := t.d.Slack.UpdateTestCard(ctx, channelID, posted.ts, posted.card); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot redraw the card of the stopped test of %s", slot.Label())
+		}
+	}
+	return true, nil
+}
+
+// StopMainClick takes a click on the Stop test button of a default branch test. A stop shows on the card; a stop
+// that did not happen is told in the thread.
+func (t *PRTest) StopMainClick(ctx context.Context, click controllerslack.StopMainTestClick) error {
+	stopped, err := t.StopMain(ctx, click.ChannelID, click.ThreadTS, click.Repo)
+	var line string
+	switch {
+	case errors.Is(err, ErrTestStarting):
+		line = fmt.Sprintf("The test of %s is still starting. Stop it when it is up or has failed.", click.Repo)
+	case err != nil:
+		line = fmt.Sprintf("Could not stop the test of %s: %s", click.Repo, err)
+	case stopped:
+		return nil
+	default:
+		line = fmt.Sprintf("The test of %s does not run.", click.Repo)
+	}
+	if err := t.d.Slack.Thread(ctx, click.ChannelID, click.ThreadTS, line); err != nil {
+		return fmt.Errorf("cannot post to thread %s: %w", click.ThreadTS, err)
+	}
+	return nil
+}
+
+// Stop stops the test of the repo of a run and frees the device slot. It reports false when the slot holds no
+// test of that repo; a test that still starts is refused with ErrTestStarting.
+func (t *PRTest) Stop(ctx context.Context, key domain.IssueKey, repo string) (bool, error) {
+	slot, ok, err := t.d.Slots.Current()
+	if err != nil {
+		return false, fmt.Errorf("cannot read the test slot: %w", err)
+	}
+	if !ok || !slot.Of(t.d.Workspace, key, repo) {
+		return false, nil
+	}
+	if state, _ := t.State(key, repo); state.Phase == TestStarting {
+		return false, ErrTestStarting
+	}
+	if err := t.d.Shell.RunIn(ctx, slot.Dir, fmt.Sprintf("%s.log", slot.Dir), slot.Stop); err != nil {
+		return false, fmt.Errorf("cannot stop the test of %s in run %s: %w", repo, key, err)
+	}
+	if err := t.d.Slots.Release(t.d.Workspace, key, repo); err != nil {
+		return false, fmt.Errorf("cannot free the test slot of %s in run %s: %w", repo, key, err)
+	}
+	t.setState(testKey(key, repo), TestState{Phase: TestStopped, Detail: "the test was stopped"})
+	log.Info().Ctx(ctx).Msgf("stopped the test of %s in run %s", repo, key)
+	t.showTestButton(ctx, key, repo)
+	return true, nil
+}
+
+// showTestButton draws the PR card of the repo of a run with its Test button again. The card is only a view, so a
+// failure is logged.
+func (t *PRTest) showTestButton(ctx context.Context, key domain.IssueKey, repo string) {
+	run, err := t.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot find run %s: its PR card keeps the Stop test button", key)
+		return
+	}
+	repos, err := t.d.Runs.Repos(ctx, key)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the repos of run %s: its PR card keeps the Stop test button", key)
+		return
+	}
+	i := slices.IndexFunc(repos, func(r domain.RunRepo) bool { return r.Repo == repo })
+	if i < 0 {
+		return
+	}
+	prCards{slack: t.d.Slack, ownerID: t.d.OwnerID, testPages: t.d.TestPages}.redraw(ctx, run, repos[i], "", "")
+}
+
+// StopClick takes a click on the Stop test button of a started test. A stop shows on the PR card; a stop that
+// did not happen is told in the run's thread.
+func (t *PRTest) StopClick(ctx context.Context, click controllerslack.StopTestClick) error {
+	run, err := t.d.Runs.FindByKey(ctx, domain.IssueKey(click.IssueKey))
+	if errors.Is(err, domain.ErrNotFound) {
+		log.Info().Ctx(ctx).Msgf("ignored a test stop of unknown run %s", click.IssueKey)
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("cannot find run %s: %w", click.IssueKey, err)
+	}
+	if run.ChannelID != click.ChannelID {
+		log.Info().Ctx(ctx).Msgf("ignored a test stop of run %s from channel %s", click.IssueKey, click.ChannelID)
+		return nil
+	}
+	stopped, err := t.Stop(ctx, run.IssueKey, click.Repo)
+	var line string
+	switch {
+	case errors.Is(err, ErrTestStarting):
+		line = fmt.Sprintf("The test of %s is still starting. Stop it when it is up or has failed.", click.Repo)
+	case err != nil:
+		line = fmt.Sprintf("Could not stop the test of %s: %s", click.Repo, err)
+	case stopped:
+		return nil
+	default:
+		line = fmt.Sprintf("The test of %s does not run.", click.Repo)
+	}
+	if err := t.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, line); err != nil {
+		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
+	}
+	return nil
+}
+
+// answers reports whether the app at url sends any answer but a server error.
+func (t *PRTest) answers(ctx context.Context, url string) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	resp, err := t.d.HTTP.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	return resp.StatusCode < http.StatusInternalServerError
+}
+
+func (t *PRTest) setState(k string, s TestState) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.states[k] = s
+}
+
+func testKey(key domain.IssueKey, repo string) string {
+	return fmt.Sprintf("%s/%s", key, repo)
+}
+
+// mainTestKey is the test key of a default branch test; a thread ts holds a dot, which no issue key does.
+func mainTestKey(threadTS, repo string) string {
+	return fmt.Sprintf("%s/%s", threadTS, repo)
+}

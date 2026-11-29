@@ -105,6 +105,18 @@ func registryCases() map[string]registryCase {
 		"zero deploy timeout": {project: func(p map[string]any) {
 			repoOf(p)["deploy"] = map[string]any{"job": "deploy", "timeout_minutes": 0}
 		}, wantErr: "key repos[0].deploy.timeout_minutes must be a whole number above zero", wantFile: "blog.json"},
+		"repo test": {project: func(p map[string]any) {
+			repoOf(p)["test"] = map[string]any{"start": "make run", "stop": "make stop", "url": "http://box.local:18000"}
+		}},
+		"test without stop": {project: func(p map[string]any) {
+			repoOf(p)["test"] = map[string]any{"start": "make run", "url": "http://box.local:18000"}
+		}, wantErr: "key repos[0].test.stop is missing", wantFile: "blog.json"},
+		"test url not http": {project: func(p map[string]any) {
+			repoOf(p)["test"] = map[string]any{"start": "make run", "stop": "make stop", "url": "box.local:18000"}
+		}, wantErr: "key repos[0].test.url must start with http:// or https://", wantFile: "blog.json"},
+		"test check_url not http": {project: func(p map[string]any) {
+			repoOf(p)["test"] = map[string]any{"start": "make run", "stop": "make stop", "url": "http://box.local:18000", "check_url": "localhost:8000"}
+		}, wantErr: "key repos[0].test.check_url must start with http:// or https://", wantFile: "blog.json"},
 		"number deploy job": {project: func(p map[string]any) { repoOf(p)["deploy"] = map[string]any{"job": 5} }, wantErr: "key repos[0].deploy.job must be a string", wantFile: "blog.json"},
 		"other team no project": {shop: func() map[string]any {
 			p := validProject("shop")
@@ -340,6 +352,30 @@ func TestLoadRegistry_ReadsDeploy(t *testing.T) {
 		if repo, _ := got.Repo(name); repo.Deploy != deploy {
 			t.Fatalf("%s deploy = %+v, want %+v", name, repo.Deploy, deploy)
 		}
+	}
+}
+
+func TestLoadRegistry_ReadsTest(t *testing.T) {
+	blog := validProject("blog")
+	blog["repos"] = []any{
+		map[string]any{"name": "blog-api", "default_branch": "main", "deploy": map[string]any{"check": "true"},
+			"test": map[string]any{"start": "make run", "stop": "make stop", "url": "http://box.local:18000", "check_url": "http://localhost:8000"}},
+		map[string]any{"name": "blog-web", "default_branch": "main", "deploy": map[string]any{"check": "true"}},
+	}
+	folder := writeRegistry(t, validRegistrySettings(), map[string]map[string]any{"blog": blog})
+
+	reg, err := config.LoadRegistry(folder)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := reg.Project("blog")
+	api, _ := got.Repo("blog-api")
+	if want := (config.RepoTest{Start: "make run", Stop: "make stop", URL: "http://box.local:18000", CheckURL: "http://localhost:8000"}); api.Test != want || !api.Test.Enabled() {
+		t.Fatalf("blog-api test = %+v, want %+v", api.Test, want)
+	}
+	if web, _ := got.Repo("blog-web"); web.Test.Enabled() {
+		t.Fatalf("blog-web has a test: %+v", web.Test)
 	}
 }
 

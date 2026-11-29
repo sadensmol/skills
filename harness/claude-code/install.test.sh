@@ -32,6 +32,7 @@ cfg="$h/.claude/settings.json"
 eq "$rc" "0" "fresh machine: exits 0"
 eq "$(jq -r .statusLine.command "$cfg" 2>/dev/null)" "$STATUS" "fresh machine: statusLine points at the repo script"
 eq "$(jq -r .subagentStatusLine.command "$cfg" 2>/dev/null)" "$SUBAGENT" "fresh machine: subagentStatusLine points at the repo script"
+eq "$(jq -r .awaySummaryEnabled "$cfg" 2>/dev/null)" "false" "fresh machine: the recap is off"
 
 # --- 2. an existing config keeps everything else ------------------------------
 h="$(mktemp -d)"; mkdir -p "$h/.claude"; cfg="$h/.claude/settings.json"
@@ -43,9 +44,9 @@ cat > "$cfg" <<JSON
   "hooks": { "Stop": [{ "hooks": [{ "type": "command", "command": "true" }] }] }
 }
 JSON
-before="$(jq -S 'del(.statusLine, .subagentStatusLine)' "$cfg")"
+before="$(jq -S 'del(.statusLine, .subagentStatusLine, .awaySummaryEnabled)' "$cfg")"
 HOME="$h" CLAUDE_CONFIG_DIR= "$INSTALL" >/dev/null 2>&1
-eq "$(jq -S 'del(.statusLine, .subagentStatusLine)' "$cfg")" "$before" "existing config: other keys untouched"
+eq "$(jq -S 'del(.statusLine, .subagentStatusLine, .awaySummaryEnabled)' "$cfg")" "$before" "existing config: other keys untouched"
 eq "$(jq -c .statusLine "$cfg")" "{\"type\":\"command\",\"command\":\"$STATUS\"}" "existing config: an old statusLine is replaced"
 [ -f "$cfg.bak" ] && ok "existing config: keeps a .bak" || bad "existing config: keeps a .bak"
 

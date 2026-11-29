@@ -1,0 +1,58 @@
+---
+name: sadensmol-review
+description: "Use when the user reviews work in Plannotator: the PLAN.md plan gate, a code diff review or the pre-PR diff gate, `task review`, `task reviewd` (review decisions), `task reviewq` (review questions), `task reviews` (walk the plan steps), a review document (code-review findings, finish report, review summary) opened with `annotate`, \"open plannotator\", \"open annotate\", a plannotator launch, update or version check, a stale annotate after a .md edit, a Guided Review of changes since the last review, or a generated page that follows the plannotator theme."
+---
+
+# Review — plan gate, diff review, review documents, plannotator
+
+Every review the user does in Plannotator runs through this skill: what opens, how it
+launches, and how its result comes back. The task flow (`sadensmol-task`) decides when a
+review happens; this skill does the review.
+
+`<sadensmol-review-skill-dir>` is this skill's base directory ("Base directory for this
+skill" in the loaded header). `<sadensmol-task-skill-dir>` is `sadensmol-task`'s; the
+stage, the decision logs, the Q&A log and `pair.py` belong to it.
+
+## Pick the reference
+
+| You need to… | Read |
+|---|---|
+| launch plannotator at all (`review`, `annotate`, a gate): version check, helper, one instance per worktree, result delivery, approval, review documents, theme | `references/plannotator.md` — before every launch |
+| open `PLAN.md` for approval (the plan gate), with the plan baseline and its delta | `references/plan-gate.md` |
+| show a code diff or a docs change (`task review`, the pre-PR diff gate), the delta since the last review, its Guided Review | `references/diff.md` |
+| review the logged decisions (`task reviewd`) | `references/decisions.md` |
+| review the questions and answers (`task reviewq`) | `references/questions.md` |
+| walk the plan steps with the user (`task reviews`) | `references/plan-steps.md` |
+
+## Rules for every review (MUST FOLLOW)
+
+- **Version check first.** Before every launch, run
+  `bash <sadensmol-review-skill-dir>/scripts/plannotator-update.sh check`. When a newer
+  release exists, ask the user whether to update, and update before the launch on yes
+  (`references/plannotator.md` → *Version check before launch*).
+- **Only through the helper.** Every launch goes through
+  `bash <sadensmol-review-skill-dir>/scripts/plannotator-session.sh <args…>` from the
+  worktree base, with a result path back to the main session. Never a bare binary.
+- **Own the gate through its result.** Opening the page is not completion. Read the whole
+  result, and act on it without another user message.
+- **Consume the decision, not its wording.** Run approval gates with `--gate --json`
+  and read `decision`: `approved`, `annotated` or `dismissed`. Continue the owning
+  workflow on `approved`; never ask the user to approve it again. For an older plaintext
+  result, `Code review completed — no changes requested.` means approval. A closed page,
+  an empty result or an exit code alone does not. See `references/plannotator.md`.
+- **A review writes no code.** A review request never means "implement" or "proceed".
+
+## Scripts
+
+| Script | Does |
+|---|---|
+| `scripts/plannotator-update.sh` | `check` for a newer release; `install` it (only after the user says yes) |
+| `scripts/plannotator-session.sh` | launch in a review companion session; `--status`, `--close` |
+| `scripts/review-snapshot.sh` | code and plan baselines, `delta` / `plan-delta`, guide check and inject |
+| `scripts/guide-open.sh` | opener wrapper: loads the guide, promotes the baseline |
+| `scripts/plannotator-theme.sh` | prints the plannotator theme mode for a generated page |
+| `scripts/plannotator-palette.css` | the plannotator palettes to inline in a generated page |
+| `scripts/qa-export.py` | `normalize` a transcript and `render` the `reviewq` page |
+
+The scripts call `sadensmol-task`'s `pair.py` and `child-session.sh`, so both skills are
+installed side by side.

@@ -10,6 +10,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -41,14 +42,12 @@ type NewSessionData struct {
 // NewSession creates a session in the background and returns its id. The command runs in an interactive zsh login shell:
 // agterm starts it with the PATH of the app, which lacks the folders that the zsh profile and rc files add.
 func (c *Client) NewSession(ctx context.Context, d NewSessionData) (string, error) {
-	args := []string{"session", "new", "--socket", c.socket, "--json"}
+	place := []string{"--after", d.After}
 	if d.Parent != "" {
-		args = append(args, "--parent", d.Parent)
-	} else {
-		args = append(args, "--after", d.After)
+		place = []string{"--parent", d.Parent}
 	}
-	args = append(args, "--no-select", "--cwd", d.Cwd, "--name", d.Name, "--command", fmt.Sprintf("zsh -lic %s", shellQuote(d.Command)))
-	out, err := c.run(ctx, args...)
+	out, err := c.run(ctx, "session", "new", "--socket", c.socket, "--json", place[0], place[1],
+		"--no-select", "--cwd", d.Cwd, "--name", d.Name, "--command", fmt.Sprintf("zsh -lic %s", shellQuote(d.Command)))
 	if err != nil {
 		return "", err
 	}
@@ -68,7 +67,8 @@ func (c *Client) NewSession(ctx context.Context, d NewSessionData) (string, erro
 	return reply.ID, nil
 }
 
-// SessionByName returns the id of the session with this name in the workspace with this name.
+// SessionByName returns the id of the live session with this name in the workspace with this name. An
+// agterm-server keeps a session whose panes are gone, as `ended`, under its old name: it is skipped.
 func (c *Client) SessionByName(ctx context.Context, workspace, name string) (string, error) {
 	out, err := c.run(ctx, "tree", "--socket", c.socket, "--json")
 	if err != nil {
@@ -89,7 +89,8 @@ func (c *Client) SessionByName(ctx context.Context, workspace, name string) (str
 	for _, node := range sessions {
 		session, _ := node.(map[string]any)
 		id, _ := session["id"].(string)
-		if session["name"] == name && id != "" {
+		ended, _ := session["ended"].(bool)
+		if session["name"] == name && id != "" && !ended {
 			return id, nil
 		}
 	}
@@ -117,6 +118,9 @@ func (c *Client) SetContext(ctx context.Context, sessionID, text string) error {
 func (c *Client) SetInfo(ctx context.Context, sessionID, text string, hideAfter time.Duration) error {
 	seconds := max(1, int(math.Ceil(hideAfter.Seconds())))
 	_, err := c.run(ctx, "session", "info", "--socket", c.socket, "--target", sessionID, "--hide-after", strconv.Itoa(seconds), text)
+	if err != nil && strings.Contains(err.Error(), "session.info is not available") {
+		return nil
+	}
 	return err
 }
 
@@ -129,6 +133,7 @@ func (c *Client) Realized(ctx context.Context, sessionID string) (bool, error) {
 // SessionState is what the tree says about one session.
 type SessionState struct {
 	Realized bool
+	Foreground []string
 	// Status is the agent status of the session, such as active, completed or blocked; empty when none is set.
 	Status string
 }
@@ -151,65 +156,77 @@ func (c *Client) State(ctx context.Context, sessionID string) (SessionState, err
 	if !found {
 		return SessionState{}, fmt.Errorf("session %s: %w", sessionID, ErrNoSession)
 	}
+	// agterm-server keeps a session whose panes died as an ended row
+	if ended, _ := node["ended"].(bool); ended {
+		return SessionState{}, fmt.Errorf("session %s ended: %w", sessionID, ErrNoSession)
+	}
 	realized, _ := node["realized"].(bool)
 	status, _ := node["status"].(string)
-	return SessionState{Realized: realized, Status: status}, nil
+	state := SessionState{Realized: realized || hasLivePane(node), Status: status}
+	if args, ok := node["foreground"].([]any); ok {
+		for _, arg := range args {
+			if value, ok := arg.(string); ok {
+				state.Foreground = append(state.Foreground, value)
+			}
+		}
+	}
+	return state, nil
+}
+
+func (c *Client) Harness(ctx context.Context, sessionID string) (string, error) {
+	state, err := c.State(ctx, sessionID)
+	if err != nil {
+		return "", fmt.Errorf("cannot detect the harness of session %s: %w", sessionID, err)
+	}
+	if sessionID == os.Getenv("AUTOPILOT_CALLER_SESSION") {
+		switch harness := os.Getenv("AUTOPILOT_HARNESS"); harness {
+		case "claude", "opencode":
+			return harness, nil
+		default:
+			return "", errors.New("AUTOPILOT_HARNESS must be claude or opencode")
+		}
+	}
+	if len(state.Foreground) > 0 {
+		program := filepath.Base(state.Foreground[0])
+		if (program == "node" || program == "bun") && len(state.Foreground) > 1 {
+			program = filepath.Base(state.Foreground[1])
+			if strings.HasSuffix(filepath.ToSlash(state.Foreground[1]), "/@anthropic-ai/claude-code/cli.js") {
+				program = "claude"
+			}
+		}
+		switch program {
+		case "opencode", "claude":
+			return program, nil
+		default:
+			return "", fmt.Errorf("session %s runs neither Claude Code nor OpenCode", sessionID)
+		}
+	}
+	switch harness := os.Getenv("AUTOPILOT_HARNESS"); harness {
+	case "opencode", "claude":
+		return harness, nil
+	case "":
+		return "claude", nil
+	default:
+		return "", errors.New("AUTOPILOT_HARNESS must be claude or opencode")
+	}
+}
+
+// hasLivePane reports a surface with a pane id: agterm-server never sets realized, and names the pane of a live
+// terminal only.
+func hasLivePane(node map[string]any) bool {
+	surfaces, _ := node["surfaces"].([]any)
+	for _, s := range surfaces {
+		surface, _ := s.(map[string]any)
+		if id, _ := surface["paneID"].(string); id != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // Text returns the visible text of the session's terminal.
 func (c *Client) Text(ctx context.Context, sessionID string) (string, error) {
 	return c.run(ctx, "session", "text", "--socket", c.socket, "--target", sessionID)
-}
-
-// TextTail returns the last lines of the session's terminal buffer.
-func (c *Client) TextTail(ctx context.Context, sessionID string, lines int) (string, error) {
-	return c.run(ctx, "session", "text", "--socket", c.socket, "--target", sessionID, "--lines", strconv.Itoa(lines))
-}
-
-// WaitResult is how a status wait ended. Exactly one field is set.
-type WaitResult struct {
-	// Status is the matched status, for example completed or blocked.
-	Status string
-	// TimedOut is set when the timeout passed first.
-	TimedOut bool
-	// Left is set when the session left the open tree.
-	Left bool
-}
-
-const (
-	exitLeftTree = 2
-	exitTimedOut = 124
-)
-
-// Wait blocks until the session's agent status is completed or blocked, or the timeout passes.
-// A status set before the call still matches, so a reused session may answer at once.
-func (c *Client) Wait(ctx context.Context, sessionID string, timeout time.Duration) (WaitResult, error) {
-	seconds := max(1, int(math.Ceil(timeout.Seconds())))
-	out, err := c.run(ctx, "session", "wait", "--socket", c.socket, "--target", sessionID,
-		"--until", "completed", "--until", "blocked", "--timeout", strconv.Itoa(seconds))
-	if err == nil {
-		return WaitResult{Status: strings.TrimSpace(out)}, nil
-	}
-	// a session that is gone before the wait starts is an error of agtermctl, not exit 2
-	if strings.Contains(err.Error(), "no such session") {
-		return WaitResult{Left: true}, nil
-	}
-	var exit *exec.ExitError
-	if errors.As(err, &exit) {
-		switch exit.ExitCode() {
-		case exitTimedOut:
-			return WaitResult{TimedOut: true}, nil
-		case exitLeftTree:
-			return WaitResult{Left: true}, nil
-		}
-	}
-	return WaitResult{}, err
-}
-
-// Send sends a message to the pane of a session: to is SESSION:PANE.
-func (c *Client) Send(ctx context.Context, to, text string) error {
-	_, err := c.run(ctx, "msg", "send", "--socket", c.socket, "--to", to, text)
-	return err
 }
 
 // Type injects text into the session exactly as given.

@@ -43,6 +43,9 @@ var shaPattern = regexp.MustCompile(`^[0-9a-f]{7,64}$`)
 
 const cleanupTimeout = time.Minute
 
+// ManualQADiffCoverageMin is the diff coverage floor of a manual-QA repo that sets no diff_coverage_min override.
+const ManualQADiffCoverageMin = 50
+
 // IProfile runs a repo's tests and measurements; profile.Profile is the real one.
 type IProfile interface {
 	Probe(ctx context.Context, d profile.Dirs) error
@@ -98,6 +101,9 @@ type RunData struct {
 	RunBase       string
 	DefaultBranch string
 	Overrides     map[string]string
+	// ManualQA marks a repo that the owner tries by hand before the merge: the mutation check is skipped, and the
+	// diff coverage floor is ManualQADiffCoverageMin unless Overrides sets diff_coverage_min.
+	ManualQA bool
 	// Red is the repo's red proof; an empty TestsSHA means none.
 	Red domain.RedBase
 	// OtherCheckouts are the run's worktrees of the product's other repos, where a criterion test may live.
@@ -114,7 +120,8 @@ type Result struct {
 }
 
 // Run runs the six checks on SHA. A refused start is ErrRefused; a cancelled ctx is an error with no result. A check
-// that cannot run is recorded as could-not-run; a time box hit fails every check that had not finished.
+// that cannot run is recorded as could-not-run; a time box hit fails every check that had not finished. Mutation
+// runs last, in its own time box after the gate time box.
 func (g *Gate) Run(ctx context.Context, d RunData) (Result, error) {
 	sha, err := refuseUnlessAt(ctx, d.Checkout, d.SHA)
 	if err != nil {
@@ -137,6 +144,13 @@ func (g *Gate) Run(ctx context.Context, d RunData) (Result, error) {
 	if ctx.Err() != nil {
 		return Result{}, fmt.Errorf("gate of %s stopped: %w", sha, ctx.Err())
 	}
+	// mutation runs last, in its own time box (the profile's mutation timeout), after the gate time box
+	if boxCtx.Err() == nil && r.mutation != nil {
+		r.checks.set(r.mutation(ctx))
+		if ctx.Err() != nil {
+			return Result{}, fmt.Errorf("gate of %s stopped: %w", sha, ctx.Err())
+		}
+	}
 	if boxCtx.Err() != nil {
 		r.checks.fillRest(domain.CheckFail, fmt.Sprintf("gate time box of %s hit", g.d.Timeout))
 	}
@@ -151,6 +165,8 @@ type gateRun struct {
 	trees  *scratch
 	checks *checks
 	manual []string
+	// mutation is the mutation check, ready once every other check ran inside the gate time box.
+	mutation func(ctx context.Context) domain.CheckResult
 }
 
 // run fills the checks; it stops early when the time box ends or nothing more can run.
@@ -171,6 +187,9 @@ func (r *gateRun) run(ctx context.Context) {
 		r.abort(ctx, err)
 		return
 	}
+	if _, set := r.d.Overrides["diff_coverage_min"]; r.d.ManualQA && !set {
+		det.Floors.DiffCoverageMin = ManualQADiffCoverageMin
+	}
 	tests := testsPassCheck(run.ExitCode, results)
 	if tests.Status == domain.CheckPass {
 		tests = r.againCheck(ctx, det, head, tests)
@@ -187,11 +206,20 @@ func (r *gateRun) run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	r.checks.set(mutationCheck(ctx, det, headDirs, compare, r.sha))
+	r.checks.set(r.testCountCheck(ctx, det, compare, results))
 	if ctx.Err() != nil {
 		return
 	}
-	r.checks.set(r.testCountCheck(ctx, det, compare, results))
+	if r.d.ManualQA {
+		r.checks.set(domain.CheckResult{Name: CheckMutation, Status: domain.CheckNotApplicable, Detail: "skipped: the owner tests this repo by hand"})
+		return
+	}
+	r.mutation = func(ctx context.Context) domain.CheckResult {
+		dirs := headDirs
+		dirs.Base = compare
+		dirs.Baseline = run.Duration
+		return mutationCheck(ctx, det, dirs, compare, r.sha)
+	}
 }
 
 // againCheck runs the test command once more at the head, after the first run passed. A test that fails in this

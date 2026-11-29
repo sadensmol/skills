@@ -8,13 +8,6 @@ import (
 	"github.com/sadensmol/autopilot/internal/engine"
 )
 
-func TestChangedFiles_ComparesContentHashes(t *testing.T) {
-	before := map[string]string{"a.go": "h1", "b.go": "h2", "gone.go": "h3"}
-	after := map[string]string{"a.go": "h1", "b.go": "h9", "new.go": "h4"}
-
-	require.ElementsMatch(t, []string{"b.go", "new.go", "gone.go"}, engine.ChangedFiles(before, after))
-}
-
 func TestOutsideZones_ListsFilesOutsideEveryZone(t *testing.T) {
 	zones := []string{"src/a/**", "docs/readme.md"}
 	changed := []string{"src/a/x.go", "src/a/deep/y.go", "docs/readme.md", "src/b/z.go", "docs/other.md", "src/ax.go"}

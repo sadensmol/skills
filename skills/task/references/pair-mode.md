@@ -58,28 +58,42 @@ work (`pair.md` → *Idle*).
   then runs `launch --reopen`. On IMPL `stage plan` refuses (`stages.md`). `claude-args` /
   `opencode-args` print the stage flags of a launch and record the session id and the
   launcher.
-- `fresh [--then plan|impl|finish]`: the same restart, in new conversations
-  (`fresh.md`). It drops the recorded sessions, marks the unread and held messages as
+- `fresh [--then impl|finish|reviews]`: the same restart, in new conversations
+  (`fresh.md`). It drops the recorded sessions (`--then finish`: the writer's only; the
+  reviewer resumes its own with `--resume` or `--session`), marks the unread and held messages as
   read, and passes the first prompt of the purpose to the launcher as `TASK_CONTINUE`.
-  On IMPL `--then plan` refuses.
 - `plan-open`: exit 1 on IMPL. `plan`, `review` and the gate scripts call it.
-  `edit-guard` also denies a `PLAN.md` edit on IMPL.
 - `user-decided --stdin`: appends a user decision made on IMPL to
   `.task-user-decisions.md`. It works in both modes (`../SKILL.md` → *User decisions log*).
-- `send` / `wait` / `status`: the mailbox. A Claude Code agent runs `wait --follow` under
-  the Monitor tool: one event per batch, no re-arm per batch. `send` holds an `FYI:` in
-  `.pair/held/<role>/` and releases the held ones as ONE message with the next other
-  message to that role, a forwarded user message, `idle`, `flush`, or at
-  `PAIR_FYI_BATCH` (default 5) held FYIs: every delivery costs the peer a turn. Any
-  `thread send` also releases the FYIs held for the writer. `thread close` exits 8 while
-  the thread has an unread reviewer reply.
+- `send` / `wait` / `status` / `log`: the message bus. Every message (main channel and
+  threads) is one JSON line of `.pair/bus.jsonl`; `.pair/bus-state.json` holds the read
+  cursor of each box (`<ch>:<role>`), the held FYIs and the `pending` writer request. A
+  Claude Code agent runs `wait` as a background shell with no timeout: it exits on each
+  batch and the agent starts it again; it wakes on each append (kqueue), with no polling. An OpenCode agent
+  gets each delivery as ONE prompt. `send` holds an `FYI:` or `LANDED:` and releases the
+  held ones as ONE message with the next other message to that role, a forwarded user
+  message, `idle`, `flush`, or at `PAIR_FYI_BATCH` (default 5) items: every delivery
+  costs the peer a turn. Any `thread send` also releases the FYIs held for the writer.
+  `thread close` exits 8 while the thread has an unread reviewer reply. `log` prints the
+  journal (`--ch`, `--last`). An old task's per-file inboxes move into the journal once,
+  on the first bus access.
+- Events, not timers: the writer's waiter and `thread wait` read the OpenCode server's
+  `/event` stream for the reviewer's session. `session.idle` with no reply after
+  `PAIR_IDLE_GRACE_SECONDS` (default 3) becomes an `IDLE:` note to the writer (main
+  channel, only while a request is `pending`) or `thread wait` exit 9; `session.error`,
+  or a stream refused for `PAIR_DOWN_GRACE_SECONDS` (default 15), becomes `ERROR:` /
+  `DOWN:` or exit 10 (`pair.md` → *Reviewer health*).
+- `guard` (PostToolUse) also holds `LANDED: <file>` for the reviewer after each edit of
+  a Claude writer or its subagents, inside the base and outside `.pair/` and `.scratch/`.
 - `edit-guard`: the `PreToolUse` hook of a Claude writer (`Edit|Write|MultiEdit|
   NotebookEdit`, subagents included). It denies an edit to a file an `open` thread
   covers; an agreed or closed thread, `.pair/` and paths outside the base pass. It
   never blocks on its own error.
 - `decided --topic <t> --stdin` and `thread close --status agreed|disputed` append the
   decision to `.pair/decisions.md`, the log both agents catch up from after `/clear` or
-  a restart.
+  a restart. A thread decision ends with `- messages: pair#<a>–pair#<b>`, the journal
+  messages that led to it; the planner's `PLAN.md` copy leaves that line out. `pair.py`
+  never writes the decision to `PLAN.md`.
 - `thread open|send|resume|wait|close` / `threads`: one decision per thread, discussed
   with a reviewer subagent (an OpenCode child session), in parallel with other threads.
   A Claude Code writer runs each thread in a background liaison subagent, so the
@@ -112,8 +126,9 @@ work (`pair.md` → *Idle*).
 
 `task switch --pair` / `task switch --single` apply to the selected worktree and run
 `new-task.sh <branch> --open --pair` or `--open --single` (`references/status.md` →
-*`switch`*). `task pair` enables pair mode for the current worktree and delegates to the
-workspace skill with `new <branch> --pair`. All of them behave like this:
+*`switch`*). `task pair` enables pair mode for the current worktree: it runs `task switch
+--pair` on it. Never `new <branch> --pair` on an existing worktree: the `new` path
+stashes and rebases every repo. All of them behave like this:
 
 - No live session → open one in the selected mode.
 - A live session already paired → only select it.
@@ -135,4 +150,4 @@ includes it in cleanup.
 
 Resolve the current worktree's `$branch` (`references/worktree-helpers.md`). Outside a
 worktree, say `task pair` must run from inside one (or use `task switch --pair`) and
-stop. Then invoke the workspace `-task` skill with args `new <branch> --pair`.
+stop. Then run `task switch --pair` on it (`references/status.md` → *`switch`*).

@@ -280,3 +280,21 @@ func TestWorkspaceKey(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckConfig_RepoWithATestAcceptsATunnelInPlaceOfAPageURL(t *testing.T) {
+	withTest := `{"slack_channel": "abc", "linear_team": "ABC", "repos": [{"name": "abc-api", "default_branch": "main", ` +
+		`"deploy": {"manual": "make deploy"}, "test": {"start": "make run", "stop": "make stop", "url": "http://box.local:18000"}}]}`
+	_, dir := newWorkspace(t, map[string]string{"abc": withTest})
+	base := "owner:\n  slack_user_id: U0ABC\nservice:\n  source_dir: /src\n"
+
+	var out, errOut bytes.Buffer
+	if got := checkConfig([]string{"--settings", dir}, &out, &errOut); got != exitError || !strings.Contains(errOut.String(), "key test_page is required") {
+		t.Fatalf("no page: code %d, err %q", got, errOut.String())
+	}
+	writeTestFile(t, filepath.Join(dir, "config.yaml"), base+"test_page:\n  listen: 0.0.0.0:18001\n  tunnel: cloudflared\n")
+	out.Reset()
+	errOut.Reset()
+	if got := checkConfig([]string{"--settings", dir}, &out, &errOut); got != exitOK {
+		t.Fatalf("tunnel: code %d, err %q", got, errOut.String())
+	}
+}

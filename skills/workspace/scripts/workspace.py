@@ -12,6 +12,21 @@ Usage:
       (value parsed as JSON when it parses)
   workspace.py status --folder DIR
       one line per setup item: "ok <item>" or "missing <item>"; exit 0 either way
+  workspace.py register --folder DIR [--name NAME]
+      record DIR as the base directory of the workspace: settings.json base_dir (when the registry
+      exists) and the local index ~/.agents/sadensmol-workspaces.json (agterm workspace name -> DIR).
+      NAME defaults to settings.json agterm_workspace.
+  workspace.py base [--name NAME]
+      print the base directory of a workspace: NAME from the index; else the registry above the current
+      directory; else the index entry of the agterm workspace of this session ($AGTERM_WORKSPACE_ID)
+  workspace.py hook
+      install the agterm hook that opens every new shell session in its workspace's base directory
+  workspace.py session-home
+      the hook itself (agterm runs it on session.created): a new plain shell of a registered workspace
+      whose folder is outside the base directory is moved there (restarted in Live sessions mode, else
+      a cd is typed into the fresh shell); programs and remote rows are left alone
+
+Every workspace has one base directory: its projects live inside it, and its sessions open in it.
 
 Values are never printed; only key names and states. Exit 1 on any error, with the reason.
 """
@@ -19,12 +34,17 @@ Values are never printed; only key names and states. Exit 1 on any error, with t
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
+import time
 
 PHASES = ["todo", "planning", "implementing", "qa", "review", "pr", "blocked", "done", "canceled"]
 LINEAR_URL = "https://mcp.linear.app/mcp"
+INDEX = os.environ.get("SADENSMOL_WORKSPACES") or os.path.join(os.path.expanduser("~"), ".agents", "sadensmol-workspaces.json")
+HOOK_KIND = "session.created"
+SHELLS = {"zsh", "bash", "fish", "sh"}
 
 
 def fail(msg):
@@ -67,6 +87,38 @@ def lookup(obj, dotted):
     return obj
 
 
+def inside(path, base):
+    path, base = os.path.realpath(path), os.path.realpath(base)
+    return path == base or path.startswith(base + os.sep)
+
+
+def agtermctl(*args):
+    cmd = ["agtermctl", *args]
+    socket = os.environ.get("AGT_SOCKET") or os.environ.get("AGTERM_SOCKET")
+    if socket:
+        cmd += ["--socket", socket]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        fail(f"agtermctl {' '.join(args)}: {r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout
+
+
+def register(folder, name):
+    p = paths(folder)
+    if os.path.exists(p["settings"]):
+        settings = read_json(p["settings"], {})
+        name = name or settings.get("agterm_workspace")
+        settings["base_dir"] = folder
+        write_json(p["settings"], settings, 0o600)
+    if not name:
+        fail(f"no workspace name: pass --name, or set agterm_workspace in {p['settings']}")
+    os.makedirs(os.path.dirname(INDEX), exist_ok=True)
+    index = read_json(INDEX, {})
+    index[name] = folder
+    write_json(INDEX, index, 0o600)
+    return name
+
+
 def paths(folder):
     ws = os.path.join(folder, ".workspace")
     return {
@@ -95,6 +147,7 @@ def cmd_init(a):
     keep(settings, "company", a.name)
     keep(settings, "agterm_workspace", a.name)
     write_json(p["settings"], settings, 0o600)
+    register(folder, settings["agterm_workspace"])
 
     ws = read_json(p["workspace"], {})
     keep(ws, "user.email", a.email)
@@ -185,6 +238,125 @@ def cmd_status(a):
         line(bool(lookup(s, key)), f"settings.json {key}")
     for ph in PHASES:
         line(bool(lookup(s, f"linear.statuses.{ph}")), f"settings.json linear.statuses.{ph}")
+    line(s.get("base_dir") == folder, "settings.json base_dir (this folder)")
+    line(read_json(INDEX, {}).get(s.get("agterm_workspace")) == folder, f"{INDEX} entry (this folder)")
+    line(hook_installed(), "agterm hook: new sessions open in the base directory")
+
+
+def cmd_register(a):
+    folder = os.path.abspath(os.path.expanduser(a.folder))
+    if not os.path.isdir(folder):
+        fail(f"{folder} is not a folder")
+    print(f"registered {register(folder, a.name)}")
+
+
+def cmd_base(a):
+    index = read_json(INDEX, {})
+    if a.name:
+        if a.name not in index:
+            fail(f"workspace {a.name} has no entry in {INDEX}: run workspace.py register")
+        print(index[a.name])
+        return
+    d = os.getcwd()
+    while True:
+        settings = os.path.join(d, ".workspace", "settings.json")
+        if os.path.exists(settings):
+            print(read_json(settings, {}).get("base_dir") or d)
+            return
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    wid = os.environ.get("AGTERM_WORKSPACE_ID")
+    if wid:
+        tree = json.loads(agtermctl("tree", "--json"))["result"]["tree"]
+        for w in tree.get("workspaces", []):
+            if w.get("id") == wid and w.get("name") in index:
+                print(index[w["name"]])
+                return
+    fail(f"no base directory: no .workspace/ above {os.getcwd()} and no {INDEX} entry for this agterm workspace")
+
+
+def hooks_path():
+    return json.loads(agtermctl("hooks", "list", "--json"))["result"]["hooks"]["path"]
+
+
+def hook_line():
+    return f"on {HOOK_KIND} python3 -I '{os.path.realpath(__file__)}' session-home"
+
+
+def hook_installed():
+    try:
+        r = subprocess.run(["agtermctl", "hooks", "list", "--json"], capture_output=True, text=True)
+        path = json.loads(r.stdout)["result"]["hooks"]["path"]
+        return os.path.exists(path) and hook_line() in open(path).read().splitlines()
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def cmd_hook(a):
+    path = hooks_path()
+    lines = open(path).read().splitlines() if os.path.exists(path) else []
+    if hook_line() not in lines:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as f:
+            f.write(hook_line() + "\n")
+    agtermctl("hooks", "reload")
+    print(f"hook installed in {path}")
+
+
+def cmd_session_home(a):
+    sys.stdin.read()
+    sid, wid = os.environ.get("AGT_SESSION_ID"), os.environ.get("AGT_WORKSPACE_ID")
+    if not sid:
+        return
+    index = read_json(INDEX, {})
+    tree = json.loads(agtermctl("tree", "--json"))["result"]["tree"]
+    for w in tree.get("workspaces", []):
+        if wid and w.get("id") != wid:
+            continue
+        base = index.get(w.get("name"))
+        node = find_node(w, sid)
+        if not base or node is None:
+            continue
+        cwd = node.get("cwd") or ""
+        # a program (its argv is known at once) or a remote row keeps its folder; a plain shell has none
+        if node.get("remoteHost") or node.get("foreground") or (cwd and inside(cwd, base)):
+            return
+        move_shell(sid, base)
+        return
+
+
+def move_shell(sid, base):
+    """Restart the shell in base (Live sessions mode); else type the cd into the fresh shell."""
+    socket = os.environ.get("AGT_SOCKET") or os.environ.get("AGTERM_SOCKET")
+    sock = ["--socket", socket] if socket else []
+    line = f"cd {shlex.quote(base)}"
+    r = subprocess.run(["agtermctl", "session", "restart", "--target", sid, "--pane", "left", "--command", line, *sock],
+                       capture_output=True, text=True)
+    if r.returncode == 0:
+        return
+    # the leading space keeps the line out of the shell history; the surface may need a moment
+    for _ in range(20):
+        r = subprocess.run(["agtermctl", "session", "type", f" {line} && clear\n", "--target", sid, "--pane", "left", *sock],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            return
+        time.sleep(0.25)
+    fail(f"cannot move session {sid} into {base}: {r.stderr.strip() or r.stdout.strip()}")
+
+
+def find_node(obj, sid):
+    if isinstance(obj, dict):
+        if obj.get("id") == sid:
+            return obj
+        obj = list(obj.values())
+    if isinstance(obj, list):
+        for v in obj:
+            found = find_node(v, sid)
+            if found is not None:
+                return found
+    return None
 
 
 def main():
@@ -202,8 +374,16 @@ def main():
     s.add_argument("value")
     st = sub.add_parser("status")
     st.add_argument("--folder", required=True)
+    r = sub.add_parser("register")
+    r.add_argument("--folder", required=True)
+    r.add_argument("--name")
+    b = sub.add_parser("base")
+    b.add_argument("--name")
+    sub.add_parser("hook")
+    sub.add_parser("session-home")
     a = ap.parse_args()
-    {"init": cmd_init, "set": cmd_set, "status": cmd_status}[a.cmd](a)
+    {"init": cmd_init, "set": cmd_set, "status": cmd_status, "register": cmd_register, "base": cmd_base,
+     "hook": cmd_hook, "session-home": cmd_session_home}[a.cmd](a)
 
 
 if __name__ == "__main__":

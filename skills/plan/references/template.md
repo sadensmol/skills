@@ -1,349 +1,275 @@
 # Plan template
 
-Copy the block below into the plan file and fill it. The rules for each section follow
-the block. Keep every `##` heading text exactly; drop an optional `###` sub-section when
-it does not apply. Write no table of contents: plannotator builds one from the headings.
-Write every item reference as `[ID]` (`see [S3]`), never a bare id or a hand-written
-anchor, then run `scripts/plan-links.py <plan> fix` and `check` (`SKILL.md` → *Item links*).
+Copy the block below. Keep the eight `##` headings in order. Omit optional sub-sections
+and detail blocks that do not apply. Replace placeholders with task facts.
+Use `<details>` with `<summary>` for closed detail blocks inside the Markdown file.
+Leave blank lines around their Markdown content. Do not add `open` or write an HTML page.
 
 ````markdown
 # <ISSUE-ID> — <title>
 
 Status: draft · Stage: PLAN · Mode: single | pair · Updated: <YYYY-MM-DD>
 
-## Task
+## Problem
 
-> **In short:** <one line: what changes, for whom, why>
+<What happens now, what should happen, who it affects, and why it matters.>
 
-### What and why
+**Evidence:** <the strongest observation, with a source link or reference.>
+**Proof:** PROVED | NOT REPRODUCED | NOT A PROBLEM
 
-<2–5 short sentences: the task in plain words, the business reason, who is affected.>
+## Scope and acceptance
 
-### Problem facts
+**Included**
+- <behaviour or capability this task changes>
 
-| Id | Fact | Value | Source |
-|---|---|---|---|
-| F1 | Observed | <symptom, exact error text, env, affected entity> | I1 |
-| F2 | Expected | <acceptance criteria or exact desired output> | I1 |
-| F3 | Where | <repo / service / screen / flow> | <code ref> |
-| F4 | Verify by | <steps, request, test or real data> | <source> |
+**Excluded**
+- <nearby behaviour or capability this task leaves out>
 
-### Sources
+**Acceptance**
+1. [ ] <observable outcome, with input and expected result when useful>
+2. [ ] <observable outcome>
 
-| Id | Source | Link / path | What it gives |
-|---|---|---|---|
-| I1 | Tracker issue | <URL> | title, description, acceptance criteria |
-| I2 | Issue comments and attachments | <URL> | <what each one adds; every image read> |
-| I3 | Messenger thread | <permalink> | <decision or report it holds> |
-| I4 | Docs | <path or URL> | <rule or spec> |
-| I5 | Logs / dashboards / queries | <query or panel> | <evidence> |
-| I6 | Code | `repo/path:line` | <current behaviour> |
-| I7 | User (chat) | <date> | <request, verbatim in Decisions> |
-
-### Done when
-
-- [ ] <observable outcome 1>
-- [ ] <observable outcome 2>
-
-### Not requested
-
-<One line per repo, file, status change or default that goes beyond the sources and the
-user's words, each waiting for an explicit user yes. `none` when empty.>
-
-## Questions to clarify
-
-> **In short:** <how many questions, and the one with the biggest impact — or "none">
+## Open questions
 
 ### Q1 — <topic> (<YYYY-MM-DD>, PLAN)
 
-- question: <one concrete question the user can answer in one line>
-- options: <O-ids or short options, each with its effect on the plan>
-- recommendation: <the option you advise> — <the reason, with ids or `path:line`>
-- assumed: <the option this plan is written on>
-- affects: <the plan ids that change when the answer differs>
-- checked: <the sources read, and any access blocker>
+<One concrete question, why it matters, and the effect on scope or acceptance.>
+
+- recommendation: <answer and short reason>
+- assumed: <the answer this plan uses>
+- affects: <step ids or section names that change if the answer differs>
+
+<details>
+<summary>Question details</summary>
+
+- options: <alternatives and their effects>
+- checked: <sources read and any access blocker>
 - answer:
 
-## Now
+</details>
 
-> **In short:** <one line: how it works today and what is wrong>
+## Proposed solution and decisions
 
-### How it works now
+<The proposed changes in plain words. Explain the before/after difference.>
 
-```mermaid
-flowchart LR
-  A[Actor or entry point] --> B[Step]
-  B --> C{Decision}
-  C -->|yes| D[Outcome]
-  C -->|no| E[Outcome]
-```
+**Current decisions**
+- [D1] — Model: <the current choice and why it fits>.
+- [U1] — User: <the agreed scope or behaviour and why>.
 
-<2–4 plain sentences that walk the diagram, with no code names. Only when words and the
-diagram cannot show the point, add the key code, at most 15 lines:>
+<Name unresolved assumptions with their question links. Show critical risks and mitigations
+here. Add one before/after diagram only when it explains more clearly than words.>
 
-`repo/path/file.go:120`
-```go
-// only the lines that the point needs
-```
+## Implementation
 
-### The problem
+### S1 — <short action and outcome>
 
-Status: **PROVED** | **NOT REPRODUCED** | **NOT A PROBLEM**
+<What changes and how. Use plain words.>
 
-| | Observed | Expected |
-|---|---|---|
-| Behaviour | <F1> | <F2> |
-| Evidence | <log line / failing test / query result / code path> | |
+<details>
+<summary>S1 details</summary>
 
-<Why it happens, in 2–4 plain sentences. The code location goes in the Evidence row,
-not here. NOT REPRODUCED or NOT A PROBLEM: what was checked and what to do instead.>
+- where: `repo/path:symbol`
+- needs: <step ids, or none>
+- check: [V1] — <concrete test or observation>
 
-### What must change
+</details>
 
-| Id | Before | After | Where |
-|---|---|---|---|
-| C1 | <current behaviour> | <target behaviour> | `repo/path` |
+### S2 — <short action and outcome>
 
-```mermaid
-sequenceDiagram
-  participant A as Service A
-  participant B as Service B
-  A->>B: Call, after the change
-  B-->>A: Response
-```
-
-## R&D
-
-> **In short:** <one line: the chosen approach and why>
-
-### Measurements
-
-| Id | What | Tool / source | Env | Command / query | Result | Shows |
-|---|---|---|---|---|---|---|
-| M1 | <latency, error rate, row count, query plan, test time, …> | <metrics, logs, traces, DB, test, benchmark, profiler> | <local / dev / stage / prod> | `<exact command, query or panel>` | <the real number, with unit and time window> | <what it proves for the task> |
-
-### Options
-
-| Id | Option | How | Pros | Cons | Verdict |
-|---|---|---|---|---|---|
-| O1 | <name> | <one line> | <…> | <…> | **chosen** |
-| O2 | <name> | <one line> | <…> | <…> | rejected: <reason> |
-
-### Best practices
-
-- <project rule, doc or convention that applies, with its source>
-- <external practice, with a link>
-
-### Risks
-
-| Id | Risk | Impact | Mitigation |
-|---|---|---|---|
-| K1 | <what can go wrong> | <who or what breaks> | <how the plan avoids it> |
-
-### Related ideas
-
-<Ideas found during R&D that are out of scope. Not plan items. `none` when empty.>
-
-## Plan
-
-> **In short:** <one line: the number of steps, repos and tickets>
-
-### Scope
-
-| Repo | Files / packages | Change |
-|---|---|---|
-| <repo> | `path/…` | <what changes> |
-
-### Steps
-
-#### S1 — <title>
-
-- **what:** <the change, in plain words>
-- **where:** `repo/path:symbol`
-- **how:** <the approach, with the option id>
-- **check:** <the test, command or observation that proves it>
-- **needs:** <ids it depends on, or `—`>
-
-#### S2 — <title>
-
-<same shape>
-
-### Story split
-
-| Id | Ticket title | Steps | Assignee | Estimate | Depends on | Tracker fields |
-|---|---|---|---|---|---|---|
-| T1 | <title in the tracker's format> | S1, S2 | <person> | <points> | — | <project, labels, parent, cycle> |
-
-### Rollout
-
-<deploy order, config, migration, feature flag, rollback. `none` when a plain merge.>
+<Same shape.>
 
 ## Testing
 
-> **In short:** <one line: how many new tests, where, and what guards against regression>
+### Tests to add or extend
 
-### New behaviour
+| Id | Test | Add / extend | Type | Scenario → expected result | File / suite | Covers |
+|---|---|---|---|---|---|---|
+| V1 | <behaviour> | <add / extend> | <unit / integration / e2e / manual> | <input or action → observable result> | `repo/path` → `TestName` | Acceptance 1; [S1] |
 
-| Id | What it proves | Type | Where (file / suite) | Covers |
-|---|---|---|---|---|
-| V1 | <the new or fixed behaviour, with its input and expected result> | <unit / integration / e2e / manual> | `repo/path/x_test.go` → `TestName` | S1, C1 |
+### Existing regression tests to run
 
-### Regression
-
-| Id | Existing behaviour at risk | Guarded by | Run |
+| Id | Behaviour to preserve | Existing test / suite | Why run it |
 |---|---|---|---|
-| V2 | <flow or contract the change touches> | <existing test / suite, or a new one> | `<exact command>` |
+| V2 | <existing behaviour> | `repo/path` → `TestName` | <connection to the change> |
 
-### Backward compatibility
+<details>
+<summary>Test commands and setup</summary>
 
-| Id | Old side | Check | Where |
+- [V1]: `<exact command>` — <environment and required setup>
+- [V2]: `<exact command>` — <environment and required setup>
+- Required project checks: <suites and environments from the workspace rules>
+- During implementation: <targeted runs>; at finish: <full CI suite>
+
+</details>
+
+## Documentation
+
+- `repo/path/doc.md` — <what readers need to learn>
+
+## Appendix
+
+<details>
+<summary>Sources and measurements</summary>
+
+### Sources
+
+| Source | Link / path | Evidence it provides |
+|---|---|---|
+| <issue, comment, attachment, message, docs, code, logs> | <URL or repo/path:line> | <specific fact> |
+
+### Measurements
+
+| What | Tool / source | Environment and time window | Command / query | Result | Meaning |
+|---|---|---|---|---|---|
+| <measure> | <tool or panel> | <environment, time> | `<repeatable command or query>` | <value and unit, or specific blocker> | <what it proves> |
+
+</details>
+
+<details>
+<summary>Alternatives and supporting analysis</summary>
+
+### Options
+
+| Option | Advantages | Drawbacks | Verdict |
 |---|---|---|---|
-| V3 | <old data, old client or API caller, old config, mixed-version deploy> | <what must still work> | <test or step> |
+| <chosen approach> | <benefit> | <cost> | chosen — <reason or decision link> |
+| <alternative> | <benefit> | <cost> | rejected — <reason> |
 
-`none — <why>` when the change adds nothing that old data or callers can meet.
+<Relevant project conventions, supporting diagrams, lower-impact risks and mitigations,
+or related ideas outside this task. Include only what helps explain a real choice.>
 
-### Edge and negative cases
+</details>
 
-| Id | Case | Expected | Where |
-|---|---|---|---|
-| V4 | <error path, limit, empty input, retry, concurrency, cancellation> | <result> | <test> |
+### Q&A
 
-### Project checks
-
-<The definition-of-done tests the workspace skill requires (e2e suite, docs check, …), each
-with its `V<n>`, suite and env. `none` when the workspace skill names none.>
-
-### Test scope
-
-<Targeted runs while working (the `V<n>` ids and their commands); the full suite runs in
-CI at finish.>
-
-## Docs
-
-> **In short:** <one line: the docs this change likely touches, or "none" and why>
-
-- `repo/path/doc.md` — <what a reader must learn, in plain words>
-
-## Q&A
+<details>
+<summary>Q&A history</summary>
 
 none yet
 
-## Decisions
+</details>
 
-none yet
+### Decisions
+
+<details>
+<summary>Decision history</summary>
+
+#### U1 — <topic> (<YYYY-MM-DD>)
+
+- asked: <date, source>: “<the user's words, verbatim>”
+- decided: <what was decided from them>
+- done: <actual plan changes; or not done yet>
+- where: <affected items>
+
+#### D1 — <topic> (<YYYY-MM-DD>, PLAN, <by>)
+
+- decided: <the model's choice, first person>
+- done: <actual plan changes; or not done yet>
+- why: <reason with evidence>
+- rejected: <alternative, when one exists>
+- where: <affected items>
+
+</details>
 ````
 
 ## Section rules
 
-### Task
+### Problem
 
-- **Sources** lists every input read: the whole tracker issue, every comment, every
-  attachment and image, linked issues, messenger threads, docs, logs, dashboards, the
-  code read, and the user's chat requests. A source not read is not listed.
-- **Problem facts** are the four answers of the clarity gate (`sadensmol-task` →
-  `references/plan.md`, step 3). A fact you cannot fill does not stop the plan: write
-  `unknown — see Q<n>` in its cell and add the question to `## Questions to clarify`.
-- **Not requested** needs an explicit user yes per line. A general approval of the plan
-  does not cover it.
+- Aim for less than half a page. Explain the current and expected behaviour, affected
+  users, impact and strongest evidence. Do not repeat these facts in scope or solution.
+- A bug gets a proof status and its evidence: `PROVED`, `NOT REPRODUCED` or `NOT A PROBLEM`.
+  A feature names the missing capability instead; omit the bug-status line.
+- `NOT REPRODUCED`: start implementation with a step to obtain the missing evidence.
+  `NOT A PROBLEM`: propose a reply or documentation change, not a code change.
+- Put supporting source lists and measurements in the appendix. Keep a short evidence
+  reference here. Unknown facts become open questions, never assertions.
 
-### Questions to clarify
+### Scope and acceptance
 
-- Write it last, after `## Testing`, when you know which items each gap affects. It sits
-  near the top so the user sees it first.
-- Only real questions: a fact no source holds, or a critical choice (`sadensmol-plan` →
-  *Questions to clarify*). A noncritical choice is a `D<n>`, never a question.
-- Every entry has `recommendation:`, `assumed:` and `affects:`, and every item in
-  `affects:` carries `(assumes Q<n>)`.
-- `none` when there is no question.
+- List changed behaviour under Included, not file inventories. Name important boundaries
+  under Excluded. Use `none` when there is no meaningful exclusion.
+- Number acceptance conditions so tests can reference them. State observable results,
+  not implementation tasks. Give every condition a test or explicit verification method.
+- Unrequested additions remain excluded until the user explicitly accepts each one.
+  When any await approval, add `### Not requested` here. General plan approval does not
+  approve them. Do not invent additions to fill the section.
 
-### Now
+### Open questions
 
-- A reader who does not know the code must understand this section from its plain
-  sentences and diagrams alone (`SKILL.md` → *Write simply*).
-- Always at least one diagram. Pick the type by what is hard to see: the flow of a
-  decision (`flowchart`), calls between services (`sequenceDiagram`), or a status
-  lifecycle (`stateDiagram-v2`).
-- **The problem** gets a status with evidence:
-  - `PROVED` — reproduced, or shown by a log line, a failing test, a query result or an
-    unambiguous code path.
-  - `NOT REPRODUCED` — what was tried; the plan then starts with a step that gets the
-    missing evidence.
-  - `NOT A PROBLEM` — the behaviour is correct; say why. The plan proposes a reply or a
-    docs change, not a code change.
-- A feature task (nothing is broken) names the gap instead: "today X is not possible".
+- Write only unresolved facts or critical choices that need user input. Decide routine
+  choices yourself and log them as model decisions.
+- Keep each question, recommendation, assumption and scope effect visible. Put source
+  searches and option detail in its closed block. No open questions: write `none`.
+- Finish the plan using an explicit assumed answer. Tag affected items `(assumes [Q1])`.
+  Order questions by impact. Use the full question and resolution rules in `SKILL.md`.
 
-### R&D
+### Proposed solution and decisions
 
-- **Measurements (MUST FOLLOW)** — every real measurement that bears on the task:
-  platform data (metrics, logs, traces, DB row counts and query plans, dashboards) and
-  test data (existing tests, benchmarks, load or profiling tools, run unchanged). Take
-  the tools and their access rules from the workspace skill. Use every source that
-  applies, not only one.
-  - A row holds a real, measured value, with its unit, env and time window. An estimate
-    or an expectation is not a measurement: it goes to `### Risks` or `## Q&A`.
-  - Every row has the exact command, query or panel, so anyone can repeat it.
-  - Measure before and, when the plan changes performance or volume, state the target
-    value the `check` of a step will measure after.
-  - A measurement that matters but cannot be taken: one row with `Result: blocked —
-    <the specific blocker>`.
-  - Nothing measurable applies (a pure config or docs task): one line, `none — <why>`.
-  - In a task, a test or benchmark run is a session branch (`sadensmol-task` → *Session
-    branches*). Measuring is read-only: no edit, no deploy, no write to a shared env.
-- At least two options when a real choice exists. A single obvious path gets one row and
-  the reason there is no alternative.
-- Every chosen option that neither the sources nor the user settled is also a `D<n>`
-  entry in `## Decisions`.
-- **Best practices** cites the project's own rules first (workspace skill, docs, repo
-  `CLAUDE.md`), then general ones.
+- Explain the change without requiring code knowledge. Show critical risks, mitigations
+  and assumptions here, not only in the appendix.
+- Summarize only current decisions that explain scope or solution. Each summary names
+  User, Model or Pair, gives the reason, and links to the full history entry.
+- A summary references an existing decision id; it never defines the id again. Keep full
+  wording and superseded decisions in history. Mark replacements there and link them.
+- Cite project rules before general practices. Put detailed comparisons in the appendix.
+  Keep diagrams optional and use plain words for their labels.
+- For each new table, column, flag, constraint or endpoint, name the existing mechanism
+  that holds the nearest fact (a sibling feature's table or flow), and say in one line why
+  reuse fails. Without that line, reuse the existing mechanism.
 
-### Plan
+### Implementation
 
-- Steps are in execution order. Each one is small enough to review in one sitting.
-- **check** is concrete: a test name or package, a command, a request and its expected
-  response. "Works" is not a check.
-- **Story split** is only for story planning (a parent ticket split into children). Take
-  the ticket fields from the workspace's tracker skill (`<workspace>-linear`,
-  `sadensmol-jira`, …): title format, assignee, estimate scale and minimum, labels,
-  project, parent, cycle. A value the rules and the user do not give → ask, never guess.
-  Do not create the tickets during PLAN; the plan lists them, and the tickets are created
-  after the approval.
-- Each step's **check** names the `V<n>` ids from `## Testing` that prove it.
+- Keep steps in execution order. Each step is small enough to review in one sitting.
+- Keep the action and outcome visible. Put files, symbols, dependencies and concrete
+  checks in its closed block. Every code step references its proving tests by `V<n>`.
+- Add rollout only when deployment order, configuration, migration, flags or rollback
+  require work. State meaningful release constraints visibly; expand command details.
+- For story planning only, add a closed story-split table with `T<n>`, ticket title,
+  steps, assignee, estimate, dependencies and tracker fields. Use the workspace tracker
+  rules. Do not create tickets before approval.
 
-### Testing (MUST FOLLOW)
+### Testing
 
-- Every plan has `## Testing`, also a fix or a small change. A docs- or config-only task
-  states `none — <why>` per sub-section, never drops the section.
-- **New behaviour**: every `C<n>` and every code step `S<n>` is covered by at least one
-  `V<n>`. "Where" is the exact file and test name (new or extended), read from the repo's
-  existing tests: extend the existing suite or parameterized list before writing a new
-  one. A bug fix gets a test that fails before the fix and passes after.
-- **Regression**: list the existing tests and flows that touch the changed code (callers,
-  shared helpers, contracts), with the command that runs them.
-- **Backward compatibility**: check every old side the change can meet — stored data
-  written before it, old clients and API callers, old config, and old and new versions
-  running at once during a deploy. What only this task added has no old data
-  (`sadensmol-programming` → *Backward-Compatible Data*).
-- **Project checks**: take the required tests and suites from the workspace skill (its task
-  skill's definition of done). Do not invent them.
-- **Test scope** follows the task test scope (`sadensmol-task` → *Test scope*): targeted
-  tests while working, the full suite in CI at `finish`.
+- Keep this section visible. Show what tests will be added or extended, not just commands.
+  Each row needs a type, concrete scenario, expected result, exact file/suite and test
+  name, and the acceptance condition and step it proves.
+- Read existing tests before naming locations. Extend the existing suite or parameterized
+  list before adding a new one. A bug fix gets a test that fails before and passes after.
+- Cover each code step and acceptance condition. Include relevant error, edge, retry,
+  concurrency and compatibility scenarios in the same table; avoid duplicate matrices.
+- Check compatibility with old data, clients, callers, configuration and mixed-version
+  deployment when the change affects them. Explain a relevant coverage gap visibly.
+- List existing regression runs separately. Put exact commands, setup and environments
+  in a closed block. Take mandatory checks from the workspace rules, not guesswork.
+- Follow the task test scope: targeted local runs while working, full CI suite at finish.
+- A documentation- or configuration-only task names appropriate verification, or says
+  `No automated tests — <reason>`. Do not create empty tables or unnecessary tests.
 
-### Docs (MUST FOLLOW)
+### Documentation
 
-- Every plan has `## Docs`, written last, after `## Testing`: a few hint bullets, or
-  `none — <why>`. Spend little effort here: a quick search of the docs for the changed
-  behaviour, no ids, no table.
-- The hints are not `S<n>` steps and not a gate. The final list comes from the final diff,
-  once, after the last code change and before the merge (`sadensmol-task` →
-  `references/finish.md` → §6a).
+- Write a few hints, or `none — <reason>`. Use no ids or table. Find affected docs with a
+  quick search; update them once from the final diff after the last code change and
+  before merge (`sadensmol-task` → `references/finish.md` → §6a).
 
-### Logs
+### Appendix
 
-The two log sections keep `none yet` until the first entry. The first `pair.py` write
-appends below it; the planner removes the `none yet` line on its next rework.
-
-A `## Decisions` entry uses the formats of `sadensmol-plan` → *The logs*: every entry has
-`decided:` and `done:`, never only the user's words.
-
-`## Q&A` holds only answered questions. An open question goes to
-`## Questions to clarify`, never here.
+- Keep each `<details>` block closed by default. Retain only supporting detail that
+  applies. Keep Sources, Q&A and Decisions; omit empty optional analysis blocks.
+- Sources list every input actually read: the whole issue, comments, attachments and
+  images, linked issues, messages, docs, code, logs and queries. Never list unread inputs.
+- Measurements hold real values, units, environment, time window and repeatable commands.
+  Use every applicable platform and test source allowed by the workspace rules.
+  Record a specific blocker when a relevant measurement cannot run. Never call an
+  estimate a measurement. Read-only test runs use task session branches unchanged.
+  For a performance or volume change, give the after-change target in the step's check.
+- Compare at least two options when a real choice exists. Do not invent alternatives
+  for an obvious change. Link the chosen option to its decision entry.
+- Keep `### Q&A` and `### Decisions` outside their detail blocks for navigation.
+  Put answered questions and every user/model/pair decision inside their respective blocks.
+  Use `####` entries. Copy standalone logs on every plan write, changing
+  heading depth only. Preserve bodies and titles, except the log rules in `SKILL.md`.
+  Keep `none yet` for an empty log. Open questions never belong in Q&A history.
+- Keep stable ids for steps, tests, questions and decisions. Ordinary facts need no ids.
+  Preserve existing ids on rework. Define each id once; reference it with `[ID]`.
+  After each write, run `plan-links.py <plan> fix`, then `check`.

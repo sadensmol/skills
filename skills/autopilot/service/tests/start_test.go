@@ -152,11 +152,16 @@ const (
 	treeRealized   = `{"ok":true,"result":{"windows":[{"workspaces":[{"name":"acme","sessions":[{"id":"ctl-1","name":"auto main","realized":true},{"id":"sess-1","name":"x","realized":true}]}]}]}}`
 	treeUnrealized = `{"ok":true,"result":{"windows":[{"workspaces":[{"name":"acme","sessions":[{"id":"ctl-1","name":"auto main","realized":true},{"id":"sess-1","name":"x","realized":false}]}]}]}}`
 	treeNoControl  = `{"ok":true,"result":{"windows":[{"workspaces":[{"name":"acme","sessions":[{"id":"oth-1","name":"auto main 2","realized":true}]},{"name":"other","sessions":[{"id":"ctl-9","name":"auto main","realized":true}]}]}]}}`
+	treeEnded      = `{"ok":true,"result":{"windows":[{"workspaces":[{"name":"acme","sessions":[{"id":"ctl-1","name":"auto main","realized":true},{"id":"sess-1","name":"x","realized":false,"ended":true,"surfaces":[{"kind":"left"}]}]}]}]}}`
+	treeServerLive = `{"ok":true,"result":{"windows":[{"workspaces":[{"name":"acme","sessions":[{"id":"ctl-1","name":"auto main","realized":false,"surfaces":[{"kind":"left","paneID":"p-0"}]},{"id":"sess-1","name":"x","realized":false,"surfaces":[{"kind":"left","paneID":"p-1"}]}]}]}]}}`
+	treeRevived    = `{"ok":true,"result":{"windows":[{"workspaces":[{"name":"acme","sessions":[{"id":"ctl-1","name":"auto main","realized":true},{"id":"sess-2","name":"x","realized":true}]}]}]}}`
 	treeControlOnly = `{"ok":true,"result":{"windows":[{"workspaces":[{"name":"acme","sessions":[{"id":"ctl-1","name":"auto main","realized":true}]}]}]}}`
 	bypassDialog   = "WARNING: Claude Code running in Bypass Permissions mode\n 1. No, exit\n 2. Yes, I accept\n"
 	trustDialog    = " Quick safety check: Is this a project you created or one you trust?\n ❯ No, exit\n   Yes, I trust this folder\n"
 	readyScreen    = "❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
 )
+
+const startOwnerID = "U-OWNER"
 
 type StartRunTestSuite struct {
 	Suite
@@ -261,10 +266,13 @@ func (s *StartRunTestSuite) buildStarter(change func(*usecase.RunStarterData)) *
 	s.Require().NoError(err)
 	var b config.Registry
 	b.AgtermWorkspace = "acme"
+	b.Projects = []config.Project{s.product}
 	d := usecase.RunStarterData{
 		WorkspaceFolder:  s.root,
+		Registry:         b,
 		RepoPath:         func(repo string) string { return filepath.Join(s.root, repo) },
 		AgtermWorkspace:  b.AgtermWorkspace,
+		OwnerID:          startOwnerID,
 		Linear:           linear.NewClient(s.linear.URL(), "k", nil),
 		Slack:            slackpost.NewPoster(s.slack.API()),
 		Runs:             s.runs,
@@ -344,6 +352,47 @@ func (s *StartRunTestSuite) TestStart_WritesIssueMdVerbatim() {
 	s.Len(entries, 1, "no temp file stays")
 }
 
+func (s *StartRunTestSuite) issueWithDescription(description string) {
+	s.linear.On("IssueByKey", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"issue": map[string]any{
+			"id": "iss-1", "identifier": "ACM-7", "title": "Add a health endpoint", "url": "https://linear.example/ACM-7",
+			"branchName": "kim/acm-7-add-a-health-endpoint", "state": map[string]any{"name": "Todo"},
+			"description": description,
+		}}}
+	})
+}
+
+func (s *StartRunTestSuite) TestStart_DownloadsTheLinearFilesTheDescriptionLinks() {
+	png := []byte("\x89PNG\r\n\x1a\nscreenshot")
+	asset := s.linear.AddAsset("a1", png)
+	s.issueWithDescription("Fix the list.\n\n![shot.png](" + asset + ")\n\n[other](https://example.com/x.png)")
+
+	s.Require().NoError(s.start())
+
+	saved := filepath.Join(s.base(), "run", "attachments", "1-shot.png")
+	data, err := os.ReadFile(saved)
+	s.Require().NoError(err)
+	s.Equal(png, data)
+	issue, err := os.ReadFile(filepath.Join(s.base(), "run", "issue.md"))
+	s.Require().NoError(err)
+	s.Contains(string(issue), "## Downloaded attachments")
+	s.Contains(string(issue), "- "+saved+"\n")
+	s.NotContains(string(issue), "example.com/x.png:")
+	s.Equal([]string{"k"}, s.linear.AssetAuths(), "only the linear file is fetched, with the api key")
+}
+
+func (s *StartRunTestSuite) TestStart_AttachmentDownloadFails_RunStillStartsAndNamesIt() {
+	missing := s.linear.AssetURL("gone")
+	s.issueWithDescription("Fix the list.\n\n![shot.png](" + missing + ")")
+
+	s.Require().NoError(s.start())
+
+	issue, err := os.ReadFile(filepath.Join(s.base(), "run", "issue.md"))
+	s.Require().NoError(err)
+	s.Contains(string(issue), "- "+missing+": not downloaded")
+	s.Len(s.callsOf("session", "new"), 1)
+}
+
 func (s *StartRunTestSuite) TestStart_IssueMdWriteFailure_FollowsTheFailurePath() {
 	// a directory where the file goes makes the rename fail
 	s.Require().NoError(os.MkdirAll(filepath.Join(s.base(), "run", "issue.md", "x"), 0o755))
@@ -351,7 +400,7 @@ func (s *StartRunTestSuite) TestStart_IssueMdWriteFailure_FollowsTheFailurePath(
 	err := s.start()
 
 	s.Require().ErrorContains(err, "issue.md")
-	s.assertFailureHandled("could not start")
+	s.assertStuck("is stuck")
 	s.Empty(s.callsOf("session", "new"))
 }
 
@@ -365,6 +414,51 @@ func (s *StartRunTestSuite) TestStart_CallsSessionNewWithTheExactArguments() {
 		"--cwd", s.base(), "--name", "auto ACM-7 · Add a health endpoint",
 		"--command", `zsh -lic 'claude --dangerously-skip-permissions '\''/autopilot run ACM-7'\'''`,
 	}, got[0])
+}
+
+func (s *StartRunTestSuite) TestStart_UsesTheControlRoomHarnessRatherThanTheSelectedSession() {
+	s.writeFake("tree.json", strings.Replace(treeRealized, `"id":"ctl-1"`, `"id":"ctl-1","foreground":["/opt/bin/opencode"],"active":false`, 1))
+	s.writeFake("text.txt", trustDialog)
+	s.T().Setenv("AUTOPILOT_HARNESS", "claude")
+
+	s.Require().NoError(s.start())
+
+	news := s.callsOf("session", "new")
+	s.Require().Len(news, 1)
+	s.Contains(news[0][13], "opencode --auto --prompt")
+	s.Contains(news[0][13], "/autopilot run ACM-7")
+	s.NotContains(news[0][13], "claude")
+	s.Empty(s.callsOf("session", "type"))
+	s.Empty(s.callsOf("session", "text"))
+}
+
+func (s *StartRunTestSuite) TestStart_ServerWithoutForegroundUsesTheTransportedHarness() {
+	s.writeFake("tree.json", treeServerLive)
+	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+
+	s.Require().NoError(s.start())
+
+	s.Contains(s.callsOf("session", "new")[0][13], "opencode --auto --prompt")
+	s.Empty(s.callsOf("session", "text"))
+}
+
+func (s *StartRunTestSuite) TestStart_KeepsTheHarnessOfThePaneThatStartedTheControlRoom() {
+	s.writeFake("tree.json", strings.Replace(treeRealized, `"id":"ctl-1"`, `"id":"ctl-1","foreground":["claude"],"splitForeground":["opencode"]`, 1))
+	s.T().Setenv("AUTOPILOT_CALLER_SESSION", "ctl-1")
+	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+
+	s.Require().NoError(s.start())
+
+	s.Contains(s.callsOf("session", "new")[0][13], "opencode --auto --prompt")
+}
+
+func (s *StartRunTestSuite) TestStart_UnsupportedControlRoomProgramDoesNotLaunchAnotherHarness() {
+	s.writeFake("tree.json", strings.Replace(treeRealized, `"id":"ctl-1"`, `"id":"ctl-1","foreground":["vim"]`, 1))
+
+	err := s.start()
+
+	s.Require().ErrorContains(err, "neither Claude Code nor OpenCode")
+	s.Empty(s.callsOf("session", "new"))
 }
 
 func (s *StartRunTestSuite) TestStart_MovesTheControlSessionToTheTopBeforeTheRunSession() {
@@ -381,13 +475,25 @@ func (s *StartRunTestSuite) TestStart_MovesTheControlSessionToTheTopBeforeTheRun
 	s.Equal("new", placed[1][1])
 }
 
+const treeEndedControlFirst = `{"ok":true,"result":{"windows":[{"workspaces":[{"name":"acme","sessions":[{"id":"ctl-1","name":"auto main","realized":true,"ended":true},{"id":"ctl-2","name":"auto main","realized":true}]}]}]}}`
+
+func (s *StartRunTestSuite) TestStart_EndedControlSessionIsSkipped() {
+	s.writeFake("tree.json", treeEndedControlFirst)
+
+	s.Require().NoError(s.start())
+
+	got := s.callsOf("session", "new")
+	s.Require().Len(got, 1)
+	s.Equal([]string{"--after", "ctl-2"}, got[0][5:7])
+}
+
 func (s *StartRunTestSuite) TestStart_NoControlSessionInTheWorkspace_FailsWithoutASession() {
 	s.writeFake("tree.json", treeNoControl)
 
 	err := s.start()
 
 	s.Require().ErrorContains(err, "workspace acme has no session named auto main")
-	s.assertFailureHandled("could not start")
+	s.assertStuck("is stuck")
 	s.Empty(s.callsOf("session", "new"))
 	s.NoDirExists(filepath.Join(s.base(), "api"))
 }
@@ -470,12 +576,30 @@ func (s *StartRunTestSuite) TestStart_ReadyPromptTypesNothing() {
 	s.Len(s.callsOf("session", "text"), 1)
 }
 
-func (s *StartRunTestSuite) TestStart_SessionThatExitsEndsTheRunAndReports() {
+func (s *StartRunTestSuite) TestStart_SessionThatExits_KeepsTheRunAndAsksForHelp() {
 	s.writeFake("tree.json", treeControlOnly)
 
 	s.Require().NoError(s.start())
 
-	s.assertFailureHandled("the run session exited before it started work")
+	s.assertStuck("the run session exited before it started work")
+}
+
+func (s *StartRunTestSuite) TestStart_EndedServerSession_KeepsTheRunAndAsksForHelp() {
+	s.writeFake("tree.json", treeEnded)
+
+	s.Require().NoError(s.start())
+
+	s.assertStuck("the run session exited before it started work")
+}
+
+func (s *StartRunTestSuite) TestStart_ServerSessionWithALivePane_GetsTheDialogAnswer() {
+	s.writeFake("tree.json", treeServerLive)
+	s.writeFake("text.txt", bypassDialog)
+
+	s.Require().NoError(s.start())
+
+	s.Empty(s.slack.Posts())
+	s.Len(s.callsOf("session", "type"), 2)
 }
 
 func (s *StartRunTestSuite) TestStart_NoDialogTypesNothing() {
@@ -495,25 +619,29 @@ func (s *StartRunTestSuite) TestStart_ExistingBranchIsReusedOnRestart() {
 	s.Equal("acm-7-add-a-health-endpoint", s.git(filepath.Join(s.base(), "api"), "rev-parse", "--abbrev-ref", "HEAD"))
 }
 
-func (s *StartRunTestSuite) assertFailureHandled(wantInThread string) {
+// assertStuck checks that the owner was asked for help in the thread and on the issue, and that the run stays.
+func (s *StartRunTestSuite) assertStuck(wantInThread string) {
 	posts := s.slack.Posts()
-	s.Require().Len(posts, 1)
-	s.Contains(posts[0].Text, wantInThread)
-	s.Equal("1700001000.001000", posts[0].ThreadTS)
+	s.Require().NotEmpty(posts)
+	last := posts[len(posts)-1]
+	s.Contains(last.Text, wantInThread)
+	s.Contains(last.Text, fmt.Sprintf("<@%s>", startOwnerID))
+	s.Contains(last.Text, "retry")
+	s.Equal("1700001000.001000", last.ThreadTS)
 	var commented []LinearRequest
 	for _, r := range s.linear.Requests() {
 		if r.Operation == "Comment" {
 			commented = append(commented, r)
 		}
 	}
-	s.Require().Len(commented, 1)
-	s.Equal("iss-1", commented[0].Variables["issueId"])
+	s.Require().NotEmpty(commented)
+	s.Equal("iss-1", commented[len(commented)-1].Variables["issueId"])
 	run, err := s.runs.FindByKey(s.Ctx, "ACM-7")
 	s.Require().NoError(err)
-	s.False(run.EndedAt.IsZero(), "run ended")
+	s.True(run.EndedAt.IsZero(), "the run stays active")
 	req, err := s.reqs.Claim(s.Ctx, "C1", "1700001000.001000", s.Clock.Now())
 	s.Require().NoError(err)
-	s.Equal(domain.IntakeFailed, req.State)
+	s.Equal(domain.IntakeDone, req.State)
 }
 
 func (s *StartRunTestSuite) TestStart_SessionFailure_CleansUpAndReports() {
@@ -522,7 +650,7 @@ func (s *StartRunTestSuite) TestStart_SessionFailure_CleansUpAndReports() {
 	err := s.start()
 
 	s.Require().Error(err)
-	s.assertFailureHandled("could not start")
+	s.assertStuck("is stuck")
 	s.NoDirExists(filepath.Join(s.base(), "api"))
 	s.NoDirExists(filepath.Join(s.base(), "web"))
 	s.Equal("", s.git(filepath.Join(s.root, "api"), "branch", "--list", "acm-7-add-a-health-endpoint"))
@@ -534,7 +662,7 @@ func (s *StartRunTestSuite) TestStart_ContextFailure_ClosesTheSessionAndReports(
 	err := s.start()
 
 	s.Require().Error(err)
-	s.assertFailureHandled("could not start")
+	s.assertStuck("is stuck")
 	closed := s.callsOf("session", "close")
 	s.Require().Len(closed, 1)
 	s.Contains(closed[0], "sess-1")
@@ -546,7 +674,7 @@ func (s *StartRunTestSuite) TestStart_MissingOriginBranch_Fails() {
 	err := s.start()
 
 	s.Require().Error(err)
-	s.assertFailureHandled("could not start")
+	s.assertStuck("is stuck")
 	s.Empty(s.callsOf("session", "new"))
 	s.NoDirExists(filepath.Join(s.base(), "api"))
 }
@@ -557,7 +685,7 @@ func (s *StartRunTestSuite) TestStart_RefusedSessionNewFailsWithTheReplyError() 
 	err := s.start()
 
 	s.Require().ErrorContains(err, "no such workspace")
-	s.assertFailureHandled("could not start")
+	s.assertStuck("is stuck")
 }
 
 func (s *StartRunTestSuite) TestStart_ReturnsBeforeTheWatchEnds() {
@@ -580,7 +708,8 @@ func (s *StartRunTestSuite) TestStart_NeverRealizedPostsAFinalLine() {
 	posts := s.slack.Posts()
 	s.Require().Len(posts, 2)
 	s.Contains(posts[0].Text, "waiting for the Mac to wake")
-	s.Contains(posts[1].Text, "never started")
+	s.Contains(posts[1].Text, "the run session never got a terminal")
+	s.Contains(posts[1].Text, "retry")
 	s.Empty(s.callsOf("session", "type"))
 }
 
@@ -610,10 +739,199 @@ func (s *StartRunTestSuite) TestStart_FailureKeepsAnEarlierWorktreeAndItsUncommi
 	s.Equal("acm-7-add-a-health-endpoint", s.git(filepath.Join(s.root, "api"), "branch", "--list", "acm-7-add-a-health-endpoint", "--format=%(refname:short)"))
 }
 
-func (s *StartRunTestSuite) TestStart_FailedStartRemovesTheWorkingReaction() {
+func (s *StartRunTestSuite) TestStart_FailedStartKeepsTheWorkingReaction() {
 	s.writeFake("new-fails", "")
 
 	s.Require().Error(s.start())
 
-	s.Equal([]SlackReaction{{Method: "remove", Name: slackpost.ReactionWorking, Channel: "C1", TS: "1700001000.001000"}}, s.slack.Reactions())
+	s.Empty(s.slack.Reactions())
+}
+
+// stored reads the run as the store holds it, with the session the start stored.
+func (s *StartRunTestSuite) stored() domain.Run {
+	run, err := s.runs.FindByKey(s.Ctx, "ACM-7")
+	s.Require().NoError(err)
+	return run
+}
+
+// revive runs Revive on the stored run and waits for the background watch.
+func (s *StartRunTestSuite) revive() (bool, error) {
+	revived, err := s.starter.Revive(s.Ctx, s.stored(), s.product)
+	s.starter.Wait()
+	return revived, err
+}
+
+func (s *StartRunTestSuite) TestRevive_DeadSession_StartsANewSessionAndKeepsTheWork() {
+	s.Require().NoError(s.start())
+	kept := filepath.Join(s.base(), "api", "wip.txt")
+	s.Require().NoError(os.WriteFile(kept, []byte("work"), 0o644))
+	s.writeFake("tree.json", treeRevived)
+
+	revived, err := s.revive()
+
+	s.Require().NoError(err)
+	s.True(revived)
+	s.Len(s.callsOf("session", "new"), 2)
+	s.Equal("sess-2", s.stored().SessionID)
+	s.Equal(domain.Phase("todo"), s.stored().Phase)
+	s.FileExists(kept)
+	posts := s.slack.Posts()
+	s.Require().Len(posts, 1)
+	s.Contains(posts[0].Text, "starting the run session of ACM-7 again")
+}
+
+func (s *StartRunTestSuite) TestRevive_LiveSession_DoesNothing() {
+	s.Require().NoError(s.start())
+
+	revived, err := s.revive()
+
+	s.Require().NoError(err)
+	s.False(revived)
+	s.Len(s.callsOf("session", "new"), 1)
+	s.Empty(s.callsOf("session", "close"))
+	s.Empty(s.slack.Posts())
+}
+
+func (s *StartRunTestSuite) TestRevive_SessionWithoutATerminal_IsClosedAndReplaced() {
+	s.writeFake("tree.json", treeUnrealized)
+	s.Require().NoError(s.start())
+	s.writeFake("tree.json", treeUnrealized)
+	s.writeFake(fmt.Sprintf("tree-%d.json", len(s.callsOf("tree"))+2), treeRevived)
+
+	revived, err := s.revive()
+
+	s.Require().NoError(err)
+	s.True(revived)
+	closed := s.callsOf("session", "close")
+	s.Require().Len(closed, 1)
+	s.Contains(closed[0], "sess-1")
+	s.Equal("sess-2", s.stored().SessionID)
+}
+
+func (s *StartRunTestSuite) TestRevive_FailedStart_AsksForHelpAndKeepsTheRun() {
+	s.Require().NoError(s.start())
+	s.writeFake("tree.json", treeControlOnly)
+	s.writeFake("new-fails", "")
+
+	revived, err := s.revive()
+
+	s.Require().Error(err)
+	s.True(revived)
+	s.assertStuck("cannot create the run session")
+	s.DirExists(filepath.Join(s.base(), "api"))
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_RevivesARunWithoutALiveSession() {
+	s.Require().NoError(s.start())
+	s.writeFake("tree.json", treeRevived)
+
+	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+	s.starter.Wait()
+
+	s.Len(s.callsOf("session", "new"), 2)
+	s.Equal("sess-2", s.stored().SessionID)
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_SkipsARunOfAChannelNoLongerServed() {
+	s.Require().NoError(s.start())
+	s.writeFake("tree.json", treeRevived)
+
+	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{})
+	s.starter.Wait()
+
+	s.Len(s.callsOf("session", "new"), 1)
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_SkipsAnEndedRun() {
+	s.Require().NoError(s.start())
+	s.Require().NoError(s.runs.End(s.Ctx, "ACM-7", s.Clock.Now()))
+	s.writeFake("tree.json", treeRevived)
+
+	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+	s.starter.Wait()
+
+	s.Len(s.callsOf("session", "new"), 1)
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_SkipsARunThatWaitsForAPerson() {
+	s.Require().NoError(s.start())
+	s.writeFake("tree.json", treeRevived)
+	for _, phase := range []domain.Phase{"pr", "blocked"} {
+		s.Require().NoError(s.runs.SetPhase(s.Ctx, "ACM-7", phase, s.Clock.Now()))
+
+		s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+		s.starter.Wait()
+
+		s.Len(s.callsOf("session", "new"), 1, phase)
+	}
+}
+
+func (s *StartRunTestSuite) deliver(line string) error {
+	err := s.starter.Deliver(s.Ctx, "ACM-7", line)
+	s.starter.Wait()
+	return err
+}
+
+func (s *StartRunTestSuite) inbox() string {
+	return filepath.Join(s.base(), "run", "inbox.md")
+}
+
+func (s *StartRunTestSuite) TestDeliver_LiveSessionGetsTheLineAndNoNewSession() {
+	s.Require().NoError(s.start())
+	typed := len(s.callsOf("session", "type"))
+
+	s.Require().NoError(s.deliver("owner message one"))
+	s.Require().NoError(s.deliver("owner message two"))
+
+	calls := s.callsOf("session", "type")[typed:]
+	s.Require().Len(calls, 4)
+	s.Equal("owner message one", calls[0][len(calls[0])-1])
+	s.Equal("\r", calls[1][len(calls[1])-1])
+	s.Len(s.callsOf("session", "new"), 1)
+	s.NoFileExists(s.inbox())
+}
+
+func (s *StartRunTestSuite) TestDeliver_DeadSessionStartsOnceAndReadsTheLineFromTheInbox() {
+	s.Require().NoError(s.start())
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, "ACM-7", "pr", s.Clock.Now()))
+	s.writeFake("tree.json", treeRevived)
+
+	s.Require().NoError(s.deliver("owner message one"))
+	s.Require().NoError(s.deliver("owner message two"))
+
+	s.Len(s.callsOf("session", "new"), 2, "the second line goes to the session that the first one started")
+	s.Equal("sess-2", s.stored().SessionID)
+	s.Equal(domain.Phase("pr"), s.stored().Phase)
+	data, err := os.ReadFile(s.inbox())
+	s.Require().NoError(err)
+	s.Equal("owner message one\n", string(data))
+}
+
+func (s *StartRunTestSuite) TestDeliver_FailedStartKeepsTheLine() {
+	s.Require().NoError(s.start())
+	s.writeFake("tree.json", treeControlOnly)
+	s.writeFake("new-fails", "")
+
+	s.Require().Error(s.deliver("owner message"))
+
+	s.FileExists(s.inbox())
+}
+
+func (s *StartRunTestSuite) TestDeliver_RunWithoutASessionFails() {
+	s.ErrorContains(s.deliver("owner message"), "has no session yet")
+	s.Empty(s.callsOf("session", "new"))
+}
+
+func (s *StartRunTestSuite) TestRevive_EndedServerSession_IsClosedAndReplaced() {
+	s.Require().NoError(s.start())
+	s.writeFake("tree.json", strings.Replace(treeEnded, `"ended":true`, `"ended":true},{"id":"sess-2","name":"y","realized":true`, 1))
+
+	revived, err := s.revive()
+
+	s.Require().NoError(err)
+	s.True(revived)
+	closed := s.callsOf("session", "close")
+	s.Require().Len(closed, 1)
+	s.Contains(closed[0], "sess-1")
+	s.Equal("sess-2", s.stored().SessionID)
 }

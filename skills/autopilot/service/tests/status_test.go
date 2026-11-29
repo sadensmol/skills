@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -63,6 +64,7 @@ func (s *statusBase) SetupTest() {
 	s.Suite.SetupTest()
 	s.base = s.T().TempDir()
 	s.T().Setenv("FAKE_AGTERM_DIR", s.T().TempDir())
+	s.Require().NoError(os.WriteFile(filepath.Join(os.Getenv("FAKE_AGTERM_DIR"), "tree.json"), []byte(treeIdle), 0o600))
 	s.current = "In Progress"
 	s.slack = NewFakeSlack(s.T())
 	s.linear = NewFakeLinear(s.T())
@@ -104,6 +106,7 @@ func (s *statusBase) newAsk() *usecase.Ask {
 	return usecase.NewAsk(usecase.AskData{
 		OwnerID:  statusOwnerID,
 		Sessions: agterm.New(fakeBin, "/tmp/ap-test.sock"),
+		Waker:    s.newWaker(),
 		Registry: testRegistry(),
 		Linear:   linear.NewClient(s.linear.URL(), "k", nil),
 		Slack:    slackpost.NewPoster(s.slack.API()),
@@ -137,6 +140,15 @@ func (s *statusBase) newStatus(ask *usecase.Ask, loopCap int) *usecase.Status {
 		Runs:     s.runs,
 		Asks:     s.asks,
 		Guard:    ask,
+		Waker:    s.newWaker(),
+		Now:      s.Clock.Now,
+	})
+}
+
+// newWaker is the run starter with what a delivery to a live session needs.
+func (s *statusBase) newWaker() *usecase.RunStarter {
+	return usecase.NewRunStarter(usecase.RunStarterData{
+		Runs:     s.runs,
 		Sessions: agterm.New(s.fakeAgterm(), "/tmp/ap-test.sock"),
 		Now:      s.Clock.Now,
 	})

@@ -1,5 +1,10 @@
 # Dispatching the reviewers — OpenCode
 
+**Full multi-agent review only.** The default is `compact.md`, including in pair mode.
+Name the lint owner in every brief. With `lint owner: gate`, reviewers read its receipt
+or log and never run lint. Send the pair reviewer one batch after all reports return;
+send an urgent P0 immediately.
+
 Read this only in OpenCode. The neutral instructions live in `SKILL.md`; this file is one
 harness's answer to `fan-out` from the runtime contract.
 
@@ -41,8 +46,6 @@ The shared `agents/code-reviewer/*.md` files (the same directory Claude Code rea
 6. Assemble the tables yourself, in the order and format `SKILL.md` requires, plus the Security sections of
    `references/security.md` → *Report*.
 
-**In pair mode (you are the pair WRITER)**, hand each reviewer's findings to the pair
-reviewer as soon as you have them, as `pair.md` says. With background subagents, do it
-as each one finishes. Without them, the general reviewers return together: send one report per area,
-in the order above, without waiting for a reply between them. Send the Security report
-only after the verifier has returned.
+**In pair mode (you are the pair WRITER)**, collect every area's findings and security
+verification into one batch, then send its path once (`pair.md`). An urgent P0 goes
+immediately. Do not send an individual completion or empty report per area.

@@ -18,7 +18,7 @@ When you catch a hardcoded value in a `sadensmol-` skill, replace it with one of
 four — do not just work around it.
 
 A skill that generates any user-facing HTML page (opened in plannotator, as a page
-companion, or standalone), including embedded documents, follows `sadensmol-task` →
+companion, or standalone), including embedded documents, follows `sadensmol-review` →
 `references/plannotator.md` → *Theme*, through the skill-relative
 `scripts/plannotator-theme.sh`.
 

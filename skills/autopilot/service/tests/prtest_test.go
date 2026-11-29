@@ -1,0 +1,665 @@
+package tests
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/suite"
+
+	"github.com/sadensmol/autopilot/internal/agterm"
+	"github.com/sadensmol/autopilot/internal/config"
+	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
+	"github.com/sadensmol/autopilot/internal/controller/socket"
+	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/gh"
+	"github.com/sadensmol/autopilot/internal/git"
+	"github.com/sadensmol/autopilot/internal/linear"
+	"github.com/sadensmol/autopilot/internal/repository"
+	"github.com/sadensmol/autopilot/internal/shell"
+	"github.com/sadensmol/autopilot/internal/slackpost"
+	"github.com/sadensmol/autopilot/internal/testslot"
+	"github.com/sadensmol/autopilot/internal/usecase"
+)
+
+const (
+	prHeadFile    = "feature.txt"
+	prHeadContent = "from the PR"
+	plenty        = 8 << 30
+	testPageBase  = "https://page.example"
+)
+
+type PRTestTestSuite struct {
+	statusBase
+	workspace string
+	app       *httptest.Server
+	free      uint64
+	slots     string
+}
+
+func TestPRTestTestSuite(t *testing.T) {
+	suite.Run(t, new(PRTestTestSuite))
+}
+
+func (s *PRTestTestSuite) SetupTest() {
+	s.statusBase.SetupTest()
+	s.workspace = s.T().TempDir()
+	s.free = plenty
+	s.slots = s.T().TempDir()
+	s.app = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	s.T().Cleanup(s.app.Close)
+	s.makeRepoWithPR()
+	s.Require().NoError(s.runs.SetPR(s.Ctx, statusRunKey, prRepo, prURL, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPRCard(s.Ctx, statusRunKey, prRepo, domain.PRCard{TS: prCardTS, Text: prCardText}, s.Clock.Now()))
+}
+
+// makeRepoWithPR makes origin with a main commit and the head of PR 7 on refs/pull/7/head, and the repo
+// checkout of the workspace as its clone.
+func (s *PRTestTestSuite) makeRepoWithPR() {
+	origin := filepath.Join(s.T().TempDir(), "origin")
+	s.git("", "init", "-q", "-b", "main", origin)
+	s.git(origin, "commit", "-q", "--allow-empty", "-m", "main")
+	s.git(origin, "switch", "-q", "-c", "pr")
+	s.Require().NoError(os.WriteFile(filepath.Join(origin, prHeadFile), []byte(prHeadContent), 0o644))
+	s.git(origin, "add", prHeadFile)
+	s.git(origin, "commit", "-q", "-m", "pr")
+	s.git(origin, "update-ref", "refs/pull/7/head", "pr")
+	s.git(origin, "switch", "-q", "main")
+	s.git("", "clone", "-q", origin, filepath.Join(s.workspace, prRepo))
+}
+
+func (s *PRTestTestSuite) git(dir string, args ...string) {
+	if dir != "" {
+		args = append([]string{"-C", dir}, args...)
+	}
+	cmd := exec.Command("git", args...)
+	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
+	out, err := cmd.CombinedOutput()
+	s.Require().NoError(err, string(out))
+}
+
+func (s *PRTestTestSuite) registry(test config.RepoTest) config.Registry {
+	r := testRegistry()
+	r.Projects[0].Repos[0].Test = test
+	return r
+}
+
+// appTest starts by writing started into the checkout, and stops by adding a line to stops.log of the workspace.
+func (s *PRTestTestSuite) appTest() config.RepoTest {
+	return config.RepoTest{
+		Start: "echo up > started",
+		Stop:  fmt.Sprintf("pwd >> %s", filepath.Join(s.workspace, "stops.log")),
+		URL:   s.app.URL,
+	}
+}
+
+func (s *PRTestTestSuite) newTester(registry config.Registry) *usecase.PRTest {
+	return s.newTesterIn("acme", registry)
+}
+
+// newTesterIn is the tester of the service of a workspace; every tester of a suite shares the device slot.
+func (s *PRTestTestSuite) newTesterIn(workspace string, registry config.Registry) *usecase.PRTest {
+	return usecase.NewPRTest(s.testerData(workspace, registry))
+}
+
+func (s *PRTestTestSuite) testerData(workspace string, registry config.Registry) usecase.PRTestData {
+	return usecase.PRTestData{
+		Workspace:       workspace,
+		WorkspaceFolder: s.workspace,
+		Registry:        registry,
+		RepoPath:        func(repo string) string { return filepath.Join(s.workspace, repo) },
+		Git:             git.New(),
+		Shell:           shell.New(),
+		Slots:           testslot.New(s.slots),
+		Slack:           slackpost.NewPoster(s.slack.API()),
+		OwnerID:         statusOwnerID,
+		TestPages:       usecase.NewTestPages(testPageBase, registry),
+		Runs:            s.runs,
+		HTTP:            &http.Client{Timeout: time.Second},
+		FreeMemory:      func() (uint64, error) { return s.free, nil },
+		Background:      s.Ctx,
+		Timeout:         time.Minute,
+		PollInterval:    10 * time.Millisecond,
+		Sleep: func(ctx context.Context, d time.Duration) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(d):
+				return nil
+			}
+		},
+		Now: s.Clock.Now,
+	}
+}
+
+func (s *PRTestTestSuite) click(t *usecase.PRTest) {
+	s.Require().NoError(t.Test(s.Ctx, controllerslack.TestClick{IssueKey: string(statusRunKey), PRURL: prURL, ChannelID: statusChannelID}))
+}
+
+// settled polls the test state until it is ready or failed.
+func (s *PRTestTestSuite) settled(t *usecase.PRTest) usecase.TestState {
+	var state usecase.TestState
+	s.Require().Eventually(func() bool {
+		var ok bool
+		state, ok = t.State(statusRunKey, prRepo)
+		return ok && state.Phase != usecase.TestStarting
+	}, 10*time.Second, 10*time.Millisecond)
+	return state
+}
+
+func (s *PRTestTestSuite) checkout() string {
+	return filepath.Join(s.workspace, ".autopilot-tests", prRepo+"-test")
+}
+
+func (s *PRTestTestSuite) TestTest_StartsThePRHeadAndIsReadyWhenTheAppAnswers() {
+	tester := s.newTester(s.registry(s.appTest()))
+
+	s.click(tester)
+
+	s.Equal(usecase.TestState{Phase: usecase.TestReady, Detail: "the app answers", URL: s.app.URL}, s.settled(tester))
+	head, err := os.ReadFile(filepath.Join(s.checkout(), prHeadFile))
+	s.Require().NoError(err)
+	s.Equal(prHeadContent, string(head))
+	s.FileExists(filepath.Join(s.checkout(), "started"))
+}
+
+func (s *PRTestTestSuite) TestTest_WaitsOnTheCheckURLAndShowsTheBrowserURL() {
+	const browserURL = "http://127.0.0.1:1"
+	test := s.appTest()
+	test.URL = browserURL
+	test.CheckURL = s.app.URL
+	tester := s.newTester(s.registry(test))
+
+	s.click(tester)
+
+	s.Equal(usecase.TestState{Phase: usecase.TestReady, Detail: "the app answers", URL: browserURL}, s.settled(tester))
+}
+
+func (s *PRTestTestSuite) TestTest_ClickWhileAnotherServiceTestsIsANoticeAndStartsNothing() {
+	registry := s.registry(s.appTest())
+	other := s.newTesterIn("other", registry)
+	s.click(other)
+	s.Equal(usecase.TestReady, s.settled(other).Phase)
+	s.Require().NoError(os.Remove(filepath.Join(s.checkout(), "started")))
+	tester := s.newTesterIn("acme", registry)
+
+	s.click(tester)
+
+	state, ok := tester.State(statusRunKey, prRepo)
+	s.True(ok)
+	s.Equal(usecase.TestBusy, state.Phase)
+	s.Contains(s.lastPost(), "Did not start the test of "+prRepo)
+	s.NoFileExists(filepath.Join(s.checkout(), "started"))
+}
+
+func (s *PRTestTestSuite) TestTest_ClickOnTheRunningTestIsANoticeAndKeepsItReady() {
+	tester := s.newTester(s.registry(s.appTest()))
+	s.click(tester)
+	s.settled(tester)
+
+	s.click(tester)
+
+	state, _ := tester.State(statusRunKey, prRepo)
+	s.Equal(usecase.TestReady, state.Phase)
+	s.Contains(s.lastPost(), "The test of "+prRepo+" already runs")
+	_, err := os.Stat(filepath.Join(s.workspace, "stops.log"))
+	s.True(os.IsNotExist(err))
+}
+
+func (s *PRTestTestSuite) TestTest_ReadyTestTurnsTheTestButtonOfTheCardIntoOpenAppAndStopTest() {
+	tester := s.newTester(s.registry(s.appTest()))
+
+	s.click(tester)
+	s.settled(tester)
+
+	card := s.eventuallyCard(func(blocks string) bool { return strings.Contains(blocks, `"action_id":"`+slackpost.StopTestAction+`"`) })
+	s.Contains(card.Blocks, `"url":"`+s.app.URL+`"`)
+	s.NotContains(card.Blocks, `"action_id":"`+slackpost.TestAction+`"`)
+	s.Empty(s.slack.Posts())
+}
+
+func (s *PRTestTestSuite) TestStop_RunsTheStopInTheCheckoutAndFreesTheSlot() {
+	tester := s.newTester(s.registry(s.appTest()))
+	s.click(tester)
+	s.settled(tester)
+
+	stopped, err := tester.Stop(s.Ctx, statusRunKey, prRepo)
+
+	s.Require().NoError(err)
+	s.True(stopped)
+	stops, err := os.ReadFile(filepath.Join(s.workspace, "stops.log"))
+	s.Require().NoError(err)
+	want, err := filepath.EvalSymlinks(s.checkout())
+	s.Require().NoError(err)
+	s.Require().Equal(1, strings.Count(string(stops), "\n"))
+	actual, err := filepath.EvalSymlinks(strings.TrimSuffix(string(stops), "\n"))
+	s.Require().NoError(err)
+	s.Equal(want, actual)
+	_, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.False(held)
+	state, _ := tester.State(statusRunKey, prRepo)
+	s.Equal(usecase.TestStopped, state.Phase)
+}
+
+func (s *PRTestTestSuite) TestStop_TestOfAnotherWorkspaceIsNotStopped() {
+	registry := s.registry(s.appTest())
+	other := s.newTesterIn("other", registry)
+	s.click(other)
+	s.settled(other)
+
+	stopped, err := s.newTesterIn("acme", registry).Stop(s.Ctx, statusRunKey, prRepo)
+
+	s.Require().NoError(err)
+	s.False(stopped)
+	_, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.True(held)
+}
+
+func (s *PRTestTestSuite) TestStopClick_GivesTheCardItsTestButtonBackAndPostsNothing() {
+	tester := s.newTester(s.registry(s.appTest()))
+	s.click(tester)
+	s.settled(tester)
+	s.eventuallyCard(func(blocks string) bool { return strings.Contains(blocks, `"action_id":"`+slackpost.StopTestAction+`"`) })
+
+	s.Require().NoError(tester.StopClick(s.Ctx, controllerslack.StopTestClick{IssueKey: string(statusRunKey), Repo: prRepo, ChannelID: statusChannelID}))
+
+	updates := s.slack.Updates()
+	last := updates[len(updates)-1]
+	s.Equal(prCardTS, last.TS)
+	s.Contains(last.Blocks, `"action_id":"`+slackpost.TestAction+`"`)
+	s.NotContains(last.Blocks, `"action_id":"`+slackpost.StopTestAction+`"`)
+	s.Empty(s.slack.Posts())
+}
+
+func (s *PRTestTestSuite) TestTest_FailedStartIsShownAndToldInTheThreadWithTheLog() {
+	test := s.appTest()
+	test.Start = "echo broken build; exit 3"
+	tester := s.newTester(s.registry(test))
+
+	s.click(tester)
+
+	state := s.settled(tester)
+	s.Equal(usecase.TestFailed, state.Phase)
+	logPath := s.checkout() + ".log"
+	s.Contains(state.Detail, logPath)
+	logged, err := os.ReadFile(logPath)
+	s.Require().NoError(err)
+	s.Contains(string(logged), "broken build")
+	s.Require().Eventually(func() bool {
+		return strings.Contains(s.lastPost(), "Test of "+prRepo+" failed") && strings.Contains(s.lastPost(), logPath)
+	}, 5*time.Second, 10*time.Millisecond)
+	s.Require().Eventually(func() bool {
+		_, held, err := testslot.New(s.slots).Current()
+		return err == nil && !held
+	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func (s *PRTestTestSuite) TestTest_LowMemoryRefusesTheStart() {
+	s.free = 1 << 30
+	tester := s.newTester(s.registry(s.appTest()))
+
+	s.click(tester)
+
+	state := s.settled(tester)
+	s.Equal(usecase.TestFailed, state.Phase)
+	s.Contains(state.Detail, "1024 MiB of memory is free")
+	s.NoFileExists(filepath.Join(s.checkout(), "started"))
+}
+
+func (s *PRTestTestSuite) TestTest_ClickOfARepoWithoutATestIsIgnored() {
+	tester := s.newTester(testRegistry())
+
+	s.click(tester)
+
+	_, ok := tester.State(statusRunKey, prRepo)
+	s.False(ok)
+	s.NoDirExists(s.checkout())
+}
+
+func (s *PRTestTestSuite) TestTest_ClickFromAnotherChannelIsIgnored() {
+	tester := s.newTester(s.registry(s.appTest()))
+
+	s.Require().NoError(tester.Test(s.Ctx, controllerslack.TestClick{IssueKey: string(statusRunKey), PRURL: prURL, ChannelID: "C-OTHER"}))
+
+	_, ok := tester.State(statusRunKey, prRepo)
+	s.False(ok)
+}
+
+func (s *PRTestTestSuite) lastPost() string {
+	posts := s.slack.Posts()
+	if len(posts) == 0 {
+		return ""
+	}
+	return posts[len(posts)-1].Text
+}
+
+func (s *PRTestTestSuite) TestTest_ShowsTheTunnelURLOfTheAppInPlaceOfItsURL() {
+	const tunnelURL = "https://brave-fox-12.trycloudflare.com"
+	d := s.testerData("acme", s.registry(s.appTest()))
+	d.AppURLs = map[string]string{prRepo: tunnelURL}
+	tester := usecase.NewPRTest(d)
+
+	s.click(tester)
+
+	s.Equal(usecase.TestState{Phase: usecase.TestReady, Detail: "the app answers", URL: tunnelURL}, s.settled(tester))
+	card := s.eventuallyCard(func(blocks string) bool { return strings.Contains(blocks, `"action_id":"`+slackpost.StopTestAction+`"`) })
+	s.Contains(card.Blocks, `"url":"`+tunnelURL+`"`)
+}
+
+// eventuallyCard waits until the PR card is redrawn with blocks that match, and returns that redraw.
+func (s *PRTestTestSuite) eventuallyCard(match func(blocks string) bool) SlackPost {
+	var card SlackPost
+	s.Require().Eventually(func() bool {
+		for _, u := range s.slack.Updates() {
+			if u.TS == prCardTS && match(u.Blocks) {
+				card = u
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 10*time.Millisecond)
+	return card
+}
+
+const mainThreadTS = "1700002000.000100"
+
+func (s *PRTestTestSuite) testMain(t *usecase.PRTest, registry config.Registry) bool {
+	started, err := t.TestMain(s.Ctx, usecase.MainTest{ChannelID: statusChannelID, ThreadTS: mainThreadTS, Repo: registry.Projects[0].Repos[0]})
+	s.Require().NoError(err)
+	return started
+}
+
+// eventuallyTestCard waits for the card of the default branch test in its thread.
+func (s *PRTestTestSuite) eventuallyTestCard() SlackPost {
+	var card SlackPost
+	s.Require().Eventually(func() bool {
+		for _, p := range s.slack.Posts() {
+			if p.ThreadTS == mainThreadTS && strings.Contains(p.Blocks, `"action_id":"`+slackpost.StopMainTestAction+`"`) {
+				card = p
+				return true
+			}
+		}
+		return false
+	}, 5*time.Second, 10*time.Millisecond)
+	return card
+}
+
+func (s *PRTestTestSuite) TestTestMain_StartsTheDefaultBranchAndPostsTheAppWithStopTestInTheThread() {
+	registry := s.registry(s.appTest())
+	tester := s.newTester(registry)
+
+	s.True(s.testMain(tester, registry))
+
+	card := s.eventuallyTestCard()
+	s.Contains(card.Text, "on main")
+	s.Contains(card.Blocks, `"url":"`+s.app.URL+`"`)
+	s.Contains(card.Blocks, mainThreadTS+" "+prRepo)
+	s.FileExists(filepath.Join(s.checkout(), "started"))
+	s.NoFileExists(filepath.Join(s.checkout(), prHeadFile))
+}
+
+func (s *PRTestTestSuite) TestStopMain_RunsTheStopFreesTheSlotAndMarksTheCard() {
+	registry := s.registry(s.appTest())
+	tester := s.newTester(registry)
+	s.testMain(tester, registry)
+	card := s.eventuallyTestCard()
+
+	stopped, err := tester.StopMain(s.Ctx, statusChannelID, mainThreadTS, prRepo)
+
+	s.Require().NoError(err)
+	s.True(stopped)
+	s.FileExists(filepath.Join(s.workspace, "stops.log"))
+	_, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.False(held)
+	updates := s.slack.Updates()
+	s.Require().NotEmpty(updates)
+	last := updates[len(updates)-1]
+	s.Equal(card.TS, last.TS)
+	s.Contains(last.Blocks, "Stopped the test of "+prRepo)
+	s.NotContains(last.Blocks, slackpost.StopMainTestAction)
+}
+
+func (s *PRTestTestSuite) TestStopMain_OtherThreadStopsNothing() {
+	registry := s.registry(s.appTest())
+	tester := s.newTester(registry)
+	s.testMain(tester, registry)
+	s.eventuallyTestCard()
+
+	stopped, err := tester.StopMain(s.Ctx, statusChannelID, "1700009999.000100", prRepo)
+
+	s.Require().NoError(err)
+	s.False(stopped)
+	_, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.True(held)
+}
+
+func (s *PRTestTestSuite) TestTestMain_WhileAPRTestRunsIsANoticeAndStartsNothing() {
+	registry := s.registry(s.appTest())
+	tester := s.newTester(registry)
+	s.click(tester)
+	s.settled(tester)
+
+	s.False(s.testMain(tester, registry))
+
+	s.Contains(s.lastPost(), "Did not start the test of "+prRepo+": "+prRepo+" of "+string(statusRunKey)+" is under test")
+}
+
+func (s *PRTestTestSuite) TestTest_PRClickWhileADefaultBranchTestRunsNamesIt() {
+	registry := s.registry(s.appTest())
+	tester := s.newTester(registry)
+	s.testMain(tester, registry)
+	s.eventuallyTestCard()
+
+	s.click(tester)
+
+	s.Contains(s.lastPost(), prRepo+" on its default branch is under test")
+}
+
+func (s *PRTestTestSuite) TestTest_ClickWhileAnotherTestRunsOffersToReplaceIt() {
+	registry := s.registry(s.appTest())
+	tester := s.newTester(registry)
+	s.testMain(tester, registry)
+	s.eventuallyTestCard()
+
+	s.click(tester)
+
+	posts := s.slack.Posts()
+	busy := posts[len(posts)-1]
+	s.Contains(busy.Blocks, `"action_id":"`+slackpost.ReplaceTestAction+`"`)
+	s.Contains(busy.Blocks, string(statusRunKey)+" "+prURL)
+}
+
+func (s *PRTestTestSuite) TestTestMain_WhileAnotherTestRunsOffersToReplaceIt() {
+	registry := s.registry(s.appTest())
+	tester := s.newTester(registry)
+	s.click(tester)
+	s.settled(tester)
+
+	s.False(s.testMain(tester, registry))
+
+	posts := s.slack.Posts()
+	busy := posts[len(posts)-1]
+	s.Equal(mainThreadTS, busy.ThreadTS)
+	s.Contains(busy.Blocks, `"action_id":"`+slackpost.ReplaceMainTestAction+`"`)
+	s.Contains(busy.Blocks, mainThreadTS+" "+prRepo)
+}
+
+func (s *PRTestTestSuite) TestReplaceClick_StopsTheDefaultBranchTestAndStartsThePRTest() {
+	registry := s.registry(s.appTest())
+	tester := s.newTester(registry)
+	s.testMain(tester, registry)
+	card := s.eventuallyTestCard()
+
+	s.Require().NoError(tester.ReplaceClick(s.Ctx, controllerslack.TestClick{IssueKey: string(statusRunKey), PRURL: prURL, ChannelID: statusChannelID}))
+
+	s.Equal(usecase.TestReady, s.settled(tester).Phase)
+	s.FileExists(filepath.Join(s.workspace, "stops.log"))
+	slot, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.True(held)
+	s.Equal(statusRunKey, slot.IssueKey)
+	updates := s.slack.Updates()
+	s.True(slices.ContainsFunc(updates, func(u SlackPost) bool {
+		return u.TS == card.TS && strings.Contains(u.Blocks, "Stopped the test of "+prRepo)
+	}))
+}
+
+func (s *PRTestTestSuite) TestReplaceClick_StopsTheTestOfAnotherServiceAndStartsThisOne() {
+	registry := s.registry(s.appTest())
+	other := s.newTesterIn("other", registry)
+	s.click(other)
+	s.Equal(usecase.TestReady, s.settled(other).Phase)
+	tester := s.newTesterIn("acme", registry)
+
+	s.Require().NoError(tester.ReplaceClick(s.Ctx, controllerslack.TestClick{IssueKey: string(statusRunKey), PRURL: prURL, ChannelID: statusChannelID}))
+
+	s.Equal(usecase.TestReady, s.settled(tester).Phase)
+	s.FileExists(filepath.Join(s.workspace, "stops.log"))
+	slot, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.True(held)
+	s.Equal("acme", slot.Workspace)
+}
+
+func (s *PRTestTestSuite) TestReplaceClick_OnTheRunningTestKeepsIt() {
+	tester := s.newTester(s.registry(s.appTest()))
+	s.click(tester)
+	s.settled(tester)
+
+	s.Require().NoError(tester.ReplaceClick(s.Ctx, controllerslack.TestClick{IssueKey: string(statusRunKey), PRURL: prURL, ChannelID: statusChannelID}))
+
+	state, _ := tester.State(statusRunKey, prRepo)
+	s.Equal(usecase.TestReady, state.Phase)
+	s.NoFileExists(filepath.Join(s.workspace, "stops.log"))
+}
+
+// mergeSeen polls the merged PR of the run once, with the tester as its test stopper.
+func (s *PRTestTestSuite) mergeSeen(tester usecase.IPRTests) {
+	ghDir := s.T().TempDir()
+	s.T().Setenv("FAKE_GH_DIR", ghDir)
+	s.Require().NoError(os.WriteFile(filepath.Join(ghDir, "view-7.json"), []byte(`{"state":"MERGED","headRefOid":"abc","createdAt":"`+prCreated+`",`+mergedView+`}`), 0o644))
+	ask := s.newAsk()
+	fakeGH, err := filepath.Abs(filepath.Join("testdata", "fake-gh.sh"))
+	s.Require().NoError(err)
+	registry := s.registry(s.appTest())
+	watch := usecase.NewPRWatch(usecase.PRWatchData{
+		Tests: tester, Registry: registry, Linear: linear.NewClient(s.linear.URL(), "k", nil), OwnerID: statusOwnerID,
+		Slack: slackpost.NewPoster(s.slack.API()), Runs: s.runs, Asks: ask,
+		Sessions: agterm.New(s.fakeAgterm(), "/tmp/ap-test.sock"), Waker: s.newWaker(), GH: gh.New(fakeGH, time.Second),
+		Worktrees: git.New(), RepoPath: func(repo string) string { return filepath.Join(s.workspace, repo) }, Guard: ask, Now: s.Clock.Now,
+	})
+	s.Require().NoError(watch.Tick(s.Ctx))
+}
+
+func (s *PRTestTestSuite) requireSlotFree() {
+	_, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.False(held, "the test of a merged task holds the device")
+}
+
+func (s *PRTestTestSuite) TestMerge_ClosesTheRunningTestAndTheCardStaysMerged() {
+	tester := s.newTester(s.registry(s.appTest()))
+	s.click(tester)
+	s.settled(tester)
+	tester.Wait()
+
+	s.mergeSeen(tester)
+
+	s.requireSlotFree()
+	updates := s.slack.Updates()
+	last := updates[len(updates)-1]
+	s.Equal(prCardTS, last.TS)
+	s.Contains(last.Blocks, "Merged.")
+	s.NotContains(last.Blocks, slackpost.TestAction)
+}
+
+func (s *PRTestTestSuite) TestMerge_ClosesATestThatStillStarts() {
+	test := s.appTest()
+	test.Start = "touch started; sleep 60"
+	tester := s.newTester(s.registry(test))
+	s.click(tester)
+	s.Require().Eventually(func() bool {
+		_, err := os.Stat(filepath.Join(s.checkout(), "started"))
+		return err == nil
+	}, 10*time.Second, 10*time.Millisecond)
+
+	s.mergeSeen(tester)
+
+	s.requireSlotFree()
+	s.FileExists(filepath.Join(s.workspace, "stops.log"))
+	for _, p := range s.slack.Posts() {
+		s.NotContains(p.Text, "failed", "a test that the merge closed did not fail")
+	}
+	tester.Wait()
+}
+
+func (s *PRTestTestSuite) reworked(tester usecase.IPRTests, url, summary string) socket.Response {
+	registry := s.registry(s.appTest())
+	open := usecase.NewPROpen(usecase.PROpenData{
+		Registry: registry, OwnerID: statusOwnerID, Slack: slackpost.NewPoster(s.slack.API()), Runs: s.runs,
+		Verdicts: repository.NewVerdict(s.DB), Guard: s.newAsk(), TestPages: usecase.NewTestPages(testPageBase, registry),
+		Tests: tester, Now: s.Clock.Now,
+	})
+	return socket.NewReworkHandler(open)(s.Ctx, socket.Request{Verb: socket.VerbRework, Key: string(statusRunKey), URL: url, Text: summary})
+}
+
+func (s *PRTestTestSuite) TestRework_ClosesTheOldTestAndPostsANewCardWithATestButton() {
+	tester := s.newTester(s.registry(s.appTest()))
+	s.click(tester)
+	s.settled(tester)
+	tester.Wait()
+
+	resp := s.reworked(tester, prURL, "the button is blue")
+
+	s.Require().Equal(socket.CodeOK, resp.Code, resp.Error)
+	s.requireSlotFree()
+	posts := s.slack.Posts()
+	s.Require().Len(posts, 1)
+	s.Contains(posts[0].Text, "<@"+statusOwnerID+">")
+	s.Contains(posts[0].Text, "Rework done: the button is blue")
+	s.Equal(statusThreadTS, posts[0].ThreadTS)
+	s.Contains(posts[0].Blocks, `"action_id":"`+slackpost.TestAction+`"`)
+	s.Contains(posts[0].Blocks, `"action_id":"`+slackpost.MergeAction+`"`)
+	updates := s.slack.Updates()
+	last := updates[len(updates)-1]
+	s.Equal(prCardTS, last.TS)
+	s.Contains(last.Blocks, "Replaced by a newer version below.")
+	s.NotContains(last.Blocks, "action_id")
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.NotEqual(prCardTS, repos[0].PRCard.TS, "later redraws go to the new card")
+
+	s.click(tester)
+	s.Equal(usecase.TestReady, s.settled(tester).Phase, "the new version can be tested at once")
+}
+
+func (s *PRTestTestSuite) TestRework_KeepsTheFeedbackAlreadyPointedAt() {
+	watch := domain.PRWatch{State: "open", LastCommentID: muchLater, CheckedAt: s.Clock.Now()}
+	s.Require().NoError(s.runs.SetPRWatch(s.Ctx, statusRunKey, prRepo, watch, s.Clock.Now()))
+
+	s.Require().Equal(socket.CodeOK, s.reworked(nil, prURL, "x").Code)
+
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Equal(muchLater, repos[0].Watch.LastCommentID)
+}
+
+func (s *PRTestTestSuite) TestRework_RefusesAnotherPRAndAnEmptySummary() {
+	resp := s.reworked(nil, "https://github.com/acme/acme-api/pull/8", "x")
+	s.Equal(socket.CodeError, resp.Code)
+	s.Contains(resp.Error, "is not a PR of run")
+	s.Equal(socket.CodeError, s.reworked(nil, prURL, "  ").Code)
+	s.Empty(s.slack.Posts())
+}

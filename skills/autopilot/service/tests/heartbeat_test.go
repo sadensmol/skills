@@ -54,6 +54,14 @@ func (s *HeartbeatTestSuite) TestEveryTickShowsThePhaseUnderTheRunSession() {
 		"session\tinfo\t--socket\t/tmp/ap-test.sock\t--target\tsess-1\t--hide-after\t180\tphase: implementing")
 }
 
+func (s *HeartbeatTestSuite) TestPhaseLineIsSkippedWhenAgtermServesNoInfoLine() {
+	s.Require().NoError(os.WriteFile(filepath.Join(os.Getenv("FAKE_AGTERM_DIR"), "info-unavailable"), nil, 0o600))
+
+	err := agterm.New(s.fakeAgterm(), "/tmp/ap-test.sock").SetInfo(s.Ctx, "sess-1", "phase: implementing", time.Minute)
+
+	s.Require().NoError(err)
+}
+
 func (s *HeartbeatTestSuite) TestOneStatusCheckAfterThirtyQuietMinutesAndNoThreadPost() {
 	s.current = "Done"
 	hb := s.newHeartbeat(s.newAsk())

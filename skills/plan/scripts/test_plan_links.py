@@ -84,6 +84,22 @@ class DefinitionsTest(unittest.TestCase):
 
 
 class FixTest(unittest.TestCase):
+    def test_hidden_decisions_link_to_the_visible_history_heading(self):
+        text = ("# Plan\n\n## Proposed solution and decisions\n\nCurrent choice: [D1].\n\n"
+                "## Implementation\n\n### S1 — Update behaviour\n\n"
+                "<details>\n<summary>S1 details</summary>\n\n"
+                "- needs: [D1]\n\n</details>\n\n## Appendix\n\n### Decisions\n\n"
+                "<details>\n<summary>Decision history</summary>\n\n"
+                "#### D1 — Existing approach\n\n- decided: use [S1]\n\n</details>\n")
+        path = write(text)
+        result = run(path, "fix")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        linked = path.read_text(encoding="utf-8")
+        self.assertIn("[D1](#decisions)", linked)
+        self.assertNotIn("#d1-existing-approach", linked)
+        self.assertIn("[S1](#s1-update-behaviour)", linked)
+        self.assertEqual(run(path, "check").returncode, 0)
+
     def test_fix_links_retargets_and_keeps_other_bytes(self):
         p = write(PLAN)
         r = run(p, "fix")

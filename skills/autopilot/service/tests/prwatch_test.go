@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -52,6 +53,20 @@ type PRWatchTestSuite struct {
 	repoRoot string
 	registry config.Registry
 	verdicts *repository.Verdict
+	// tests, when set, is the test stopper of the watch.
+	tests usecase.IPRTests
+	// waker, when set, replaces the run starter as the waker of the watch.
+	waker usecase.IRunWaker
+}
+
+// testStops records the tests the watch closes.
+type testStops struct {
+	repos []string
+}
+
+func (t *testStops) CloseFor(_ context.Context, run domain.Run, repo string) (bool, error) {
+	t.repos = append(t.repos, fmt.Sprintf("%s/%s", run.IssueKey, repo))
+	return true, nil
 }
 
 func TestPRWatchTestSuite(t *testing.T) {
@@ -60,6 +75,7 @@ func TestPRWatchTestSuite(t *testing.T) {
 
 func (s *PRWatchTestSuite) SetupTest() {
 	s.statusBase.SetupTest()
+	s.waker = nil
 	s.ghDir = s.T().TempDir()
 	s.agterm = os.Getenv("FAKE_AGTERM_DIR")
 	s.repoRoot = s.T().TempDir()
@@ -93,7 +109,12 @@ func (s *PRWatchTestSuite) newWatch(ask *usecase.Ask) *usecase.PRWatch {
 
 func (s *PRWatchTestSuite) newWatchWithTimeout(ask *usecase.Ask, timeout time.Duration) *usecase.PRWatch {
 	s.T().Setenv("FAKE_GH_DIR", s.ghDir)
+	var waker usecase.IRunWaker = s.newWaker()
+	if s.waker != nil {
+		waker = s.waker
+	}
 	return usecase.NewPRWatch(usecase.PRWatchData{
+		Tests:     s.tests,
 		Registry:  s.registry,
 		Interval:  5 * time.Minute,
 		Linear:    linear.NewClient(s.linear.URL(), "k", nil),
@@ -102,6 +123,7 @@ func (s *PRWatchTestSuite) newWatchWithTimeout(ask *usecase.Ask, timeout time.Du
 		Runs:      s.runs,
 		Asks:      ask,
 		Sessions:  agterm.New(s.fakeBin("fake-agtermctl.sh"), "/tmp/ap-test.sock"),
+		Waker:     waker,
 		GH:        gh.New(s.fakeBin("fake-gh.sh"), timeout),
 		Worktrees: git.New(),
 		RepoPath:  func(repo string) string { return filepath.Join(s.repoRoot, repo) },
@@ -156,7 +178,7 @@ func (s *PRWatchTestSuite) TestReviewCommentTypesOnePointerLineWhenSessionIsNotA
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.Require().NoError(watch.Tick(s.Ctx))
 
-	s.Equal(1, strings.Count(s.agtermLog(), typeVerb), "the same feedback is pointed at once")
+	s.Equal(1, strings.Count(s.agtermLog(), pointer), "the same feedback is pointed at once")
 	s.Contains(s.agtermLog(), "--target\tsess-1\t"+pointer+"\n")
 	s.NotContains(s.agtermLog(), closeVerb)
 	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
@@ -174,7 +196,7 @@ func (s *PRWatchTestSuite) TestNewerFeedbackPointsAgain() {
 	s.view("OPEN", `"reviews":[{"state":"COMMENTED","submittedAt":"`+laterThanOpen+`"}],"comments":[{"createdAt":"`+muchLater+`"}],"statusCheckRollup":[]`)
 	s.Require().NoError(watch.Tick(s.Ctx))
 
-	s.Equal(2, strings.Count(s.agtermLog(), typeVerb))
+	s.Equal(2, strings.Count(s.agtermLog(), pointer))
 }
 
 func (s *PRWatchTestSuite) TestActiveSessionIsNotTypedIntoAndTheFeedbackWaits() {
@@ -189,7 +211,7 @@ func (s *PRWatchTestSuite) TestActiveSessionIsNotTypedIntoAndTheFeedbackWaits() 
 
 	s.writeAgterm("tree.json", treeIdle)
 	s.Require().NoError(watch.Tick(s.Ctx))
-	s.Equal(1, strings.Count(s.agtermLog(), typeVerb))
+	s.Equal(1, strings.Count(s.agtermLog(), pointer))
 }
 
 func (s *PRWatchTestSuite) TestUnrealizedSessionIsNotTypedInto() {
@@ -204,6 +226,31 @@ func (s *PRWatchTestSuite) TestUnrealizedSessionIsNotTypedInto() {
 	s.NotContains(s.agtermLog(), typeVerb)
 }
 
+// recordedLines is a waker that records what it was asked to deliver.
+type recordedLines struct {
+	lines []string
+}
+
+func (r *recordedLines) Deliver(_ context.Context, key domain.IssueKey, line string) error {
+	r.lines = append(r.lines, fmt.Sprintf("%s: %s", key, line))
+	return nil
+}
+
+func (s *PRWatchTestSuite) TestFeedbackForASessionThatIsGoneIsDeliveredOnce() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	waker := &recordedLines{}
+	s.waker = waker
+	watch := s.newWatch(ask)
+	s.view("OPEN", `"reviews":[],"comments":[{"createdAt":"`+laterThanOpen+`"}],"statusCheckRollup":[]`)
+	s.writeAgterm("tree.json", treeControlOnly)
+
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.Require().NoError(watch.Tick(s.Ctx))
+
+	s.Equal([]string{"ACM-9: " + pointer}, waker.lines)
+}
+
 func (s *PRWatchTestSuite) TestInlineReviewCommentFromTheApiTypesPointer() {
 	ask := s.newAsk()
 	s.openPR(ask)
@@ -213,7 +260,7 @@ func (s *PRWatchTestSuite) TestInlineReviewCommentFromTheApiTypesPointer() {
 
 	s.Require().NoError(watch.Tick(s.Ctx))
 
-	s.Equal(1, strings.Count(s.agtermLog(), typeVerb))
+	s.Equal(1, strings.Count(s.agtermLog(), pointer))
 	s.Contains(s.ghLog(), "api\t--paginate\trepos/acme/acme-api/pulls/7/comments")
 }
 
@@ -234,7 +281,7 @@ func (s *PRWatchTestSuite) TestFailedCheckTypesPointerButPassingAndOldOnesDoNot(
 
 	s.view("OPEN", `"reviews":[],"comments":[],"statusCheckRollup":[{"conclusion":"FAILURE","completedAt":"`+laterThanOpen+`"}]`)
 	s.Require().NoError(watch.Tick(s.Ctx))
-	s.Equal(1, strings.Count(s.agtermLog(), typeVerb))
+	s.Equal(1, strings.Count(s.agtermLog(), pointer))
 }
 
 func (s *PRWatchTestSuite) TestMergedMovesIssueToDoneNotesThreadClosesSessionsAndEndsRun() {
@@ -244,8 +291,7 @@ func (s *PRWatchTestSuite) TestMergedMovesIssueToDoneNotesThreadClosesSessionsAn
 	s.Require().NoError(err)
 	s.Require().NotZero(opened.ID)
 	s.Require().NoError(os.MkdirAll(filepath.Join(s.base, "run"), 0o755))
-	s.Require().NoError(os.WriteFile(filepath.Join(s.base, "run", "engine.json"),
-		[]byte(`{"key":"ACM-9","parent":"sess-1","waves":[{"status":"complete","parts":[{"session_id":"part-1"},{"session_id":""}]}]}`), 0o644))
+	s.Require().NoError(os.WriteFile(filepath.Join(s.base, "run", "items.json"), []byte(`[{"id":"a","label":"First","state":"completed","row_id":"row-1"}]`), 0o644))
 	watch := s.newWatch(ask)
 	s.view("MERGED", `"reviews":[],"comments":[],"statusCheckRollup":[]`)
 	before := len(s.slack.Posts())
@@ -256,7 +302,7 @@ func (s *PRWatchTestSuite) TestMergedMovesIssueToDoneNotesThreadClosesSessionsAn
 	s.Equal([]string{"✅ ACM-9 done. Deploy it by hand: run make release."}, s.texts()[before:], "the merge posts only the done line")
 	s.Contains(s.slack.Reactions(), SlackReaction{Method: "add", Name: slackpost.ReactionDone, Channel: statusChannelID, TS: statusThreadTS})
 	log := s.agtermLog()
-	s.Contains(log, closeVerb+"\t--socket\t/tmp/ap-test.sock\t--target\tpart-1")
+	s.Contains(log, closeVerb+"\t--socket\t/tmp/ap-test.sock\t--target\trow-1")
 	s.Contains(log, closeVerb+"\t--socket\t/tmp/ap-test.sock\t--target\tsess-1")
 	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
 	s.Require().NoError(err)
@@ -350,6 +396,50 @@ func (s *PRWatchTestSuite) TestPROpenWithoutManualChecksIsOnlyTheLinkWithAMentio
 	s.Contains(post.Blocks, `"action_id":"`+slackpost.MergeAction+`"`)
 }
 
+func (s *PRWatchTestSuite) TestPROpenOfARepoWithATestAddsATestButtonToItsPage() {
+	s.T().Setenv("FAKE_GH_DIR", s.ghDir)
+	registry := testRegistry()
+	registry.Projects[0].Repos[0].Test = config.RepoTest{Start: "true", Stop: "true", URL: "http://box.example:18000"}
+	ask := s.newAsk()
+	open := usecase.NewPROpen(usecase.PROpenData{
+		Registry:  registry,
+		GH:        gh.New(s.fakeBin("fake-gh.sh"), time.Second),
+		OwnerID:   statusOwnerID,
+		Slack:     slackpost.NewPoster(s.slack.API()),
+		Runs:      s.runs,
+		Verdicts:  s.verdicts,
+		Guard:     ask,
+		TestPages: usecase.NewTestPages("http://box.example:18001/", registry),
+		Now:       s.Clock.Now,
+	})
+
+	s.Require().NoError(open.Open(s.Ctx, statusRunKey, prURL))
+
+	post := s.slack.Posts()[len(s.slack.Posts())-1]
+	s.Contains(post.Blocks, `"action_id":"`+slackpost.TestAction+`"`)
+	s.Contains(post.Blocks, `"url":"http://box.example:18001/test/`+string(statusRunKey)+`/`+prRepo+`"`)
+}
+
+func (s *PRWatchTestSuite) TestPROpenOfARepoWithoutATestHasNoTestButton() {
+	s.T().Setenv("FAKE_GH_DIR", s.ghDir)
+	ask := s.newAsk()
+	open := usecase.NewPROpen(usecase.PROpenData{
+		Registry:  testRegistry(),
+		GH:        gh.New(s.fakeBin("fake-gh.sh"), time.Second),
+		OwnerID:   statusOwnerID,
+		Slack:     slackpost.NewPoster(s.slack.API()),
+		Runs:      s.runs,
+		Verdicts:  s.verdicts,
+		Guard:     ask,
+		TestPages: usecase.NewTestPages("http://box.example:18001", testRegistry()),
+		Now:       s.Clock.Now,
+	})
+
+	s.Require().NoError(open.Open(s.Ctx, statusRunKey, prURL))
+
+	s.NotContains(s.slack.Posts()[len(s.slack.Posts())-1].Blocks, slackpost.TestAction)
+}
+
 func (s *PRWatchTestSuite) TestPROpenWithoutAVerdictStillMentionsTheOwner() {
 	s.openPR(s.newAsk())
 
@@ -414,7 +504,7 @@ func (s *PRWatchTestSuite) TestACheckThatFailedBeforeThePRWasRegisteredStillPoin
 
 	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
 
-	s.Equal(1, strings.Count(s.agtermLog(), typeVerb))
+	s.Equal(1, strings.Count(s.agtermLog(), pointer))
 }
 
 func (s *PRWatchTestSuite) TestAHungGHTimesOutAndTheOtherRunsAreStillWatched() {
@@ -452,7 +542,7 @@ func (s *PRWatchTestSuite) TestInlineCommentsArePaginated() {
 
 	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
 
-	s.Equal(1, strings.Count(s.agtermLog(), typeVerb), "a comment on the second page counts")
+	s.Equal(1, strings.Count(s.agtermLog(), pointer), "a comment on the second page counts")
 	s.Contains(s.ghLog(), "api\t--paginate\trepos/acme/acme-api/pulls/7/comments")
 }
 
@@ -534,6 +624,29 @@ func (s *PRWatchTestSuite) TestPRWatch_ClosedPRRedrawsTheCardAsClosed() {
 	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
 
 	s.requireCardRedrawn(card, "Closed without a merge.")
+}
+
+func (s *PRWatchTestSuite) TestPRWatch_MergeStopsTheTestOfThePR() {
+	stops := &testStops{}
+	s.tests = stops
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.view("MERGED", mergedView)
+
+	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
+
+	s.Equal([]string{fmt.Sprintf("%s/%s", statusRunKey, prRepo)}, stops.repos)
+}
+
+func (s *PRWatchTestSuite) TestPRWatch_OpenPRKeepsItsTest() {
+	stops := &testStops{}
+	s.tests = stops
+	ask := s.newAsk()
+	s.openPR(ask)
+
+	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
+
+	s.Empty(stops.repos)
 }
 
 func (s *PRWatchTestSuite) TestPRWatch_OpenPRKeepsTheCard() {

@@ -1,15 +1,16 @@
 #!/bin/sh
 # Claude Code wiring for this repository that the plugin cannot do.
 #
-# The plugin brings the hooks, but a plugin cannot set the status lines, so this
-# script points two keys of the user settings at the scripts beside it:
+# The plugin brings the hooks, but a plugin cannot set user settings, so this
+# script sets three keys of the user settings:
 #
 #   statusLine          statusline.sh: the task mode (Planning, Main, Review),
 #                       the model and the effort
 #   subagentStatusLine  subagent-statusline.sh: each subagent row labelled by
 #                       its tier (Runner, Planner, Main) and model
+#   awaySummaryEnabled  false: no session recap when you come back
 #
-# It owns exactly those two keys; every other key in settings.json is yours and
+# It owns exactly those three keys; every other key in settings.json is yours and
 # is left untouched.
 #
 #   usage: harness/claude-code/install.sh [--dry-run]
@@ -47,7 +48,8 @@ fi
 
 MERGED="$(jq --arg status "$STATUS" --arg subagent "$SUBAGENT" \
   '.statusLine = {type: "command", command: $status}
-   | .subagentStatusLine = {type: "command", command: $subagent}' "$CONFIG")"
+   | .subagentStatusLine = {type: "command", command: $subagent}
+   | .awaySummaryEnabled = false' "$CONFIG")"
 
 if [ "$DRY_RUN" -eq 1 ]; then
   printf '%s\n' "$MERGED"
@@ -58,6 +60,7 @@ cp -p "$CONFIG" "$CONFIG.bak"
 printf '%s\n' "$MERGED" > "$CONFIG.tmp"
 mv "$CONFIG.tmp" "$CONFIG"
 
-echo "wired the status lines into $CONFIG (backup: $CONFIG.bak)"
+echo "wired the status lines and the recap into $CONFIG (backup: $CONFIG.bak)"
 jq -r '"  statusLine: \(.statusLine.command)",
-       "  subagentStatusLine: \(.subagentStatusLine.command)"' "$CONFIG"
+       "  subagentStatusLine: \(.subagentStatusLine.command)",
+       "  awaySummaryEnabled: \(.awaySummaryEnabled)"' "$CONFIG"

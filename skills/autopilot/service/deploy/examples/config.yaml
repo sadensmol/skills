@@ -7,10 +7,15 @@ service:
   # Folder of the autopilot service source: service/ in the autopilot skill.
   source_dir: "/path/to/skills/autopilot/service"
 # Optional. A repo with no entry lives at <workspace folder>/<repo>.
+# Optional, inside the workspace folder only (relative to it, or absolute); a path outside is refused.
 # repo_paths:
-#   myproduct: "/path/to/myproduct"
+#   myproduct: "services/myproduct"
+# Optional; required when a repo of the registry has a test key. The Test button of a PR card opens this page.
+# test_page:
+#   listen: "0.0.0.0:18001"            # the address the service serves the page on
+#   url: "http://<host>:18001"         # where the browser reaches it
+#   # tunnel: cloudflared              # in place of url: public cloudflared quick tunnels to the page and the apps
 heartbeat_minutes: 30
 loop_cap: 3
-wave_timeout_minutes: 45
 pr_poll_minutes: 5
 gate_timeout_minutes: 45

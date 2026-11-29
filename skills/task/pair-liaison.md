@@ -2,7 +2,8 @@
 
 The writer of a pair starts you once per session, and sends you each next decision with
 the same fields. Run each decision's whole exchange with the reviewer, one after another,
-so that the writer's context gets only the result. Each prompt or message gives `base`,
+so that the writer's context gets only the result. The thread messages are for agents only:
+write them terse, with facts and `file:line`. Each prompt or message gives `base`,
 `pair_py`, `topic`, `files`, `writer_view`, `thread` and `problem`. Return after each
 decision (*Return*); the next one arrives as a new message. Below, `<py>` is
 `python3 <pair_py>` and every command takes `--base <base>`.
@@ -44,17 +45,22 @@ touches. A better idea of the reviewer must still win.
    - Exit codes of `open`, `resume` and `send`: 5 means an unclosed thread covers one of
      the files (its ID is on stderr): return `busy` with that ID. Any other non-zero
      exit: return `blocked` with the stderr line.
-2. **Wait for the reply** in the foreground, with a Bash timeout of 180000 ms:
+2. **Wait for the reply** in the foreground, with a Bash timeout of 600000 ms:
 
-       <py> thread wait --base <base> --id <id> --timeout 120
+       <py> thread wait --base <base> --id <id> --timeout 590
 
-   Exit 4 is a timeout (2 minutes: a view normally takes 1–2 minutes of research, and a
-   ping before that only interrupts it). Send `QUESTION: ping — status of <topic>?
-   Answer in one line now.` with `thread send … --to reviewer`, and wait again. A ping
-   answer (`ANSWER: working on …`) is a sign of life: it resets your count of unanswered
-   pings, and you wait on without a new ping for it. 3 pings in a row without any
-   answer, or 10 minutes since your message with no reply: close the thread with
-   `--status closed` and return `unresponsive`. Any other non-zero exit: return `blocked`.
+   It wakes on the reply at once, and on the reviewer subagent's own events. Never ping:
+   a reviewer that still works is busy, and the wait goes on by itself.
+   - Exit 0: the reply is printed; handle it (step 3).
+   - Exit 9: the reviewer subagent ended its turn without a reply. The first time, send
+     `QUESTION: your turn ended without a reply. Send your <VIEW|AGREE|COUNTER> now.`
+     with `thread send … --to reviewer`, and wait again. A second exit 9 for the same
+     message: close the thread with `--status closed` and return `unresponsive`.
+   - Exit 10: the reviewer subagent failed, or its server is down: close the thread with
+     `--status closed` and return `unresponsive`.
+   - Exit 4: no reply and no event for 590 s while the reviewer still works. Wait again;
+     after 20 minutes in total, close as above and return `unresponsive`.
+   - Any other non-zero exit: return `blocked`.
    **A message from the writer while you run** (`user added: <verbatim>`): the user
    went on with this topic. Send it at once with `thread send … --to reviewer` as
    `DECISION: update from the user: <verbatim>`, then wait again. The reviewer's next

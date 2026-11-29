@@ -27,6 +27,15 @@ type recorder struct {
 	replies []controllerslack.Message
 	cancels []controllerslack.CancelClick
 	merges  []controllerslack.MergeClick
+	tests   []controllerslack.TestClick
+	stops   []controllerslack.StopTestClick
+	mains   []controllerslack.StopMainTestClick
+
+	replaces     []controllerslack.TestClick
+	mainReplaces []controllerslack.ReplaceMainTestClick
+
+	bugFixes   []controllerslack.BugClick
+	bugCancels []controllerslack.BugClick
 }
 
 func (r *recorder) NewRequest(_ context.Context, m controllerslack.Message) error {
@@ -43,6 +52,40 @@ func (r *recorder) ThreadReply(_ context.Context, m controllerslack.Message) err
 	return nil
 }
 
+func (r *recorder) FixBugs(_ context.Context, c controllerslack.BugClick) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bugFixes = append(r.bugFixes, c)
+	return nil
+}
+
+func (r *recorder) CancelBugs(_ context.Context, c controllerslack.BugClick) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bugCancels = append(r.bugCancels, c)
+	return nil
+}
+
+func (r *recorder) ReplaceMainTest(_ context.Context, c controllerslack.ReplaceMainTestClick) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.mainReplaces = append(r.mainReplaces, c)
+	return nil
+}
+
+func (r *recorder) ReplaceClick(_ context.Context, c controllerslack.TestClick) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.replaces = append(r.replaces, c)
+	return nil
+}
+
+func (r *recorder) replaceClicks() ([]controllerslack.TestClick, []controllerslack.ReplaceMainTestClick) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]controllerslack.TestClick(nil), r.replaces...), append([]controllerslack.ReplaceMainTestClick(nil), r.mainReplaces...)
+}
+
 func (r *recorder) Cancel(_ context.Context, c controllerslack.CancelClick) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -55,6 +98,45 @@ func (r *recorder) Merge(_ context.Context, c controllerslack.MergeClick) error 
 	defer r.mu.Unlock()
 	r.merges = append(r.merges, c)
 	return nil
+}
+
+func (r *recorder) Test(_ context.Context, c controllerslack.TestClick) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.tests = append(r.tests, c)
+	return nil
+}
+
+func (r *recorder) StopClick(_ context.Context, c controllerslack.StopTestClick) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stops = append(r.stops, c)
+	return nil
+}
+
+func (r *recorder) StopMainClick(_ context.Context, c controllerslack.StopMainTestClick) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.mains = append(r.mains, c)
+	return nil
+}
+
+func (r *recorder) stopMainClicks() []controllerslack.StopMainTestClick {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]controllerslack.StopMainTestClick(nil), r.mains...)
+}
+
+func (r *recorder) stopClicks() []controllerslack.StopTestClick {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]controllerslack.StopTestClick(nil), r.stops...)
+}
+
+func (r *recorder) testClicks() []controllerslack.TestClick {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]controllerslack.TestClick(nil), r.tests...)
 }
 
 func (r *recorder) mergeClicks() []controllerslack.MergeClick {
@@ -71,7 +153,7 @@ func (r *recorder) counts() (int, int, int) {
 
 func newHandler(rec *recorder) *controllerslack.Handler {
 	return controllerslack.NewHandler(context.Background(), controllerslack.HandlerData{
-		OwnerID: owner, ChannelIDs: []string{channel}, Intake: rec, Canceller: rec, Merger: rec,
+		OwnerID: owner, ChannelIDs: []string{channel}, Intake: rec, Canceller: rec, Merger: rec, Tester: rec,
 	})
 }
 
@@ -128,6 +210,31 @@ func TestListen_OwnerTopLevelMessageStartsIntake(t *testing.T) {
 	require.Equal(t, []string{"env-m"}, sock.Acks())
 }
 
+func TestListen_OwnerMessageWithContentSubtypeGoesToNewRequests(t *testing.T) {
+	for _, subtype := range []string{"file_share", "me_message"} {
+		t.Run(subtype, func(t *testing.T) {
+			rec := &recorder{}
+
+			run(t, newHandler(rec), msgEvent(slackevents.MessageEvent{User: owner, Channel: channel, Text: "fix this", TimeStamp: "1.1", SubType: subtype}))
+
+			tops, replies, _ := rec.counts()
+			require.Equal(t, 1, tops)
+			require.Zero(t, replies)
+			require.Equal(t, controllerslack.Message{ChannelID: channel, UserID: owner, Text: "fix this", TS: "1.1"}, rec.tops[0])
+		})
+	}
+}
+
+func TestListen_OwnerThreadBroadcastGoesToReplies(t *testing.T) {
+	rec := &recorder{}
+
+	run(t, newHandler(rec), msgEvent(slackevents.MessageEvent{User: owner, Channel: channel, Text: "yes", TimeStamp: "2.2", ThreadTimeStamp: "1.1", SubType: "thread_broadcast"}))
+
+	tops, replies, _ := rec.counts()
+	require.Zero(t, tops)
+	require.Equal(t, 1, replies)
+}
+
 func TestListen_OwnerThreadReplyGoesToReplies(t *testing.T) {
 	rec := &recorder{}
 
@@ -147,6 +254,8 @@ func TestListen_IgnoredMessages(t *testing.T) {
 		{name: "not the owner", m: slackevents.MessageEvent{User: "UOTHER", Channel: channel, TimeStamp: "1.1"}},
 		{name: "other channel", m: slackevents.MessageEvent{User: owner, Channel: "C9", TimeStamp: "1.1"}},
 		{name: "edit", m: slackevents.MessageEvent{User: owner, Channel: channel, TimeStamp: "1.1", SubType: "message_changed"}},
+		{name: "delete", m: slackevents.MessageEvent{User: owner, Channel: channel, TimeStamp: "1.1", SubType: "message_deleted"}},
+		{name: "channel join", m: slackevents.MessageEvent{User: owner, Channel: channel, TimeStamp: "1.1", SubType: "channel_join"}},
 		{name: "bot message", m: slackevents.MessageEvent{User: owner, Channel: channel, TimeStamp: "1.1", BotID: "B1"}},
 	}
 	for _, tt := range tests {
@@ -203,6 +312,73 @@ func TestBlockActions_OwnerMergeClickSplitsTheValue(t *testing.T) {
 	run(t, newHandler(rec), clickOn(slackpost.MergeAction, owner, channel, "ACME-1 https://github.com/o/r/pull/7"))
 
 	require.Equal(t, []controllerslack.MergeClick{{IssueKey: "ACME-1", PRURL: "https://github.com/o/r/pull/7", ChannelID: channel, MessageTS: "5.5"}}, rec.mergeClicks())
+}
+
+func TestBlockActions_OwnerTestClickSplitsTheValue(t *testing.T) {
+	rec := &recorder{}
+
+	run(t, newHandler(rec), clickOn(slackpost.TestAction, owner, channel, "ACME-1 https://github.com/o/r/pull/7"))
+
+	require.Equal(t, []controllerslack.TestClick{{IssueKey: "ACME-1", PRURL: "https://github.com/o/r/pull/7", ChannelID: channel}}, rec.testClicks())
+}
+
+func TestBlockActions_OwnerStopTestClickSplitsTheValue(t *testing.T) {
+	rec := &recorder{}
+
+	run(t, newHandler(rec), clickOn(slackpost.StopTestAction, owner, channel, "ACME-1 acme-api"))
+
+	require.Equal(t, []controllerslack.StopTestClick{{IssueKey: "ACME-1", Repo: "acme-api", ChannelID: channel}}, rec.stopClicks())
+}
+
+func TestBlockActions_OwnerStopMainTestClickSplitsTheValue(t *testing.T) {
+	rec := &recorder{}
+
+	run(t, newHandler(rec), clickOn(slackpost.StopMainTestAction, owner, channel, "1700000000.000100 acme-web"))
+
+	require.Equal(t, []controllerslack.StopMainTestClick{{ThreadTS: "1700000000.000100", Repo: "acme-web", ChannelID: channel}}, rec.stopMainClicks())
+}
+
+func TestBlockActions_OwnerReplaceClicksSplitTheValue(t *testing.T) {
+	rec := &recorder{}
+
+	run(t, newHandler(rec),
+		clickOn(slackpost.ReplaceTestAction, owner, channel, "ACME-7 https://github.com/acme/web/pull/3"),
+		clickOn(slackpost.ReplaceMainTestAction, owner, channel, "1700000000.000100 acme-web"))
+
+	replaces, mainReplaces := rec.replaceClicks()
+	require.Equal(t, []controllerslack.TestClick{{IssueKey: "ACME-7", PRURL: "https://github.com/acme/web/pull/3", ChannelID: channel}}, replaces)
+	require.Equal(t, []controllerslack.ReplaceMainTestClick{{ThreadTS: "1700000000.000100", Repo: "acme-web", ChannelID: channel}}, mainReplaces)
+}
+
+func TestBlockActions_OwnerBugClicksSplitTheValue(t *testing.T) {
+	rec := &recorder{}
+
+	run(t, newHandler(rec),
+		clickOn(slackpost.FixBugsAction, owner, channel, "1700000000.000100 ACME-7"),
+		clickOn(slackpost.CancelBugsAction, owner, channel, "1700000000.000100 ACME-8"))
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	require.Equal(t, []controllerslack.BugClick{{ThreadTS: "1700000000.000100", IssueKey: "ACME-7", ChannelID: channel, MessageTS: "5.5"}}, rec.bugFixes)
+	require.Equal(t, []controllerslack.BugClick{{ThreadTS: "1700000000.000100", IssueKey: "ACME-8", ChannelID: channel, MessageTS: "5.5"}}, rec.bugCancels)
+}
+
+func TestBlockActions_BugClickOfOtherUserIgnored(t *testing.T) {
+	rec := &recorder{}
+
+	run(t, newHandler(rec), clickOn(slackpost.FixBugsAction, "USTRANGER", channel, "1700000000.000100 ACME-7"))
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	require.Empty(t, rec.bugFixes)
+}
+
+func TestBlockActions_TestClickOfOtherUserIgnored(t *testing.T) {
+	rec := &recorder{}
+
+	run(t, newHandler(rec), clickOn(slackpost.TestAction, "UOTHER", channel, "ACME-1 https://github.com/o/r/pull/7"))
+
+	require.Empty(t, rec.testClicks())
 }
 
 func TestBlockActions_MergeClickOfOtherUserIgnored(t *testing.T) {

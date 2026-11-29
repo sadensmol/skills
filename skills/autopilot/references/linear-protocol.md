@@ -15,9 +15,9 @@ posts a line to the thread: the stuck line (`feed.md`). The same phase twice cha
 
 | Phase | The run session sets it | Typical status |
 |---|---|---|
-| `planning` | at the start, and before the contract and QA plan waves of each repo | Planning |
-| `implementing` | right after the first implementer wave of a repo starts, and on each loop back to implement | In Progress |
-| `qa` | before each `qa-verify` wave | In QA |
+| `planning` | at the start, and before the `contract` and `tests` missions of each repo | Planning |
+| `implementing` | when the `implement` mission of a repo starts, and on each loop back to implement | In Progress |
+| `qa` | before each `verify` mission | In QA |
 | `review` | when every changed repo passed the gate | In Review |
 | `pr` | when the PRs are open, and after each pushed PR round | PR Open |
 
@@ -51,8 +51,7 @@ that a run waits.
 style of `sadensmol-linear` (or of the workspace skill when it says more): short, plain
 English, facts first.
 
-- At the end of planning: the summary of `PLAN.md` (what changes, the criteria `AC<n>`, the
-  parts and waves per repo).
+- At the end of planning: the summary of `PLAN.md` (what changes per repo, the criteria `AC<n>`).
 - When the PRs are open: one line per PR with its link.
 
 A comment is a record, not a gate. When `autopilot comment` fails, write in the run log

@@ -24,6 +24,17 @@ invent one. The name is lowercase letters, digits and hyphens.
 The manual steps for a human are in `references/manual.md`. Every *create* step below
 offers them first, then offers to do the same steps in the browser.
 
+## Base directory (MUST FOLLOW)
+
+The workspace folder is the workspace's base directory (`sadensmol` → *One base directory per
+workspace*): its projects live inside it, and its sessions open in it.
+
+- `workspace.py register --folder <folder> [--name <agterm workspace>]` records it for a workspace
+  set up before this rule, or one with no registry (then `--name` is required).
+- `workspace.py base [--name <agterm workspace>]` prints it, for a skill or script whose cwd is
+  outside the folder.
+- `workspace.py status` checks `base_dir`, the index entry and the agterm hook.
+
 ## Ask with a selection (MUST FOLLOW)
 
 Every choice in this skill is a selection dialog (`ask the user`, with options), never a
@@ -47,7 +58,8 @@ Start at the first `missing` item.
    It creates `.workspace/` (700, files 600) with `settings.json`, `workspace.json`,
    `private-names.txt` and `projects/`. It registers the Linear MCP server `linear-<name>`
    in `<folder>/.mcp.json` (auth store `$HOME/.mcp-auth/<name>`) and enables it for the
-   folder. It keeps existing files and keys.
+   folder. It records `<folder>` as the base directory: `settings.json` `base_dir` and the
+   local index `~/.agents/sadensmol-workspaces.json`. It keeps existing files and keys.
 3. The browser server `playwright-<name>`: ask with a selection.
    - **Own browser profile (recommended):** logins of this workspace stay apart from the
      others. Add it at user scope:
@@ -59,7 +71,9 @@ Start at the first `missing` item.
    sweep reads (its `CLAUDE.md` → *Before every commit*), when that file exists and lacks it.
 5. agterm (when `AGTERM_ENABLED=1`, load `sadensmol-agterm`):
    `agtermctl session new --workspace-name <name> --create-workspace --cwd <folder> --name <name> --socket "$AGTERM_SOCKET"`.
-   Outside agterm, tell the user to open a new session in `<folder>`.
+   Then `workspace.py hook`: it installs the agterm hook (`hooks.conf`, `on session.created`) that
+   moves every new plain shell of a registered workspace into its base directory. Outside agterm,
+   tell the user to open a new session in `<folder>`.
 6. Stop here. New MCP servers load only in a new session. Tell the user, in one line: in the
    new session, approve the `linear-<name>` server, then run `/sadensmol workspace new <name>`
    again. Phase 2 needs both servers.

@@ -11,6 +11,7 @@ import (
 type IPROpen interface {
 	Open(ctx context.Context, key domain.IssueKey, prURL string) error
 	Manual(ctx context.Context, key domain.IssueKey, checklist string) error
+	Reworked(ctx context.Context, key domain.IssueKey, prURL, summary string) error
 }
 
 // IFixMerge merges a fix PR of the default branch once its checks are green.
@@ -23,6 +24,16 @@ func NewPRHandler(p IPROpen) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {
 		if err := p.Open(ctx, domain.IssueKey(req.Key), req.URL); err != nil {
 			return Response{Code: CodeError, Error: fmt.Sprintf("cannot register the PR: %v", err)}
+		}
+		return Response{}
+	}
+}
+
+// NewReworkHandler posts the finished rework of a PR with a new card.
+func NewReworkHandler(p IPROpen) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		if err := p.Reworked(ctx, domain.IssueKey(req.Key), req.URL, req.Text); err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("cannot post the rework: %v", err)}
 		}
 		return Response{}
 	}

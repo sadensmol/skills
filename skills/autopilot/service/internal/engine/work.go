@@ -1,0 +1,79 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+)
+
+// WorkRole is who did the work that CheckWork judges.
+type WorkRole string
+
+const (
+	// RoleBuilder writes everything but QA's test files.
+	RoleBuilder WorkRole = "builder"
+	// RoleQA writes only inside its zones.
+	RoleQA WorkRole = "qa"
+	// RoleReader plans or reviews: it writes nothing in a repo.
+	RoleReader WorkRole = "reader"
+)
+
+// WorkData is the work of one subagent: the uncommitted changes of a repo since the commit it started from.
+type WorkData struct {
+	Repo string
+	Base string
+	// SHA is the commit that HEAD pointed at when the subagent started, with a clean tree.
+	SHA  string
+	Role WorkRole
+	// Zones is the write zone of RoleQA: file paths, or directory prefixes that end in "/**".
+	Zones []string
+}
+
+// CheckWork returns what is wrong with the work; an empty list means the run session may commit it.
+func CheckWork(ctx context.Context, d WorkData) ([]string, error) {
+	switch {
+	case d.Role == RoleQA && len(d.Zones) == 0:
+		return nil, errors.New("the qa role needs at least one zone")
+	case d.Role != RoleQA && len(d.Zones) > 0:
+		return nil, fmt.Errorf("the %s role takes no zone", d.Role)
+	case d.Role == RoleQA && slices.ContainsFunc(d.Zones, func(z string) bool { return zoneAllows("", z) }):
+		return nil, errors.New("a qa zone cannot cover the whole repo")
+	}
+	head, err := headSHA(ctx, d.Repo)
+	if err != nil {
+		return nil, err
+	}
+	var problems []string
+	// only the run session commits, so a moved HEAD is itself a violation
+	if head != d.SHA {
+		problems = append(problems, fmt.Sprintf("HEAD moved (%s -> %s): a subagent must not commit", d.SHA, head))
+	}
+	changed, err := changedSince(ctx, d.Repo, d.SHA)
+	if err != nil {
+		return nil, err
+	}
+	var forbidden []string
+	switch d.Role {
+	case RoleBuilder:
+		qaFiles, err := LoadQATests(d.Base)
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range changed {
+			if slices.ContainsFunc(qaFiles, func(q string) bool { return SameFile(q, f) }) {
+				problems = append(problems, fmt.Sprintf("QA test file edited: %s", f))
+			}
+		}
+	case RoleQA:
+		forbidden = OutsideZones(changed, d.Zones)
+	case RoleReader:
+		forbidden = changed
+	default:
+		return nil, fmt.Errorf("unknown role %q", d.Role)
+	}
+	for _, f := range forbidden {
+		problems = append(problems, fmt.Sprintf("file changed outside the write zone: %s", f))
+	}
+	return problems, nil
+}

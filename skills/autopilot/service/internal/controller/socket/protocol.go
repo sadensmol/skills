@@ -16,16 +16,21 @@ const (
 	VerbComment = "comment"
 	VerbPR      = "pr"
 	VerbManual  = "manual"
+	VerbRework  = "rework"
 	VerbRuns    = "runs"
 	VerbCancel  = "cancel"
 	VerbResume  = "resume"
 	VerbFix     = "merge-fix"
+	// VerbTestAnswer and VerbTestBug are the control room's decision on one reply of a test thread.
+	VerbTestAnswer = "test-answer"
+	VerbTestBug    = "test-bug"
 )
 
 // Verbs lists every verb the service knows; a verb without a handler answers "not implemented yet".
 var Verbs = []string{
 	VerbPing, VerbPost, VerbStatus, VerbAsk, VerbAskWait, VerbRed, VerbGate,
-	VerbComment, VerbPR, VerbManual, VerbRuns, VerbCancel, VerbResume, VerbFix,
+	VerbComment, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFix,
+	VerbTestAnswer, VerbTestBug,
 }
 
 // response codes; the CLI uses them as exit codes.

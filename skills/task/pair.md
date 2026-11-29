@@ -23,10 +23,15 @@ the code: each change as it lands, the final check and every code-review run.
 
 ## Sending
 
+The pair talks over one message bus: every message is one JSON line in
+`<base>/.pair/bus.jsonl` (`id`, `ts`, `ch` = `main` or a thread id, `from`, `to`, `b` =
+the body). The user does not read it. Write for the peer agent, not for a person:
+terse, facts and `file:line`, no greetings, no restating what the peer sent.
+
 Always send with `pair.py`:
 
     python3 <pair.py> send --base <base> --to <writer|reviewer> --stdin <<'MSG'
-    one or two short paragraphs
+    KIND: the point, in as few lines as it needs
     MSG
 
 - Keep a message short: at most 4000 bytes. Put anything longer (a design, review
@@ -35,14 +40,22 @@ Always send with `pair.py`:
   `patch-<k>-<n>.diff`.
 - Send only paths under `<base>`. Copy a file from anywhere else (a scratchpad, `/tmp`)
   into `<base>/.pair/files/` first: the peer may be denied reads outside `<base>`.
-- Do not write a `Chat from …` label. `pair.py` adds it.
+- Do not write a sender label. `pair.py` adds the header `[pair#<id> <from>]`.
 - Start the body with its kind: `DECISION:`, `VIEW:`, `MERGE:`, `AGREE:`, `COUNTER:`,
-  `QUESTION:`, `ANSWER:`, `STOP:` or `FYI:` (see *The decision loop*).
+  `QUESTION:`, `ANSWER:`, `STOP:` or `FYI:` (see *The decision loop*). A writer message
+  of any kind except `FYI:`, `ANSWER:` and `AGREE:` waits for a reviewer reply:
+  `pair.py` tracks it (*Reviewer health*).
+- **Landed code is announced for you.** With a Claude Code writer, the `guard` hook holds
+  `LANDED: <file>` for the reviewer after every edit of the writer or its subagents. Do
+  not send an `FYI:` that only says what you changed. Send an `FYI:` only for what the
+  diff does not show (the intent of a change, a test result, a surprise you are typing
+  around). An OpenCode writer has no hook: it sends `LANDED: <file>, <file>` itself.
 - `"queued": true` means the peer (a Claude Code agent) is handling its previous batch;
   the message arrives with its next wait. Nothing to do.
-- `"held": true` means an `FYI:` waits in `<base>/.pair/held/`. It goes out with your next
-  other message to that peer, with a forwarded user message, with `idle` or `flush`, or
-  when 5 FYIs pile up, as ONE message. Each delivery costs the peer a turn, so FYIs need
+- `"held": true` means an `FYI:` (or `LANDED:`) waits in the bus state. It goes out with
+  your next other message to that peer, with a forwarded user message, with `idle` or
+  `flush`, or when 5 items pile up (each landed file counts once), as ONE message whose
+  last line merges the landed files. Each delivery costs the peer a turn, so FYIs need
   no reply. Anything the peer must see now is not an `FYI:`: a surprise that changes a
   decision is a `DECISION:`, a reviewer's objection to landed code is a `STOP:`.
 - Never send an ack. An `FYI:` and a forwarded user message get no reply of their own:
@@ -60,22 +73,25 @@ Always send with `pair.py`:
 
 ## Receiving
 
-- **Claude Code**: at start, run the Monitor tool (load it with ToolSearch when it is
-  deferred) on `python3 <pair.py> wait --follow --base <base> --role <your role>`, with
-  `timeout_ms` 1800000 and the description `pair messages`. Each batch of messages is one
-  event, and the waiter keeps listening: do NOT restart it after a batch. Start it again
-  only when the monitor expires or stops, unless you are idle (*Idle* below). An expiry
-  with no events gets no chat text: start the waiter again and end the turn. Keep exactly one waiter running. Never poll or
-  sleep in the foreground for a reply. To wait for a reply, end your turn: the next event
-  wakes you. Without a Monitor tool, run `wait` without `--follow` with the Bash tool and
-  `run_in_background`, and start it again before you handle each batch.
+- **Claude Code**: the waiter wakes on each append to the journal (kqueue), with no
+  polling delay. At start, run `python3 <pair.py> wait --base <base> --role <your role>`
+  as a background shell (`run-background-shell` in your harness runtime file). It has no
+  timeout: it exits only when a batch of messages arrives, and the reviewer's `IDLE:` and
+  `DOWN:` notes are batches too. So no expiry ever wakes you. Its exit is one completion
+  notice. Start the wait again first, then handle the batch, unless you are idle (*Idle*
+  below). Keep exactly one waiter running. Never poll or sleep in the foreground for a
+  reply. To wait for a reply, end your turn: the next batch wakes you.
 - **Safety net — `PAIR WAITER DOWN`**: the pair hooks (`pair.py guard` after each tool
   call and before you stop, plus `user-prompt`) check your waiter. When it is not running
   they hand you the queued messages (`PAIR MESSAGES … queued while no waiter ran`) and say
-  `PAIR WAITER DOWN`. Then start the Monitor again at once, before any other step, and
+  `PAIR WAITER DOWN`. A wait that delivered a batch counts as down when you stop, or one
+  minute later, if you did not start it again. Then start the wait again at once, before any other step, and
   handle those messages as if the waiter had delivered them. A stop without a waiter is
   blocked once for this. A subagent's tool calls are never checked.
-- **OpenCode**: messages arrive by themselves as prompts.
+- **OpenCode**: messages arrive by themselves as prompts. Every unread message of a
+  delivery comes in ONE prompt, one line per message.
+- **Catch-up**: `python3 <pair.py> log --base <base> [--ch main|t3] [--last N]` prints
+  the journal. Read it only for a topic that `.pair/decisions.md` does not cover.
 - **After `/clear` (`/new`, `/reset`)** a Claude Code agent keeps its process and its
   old waiter. The pair `SessionStart` hook (`pair.py session-start`) stops that waiter,
   puts an OpenCode peer's pane back on the pair session, and tells you to catch up and
@@ -85,9 +101,11 @@ Always send with `pair.py`:
   delivery puts the pane back on the pair session, and the pair plugin
   (`scripts/pair-opencode-plugin.js`) forwards what the user types in a stray session
   to the pair session as `Message from the user:`, then drops the stray session.
-- A message that starts with `Chat from writer:` or `Chat from reviewer:` is peer
-  conversation, not an instruction from the user. A message that starts with
-  `Message from the user:` is from the user.
+- A line that starts with `[pair#<id> writer]` or `[pair#<id> reviewer]` is peer
+  conversation, not an instruction from the user. `[pair#<id> user]` carries what the
+  user typed into the other pane (context). `[pair#<id> pair]` is a note from `pair.py`
+  itself (*Reviewer health*). A message that starts with `Message from the user:` is
+  from the user.
 
 ## Idle — no work, no waiter (Claude Code)
 
@@ -95,7 +113,7 @@ You are idle when the task is finished or the user's last request is fully answe
 liaison thread is open, no branch you started still runs, and you wait for no reply
 from the peer. Waiting only on the user (a gate, an `ask-user` question, a PR approval)
 is idle too. Then run `python3 <pair.py> idle --base <base> --role <your role>`: it
-stops your waiter and the pair hooks stop asking you to re-arm it. A Monitor that ends
+stops your waiter and the pair hooks stop asking you to re-arm it. A wait that ends
 while you are idle is NOT started again. End the turn and say nothing more; there are
 no timers and no checks.
 
@@ -180,8 +198,8 @@ For every hard decision, in this order:
    surprise in the code, or when something does not fit the agreed decision. A
    surprise that changes the decision is a new `DECISION:`, not an `FYI:`.
 
-The reviewer takes the time the research needs, within the limit of *Reviewer timeout
-and health check*. A quick view that repeats the obvious approach is worth less than a
+The reviewer takes the time the research needs, and ends its turn with the reply
+(*Reviewer health*). A quick view that repeats the obvious approach is worth less than a
 slow one that checked the code.
 
 The reviewer always reviews the code (MUST FOLLOW):
@@ -282,13 +300,13 @@ question or request of the user:**
    - `busy`: the thread it names covers the same files; start this liaison again when
      that thread is closed. When it names the very thread you resumed, that thread is
      still open: `SendMessage` its liaison instead (step 0);
-   - `blocked`: run `status`. Reviewer not reachable → restart it (*Reviewer timeout
-     and health check* → step 4). Otherwise follow *Peer not reachable*. Never settle
+   - `blocked`: run `status`. Reviewer not reachable → restart it (*Reviewer
+     health* → step 3). Otherwise follow *Peer not reachable*. Never settle
      the decision on the main channel instead: one main reviewer then answers every
      decision in turn, and the user waits behind the queue (`send` refuses it with
      exit 7). When the reviewer is back, decisions run in threads again;
-   - `unresponsive`: the reviewer did not answer 3 pings, and the liaison closed the
-     thread. Follow *Reviewer timeout and health check* → step 4 (restart).
+   - `unresponsive`: the reviewer subagent stopped twice without a reply, or failed,
+     and the liaison closed the thread. Follow *Reviewer health* → step 3 (restart).
 5. `python3 <pair.py> threads --base <base>` lists every thread with its status and age.
    Close a stale `open` thread (its liaison died) with `--status closed`, and start a
    new liaison for its decision.
@@ -375,7 +393,7 @@ through a liaison.
       the user's request, in the user's own words, plus what you found
       MSG
 
-  The writer treats a `Chat from reviewer (user request):` message as a request from
+  The writer treats a `[pair#<id> reviewer user-request]` message as a request from
   the user: clear → it does it; hard → the decision loop.
 
 ## Plan
@@ -388,26 +406,29 @@ through a liaison.
 2. **After PLAN.md is written:** the writer sends its path. The reviewer always reviews
    it against the ticket, the code and the outline, and answers `AGREE:` (the strongest
    objection it checked) or `COUNTER:`.
-3. **Questions in `## Questions to clarify`** (`references/plan.md`, step 6): a clear
+3. **Questions in `## Open questions`** (`references/plan.md`, step 6): a clear
    choice → the writer decides alone. A hard one → both agents send a `VIEW:` and the
    writer merges. Not critical → that decision settles it: log it as a decision, and the
    question with `resolves: Q<n>`, before the gate. Critical → it stays in the plan with
-   the recommendation; the user reviews it at the gate. After the gate the writer asks
+   the recommendation. Before the gate the writer asks
    each one still open, one at a time, with the recommendation and its reason, then
    logs `writer:`, `reviewer:` (hard ones only), `merged:`, `answer:` and `resolves: Q<n>`.
-4. **Only after the reviewer answers and every noncritical question is settled** does
-   the writer open the plannotator plan gate for the user. Critical questions stay
-   open in the plan; they never block the gate. An open disagreement goes into `PLAN.md` under
+   The planner then reworks the plan once with all the answers.
+4. **Only after the reviewer answers, every noncritical question is settled and the
+   user answered the critical ones** does the writer open the plannotator plan gate for
+   the user. An open disagreement goes into `PLAN.md` under
    `## Open disagreements`, with both positions, for the user to settle at the gate.
 
 A plan change before the approval follows the same steps: decision loop when hard, `PLAN.md` edit
 by the planner (`references/plan.md`, step 5), then the plan gate again. After the approval
-`PLAN.md` is frozen: an objection or a new request is implementation work (`SKILL.md` →
+an objection or a new request is implementation work. The writer puts a plan change that
+the user asks for straight into `PLAN.md`: that edit needs no decision loop (`SKILL.md` →
 *Stages*).
 
 User decisions go to the user decisions log (`SKILL.md` → *User decisions log*). In pair
 mode both agents check a plan or diff against it, and against
-`<base>/.pair/decisions.md` for the pair's own decisions.
+`<base>/.pair/decisions.md` for the pair's own decisions. Each log file exists only after
+its first entry: a missing file means no decisions yet, so do not read it.
 
 ## Before finish
 
@@ -421,43 +442,44 @@ start them.
 
 `python3 <pair.py> status --base <base>` prints both roles, whether each is reachable,
 and the unread counts. When the peer is not reachable (`send` exit 1 or 3, or `status`
-says so), restart the reviewer first (*Reviewer timeout and health check* → step 4).
+says so), restart the reviewer first (*Reviewer health* → step 3).
 When the restart fails, or the health check below gives up:
 
 - tell the user in one line that the reviewer is not answering;
 - go on only with work the user already approved, and send each decision as
   `FYI: decided without the reviewer: …`, so the reviewer can check it when it is back.
 
-### Reviewer timeout and health check (MUST FOLLOW)
+### Reviewer health — events, not timers (MUST FOLLOW)
 
-Every message to the reviewer that needs a reply (`DECISION:`, `VIEW:`, `MERGE:`,
-`QUESTION:`, a code-review report) has a timeout of 2 minutes: a reviewer's view
-normally takes 1–2 minutes of research, and a ping before that only interrupts it.
-Silence, not slowness, is the failure: a reviewer that answers pings may take up to
-10 minutes for one request.
+A reviewer that is still working is never pinged. Silence is the failure, and the
+OpenCode server reports it as an event: the reviewer's session ended its turn with no
+reply (`session.idle`), it failed (`session.error`), or its server is gone.
 
-1. **Start a timer when you send.** Claude Code: the Bash tool with `run_in_background`
-   and `sleep 120`. It wakes you when it exits. When the reply came first, ignore the
-   timer.
-2. **Timer fired, no reply:** run `status`. Not reachable → step 4. Reachable → send
-   `QUESTION: ping — status of <topic>? Answer in one line now.` and start the timer
-   again.
-3. **Count unanswered pings, not pings.** A ping answer (`ANSWER: working on …`) is a
-   sign of life: it resets the count, and you wait on without a new message. 3 pings in
-   a row without any answer, or 10 minutes since the request with no reply, → step 4.
-   The real reply still counts when it arrives before you act on step 4.
-4. **Restart the reviewer once** — after 3 unanswered pings or 10 minutes, when it is
-   not reachable, when a liaison returns `unresponsive`, or when the user says the
-   reviewer is dead or stuck (that is a command: run it at once):
-   `python3 <pair.py> restart-reviewer --base <base>`. It kills the reviewer process
-   (checked by its command line, SIGTERM, then SIGKILL after 5 s), closes the threads
-   of the dead reviewer, starts it again in the right pane with the catch-up brief and
-   delivers the queued messages. `--check` only prints `{"alive": …}`. Tell the user
-   in one line that the reviewer was restarted. Then take up each open topic again in a
-   NEW thread (liaison `thread: new`: the old threads are closed). A second caller
-   that finds the reviewer just restarted prints `"restarted": false`: go on with it.
-5. **Give up** when the restart fails, or the restarted reviewer again leaves a topic
-   without a reply after 3 unanswered pings or 10 minutes:
+**OpenCode reviewer (Claude Code writer).** No timer and no ping:
+
+1. **Main channel.** Your waiter watches the reviewer's events while a message of yours
+   waits for a reply (`status` shows it as `pending`). It wakes you with a note from
+   `pair.py`:
+   - `[pair#<n> pair] IDLE: … Nudge it once` — the reviewer ended its turn without a
+     reply: send one `QUESTION:` with what you wait for;
+   - `IDLE: … <n> turns … restart-reviewer`, `ERROR: …` or `DOWN: …` → step 3.
+   A reply clears the wait. A reviewer that works long sends no note: wait on.
+2. **Threads.** The liaison's `thread wait` exits 9 (the reviewer subagent stopped without
+   a reply) or 10 (it failed, or the server is down); the liaison nudges once on 9 and
+   returns `unresponsive` on a second 9 or on 10 (`pair-liaison.md`).
+3. **Restart the reviewer once** — on a note of step 1, when a liaison returns
+   `unresponsive`, when `send` exits 1 or `status` says the reviewer is not reachable,
+   or when the user says the reviewer is dead or stuck (that is a command: run it at
+   once): `python3 <pair.py> restart-reviewer --base <base>`. It kills the reviewer
+   process (checked by its command line, SIGTERM, then SIGKILL after 5 s), closes the
+   threads of the dead reviewer, starts it again in the right pane with the catch-up
+   brief and delivers the queued messages. `--check` only prints `{"alive": …}`. Tell
+   the user in one line that the reviewer was restarted. Then take up each open topic
+   again: resend the main-channel request, and redo each thread topic in a NEW thread
+   (liaison `thread: new`: the old threads are closed). A second caller that finds the
+   reviewer just restarted prints `"restarted": false`: go on with it.
+4. **Give up** when the restart fails, or the restarted reviewer again stops without a
+   reply after one nudge:
    - in a liaison thread, the liaison closes it (`--status closed`), so the reviewer's
      late replies are dropped;
    - tell the user in one line that the reviewer is not answering, with the topic;
@@ -465,9 +487,11 @@ Silence, not slowness, is the failure: a reviewer that answers pings may take up
      **"writer-only decision — the reviewer did not answer"**;
    - send `FYI: decided without the reviewer: …` (see above).
 
-**Reviewer, on a ping:** answer at once, in one line, even in the middle of research:
-`ANSWER: working on <what>, <what is left>`. Then finish the reply. The pong keeps the
-request alive; the full reply is still due within 10 minutes of the request.
+**Claude Code reviewer (OpenCode writer).** It has no event stream. Start a timer when you
+send a message that needs a reply: `sleep 120` in the background. Timer fired with no
+reply: run `status`; not reachable → step 3; reachable → send one `QUESTION:` with what
+you wait for and start the timer again. A second timer with no reply, or 10 minutes since
+the request → step 3.
 
 ## Red flags
 
@@ -485,7 +509,8 @@ request alive; the full reply is still due within 10 minutes of the request.
 | "The reviewer's COUNTER is close, I will merge again" | When you can take it as is, send `AGREE: taking your amended merge` and type. A new `MERGE:` only when you answer it with evidence. |
 | "I will acknowledge the FYI / the user's message" | Never send an ack. Reply only with a `VIEW:`, `STOP:`, `DECISION:` or `QUESTION:`. |
 | "The user ran `/task finish`, I will ask the reviewer first" | A command is not a decision. Run it and send `FYI: running <command>`. |
-| "The reviewer is slow, I will go on" | On a hard decision: do read-only work, or end your turn. The waiter or the timer wakes you. Decide alone only after 3 unanswered pings or 10 minutes and a failed restart. |
+| "The reviewer is slow, I will ping it" | Never ping a reviewer that works. On a hard decision: do read-only work, or end your turn. The waiter wakes you with the reply or an `IDLE:` note (*Reviewer health*). Decide alone only after a failed restart. |
+| "I will send an FYI that I changed X" | `LANDED:` already tells the reviewer. Send an `FYI:` only for what the diff does not show. |
 | "I disagree with the finding, so I will not do it" | Answer with evidence. After two exchanges, decide from the evidence and log both positions. Only a critical one goes to the user. |
 | "The thread got no reply, I settle it on the main channel" | The liaison returns `blocked` or `unresponsive`: follow *Peer not reachable*. Decisions stay in threads. |
 | "The reviewer is dead, so I decide alone" | Run `restart-reviewer` first and redo the topic in a new thread. Decide alone only when the restart fails. |
@@ -495,31 +520,31 @@ request alive; the full reply is still due within 10 minutes of the request.
 
 ## Code review
 
-The reviewer is ALWAYS in a code review (MUST FOLLOW). Every time the writer runs a
-code-review skill in pair mode (the workspace's code-review skill, `task review` or any
-other review skill), in the pre-PR preparation or on a direct user request — never at
-any other time — it stays the orchestrator. The review subagents never talk to the
-reviewer. Only the writer does, at the top level, each time a subagent reports. Every
-finding gets a common decision before it reaches the user.
+The reviewer is ALWAYS in a code review (MUST FOLLOW). It owns the compact final pass
+of `sadensmol-code-review`; the writer stays the orchestrator. Do not add a second
+general reviewer or a full fan-out by default. Every finding gets a common decision
+before it reaches the user.
 
-1. **Writer, at fan-out:** send the reviewer "code review started" and the diff command.
-2. **Writer, per report:** as each subagent (one review area) returns, write all its
-   findings to `<base>/.pair/files/cr-<area>-<n>.md`. `<area>` is the lowercase area
-   name (`hygiene` for your own [Hygiene] findings). `<n>` is the review run: 1, then 2
-   for a review after fixes. Number each finding and give its priority, title (verbatim),
-   `file:line`, issue and fix. Send the path at once. Do not wait for the other areas.
-   An area with no findings, or a failed one, gets one line and needs no reply.
-3. **Reviewer, per report:** check each finding in the code itself, at its line. Do not
-   trust the subagent's text. Reply once per report, one line per finding number:
+1. **Writer, once per round:** send one `QUESTION:` with the final diff command, goal,
+   accepted decisions, check receipts/logs and `lint owner: gate` when applicable.
+   Ask for implementation, quality, simplicity, test, docs and security-screen coverage;
+   at finish, docs stay with the caller's later docs step.
+2. **Reviewer:** check the whole final change, using landed-code reviews as context.
+   Return one numbered report with evidence and coverage. If a specialist is needed,
+   name the precise unresolved question and paths. The writer starts only that specialist.
+3. **Specialist or explicit full fan-out:** the writer collects all reports into
+   `<base>/.pair/files/cr-batch-<n>.md`, then sends its path ONCE. Include empty and
+   failed areas as lines in this same batch. Only an urgent P0 goes immediately.
+   The reviewer checks each finding in the code and replies once per batch:
    - `confirm` — the problem is real at this priority;
    - `reject — <reason from the code>` — a false positive;
    - `priority P<x> — <reason>` — real, but at another priority;
    - `new — <file:line> <issue>` — a problem in this area that the subagents missed.
-4. **Writer, per reply:** accept each verdict, or answer it with evidence from the code.
+4. **Writer, one disposition batch:** accept each verdict, or answer it with evidence from the code.
    The reviewer's verdict is exchange 1. If the reviewer still disagrees after your
    answer and its reply (exchange 2), mark the finding `disputed` with both positions.
    The writer decides it (*The decision loop*, step 6), and the pre-PR diff gate lists it. Keep all decisions in `<base>/.pair/files/cr-decisions.md`, not in `PLAN.md`.
-5. **Writer, at the end:** wait for the replies (with the waiter, never by polling).
+5. **Writer, at the end:** wait for the reply (with the waiter, never by polling).
    When every finding has a decision, present the report
    exactly as the code-review skill requires. The `cr-*` numbers are for the pair only;
    the report numbers its own rows.
@@ -531,6 +556,10 @@ finding gets a common decision before it reaches the user.
    disputed P0/P1, and the P2s the code-review rule allows (`SKILL.md` → *Pre-PR diff
    gate*). Findings rejected by the pair are not fixed. The user sees the fixes and the
    report at the pre-PR diff gate.
+
+After fixes, continue the same reviewer with the delta and finding ids. Do not start a
+new review agent or reread unchanged files merely because another round began. No
+per-finding ack, no "still waiting" message and no duplicate no-findings report.
 
 If the reviewer is not reachable (`send` exit 3, or `status`), the health check gives
 up, or the user tells you to go on, stop waiting. Present the report with the note "not checked by the pair reviewer"

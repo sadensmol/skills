@@ -28,9 +28,20 @@ type Settings struct {
 	Service struct {
 		SourceDir string `yaml:"source_dir"`
 	} `yaml:"service"`
+	// TestPage is the page a Test button of a PR card opens; it is required when a repo of the registry has a test.
+	TestPage struct {
+		// Listen is the address the service serves the page on, such as 0.0.0.0:18001.
+		Listen string `yaml:"listen"`
+		// URL is where the browser reaches Listen, such as http://box.local:18001.
+		URL string `yaml:"url"`
+		// Tunnel, in place of URL, opens public tunnels to the page and to each test app: "cloudflared" uses
+		// cloudflared quick tunnels, for a device that no browser reaches on the network.
+		Tunnel string `yaml:"tunnel"`
+	} `yaml:"test_page"`
 	RepoPaths          map[string]string `yaml:"repo_paths"`
 	HeartbeatMinutes   int               `yaml:"heartbeat_minutes"`
 	LoopCap            int               `yaml:"loop_cap"`
+	// WaveTimeoutMinutes is ignored: config files of earlier versions hold it.
 	WaveTimeoutMinutes int               `yaml:"wave_timeout_minutes"`
 	PRPollMinutes      int               `yaml:"pr_poll_minutes"`
 	GateTimeoutMinutes int               `yaml:"gate_timeout_minutes"`
@@ -40,12 +51,20 @@ type Settings struct {
 	WorkspaceFolder    string            `yaml:"-"`
 }
 
-// RepoPath returns the checkout folder of a repo: the repo_paths entry, else <workspace folder>/<repo>.
+// TunnelCloudflared is the one test_page.tunnel kind.
+const TunnelCloudflared = "cloudflared"
+
+// RepoPath returns the checkout folder of a repo: the repo_paths entry (relative to the workspace folder
+// when not absolute), else <workspace folder>/<repo>.
 func (s Settings) RepoPath(repo string) string {
-	if p, ok := s.RepoPaths[repo]; ok {
-		return p
+	p, ok := s.RepoPaths[repo]
+	if !ok {
+		return filepath.Join(s.WorkspaceFolder, repo)
 	}
-	return filepath.Join(s.WorkspaceFolder, repo)
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return filepath.Join(s.WorkspaceFolder, p)
 }
 
 // LoadSettings reads config.yaml and secrets.env from dir (<workspace folder>/.workspace/autopilot).
@@ -67,7 +86,6 @@ func LoadSettings(dir string) (Settings, error) {
 	s := Settings{
 		HeartbeatMinutes:   30,
 		LoopCap:            3,
-		WaveTimeoutMinutes: 45,
 		PRPollMinutes:      5,
 		GateTimeoutMinutes: 45,
 	}
@@ -82,6 +100,13 @@ func LoadSettings(dir string) (Settings, error) {
 		return Settings{}, fmt.Errorf("cannot resolve folder %s: %w", dir, err)
 	}
 	s.WorkspaceFolder = filepath.Dir(filepath.Dir(abs))
+	for repo := range s.RepoPaths {
+		rel, err := filepath.Rel(s.WorkspaceFolder, s.RepoPath(repo))
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return Settings{}, fmt.Errorf("key repo_paths.%s in %s is outside the workspace folder %s: every project lives inside it",
+				repo, filepath.Join(dir, configFile), s.WorkspaceFolder)
+		}
+	}
 
 	secrets, err := loadSecrets(filepath.Join(dir, secretsFile))
 	if err != nil {
@@ -106,13 +131,24 @@ func (s Settings) validate(path string) error {
 	}{
 		{"heartbeat_minutes", s.HeartbeatMinutes},
 		{"loop_cap", s.LoopCap},
-		{"wave_timeout_minutes", s.WaveTimeoutMinutes},
 		{"pr_poll_minutes", s.PRPollMinutes},
 		{"gate_timeout_minutes", s.GateTimeoutMinutes},
 	} {
 		if n.val <= 0 {
 			return fmt.Errorf("key %s must be above zero in %s", n.key, path)
 		}
+	}
+	if s.TestPage.URL != "" && s.TestPage.Tunnel != "" {
+		return fmt.Errorf("key test_page needs url or tunnel, not both, in %s", path)
+	}
+	if s.TestPage.Tunnel != "" && s.TestPage.Tunnel != TunnelCloudflared {
+		return fmt.Errorf("key test_page.tunnel must be %s in %s", TunnelCloudflared, path)
+	}
+	if (s.TestPage.Listen == "") != (s.TestPage.URL == "" && s.TestPage.Tunnel == "") {
+		return fmt.Errorf("key test_page needs both listen and url in %s", path)
+	}
+	if s.TestPage.URL != "" && !strings.HasPrefix(s.TestPage.URL, "http://") && !strings.HasPrefix(s.TestPage.URL, "https://") {
+		return fmt.Errorf("key test_page.url must start with http:// or https:// in %s", path)
 	}
 	for repo, p := range s.RepoPaths {
 		if p == "" {

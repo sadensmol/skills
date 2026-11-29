@@ -52,7 +52,7 @@ open_disk() {
   opened=1
   trap - EXIT
   install -d -m 0700 -o "$OWNER" -g "$OWNER" "$MNT/home"
-  for d in .claude .config .config/gh workspaces; do
+  for d in .claude .config .config/gh .config/opencode .local .local/share .local/share/opencode .agents .agents/skills workspaces; do
     install -d -m 0700 -o "$OWNER" -g "$OWNER" "$MNT/home/$d"
   done
   install -d -m 0710 "$MNT/docker"

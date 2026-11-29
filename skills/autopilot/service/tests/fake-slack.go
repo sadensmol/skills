@@ -49,10 +49,12 @@ type FakeSlack struct {
 	// reacted holds the reactions on the messages, as channel|ts|name, so a repeat answers like slack does.
 	reacted map[string]bool
 	counter int
+	// files are the attached files by name, served at /files/<name>.
+	files map[string][]byte
 }
 
 func NewFakeSlack(t *testing.T) *FakeSlack {
-	f := &FakeSlack{reacted: map[string]bool{}}
+	f := &FakeSlack{reacted: map[string]bool{}, files: map[string][]byte{}}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.Server.Close)
 	return f
@@ -81,9 +83,29 @@ func (f *FakeSlack) Reactions() []SlackReaction {
 	return append([]SlackReaction(nil), f.reactions...)
 }
 
+// AddFile makes a file downloadable and returns its private download link.
+func (f *FakeSlack) AddFile(name string, content []byte) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.files[name] = content
+	return f.Server.URL + "/files/" + name
+}
+
 func (f *FakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if name, ok := strings.CutPrefix(r.URL.Path, "/files/"); ok {
+		content, found := f.files[name]
+		if !found {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if _, err := w.Write(content); err != nil {
+			return
+		}
+		return
+	}
 	_ = r.ParseForm()
 	w.Header().Set("Content-Type", "application/json")
 	method := strings.TrimPrefix(r.URL.Path, "/api/")

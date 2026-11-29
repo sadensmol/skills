@@ -1,6 +1,8 @@
 # The autopilot remote box. setup streams this file to `docker compose -f -`, so nothing is written on
 # the host. Privileged: systemd as PID 1, the encrypted disk (loop + dm-crypt) and the box's own Docker.
-# The ssh port listens on the host's loopback only; the Mac reaches it through the host's sshd.
+# The ssh port listens on the host's loopback only; the Mac reaches it through the host's sshd. The test
+# app (8000) and the service's test page (18001) listen on every host address, for the LAN.
+# setup adds the host's GPU files as read-only volumes after the `volumes:` line of the box.
 name: autopilot-remote
 services:
   box:
@@ -17,6 +19,8 @@ services:
       - /run/lock
     ports:
       - "127.0.0.1:${AUTOPILOT_REMOTE_PORT:-2222}:22"
+      - "0.0.0.0:${AUTOPILOT_REMOTE_APP_PORT:-18000}:8000"
+      - "0.0.0.0:${AUTOPILOT_REMOTE_PAGE_PORT:-18001}:18001"
     volumes:
       - home:/home/agent
       - state:/var/lib/autopilot-remote

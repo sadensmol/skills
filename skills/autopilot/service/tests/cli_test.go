@@ -282,10 +282,13 @@ func (s *CLISuite) TestEveryVerbRoundTripsItsArguments() {
 		{"gate", []string{"gate", "ACM-7", "--sha", "abc123", "--repo=api"}, socket.Request{Verb: socket.VerbGate, Key: "ACM-7", Repo: "api", SHA: "abc123"}},
 		{"comment", []string{"comment", "ACM-7", "--file", file}, socket.Request{Verb: socket.VerbComment, Key: "ACM-7", Body: "# body\n"}},
 		{"pr", []string{"pr", "ACM-7", "https://example.test/pr/1"}, socket.Request{Verb: socket.VerbPR, Key: "ACM-7", URL: "https://example.test/pr/1"}},
+		{"rework", []string{"rework", "ACM-7", "https://github.com/acme/acme-api/pull/7", "blue button"}, socket.Request{Verb: socket.VerbRework, Key: "ACM-7", URL: "https://github.com/acme/acme-api/pull/7", Text: "blue button"}},
 		{"manual", []string{"manual", "ACM-7", "--file", file}, socket.Request{Verb: socket.VerbManual, Key: "ACM-7", Body: "# body\n"}},
 		{"cancel", []string{"cancel", "ACM-7"}, socket.Request{Verb: socket.VerbCancel, Key: "ACM-7"}},
 		{"resume", []string{"resume", "ACM-7"}, socket.Request{Verb: socket.VerbResume, Key: "ACM-7"}},
 		{"merge-fix", []string{"merge-fix", "ACM-7", "https://example.test/pr/2"}, socket.Request{Verb: socket.VerbFix, Key: "ACM-7", URL: "https://example.test/pr/2"}},
+		{"test-answer", []string{"test-answer", "1700003000123", "It means no voice model."}, socket.Request{Verb: socket.VerbTestAnswer, ID: 1700003000123, Text: "It means no voice model."}},
+		{"test-bug", []string{"test-bug", "1700003000123", "Login button does nothing", "the button has no handler"}, socket.Request{Verb: socket.VerbTestBug, ID: 1700003000123, Text: "Login button does nothing", Body: "the button has no handler"}},
 	}
 	for _, tt := range tests {
 		code, _, errOut := s.viaEnv(tt.args...)
@@ -372,6 +375,12 @@ func (s *CLISuite) TestBadArgumentsExit2WithoutCallingService() {
 		{"resume"},
 		{"resume", "ACM-7", "x"},
 		{"post", "ACM-7", "a", "--bogus", "1"},
+		{"test-answer", "12"},
+		{"test-answer", "x", "an answer"},
+		{"test-answer", "0", "an answer"},
+		{"test-bug", "12", "  "},
+		{"test-bug", "12", "summary", "why", "extra"},
+		{"test-bug", "12", "summary only"},
 	}
 	for _, args := range bad {
 		code, _, errOut := s.viaEnv(args...)

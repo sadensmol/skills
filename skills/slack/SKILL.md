@@ -94,6 +94,8 @@ skill replaces this whole section. The facts come from the workspace registry
 - A feature never gets a channel. Discuss it in the thread of its feature-request message in
   `#<project>`. Post feature updates in that thread.
 - When autopilot serves the project, an owner's top-level message in `#<project>` starts an
-  autopilot run. Discuss the feature in a thread reply to that message.
+  autopilot run. Discuss the feature in a thread reply to that message. A top-level `test` (or
+  `test <repo>`) starts a test of the default branch instead; its thread collects bugs
+  (`sadensmol-autopilot` → `references/feed.md` → *Test the default branch*).
 - Linear's Slack side (notifications, routing, the `@Linear` bot) is in `sadensmol-linear` →
   *Linear and Slack*.

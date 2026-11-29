@@ -6,8 +6,11 @@ type IntakeState string
 const (
 	// IntakeClaimed: the message is taken, no issue is recorded yet.
 	IntakeClaimed IntakeState = "claimed"
-	// IntakeIssued: the issue exists and is recorded; the run and card are still to do.
+	// IntakeIssued: the issue exists and is recorded; the run and card are still to do. In a test thread the issue
+	// collects the bugs until the owner replies fix.
 	IntakeIssued IntakeState = "issued"
+	// IntakeTesting: the message is a test command whose test started; no bug issue exists yet.
+	IntakeTesting IntakeState = "testing"
 	// IntakeRefused: a repo has no usable profile; nothing more happens for this message.
 	IntakeRefused IntakeState = "refused"
 	// IntakeFailed: a step after the issue failed and the owner was told; nothing more happens.
@@ -35,4 +38,6 @@ type IntakeRequest struct {
 	RequestTS string
 	State     IntakeState
 	Issue     IntakeIssue
+	// TestRepo, when set, makes the message a test command of this repo: its thread collects bugs in Issue.
+	TestRepo string
 }

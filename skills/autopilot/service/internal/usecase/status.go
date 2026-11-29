@@ -39,11 +39,6 @@ type IOpenAsks interface {
 	FindOpen(ctx context.Context, key domain.IssueKey) (domain.Ask, error)
 }
 
-// IStatusSessions types into the run session of a run.
-type IStatusSessions interface {
-	Type(ctx context.Context, sessionID, text string) error
-}
-
 // IRunGuard serialises the work on one run. The ask usecase holds the lock of a run while it
 // opens or closes an ask; a status move takes the same lock, so both agree on who owns the Linear status.
 type IRunGuard interface {
@@ -59,9 +54,9 @@ type StatusData struct {
 	Runs    IStatusRuns
 	Asks    IOpenAsks
 	Guard   IRunGuard
-	// Sessions wakes the run session on a resume.
-	Sessions IStatusSessions
-	Now      func() time.Time
+	// Waker wakes the run session on a resume.
+	Waker IRunWaker
+	Now   func() time.Time
 }
 
 // Status mirrors the phase of a run to Linear; the thread hears only of a blocked run.

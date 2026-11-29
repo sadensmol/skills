@@ -58,6 +58,20 @@ only when the merge is live.
 `manual` stands alone. Without it, `deploy` needs `job`, `check` or both. Example:
 `"deploy": {"job": "deploy", "check": "curl -fsS https://<host>/version | grep -q {short_sha}"}`.
 
+### Test of a repo
+
+Optional. A repo that must be installed and started before a person can try it gets `test`. Autopilot then
+puts a **Test** button on the PR card of the repo. `start`, `stop` and `url` are required.
+
+| Key | Meaning |
+|---|---|
+| `start` | A shell command, run in a checkout of the PR head. It builds and starts the app. |
+| `stop` | A shell command, run in the same checkout. It stops what `start` started. |
+| `url` | Where a browser opens the started app (`http://` or `https://`). Autopilot waits until it answers. |
+| `check_url` | Optional. Where autopilot itself reaches the started app, when `url` does not route from the service (for example a service in a container on the host of `url`). Autopilot then waits on `check_url`, and the browser still opens `url`. |
+
+Example: `"test": {"start": "make run", "stop": "make stop", "url": "http://<host>:18000"}`.
+
 # `new` — start a new project
 
 ## Step 1 — resolve the workspace structure
@@ -101,6 +115,8 @@ name and the repo name from it. Then:
   project with the same name exists: stop and say so.
 - Slack: open the Slack workspace in the browser and search the channel name. It exists:
   stop and say so.
+- The project's clone is `<workspace folder>/<project>`, inside the base directory (`sadensmol` →
+  *One base directory per workspace*). A clone outside it is not allowed: stop and say so.
 - GitHub: the repository is `github.com/<workspace>/<project>`, unless the workspace skill names
   another owner. Load `sadensmol-github`. Check the repository with `gh repo view
   <workspace>/<project>`, and the local clone `<workspace folder>/<project>` (the workspace

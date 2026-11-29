@@ -56,7 +56,7 @@ Summary shape:
 
 ### 5. Run the review workflow
 
-Fan out exactly as in Local review, with PR inputs: `filesCmd` / `diffCmd` from step 3,
+Use the compact default of Local review, with PR inputs: `filesCmd` / `diffCmd` from step 3,
 `branch` = `headRefName`, `commits` from the PR, `skills` / `testReads` derived from the
 changed files, and `goal` from the PR title and description. Wait for every reviewer to
 finish before writing the report.
@@ -73,5 +73,8 @@ When step 2 detected a re-review:
 
 - Read the previous review comments from this skill.
 - Check the new diff against them: for each prior finding, verify whether it was actually fixed — confirm the fix is real and correct, not just superficially touched. Flag fixes that are wrong, incomplete, or that introduced new problems.
-- Run the workflow on the current diff (step 5) to catch newly introduced issues. Put the prior findings in `goal` context so the reviewers know what was supposed to be fixed.
+- Continue the same primary reviewer on the delta since its last reviewed commit, plus
+  affected callers. Pass prior findings and accepted decisions. Use the full current
+  diff only when the earlier reviewed content is unavailable or the change alters its
+  assumptions; do not restart the fan-out for a small fix.
 - Post a new comment (step 6) that: (a) states which prior findings are resolved vs still open, and (b) lists any new findings. Apply the same no-P0 → suggest-approve / P0 → BLOCKED logic.

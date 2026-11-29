@@ -14,7 +14,7 @@ structure** of that file. The task flow (`sadensmol-task` → `references/plan.m
 
 Use the document structure in the workflow that called this skill. It does not select
 or change that workflow. Task-flow plans use the task planner and user approval gates.
-Autopilot plans use `autopilot-planner`, its mission and the run engine. In Autopilot,
+Autopilot plans use `autopilot-builder` and its `plan` mission. In Autopilot,
 the run protocol owns questions, logs and review; never load the task flow, run `pair.py`
 or open its approval gates. Shared plan formatting does not require task-flow tools.
 
@@ -31,46 +31,43 @@ or a page companion.
 
 ## Structure (MUST FOLLOW)
 
-Copy `references/template.md` and fill it. The `##` sections, in this order:
+Copy `references/template.md` and fill it. Keep these `##` headings, in this order:
 
-1. `## Task` — what the task is and why, the problem facts, every source, done-when,
-   and `### Not requested`.
-2. `## Questions to clarify` — every question the planning could not settle, each with
-   the answer the plan assumes for now. The user reviews and answers them here.
-3. `## Now` — how it works now, what is wrong, whether the problem is proved, and what
-   must change. Diagrams first, prose second.
-4. `## R&D` — real measurements (platform and test tools), options with a verdict,
-   best practices, risks, related ideas.
-5. `## Plan` — the exact path: repos and files, numbered steps, the story split (story
-   planning only), rollout.
-6. `## Testing` — how the change is proved: tests for the new behaviour and where they
-   go, regression, backward compatibility, edge cases, the project's done-checks.
-7. `## Docs` — the last point of planning: a short hint list of the docs the change
-   likely touches. The docs are found and updated once, from the final diff, after the
-   last code change and before the merge (`sadensmol-task` → `references/finish.md` →
-   §6a).
-8. `## Q&A` — every answered question of the planning phase (a log).
-9. `## Decisions` — every decision of the planning phase, one log: what the user asked,
-   what was decided and what was done according to it, and what the model or the pair
-   decided alone.
+1. `## Problem` — current behaviour, expected behaviour, affected users, impact, and
+   the strongest evidence. For a feature, explain the missing capability.
+2. `## Scope and acceptance` — included work, excluded work, and observable conditions
+   for completion. Put unapproved additions under `### Not requested` only when needed.
+3. `## Open questions` — unresolved questions that need user input, with recommendations,
+   assumed answers, and effects on scope or acceptance.
+4. `## Proposed solution and decisions` — the changes in plain words and the key current
+   decisions. Say who decided, why, and which assumptions remain.
+5. `## Implementation` — ordered steps, each with expandable files, dependencies and
+   checks. Include rollout and story tickets only when applicable.
+6. `## Testing` — tests to add or extend: type, scenario, expected result, location, and
+   acceptance criterion. List existing regression runs separately.
+7. `## Documentation` — brief hints about documents the change likely affects.
+8. `## Appendix` — closed, expandable sources, measurements, rejected options, full Q&A
+   history, and full user/model/pair decision history.
 
-No table of contents and no other content written twice: plannotator shows its own
-contents panel from the headings. Each fact lives in one place; elsewhere, refer to it by
-its id.
+Keep the main reading path short: problem → scope → solution → execution → proof.
+Show scope changes, acceptance conditions, critical risks and unresolved assumptions there,
+never only in a collapsed block. Move supporting detail into the appendix or step details.
+Omit empty optional sub-sections. A required section with nothing to report gets one short
+line. Write no table of contents or repeated `In short` summaries.
 
-Keep the `##` heading text exactly as above. `pair.py` finds `## Q&A` and
-`## Decisions` by exact text and appends to them; a renamed or numbered heading
-makes it add a duplicate section at the end. Never put a `## ` line inside a section.
+Keep each fact in one place. A current-decision summary links to its history entry rather
+than repeating the log. Keep appendix headings `### Q&A` and `### Decisions` visible;
+put their `####` entries in closed `<details>` blocks. Readers also support legacy log sections.
 
 Read `references/template.md` before you write or rework a plan. It has every
 sub-section and the rules for each one.
 
 ## Item ids — the user comments on items (MUST FOLLOW)
 
-Every item the user may comment on carries a stable id in its heading or first cell:
-`F1` problem fact, `I1` source (input), `C1` change, `M1` measurement, `O1` option, `K1` risk, `S1` plan
-step, `T1` story ticket, `V1` test, `Q1` question, `U1` decision from the user's words,
-`D1` model decision. `pair.py` numbers `Q<n>` and `D<n>`; the planner numbers `U<n>` and
+Use stable ids for steps (`S1`), tests (`V1`), questions (`Q1`), story tickets (`T1`),
+user decisions (`U1`) and model decisions (`D1`). Ordinary facts and bullets need no id.
+Use `F`, `I`, `C`, `M`, `O` or `K` ids only when another item needs to reference that
+fact, source, change, measurement, option or risk. `pair.py` numbers `Q<n>` and `D<n>`; the planner numbers `U<n>` and
 its own `D<n>` (the next free number in the whole file). A pair decision keeps its
 pair-log heading (`t<n> <status>: …`, `main: …`).
 
@@ -91,6 +88,8 @@ id: `[S3](#s3-schema-check-that-forces-the-rule)`.
   id. Never bracket the id in its own definition.
 - A bare id stays text and is never linked. `S3` can be AWS S3. Bracket only plan items:
   not code, paths, URLs, mermaid, `(e)`-style letters or pair threads (`t6`).
+- An item inside `<details>` links to the nearest visible heading above the block.
+  Expand that block to read the item. Hidden headings are not navigation targets.
 - After every write of the plan: `plan-links.py <plan> fix`, then `plan-links.py <plan>
   check`. `fix` links each `[ID]` and re-targets each `[ID](#…)` after a heading rename.
   `check` is read-only and exits 1 when a reference needs `fix`, has no definition or two,
@@ -113,8 +112,7 @@ The reader must understand what happens and why without reading code. Explain
 everything in plain words. Technical detail is a reference for the implementer, not part
 of the explanation.
 
-- Each `##` section opens with one `> **In short:**` line, max 25 words, in plain words:
-  no code names, paths or commands.
+- Start each section with its content, not a summary of the content below it.
 - Short sentences, active voice, common words. One idea per bullet.
 - Name things by what they do, not by their code names: "the bet is saved twice", not
   "`SaveBet` runs in `betTx` and `retryTx`". A technical term the reader needs → explain
@@ -124,7 +122,8 @@ of the explanation.
   `check:` lines.
 - Leave out detail the reader does not need to follow the plan or decide on it. The
   implementer finds the rest in the code.
-- Diagram labels are plain words (`Save the bet`), never function or table names.
+- Use a diagram only when it makes the problem or change easier to understand.
+  Diagram labels are plain words (`Save the record`), never function or table names.
 - A table beats a paragraph when items share attributes. A diagram beats a paragraph for a
   flow, a call sequence or a lifecycle: `flowchart` for business logic, `sequenceDiagram`
   for calls between services, `stateDiagram-v2` for a status lifecycle.
@@ -132,31 +131,37 @@ of the explanation.
   15 lines, with `repo/path:line` above it, and shows only the lines the point needs.
 - Every fact traces to a source: a `repo/path:line`, a ticket field, a log line, a query
   result, a message. No source → find it. Still no source → a question in
-  `## Questions to clarify`, not a fact.
+  `## Open questions`, not a fact.
 - Before the plan goes to plannotator, a hand-over or a commit, validate every mermaid
   block (`sadensmol-task` → `references/mermaid.md`). No `%%{init}%%` theme line.
 
 ## The logs — auto-updated during planning (MUST FOLLOW)
 
-`## Q&A` and `## Decisions` are logs. They grow while the plan is discussed, and they
-are never edited by hand, except as below.
+The appendix's `### Q&A` and `### Decisions` are logs. They grow while the plan is discussed, and they
+are never edited by hand, except as below. In a task, `pair.py` writes the Q&A and the
+model and pair decisions to standalone log files, in every stage (`sadensmol-task` →
+*Q&A log*, *Model decisions log*). The logs are the source of truth. On every write of
+the plan, the planner copies their entries into these two sections
+(`sadensmol-task` → `references/plan.md`, step 5). Only the heading depth changes:
+standalone `###` entries and pair `##` entries become `####`. Keep titles and bodies verbatim;
+omit the pair log's `- messages:` metadata as before.
 
 | Log | What goes in | Who writes it |
 |---|---|---|
-| `## Q&A` | every answered question: user → agent, agent → user (with the user's answer), and in pair mode the writer, reviewer and merged answers | `pair.py qa` (`sadensmol-task` → *Q&A log*); the planner never writes here — its open questions go to `## Questions to clarify` |
-| `## Decisions` | every decision, in the order made. `U<n>`: the user started it (an answer, a gate annotation, an approved suggestion, a settled dispute). `D<n>`: a normal or architectural choice no ticket or user settled (the planner's, the main session's). `t<n>` / `main:`: a pair decision | the planner for `U<n>` (on the rework that applies it) and its own `D<n>`; `pair.py model-decided` / the pair log for the rest |
+| `### Q&A` | every answered question: user → agent, agent → user (with the user's answer), and in pair mode the writer, reviewer and merged answers | `pair.py qa` writes `.task-qa.md`; the planner copies it here and adds nothing of its own — its open questions go to `## Open questions` |
+| `### Decisions` | every decision, in the order made. `U<n>`: the user started it (an answer, a gate annotation, an approved suggestion, a settled dispute). `D<n>`: a normal or architectural choice no ticket or user settled (the planner's, the main session's). `t<n>` / `main:`: a pair decision | the planner for `U<n>` (on the rework that applies it) and its own `D<n>`; the planner copies the rest from `.task-decisions.md` (`pair.py model-decided`) or `.pair/decisions.md` (the pair log) |
 
 Every entry says what was decided and what was done according to it:
 
 ```markdown
-### U<n> — <topic> (<YYYY-MM-DD>)
+#### U<n> — <topic> (<YYYY-MM-DD>)
 
 - asked: <YYYY-MM-DD> (<chat | annotation on <id> | ask-user, answer to Q<n>>): “<the user's words, verbatim>”
 - decided: <first person: "I decided to …"; "We decided to …" when the pair settled it>
 - done: <what was done according to it>
 - where: <the plan ids or file:symbol it affects, and the D/t entries with the detail>
 
-### D<n> — <topic> (<YYYY-MM-DD>, <PLAN|IMPL>, <by>)
+#### D<n> — <topic> (<YYYY-MM-DD>, <PLAN|IMPL>, <by>)
 
 - decided: <first person: "I decided to …">
 - done: <what was done according to it>
@@ -170,10 +175,11 @@ changed ("Updated S5 to require the O2 proof; no implementation recorded"), on I
 file:symbol, ticket or command. A planned step is not done work. Nothing done yet →
 `not done yet: <what waits>`. A past outcome without a source → `not recorded`.
 
-- Keep every entry verbatim. Never rewrite, merge, reorder or drop one. A decision that
+- Keep every entry's title and body verbatim. Never rewrite, merge, reorder or drop one. A decision that
   replaces an earlier one is a new entry that names it ("replaces U12").
 - The one exception is `done:`. On the rework that carries a decision out (any entry,
-  pair entries too), the planner updates its `done:` line to name the change.
+  pair entries too), the planner updates its `done:` line to name the change. For a
+  copied entry it updates the line in the log file first, then copies the entry again.
 - The second exception is a link target. The planner's `plan-links.py fix` may change the
   `(#…)` after an existing `[ID]` in an entry, when the item's heading moved or was
   renamed. Words and ids stay byte-identical; it adds and removes no link.
@@ -182,15 +188,15 @@ file:symbol, ticket or command. A planned step is not done work. Nothing done ye
   on the next rework; `what:` and pair prose count as `decided:`. Its other lines stay
   byte-identical.
 - Outside a task (no `pair.py` base), the main session appends the entries itself in the
-  same formats: `### Q<n> — <topic> (<YYYY-MM-DD>)` with the `asked by` / `question` /
+  same formats: `#### Q<n> — <topic> (<YYYY-MM-DD>)` with the `asked by` / `question` /
   `answer` lines, and the `U<n>` / `D<n>` entries above (`D<n>` without the stage).
 - An empty log holds the single line `none yet`.
 
-## Questions to clarify — finish the plan, ask later (MUST FOLLOW)
+## Open questions — finish the plan, ask later (MUST FOLLOW)
 
 **Planning never stops for a question.** The planner finishes the whole plan in one
 autonomous run, also when facts are missing or a choice is not its to make. Each such gap
-becomes one entry in `## Questions to clarify`, and the plan is written on the answer that
+becomes one entry in `## Open questions`, and the plan is written on the answer that
 entry assumes. The user reviews the questions together with the plan and answers them
 after the plan is ready, one at a time; the plan is then reworked on the answers.
 
@@ -208,12 +214,18 @@ Which gaps become a question:
 ### Q<n> — <topic> (<YYYY-MM-DD>, PLAN)
 
 - question: <one concrete question the user can answer in one line>
-- options: <O-ids or short options, each with its effect on the plan>
 - recommendation: <the option you advise> — <the reason, with ids or `path:line`>
 - assumed: <the option this plan is written on — normally the recommendation>
 - affects: <the plan ids that change when the answer differs from `assumed`>
+
+<details>
+<summary>Question details</summary>
+
+- options: <O-ids or short options, each with its effect on the plan>
 - checked: <the sources read, and any access blocker>
 - answer: <empty — the user's answer goes here>
+
+</details>
 ```
 
 - `Q<n>` takes the next free number in the whole file (`pair.py` counts these headings
@@ -222,7 +234,7 @@ Which gaps become a question:
 - Every plan item that rests on an assumption names it: `(assumes Q<n>)` in its line.
 - Order the questions by impact: the one that changes the most plan items first.
 - An answered question becomes one line, `~~Q<n> — <topic>~~ answered: see Q<m>, U<k>`.
-  The answer is logged in `## Q&A` (`resolves: Q<n>`) and applied as a `U<n>` decision
+  The answer is logged in the Q&A log (`resolves: Q<n>`) and applied as a `U<n>` decision
   (*Rework on comments*). An answer equal to `assumed:` changes no plan item; the `U<n>`
   says so (`done: none — the plan already assumed it`).
 - No questions → the section holds the single line `none`.
@@ -241,14 +253,14 @@ the planner for one rework.
 The user comments in plannotator (gate or plain `annotate`) or in chat. Each comment is
 handled on its own, by its id:
 
-1. **A question** → answer it from the code, the sources or the plan. Log it in `## Q&A`.
+1. **A question** → answer it from the code, the sources or the plan. Log it in the Q&A log (*The logs*).
    It changes no plan item unless the user then asks for the change.
-   **An answer to a `Q<n>` of `## Questions to clarify`** (a comment on it, or its
+   **An answer to a `Q<n>` of `## Open questions`** (a comment on it, or its
    `answer:` line filled in) is a change: handle it as step 2, and close the question
-   (*Questions to clarify*).
-2. **A change** → a user decision. The planner appends a `U<n>` entry to `## Decisions`
+   (*Open questions*).
+2. **A change** → a user decision. The planner appends a `U<n>` entry to the appendix's `### Decisions`
    (the user's words, what it decided from them and what it changed), then changes
-   **every** part of the plan that carries the old choice (Task, Now, R&D, Plan), not
+   **every** part of the plan that carries the old choice, including current decisions, not
    only the commented line.
 3. **Unclear** → when its readings lead to different deliverables, ask one short
    question. Otherwise take the reading that fits the ticket and the plan, log it as a
@@ -260,34 +272,37 @@ step 6: a change summary in chat, one line per comment, then the gate). Outside 
 it with the same helper:
 
 ```bash
-cd <session-base> && bash <sadensmol-task-skill-dir>/scripts/plannotator-session.sh annotate <plan.md> --gate
+cd <session-base> && bash <sadensmol-review-skill-dir>/scripts/plannotator-session.sh annotate <plan.md> --gate
 ```
 
-Run it in the background (`sadensmol-task` → `references/plannotator.md`).
+Run the version check first, then run it in the background (`sadensmol-review` →
+`references/plannotator.md`).
 
 ## Who writes the plan
 
 For the task flow and standalone plans, the plan is written and reworked by the `planner-subagent` (`sadensmol-router` →
 `references/planning.md`). Its brief names this skill, the plan path, the sources, the
 user's decisions verbatim and the comments to apply. The main session never edits the
-plan, except the log appends of `pair.py`.
+plan. `pair.py` writes only the standalone logs, never the plan.
 
-Autopilot uses its own `autopilot-planner` through the run engine instead.
+Autopilot uses its own `autopilot-builder` instead.
 
 ## Common mistakes
 
 | Mistake | Fix |
 |---|---|
-| A wall of prose in `## Now` | A diagram, a before/after table, one short excerpt |
+| A long problem section | Keep the symptom, impact, expected result and strongest evidence; move supporting detail to the appendix |
 | An explanation full of function names, paths and jargon | Plain words; technical detail only in the `Source` / `Where` cells and `where:` / `check:` lines |
 | "The bug is X" with no evidence | Mark the problem `PROVED`, `NOT REPRODUCED` or `NOT A PROBLEM`, with the evidence |
 | A plan step without a file or a check | Every `S<n>` names `where` and `check` |
 | Story tickets without assignee or estimate | Take both from the workspace tracker skill's rules; unknown → ask |
-| A user question turned into a plan step | It is a `## Q&A` entry until the user asks for the change |
-| Planning stopped to ask the user | Finish the plan; the gap is a `## Questions to clarify` entry with `assumed:` |
+| A user question turned into a plan step | It is a Q&A history entry until the user asks for the change |
+| Planning stopped to ask the user | Finish the plan; the gap is an `## Open questions` entry with `assumed:` |
 | A question with no `assumed:` answer, or plan items that hide the assumption | Write the plan on one answer and tag each item `(assumes Q<n>)` |
 | A noncritical choice left as a question | Decide it, log a `D<n>` |
-| Renamed `## Q&A` / `## Decisions` heading | Keep the exact text; `pair.py` matches it |
+| Full logs interrupt the reading path | Keep appendix log headings visible and put their `####` entries in closed detail blocks |
+| A log entry in `.task-qa.md`, `.task-decisions.md` or `.pair/decisions.md` missing from the plan | Copy every entry into the appendix on every write; change only heading depth |
+| Testing says only which commands to run | List each test to add or extend, its type, scenario, expected result, location and acceptance criterion |
 | A decision entry without `decided:` or `done:` | Add what was decided and what was done according to it (`not done yet: …` when nothing is) |
 | Renumbered items after a rework | Ids are stable; drop with strike-through |
 | A bare `(U14)` or a hand-written `(#u14-…)` anchor | Write `[U14]`, run `plan-links.py fix`, then `check` |

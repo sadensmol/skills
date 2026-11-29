@@ -3,16 +3,19 @@
 # as the command of a new agterm-server session in the box, so it is never stored there, and the owner
 # watches and answers it in that session.
 #   1. Open the encrypted disk (the owner types the passphrase; SIZE for a new disk) and link the logins
-#      and the workspaces into it; sign in to Claude and GitHub when signed out.
-#   2. Wait for the Mac's data in ~/.claude/.autopilot-incoming/TOKEN/ (manifest, .workspace/, skills).
+#      and the workspaces into it; sign in to the selected harness and GitHub when signed out.
+#   2. Wait for the Mac's data in the selected harness's incoming folder (manifest, .workspace/, skills).
 #   3. Move the workspace in when the box lacks it, mirror the repos, install the Mac's skills and plugins,
+#      run the skills repo's harness settings installer,
 #      rewrite Mac paths, check the settings and the secret keys (names only), trust the folder.
-#   4. MODE main: run `claude /autopilot` in the workspace folder, in this session. MODE sync: end.
+#   4. MODE main: run the caller's harness in the workspace folder, in this session. MODE sync: end.
 # ~/.autopilot-remote-TOKEN (outside the disk, so it works before the disk opens) tells the Mac the stage:
 # connected, done or failed. On a failure the session keeps a shell open, so the owner reads what is NOT READY.
 set -uo pipefail
 
-mode="${1:?mode}" ws="${2:?workspace}" token="${3:?token}" size="${4:-}"  # pragma: allowlist secret
+mode="${1:?mode}" ws="${2:?workspace}" token="${3:?token}" size="${4:-}" harness="${5:-claude}"  # pragma: allowlist secret
+case "$harness" in claude|opencode) ;; *) echo "box: invalid harness" >&2; exit 1 ;; esac
+export AUTOPILOT_HARNESS="$harness"
 dest="$HOME/workspaces/$ws"
 status="$HOME/.autopilot-remote-$token"
 problems=0
@@ -24,6 +27,18 @@ hold() {
 }
 die() { echo "box: $*"; hold; }
 
+# The Mac's first attach of a new session does not show what was printed before it attached, so the
+# passphrase prompt would stay invisible there: print nothing until a client is attached (at most 2 minutes).
+# `zmx list` marks the calling session's own row with a prefix (`→ `), so the match drops all before `name=`.
+zmx="$HOME/.local/lib/agterm-server/zmx"
+if [ -n "${ZMX_SESSION:-}" ] && [ -x "$zmx" ]; then
+  for _ in $(seq 600); do
+    "$zmx" list 2>/dev/null | awk -F'\t' -v n="name=$ZMX_SESSION" '{ sub(/^.*name=/, "name=", $1) }
+      $1 == n && $3 ~ /^clients=[1-9]/ { f = 1 } END { exit !f }' && break
+    sleep 0.2
+  done
+fi
+
 echo "== disk"
 if [ "$(sudo -n /usr/local/sbin/autopilot-disk status 2>/dev/null)" != open ]; then
   sudo -n /usr/local/sbin/autopilot-disk open "$size" || die "the disk did not open"
@@ -34,32 +49,54 @@ link_into_disk() {
   if [ -d "$1" ] && [ ! -L "$1" ]; then cp -a --update=none "$1"/. "$2"/; rm -rf "$1"; fi
   ln -sfn "$2" "$1"
 }
-mkdir -p "$HOME/.config" /secure/home/.claude /secure/home/.config/gh /secure/home/workspaces  # pragma: allowlist secret
-link_into_disk "$HOME/.claude" /secure/home/.claude
+mkdir -p "$HOME/.config" "$HOME/.local/share" /secure/home/.claude /secure/home/.config/gh /secure/home/workspaces \
+  /secure/home/.config/opencode /secure/home/.local/share/opencode /secure/home/.agents/skills  # pragma: allowlist secret
+if [ "$harness" = claude ]; then link_into_disk "$HOME/.claude" /secure/home/.claude; fi
 link_into_disk "$HOME/.config/gh" /secure/home/.config/gh  # pragma: allowlist secret
+link_into_disk "$HOME/.config/opencode" /secure/home/.config/opencode
+link_into_disk "$HOME/.local/share/opencode" /secure/home/.local/share/opencode
+link_into_disk "$HOME/.agents" /secure/home/.agents
 link_into_disk "$HOME/workspaces" /secure/home/workspaces
+# the box's own ssh keys and known hosts live on its disk; the Mac never sends any
+mkdir -p /secure/home/.ssh && chmod 700 /secure/home/.ssh
+link_into_disk "$HOME/.ssh" /secure/home/.ssh
 echo "   open"
 
 echo "== sign-ins"
-if ! claude auth status --json 2>/dev/null | jq -e '.loggedIn == true' >/dev/null; then
-  claude auth login || die "the Claude sign-in did not finish"
+if [ "$harness" = claude ]; then
+  if ! claude auth status --json 2>/dev/null | jq -e '.loggedIn == true' >/dev/null; then
+    claude auth login || die "the Claude sign-in did not finish"
+  fi
 fi
 if ! gh auth status >/dev/null 2>&1; then
   echo "   GitHub: open https://github.com/login/device on your Mac and type the code below"
   gh auth login --hostname github.com --git-protocol https --web </dev/null || die "the GitHub sign-in did not finish"
 fi
 gh auth setup-git >/dev/null
-echo "   Claude and GitHub signed in"
+echo "   $harness and GitHub signed in"
 
-inc="$HOME/.claude/.autopilot-incoming/$token"
-mkdir -p "$inc" && chmod 700 "$HOME/.claude/.autopilot-incoming" "$inc"
+agent_home="$HOME/.claude"
+[ "$harness" != opencode ] || agent_home="$HOME/.config/opencode"
+inc="$agent_home/.autopilot-incoming/$token"
+mkdir -p "$inc" && chmod 700 "$agent_home/.autopilot-incoming" "$inc"
 echo connected > "$status"
 
 echo "== waiting for the Mac's data"
-for _ in $(seq 600); do [ -f "$inc/ready" ] && break; sleep 1; done
-[ -f "$inc/ready" ] || die "no data from the Mac within 10 minutes"
+for _ in $(seq 7200); do [ -f "$inc/ready" ] && break; sleep 1; done
+[ -f "$inc/ready" ] || die "no data from the Mac within 2 hours"
 manifest="$(cat "$inc/manifest")"
 field() { awk -F'\t' -v k="$1" '$1 == k { print $2; exit }' <<<"$manifest"; }
+
+echo "== git identity"
+if [ -n "$(field git_name)" ] && [ -n "$(field git_email)" ]; then
+  git config --global user.name "$(field git_name)"
+  git config --global user.email "$(field git_email)"
+  echo "   commits use the Mac's git user.name and user.email"
+elif git config --global --get user.email >/dev/null; then
+  echo "   kept the box's git identity: the Mac sent none"
+else
+  bad "git has no user.name and user.email: set them globally on the Mac, then run /autopilot remote again"
+fi
 
 echo "== workspace $ws"
 if [ ! -f "$dest/.workspace/autopilot/config.yaml" ] || [ "$(field force)" = 1 ]; then
@@ -76,6 +113,24 @@ fi
 rm -f "$inc/workspace.tar"
 
 echo "== repos"
+# update_loses_nothing <repo>: true when a forced checkout of FETCH_HEAD loses no box edit: every path the box
+# changed (new files too) has the same content in FETCH_HEAD, or the Mac took all of them (sync-skills
+# recorded this exact state); the box's real index stays untouched. It sets mac_has_all=1 when the Mac took
+# every box edit, so the update may also drop the untracked files the last sync left.
+update_loses_nothing() {
+  local idx cur both
+  idx="$(mktemp)"
+  cp "$(git -C "$1" rev-parse --absolute-git-dir)/index" "$idx" 2>/dev/null || true
+  GIT_INDEX_FILE="$idx" git -C "$1" add -A
+  cur="$(GIT_INDEX_FILE="$idx" git -C "$1" write-tree)"
+  both="$(comm -12 <(GIT_INDEX_FILE="$idx" git -C "$1" diff --cached --name-only HEAD | sort) \
+    <(GIT_INDEX_FILE="$idx" git -C "$1" diff --cached --name-only FETCH_HEAD | sort))"
+  rm -f "$idx"
+  mac_has_all=0
+  [ "$(git -C "$1" rev-parse -q --verify refs/autopilot/synced-base || true)" = "$(git -C "$1" rev-parse HEAD)" ] \
+    && [ "$(git -C "$1" rev-parse -q --verify refs/autopilot/synced-tree || true)" = "$cur" ] && mac_has_all=1
+  [ -z "$both" ] || [ "$mac_has_all" = 1 ]
+}
 while IFS=$'\t' read -r kind a b c; do
   case "$kind" in
     mirror|project)
@@ -86,8 +141,18 @@ while IFS=$'\t' read -r kind a b c; do
       fi
       git -C "$a" remote set-url origin "https://github.com/$b.git"
       if [ "$kind" = mirror ]; then
-        if git -C "$a" fetch -q origin "$c" && git -C "$a" checkout -q -f -B "$c" FETCH_HEAD; then
+        if ! git -C "$a" fetch -q origin "$c"; then
+          bad "cannot update $b to origin/$c"
+        elif ! update_loses_nothing "$a"; then
+          echo "   $b: box edits that are not on origin/$c: kept them, not updated;" \
+            "run /autopilot remote sync-skills on the Mac, then commit and push there"
+        elif git -C "$a" checkout -q -f -B "$c" FETCH_HEAD; then
           git -C "$a" branch -q --set-upstream-to "origin/$c" >/dev/null 2>&1 || true
+          # the box now starts from origin: the old synced state would read the reset as box edits, and
+          # sync them back over the Mac's work; `remote` then sends the Mac's work again (sync-skills --to-box)
+          [ "$mac_has_all" = 0 ] || git -C "$a" clean -fdq
+          git -C "$a" update-ref -d refs/autopilot/synced-base 2>/dev/null || true
+          git -C "$a" update-ref -d refs/autopilot/synced-tree 2>/dev/null || true
         else
           bad "cannot update $b to origin/$c"
         fi
@@ -95,11 +160,19 @@ while IFS=$'\t' read -r kind a b c; do
   esac
 done <<<"$manifest"
 
+# the mirrors now hold origin only: the Mac sends its uncommitted and unpushed skill work (sync-skills --to-box)
+# before the skills are checked, so a skill that exists only on the Mac is not reported missing
+echo mirrors > "$status"
+echo "== waiting for the Mac's skill edits"
+for _ in $(seq 600); do [ -f "$inc/skills-sent" ] && break; sleep 1; done
+[ -f "$inc/skills-sent" ] || echo "   the Mac sent none within 10 minutes: the check below shows only what is pushed"
+
 echo "== skills"
 skills="$HOME/.claude/skills"
+[ "$harness" != opencode ] || skills="$HOME/.agents/skills"
 mkdir -p "$skills" "$inc/copies"
 [ ! -f "$inc/copies.tar" ] || tar -C "$inc/copies" -xf "$inc/copies.tar" --warning=no-unknown-keyword --no-same-owner
-want=" "
+want=" " want_commands=" "
 while IFS=$'\t' read -r kind a b c; do
   case "$kind" in
     skill)
@@ -109,9 +182,15 @@ while IFS=$'\t' read -r kind a b c; do
     copy)
       want+="$a "
       rm -rf "${skills:?}/$a"; mv "$inc/copies/$a" "$skills/$a" ;;
+    command)
+      want_commands+="$a "
+      [ -n "$b" ] || continue
+      [ -f "$b" ] || { bad "command $a: $b is not in the box (is it pushed?)"; continue; }
+      mkdir -p "$agent_home/commands"
+      if [ "$(readlink "$agent_home/commands/$a" 2>/dev/null)" != "$b" ]; then rm -f "$agent_home/commands/$a"; ln -s "$b" "$agent_home/commands/$a"; fi ;;
     link)
-      [ -e "$b" ] || { bad "~/.claude/$a: $b is not in the box (is it pushed?)"; continue; }
-      if [ "$(readlink "$HOME/.claude/$a" 2>/dev/null)" != "$b" ]; then rm -rf "${HOME:?}/.claude/$a"; ln -s "$b" "$HOME/.claude/$a"; fi ;;
+      [ -e "$b" ] || { bad "$agent_home/$a: $b is not in the box (is it pushed?)"; continue; }
+      if [ "$(readlink "$agent_home/$a" 2>/dev/null)" != "$b" ]; then rm -rf "${agent_home:?}/$a"; ln -s "$b" "$agent_home/$a"; fi ;;
   esac
 done <<<"$manifest"
 for e in "$skills"/*; do
@@ -119,15 +198,21 @@ for e in "$skills"/*; do
   [ -f "$e/SKILL.md" ] || continue
   case "$want" in *" $n "*) ;; *) rm -rf "$e"; echo "   removed $n (not on the Mac)" ;; esac
 done
+for e in "$agent_home"/commands/*.md; do
+  [ -e "$e" ] || [ -L "$e" ] || continue
+  n="$(basename "$e")"
+  case "$want_commands" in *" $n "*) ;; *) rm -f "$e"; echo "   removed the command $n (not on the Mac)" ;; esac
+done
 # file by file: ~/.claude is a link onto the disk, which a recursive copy would not enter
 if [ -d "$inc/home" ]; then
   (cd "$inc/home" && find . -type f) | while read -r f; do
     mkdir -p "$(dirname "$HOME/$f")" && cp "$inc/home/$f" "$HOME/$f"
   done
 fi
-echo "   $(wc -w <<<"$want" | tr -d ' ') skills, the same as the Mac"
+echo "   $(wc -w <<<"$want" | tr -d ' ') skills and $(wc -w <<<"$want_commands" | tr -d ' ') commands, the same as the Mac"
 
 echo "== plugins"
+if [ "$harness" = claude ]; then
 markets="$(claude plugin marketplace list --json 2>/dev/null || echo '[]')"
 while IFS=$'\t' read -r kind a b c; do
   [ "$kind" = market ] || continue
@@ -152,6 +237,15 @@ for id in $(jq -r '.[].id' <<<"$installed"); do
   awk -F'\t' -v id="$id" '$1 == "plugin" && $2 == id { f = 1 } END { exit !f }' <<<"$manifest" \
     || echo "   note: the plugin $id is in the box but not on the Mac"
 done
+fi
+
+echo "== $harness settings"
+# the skills repo's own installer sets the Claude Code settings it owns, from the updated mirror
+while IFS=$'\t' read -r kind a b c; do
+  [ "$kind" = harness ] || continue
+  [ -x "$a" ] || { bad "the settings installer $a is not in the box (is it pushed?)"; continue; }
+  "$a" >/dev/null && echo "   set by $a" || bad "the settings installer $a failed"
+done <<<"$manifest"
 
 echo "== settings"
 mac_home="$(field mac_home)" mac_ws="$(field mac_workspace)"
@@ -161,7 +255,7 @@ for f in $files; do
   while IFS=$'\t' read -r _ from to; do
     sed -i "s|$from|$to|g" "$dest/.workspace/$f"
   done < <(awk -F'\t' '$1 == "path" { print length($2) "\t" $2 "\t" $3 }' <<<"$manifest" | sort -rn)
-  sed -i -e "s|$mac_ws/|$dest/|g" -e "s|$mac_home/|$HOME/|g" "$dest/.workspace/$f"
+  sed -i -e "s|\"$mac_ws\"|\"$dest\"|g" -e "s|$mac_ws/|$dest/|g" -e "s|$mac_home/|$HOME/|g" "$dest/.workspace/$f"
   echo "   rewrote Mac paths in .workspace/${f#./}"
 done
 left="$(cd "$dest/.workspace" && grep -rlIF --exclude='*.bak*' "$mac_home/" . || true)"
@@ -176,8 +270,37 @@ for key in SLACK_APP_TOKEN SLACK_BOT_TOKEN LINEAR_API_KEY; do
 done
 src="$(sed -n 's/^ *source_dir: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' "$cfg" 2>/dev/null | head -n 1)"
 [ -d "$src" ] || bad "service.source_dir of config.yaml is not a folder in the box: $src"
+if [ "$harness" = opencode ]; then
+  for f in "$agent_home"/*.json "$agent_home"/*.jsonc; do
+    [ -f "$f" ] || continue
+    while IFS=$'\t' read -r _ from to; do
+      sed -i "s|$from|$to|g" "$f"
+    done < <(awk -F'\t' '$1 == "path" { print length($2) "\t" $2 "\t" $3 }' <<<"$manifest" | sort -rn)
+    sed -i -e "s|$mac_home/|$HOME/|g" "$f"
+  done
+  if ! jq -e 'length > 0' "$HOME/.local/share/opencode/auth.json" >/dev/null 2>&1; then
+    opencode auth login || die "the OpenCode sign-in did not finish"
+  fi
+fi
+
+echo "== base directory"
+# the box's base directory of this workspace: settings.json base_dir and the local index
+st="$dest/.workspace/settings.json"
+if ! jq -e --arg d "$dest" '.base_dir == $d' "$st" >/dev/null 2>&1; then
+  tmp="$(mktemp "$st.XXXXXX")"
+  jq --arg d "$dest" '.base_dir = $d' "$st" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$st" \
+    || bad "cannot set base_dir in .workspace/settings.json"
+fi
+index="$HOME/.agents/sadensmol-workspaces.json"
+mkdir -p "$(dirname "$index")"
+[ -f "$index" ] || echo '{}' > "$index"
+tmp="$(mktemp "$index.XXXXXX")"
+jq --arg n "$ws" --arg d "$dest" '.[$n] = $d' "$index" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$index" \
+  || bad "cannot record $dest in $index"
+echo "   $dest"
 
 echo "== folder trust"
+if [ "$harness" = claude ]; then
 dir="$(readlink -f "$dest")"
 conf="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
 [ -f "$conf" ] || echo '{}' > "$conf"
@@ -187,11 +310,16 @@ if [ "$(jq -r --arg d "$dir" '.projects[$d].hasTrustDialogAccepted // false' "$c
     || bad "cannot record the folder trust of $dir"
 fi
 echo "   $dir is trusted"
+fi
 
 rm -rf "$inc/copies" "$inc/copies.tar" "$inc/home"
 [ "$problems" = 0 ] || hold
 echo done > "$status"
 echo "== the workspace is ready"
 if [ "$mode" = main ]; then
+  printf '%s\n' "$harness" > "$dest/.workspace/autopilot/harness"
+  if [ "$harness" = opencode ]; then
+    cd "$dest" && exec zsh -lc 'opencode --prompt /autopilot'
+  fi
   cd "$dest" && exec zsh -lc 'claude /autopilot'
 fi

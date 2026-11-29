@@ -5,20 +5,28 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"bufio"
 	"io"
+	"math"
+	"net/http"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog/log"
 	"github.com/slack-go/slack"
 	"github.com/slack-go/slack/socketmode"
 
+	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/agterm"
 	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
+	controllertestpage "github.com/sadensmol/autopilot/internal/controller/testpage"
 	"github.com/sadensmol/autopilot/internal/gate"
 	"github.com/sadensmol/autopilot/internal/gate/profile"
 	"github.com/sadensmol/autopilot/internal/gh"
@@ -27,6 +35,8 @@ import (
 	"github.com/sadensmol/autopilot/internal/repository"
 	"github.com/sadensmol/autopilot/internal/shell"
 	"github.com/sadensmol/autopilot/internal/slackpost"
+	"github.com/sadensmol/autopilot/internal/testslot"
+	"github.com/sadensmol/autopilot/internal/tunnel"
 	"github.com/sadensmol/autopilot/internal/usecase"
 )
 
@@ -102,6 +112,30 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	poster := slackpost.NewPoster(api)
 	linearClient := linear.NewClient(linear.DefaultEndpoint, settings.LinearAPIKey, nil)
 	agtermClient := agterm.New("agtermctl", agtermSocket)
+	starterCtx, stopStarter := context.WithCancel(ctx)
+	starter := usecase.NewRunStarter(usecase.RunStarterData{
+		WorkspaceFolder:  settings.WorkspaceFolder,
+		Registry:         registry,
+		RepoPath:         settings.RepoPath,
+		AgtermWorkspace:  registry.AgtermWorkspace,
+		OwnerID:          settings.Owner.SlackUserID,
+		Linear:           linearClient,
+		Slack:            poster,
+		Runs:             repository.NewRun(db),
+		Requests:         repository.NewIntakeRequest(db),
+		Worktrees:        git.New(),
+		Sessions:         agtermClient,
+		Now:              timeNow,
+		Background:       starterCtx,
+		PollInterval:     startPollInterval,
+		RealizedAttempts: realizedAttempts,
+		DialogAttempts:   dialogAttempts,
+	})
+	defer func() {
+		// the watches end with starterCtx; a serve that fails earlier must stop them before the store closes
+		stopStarter()
+		starter.Wait()
+	}()
 	asks := usecase.NewAsk(usecase.AskData{
 		OwnerID:  settings.Owner.SlackUserID,
 		Registry: registry,
@@ -110,6 +144,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Runs:     repository.NewRun(db),
 		Asks:     repository.NewAsk(db),
 		Sessions: agtermClient,
+		Waker:    starter,
 		Now:      timeNow,
 		Sleep:    sleepContext,
 	})
@@ -123,7 +158,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Runs:     repository.NewRun(db),
 		Asks:     repository.NewAsk(db),
 		Guard:    asks,
-		Sessions: agtermClient,
+		Waker:    starter,
 		Now:      timeNow,
 	})
 	mux.Register(socket.VerbStatus, socket.NewStatusHandler(status))
@@ -139,16 +174,47 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbRed, socket.NewRedHandler(gates))
 	mux.Register(socket.VerbGate, socket.NewGateHandler(gates))
 	ghClient := gh.New("gh", ghTimeout)
-	prOpen := usecase.NewPROpen(usecase.PROpenData{
-		Registry: registry,
-		GH:       ghClient,
-		OwnerID:  settings.Owner.SlackUserID,
-		Slack:    poster,
-		Runs:     repository.NewRun(db),
-		Verdicts: repository.NewVerdict(db),
-		Guard:    asks,
-		Now:      timeNow,
+	pageURL, appURLs := openTunnels(ctx, settings, registry)
+	testPages := usecase.NewTestPages(pageURL, registry)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("cannot find the home folder for the test slot: %w", err)
+	}
+	prTest := usecase.NewPRTest(usecase.PRTestData{
+		Workspace:       registry.AgtermWorkspace,
+		WorkspaceFolder: settings.WorkspaceFolder,
+		Registry:        registry,
+		RepoPath:        settings.RepoPath,
+		Git:             git.New(),
+		Shell:           shell.New(),
+		Slots:           testslot.New(filepath.Join(home, testSlotFolder)),
+		Slack:           poster,
+		OwnerID:         settings.Owner.SlackUserID,
+		TestPages:       testPages,
+		Runs:            repository.NewRun(db),
+		HTTP:            &http.Client{Timeout: testProbeTimeout},
+		AppURLs:         appURLs,
+		FreeMemory:      memAvailable,
+		Background:      ctx,
+		Timeout:         testTimeout,
+		PollInterval:    testPollInterval,
+		Sleep:           sleepContext,
+		Now:             timeNow,
 	})
+	defer prTest.Wait()
+	prOpen := usecase.NewPROpen(usecase.PROpenData{
+		Registry:  registry,
+		GH:        ghClient,
+		OwnerID:   settings.Owner.SlackUserID,
+		Slack:     poster,
+		Runs:      repository.NewRun(db),
+		Verdicts:  repository.NewVerdict(db),
+		Guard:     asks,
+		TestPages: testPages,
+		Tests:     prTest,
+		Now:       timeNow,
+	})
+	mux.Register(socket.VerbRework, socket.NewReworkHandler(prOpen))
 	mux.Register(socket.VerbPR, socket.NewPRHandler(prOpen))
 	mux.Register(socket.VerbManual, socket.NewManualHandler(prOpen))
 	heartbeat := usecase.NewHeartbeat(usecase.HeartbeatData{
@@ -174,6 +240,19 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		}
 	}()
 
+	if settings.TestPage.Listen != "" {
+		testPageCtx, stopTestPage := context.WithCancel(ctx)
+		testPageDone := make(chan error, 1)
+		go func() {
+			testPageDone <- controllertestpage.Serve(testPageCtx, settings.TestPage.Listen, controllertestpage.Handler(prTest))
+		}()
+		defer func() {
+			stopTestPage()
+			if err := <-testPageDone; err != nil {
+				log.Error().Err(err).Msg("test page stopped with an error")
+			}
+		}()
+	}
 	prWatch := usecase.NewPRWatch(usecase.PRWatchData{
 		Registry:  registry,
 		Interval:  time.Duration(settings.PRPollMinutes) * time.Minute,
@@ -183,10 +262,12 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Runs:      repository.NewRun(db),
 		Asks:      asks,
 		Sessions:  agtermClient,
+		Waker:     starter,
 		GH:        ghClient,
 		Worktrees: git.New(),
 		RepoPath:  settings.RepoPath,
 		Guard:     asks,
+		Tests:     prTest,
 		Now:       timeNow,
 		Sleep:     sleepContext,
 	})
@@ -205,12 +286,16 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Runs:   repository.NewRun(db),
 	})))
 	mux.Register(socket.VerbCancel, socket.NewCancelHandler(canceller))
+	testReplies := new(startingIntake)
+	mux.Register(socket.VerbTestAnswer, socket.NewTestAnswerHandler(testReplies))
+	mux.Register(socket.VerbTestBug, socket.NewTestBugHandler(testReplies))
 	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
-		GH:      ghClient,
-		OwnerID: settings.Owner.SlackUserID,
-		Slack:   poster,
-		Runs:    repository.NewRun(db),
-		Now:     timeNow,
+		GH:        ghClient,
+		OwnerID:   settings.Owner.SlackUserID,
+		Slack:     poster,
+		Runs:      repository.NewRun(db),
+		TestPages: testPages,
+		Now:       timeNow,
 	})
 	mux.Register(socket.VerbFix, socket.NewFixHandler(usecase.NewFixMerge(usecase.FixMergeData{
 		Registry: registry,
@@ -277,23 +362,10 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	if key := workspaceKey(auth.URL); key != strings.ToLower(registry.Slack.Workspace) {
 		return fmt.Errorf("slack start check: bot workspace %q, configured slack.workspace %q", key, registry.Slack.Workspace)
 	}
+	if err := prMerge.RefreshCards(ctx); err != nil {
+		log.Warn().Err(err).Msg("cannot refresh the open PR cards")
+	}
 
-	starter := usecase.NewRunStarter(usecase.RunStarterData{
-		WorkspaceFolder:  settings.WorkspaceFolder,
-		RepoPath:         settings.RepoPath,
-		AgtermWorkspace:  registry.AgtermWorkspace,
-		Linear:           linearClient,
-		Slack:            poster,
-		Runs:             repository.NewRun(db),
-		Requests:         repository.NewIntakeRequest(db),
-		Worktrees:        git.New(),
-		Sessions:         agtermClient,
-		Now:              timeNow,
-		Background:       ctx,
-		PollInterval:     startPollInterval,
-		RealizedAttempts: realizedAttempts,
-		DialogAttempts:   dialogAttempts,
-	})
 	intake := usecase.NewIntake(usecase.IntakeData{
 		BotUserID:       auth.UserID,
 		Registry:        registry,
@@ -305,9 +377,14 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Requests:        repository.NewIntakeRequest(db),
 		Starter:         starter,
 		Replies:         asks,
+		Tests:           prTest,
 		Usable:          profile.Usable,
+		AgtermWorkspace: registry.AgtermWorkspace,
+		Sessions:        agtermClient,
+		FilesDir:        filepath.Join(settingsDir, testReplyFolder),
 		Now:             timeNow,
 	})
+	testReplies.intake.Store(intake)
 	channelIDs := make([]string, 0, len(served))
 	for id := range served {
 		channelIDs = append(channelIDs, id)
@@ -318,22 +395,83 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Intake:     intake,
 		Canceller:  canceller,
 		Merger:     prMerge,
+		Tester:     prTest,
 	})
+	starter.ReviveStuck(ctx, served)
 	socket := socketmode.New(api)
 	log.Info().Msgf("serving %d channel(s)", len(channelIDs))
 	err = controllerslack.Listen(ctx, socket, socket.Events, handler)
 	handler.Wait()
-	starter.Wait()
 	return err
 }
 
+// startingIntake takes the test reply verbs from the start of the socket; the intake exists only after the start
+// checks, so a verb sent before that is refused.
+type startingIntake struct {
+	intake atomic.Pointer[usecase.Intake]
+}
+
+var errIntakeStarting = errors.New("the service is still starting: try again in a minute")
+
+func (s *startingIntake) AnswerTestReply(ctx context.Context, id int64, answer string) error {
+	intake := s.intake.Load()
+	if intake == nil {
+		return errIntakeStarting
+	}
+	return intake.AnswerTestReply(ctx, id, answer)
+}
+
+func (s *startingIntake) FileTestBug(ctx context.Context, id int64, summary, why string) error {
+	intake := s.intake.Load()
+	if intake == nil {
+		return errIntakeStarting
+	}
+	return intake.FileTestBug(ctx, id, summary, why)
+}
+
 const (
+	// testReplyFolder, in the settings folder, keeps the files of the test thread replies the control room reads.
+	testReplyFolder   = "test-replies"
 	startPollInterval = 5 * time.Second
 	heartbeatTick     = time.Minute
 	ghTimeout         = time.Minute
 	realizedAttempts  = 720 // one hour for a sleeping Mac
 	dialogAttempts    = 12  // one minute after the session is realized
+	testTimeout       = time.Hour
+	testPollInterval  = 5 * time.Second
+	testProbeTimeout  = 5 * time.Second
+	// testSlotFolder is under the home folder, so every service of the device shares the one test slot.
+	testSlotFolder = ".local/state/autopilot"
 )
+
+// memAvailable reads MemAvailable of /proc/meminfo, in bytes. A system without /proc/meminfo, such as macOS, has
+// no limit here.
+func memAvailable() (uint64, error) {
+	f, err := os.Open("/proc/meminfo")
+	if errors.Is(err, os.ErrNotExist) {
+		return math.MaxUint64, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("cannot read /proc/meminfo: %w", err)
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 || fields[0] != "MemAvailable:" {
+			continue
+		}
+		kib, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("cannot parse MemAvailable %q: %w", fields[1], err)
+		}
+		return kib << 10, nil
+	}
+	if err := sc.Err(); err != nil {
+		return 0, fmt.Errorf("cannot read /proc/meminfo: %w", err)
+	}
+	return 0, errors.New("/proc/meminfo has no MemAvailable")
+}
 
 // scrubAgtermEnv removes every AGTERM_* variable, so the service never reports to the session that started it.
 func scrubAgtermEnv() {
@@ -352,4 +490,53 @@ func workspaceKey(workspaceURL string) string {
 	}
 	key, _, _ := strings.Cut(u.Hostname(), ".")
 	return strings.ToLower(key)
+}
+
+// tunnelWait is how long a quick tunnel may take to print its public URL.
+const tunnelWait = time.Minute
+
+// openTunnels gives the test page address and the public address of each test app. Without test_page.tunnel it is
+// test_page.url and no app address. With it, it opens a cloudflared quick tunnel to the page and one to the app of
+// each repo with a test; they run until ctx ends. A tunnel that does not open is logged: the cards then show no
+// Test button, or the app's own URL.
+func openTunnels(ctx context.Context, settings config.Settings, registry config.Registry) (string, map[string]string) {
+	if settings.TestPage.Tunnel != config.TunnelCloudflared {
+		return settings.TestPage.URL, nil
+	}
+	_, port, err := net.SplitHostPort(settings.TestPage.Listen)
+	if err != nil {
+		log.Error().Err(err).Msgf("cannot read the port of test_page.listen %q: the cards show no Test button", settings.TestPage.Listen)
+		return "", nil
+	}
+	pageURL, err := tunnel.Open(ctx, "cloudflared", "http://127.0.0.1:"+port, tunnelWait)
+	if err != nil {
+		log.Error().Err(err).Msg("cannot open the tunnel to the test page: the cards show no Test button")
+		return "", nil
+	}
+	log.Info().Msgf("test page tunnel: %s", pageURL)
+	appURLs := map[string]string{}
+	for _, project := range registry.Projects {
+		for _, repo := range project.Repos {
+			if !repo.Test.Enabled() {
+				continue
+			}
+			probe, err := url.Parse(repo.Test.Probe())
+			if err != nil {
+				log.Error().Err(err).Msgf("cannot read the test URL of %s", repo.Name)
+				continue
+			}
+			public, err := tunnel.Open(ctx, "cloudflared", probe.Scheme+"://"+probe.Host, tunnelWait)
+			if err != nil {
+				log.Error().Err(err).Msgf("cannot open the tunnel to the test app of %s: its page shows %s", repo.Name, repo.Test.URL)
+				continue
+			}
+			if browser, err := url.Parse(repo.Test.URL); err == nil {
+				public += browser.RequestURI()
+				public = strings.TrimSuffix(public, "/")
+			}
+			appURLs[repo.Name] = public
+			log.Info().Msgf("test app tunnel of %s: %s", repo.Name, public)
+		}
+	}
+	return pageURL, appURLs
 }

@@ -12,6 +12,10 @@ import (
 
 const workTimeout = 10 * time.Minute
 
+// contentSubtypes are the message subtypes that carry what the author wrote: a plain message, one
+// with files attached, a /me message and a thread reply also sent to the channel.
+var contentSubtypes = []string{"", "file_share", "me_message", "thread_broadcast"}
+
 // Message is one owner message in a served channel.
 type Message struct {
 	ChannelID string
@@ -20,12 +24,33 @@ type Message struct {
 	TS        string
 	// ThreadTS is empty for a top-level message.
 	ThreadTS string
+	Files    []File
+}
+
+// File is a file attached to a message; URL needs the bot token and the files:read scope.
+type File struct {
+	Name     string
+	Mimetype string
+	URL      string
 }
 
 // IIntake takes the owner's messages: a top-level one is a new request, a thread reply may answer an ask.
 type IIntake interface {
 	NewRequest(ctx context.Context, m Message) error
 	ThreadReply(ctx context.Context, m Message) error
+	FixBugs(ctx context.Context, c BugClick) error
+	CancelBugs(ctx context.Context, c BugClick) error
+	ReplaceMainTest(ctx context.Context, c ReplaceMainTestClick) error
+}
+
+// BugClick is a click on the Fix or Cancel button of a bug card in a test thread.
+type BugClick struct {
+	ThreadTS  string
+	IssueKey  string
+	ChannelID string
+	MessageTS string
+	// CardText is the plain text of the clicked card, so the card can be redrawn without its buttons.
+	CardText string
 }
 
 // CancelClick is a click on a card's Cancel button.
@@ -51,12 +76,50 @@ type IMerger interface {
 	Merge(ctx context.Context, c MergeClick) error
 }
 
+// TestClick is a click on the Test button of a PR card.
+type TestClick struct {
+	IssueKey  string
+	PRURL     string
+	ChannelID string
+}
+
+// StopTestClick is a click on the Stop test button of a started test.
+type StopTestClick struct {
+	IssueKey  string
+	Repo      string
+	ChannelID string
+}
+
+// StopMainTestClick is a click on the Stop test button of a default branch test that a test command started.
+type StopMainTestClick struct {
+	ThreadTS  string
+	Repo      string
+	ChannelID string
+}
+
+// ReplaceMainTestClick is a click on the button of a test command that found the device busy: it stops the test
+// that holds the device and starts the default branch test of the thread.
+type ReplaceMainTestClick struct {
+	ThreadTS  string
+	Repo      string
+	ChannelID string
+}
+
+type ITester interface {
+	Test(ctx context.Context, c TestClick) error
+	// ReplaceClick stops the test that holds the device and starts the PR test of the click.
+	ReplaceClick(ctx context.Context, c TestClick) error
+	StopClick(ctx context.Context, c StopTestClick) error
+	StopMainClick(ctx context.Context, c StopMainTestClick) error
+}
+
 type HandlerData struct {
 	OwnerID    string
 	ChannelIDs []string
 	Intake     IIntake
 	Canceller  ICanceller
 	Merger     IMerger
+	Tester     ITester
 }
 
 // Handler gates events to the owner and the served channels, then runs the work after the ack.
@@ -66,6 +129,7 @@ type Handler struct {
 	intake     IIntake
 	canceller  ICanceller
 	merger     IMerger
+	tester     ITester
 	background context.Context
 	pending    sync.WaitGroup
 }
@@ -78,6 +142,7 @@ func NewHandler(background context.Context, d HandlerData) *Handler {
 		intake:     d.Intake,
 		canceller:  d.Canceller,
 		merger:     d.Merger,
+		tester:     d.Tester,
 		background: background,
 	}
 }
@@ -93,11 +158,12 @@ func (h *Handler) served(channelID string) bool {
 
 // Message takes a message event; only a plain message of the owner in a served channel counts.
 func (h *Handler) Message(ctx context.Context, e *slackevents.MessageEvent) {
-	// a subtype marks an edit, a delete, a join or a bot post; none of them is a request
-	if e.SubType != "" || e.BotID != "" || e.User != h.ownerID || !h.served(e.Channel) {
+	log.Ctx(ctx).Debug().Msgf("slack message %s in %s from %s, subtype %q, served %t", e.TimeStamp, e.Channel, e.User, e.SubType, h.served(e.Channel))
+	// other subtypes mark an edit, a delete, a join or a channel change; none of them is a request
+	if !slices.Contains(contentSubtypes, e.SubType) || e.BotID != "" || e.User != h.ownerID || !h.served(e.Channel) {
 		return
 	}
-	m := Message{ChannelID: e.Channel, UserID: e.User, Text: e.Text, TS: e.TimeStamp}
+	m := Message{ChannelID: e.Channel, UserID: e.User, Text: e.Text, TS: e.TimeStamp, Files: filesOf(e)}
 	if e.ThreadTimeStamp != "" && e.ThreadTimeStamp != e.TimeStamp {
 		m.ThreadTS = e.ThreadTimeStamp
 	}
@@ -114,4 +180,15 @@ func (h *Handler) Message(ctx context.Context, e *slackevents.MessageEvent) {
 			log.Ctx(workCtx).Error().Err(err).Msgf("cannot handle message %s in %s", m.TS, m.ChannelID)
 		}
 	})
+}
+
+func filesOf(e *slackevents.MessageEvent) []File {
+	if e.Message == nil {
+		return nil
+	}
+	files := make([]File, 0, len(e.Message.Files))
+	for _, f := range e.Message.Files {
+		files = append(files, File{Name: f.Name, Mimetype: f.Mimetype, URL: f.URLPrivateDownload})
+	}
+	return files
 }

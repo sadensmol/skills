@@ -1,0 +1,27 @@
+#!/bin/bash
+# autopilot-connect [SIZE] — what the Mac runs in a new agterm session of the box (scripts/remote.sh): open the
+# disk when it is closed, sign in to Claude and GitHub when signed out, then start every workspace's
+# control room. Every prompt is answered by the owner at this terminal.
+set -euo pipefail
+if [ "$(sudo -n /usr/local/sbin/autopilot-disk status)" != open ]; then
+  autopilot-unlock "${1:-}"
+fi
+for dir in "$HOME"/workspaces/*/; do
+  [ -f "$dir/.workspace/autopilot/config.yaml" ] || continue
+  harness="$(cat "$dir/.workspace/autopilot/harness" 2>/dev/null || echo claude)"
+  case "$harness" in
+    claude)
+      if ! claude auth status --json 2>/dev/null | jq -e '.loggedIn == true' >/dev/null; then claude auth login; fi ;;
+    opencode)
+      if ! jq -e 'length > 0' "$HOME/.local/share/opencode/auth.json" >/dev/null 2>&1; then opencode auth login; fi ;;
+    *) echo "invalid autopilot harness" >&2; exit 1 ;;
+  esac
+done
+if ! gh auth status >/dev/null 2>&1; then
+  echo "== sign in to GitHub: open https://github.com/login/device on your Mac and type the code below"
+  # no terminal on stdin: gh asks nothing, prints the one-time code and waits for the browser step
+  gh auth login --hostname github.com --git-protocol https --web </dev/null
+fi
+gh auth setup-git >/dev/null
+autopilot-start-workspaces
+echo "== the box is ready"

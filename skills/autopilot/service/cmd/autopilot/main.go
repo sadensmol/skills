@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/slack-go/slack"
@@ -34,7 +35,7 @@ func main() {
 
 func run(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: autopilot version | check-config | check-linear | check-products | serve | supervise | plan | wave | say | <verb>")
+		fmt.Fprintln(os.Stderr, "usage: autopilot version | check-config | check-linear | check-products | serve | supervise | work | criteria | item | <verb>")
 		return exitUsage
 	}
 	switch args[0] {
@@ -167,6 +168,16 @@ func loadConfig(settingsDir string) (config.Settings, config.Registry, error) {
 	registry, err := config.LoadRegistry(settings.WorkspaceFolder)
 	if err != nil {
 		return config.Settings{}, config.Registry{}, fmt.Errorf("registry: %w", err)
+	}
+	if settings.TestPage.URL == "" && settings.TestPage.Tunnel == "" {
+		for _, p := range registry.Projects {
+			for _, r := range p.Repos {
+				if r.Test.Enabled() {
+					return config.Settings{}, config.Registry{}, fmt.Errorf("settings: repo %s has a test, so key test_page is required in %s",
+						r.Name, filepath.Join(settingsDir, "config.yaml"))
+				}
+			}
+		}
 	}
 	return settings, registry, nil
 }

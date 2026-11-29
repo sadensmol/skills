@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ type IPROpenRuns interface {
 	SetPRWatch(ctx context.Context, key domain.IssueKey, repo string, w domain.PRWatch, now time.Time) error
 	SetPRCard(ctx context.Context, key domain.IssueKey, repo string, card domain.PRCard, now time.Time) error
 	SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error
+	Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error)
 }
 
 // IPROpenVerdicts reads the gate verdicts.
@@ -36,6 +38,7 @@ type IPROpenGit interface {
 
 // IPROpenSlack is the part of the Slack poster that a PR registration uses.
 type IPROpenSlack interface {
+	IPRCardSlack
 	Mention(ctx context.Context, channelID, threadTS, userID, text string) error
 	PRCard(ctx context.Context, channelID, threadTS string, c slackpost.PRCard) (string, error)
 }
@@ -49,7 +52,11 @@ type PROpenData struct {
 	Runs     IPROpenRuns
 	Verdicts IPROpenVerdicts
 	Guard    IRunGuard
-	Now      func() time.Time
+	// TestPages gives the Test button of a repo that can be tried before the merge.
+	TestPages TestPages
+	// Tests, when set, closes the test of the version that a rework replaces.
+	Tests IPRTests
+	Now   func() time.Time
 }
 
 // PROpen records the PR of a run and hands it to the owner with the manual checks of the latest verdict.
@@ -99,18 +106,66 @@ func (p *PROpen) Open(ctx context.Context, key domain.IssueKey, rawURL string) e
 	if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return fmt.Errorf("cannot read the verdict of %s in run %s: %w", ref.Repo, key, err)
 	}
-	card := slackpost.PRCard{IssueKey: string(key), PRURL: prURL, UserID: p.d.OwnerID, Text: prOpenText(prURL, verdict)}
+	return p.postCard(ctx, run, ref, prOpenText(prURL, verdict))
+}
+
+// postCard posts the PR card with its buttons to the thread and stores it.
+func (p *PROpen) postCard(ctx context.Context, run domain.Run, ref gh.PRRef, text string) error {
+	card := slackpost.PRCard{IssueKey: string(run.IssueKey), PRURL: ref.URL(), Repo: ref.Repo, UserID: p.d.OwnerID, Text: text,
+		TestURL: p.d.TestPages.URL(run, ref.Repo)}
 	ts, err := p.d.Slack.PRCard(ctx, run.ChannelID, run.ThreadTS, card)
 	if err != nil {
 		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 	}
 	// the card is posted: a second call would post it again, and without the stored card only its redraw is lost
-	if err := p.d.Runs.SetPRCard(ctx, key, ref.Repo, domain.PRCard{TS: ts, Text: card.Text}, p.d.Now()); err != nil {
-		log.Error().Ctx(ctx).Err(err).Msgf("cannot store the PR card of %s in run %s", prURL, key)
+	if err := p.d.Runs.SetPRCard(ctx, run.IssueKey, ref.Repo, domain.PRCard{TS: ts, Text: card.Text}, p.d.Now()); err != nil {
+		log.Error().Ctx(ctx).Err(err).Msgf("cannot store the PR card of %s in run %s", ref.URL(), run.IssueKey)
 	}
 	if err := p.d.Runs.SetLastPostAt(ctx, run.IssueKey, p.d.Now()); err != nil {
 		return fmt.Errorf("cannot store the post time of run %s: %w", run.IssueKey, err)
 	}
+	return nil
+}
+
+// Reworked tells the owner in the thread that the rework of a registered PR is pushed, with what changed and a new
+// card: its Test button starts the new version. The test of the old version is closed and the old card loses its
+// buttons. The watch of the PR stays as it is, so feedback that was pointed at once is not pointed at again.
+func (p *PROpen) Reworked(ctx context.Context, key domain.IssueKey, rawURL, summary string) error {
+	if strings.TrimSpace(summary) == "" {
+		return errors.New("the rework needs a line that says what changed")
+	}
+	ref, err := gh.ParsePRURL(rawURL)
+	if err != nil {
+		return err
+	}
+	defer p.d.Guard.LockRun(key)()
+	run, err := p.activeRun(ctx, key)
+	if err != nil {
+		return err
+	}
+	repos, err := p.d.Runs.Repos(ctx, key)
+	if err != nil {
+		return fmt.Errorf("cannot read the repos of run %s: %w", key, err)
+	}
+	i := slices.IndexFunc(repos, func(r domain.RunRepo) bool { return r.PRURL == ref.URL() })
+	if i < 0 {
+		return fmt.Errorf("%s is not a PR of run %s: register it with autopilot pr first", ref.URL(), key)
+	}
+	verdict, err := p.d.Verdicts.Latest(ctx, key, ref.Repo)
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		return fmt.Errorf("cannot read the verdict of %s in run %s: %w", ref.Repo, key, err)
+	}
+	if p.d.Tests != nil {
+		// the new version can be tested only when the old one is closed, but the owner must hear of it anyway
+		if _, err := p.d.Tests.CloseFor(ctx, run, ref.Repo); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot close the old test of %s in run %s", ref.Repo, key)
+			summary = fmt.Sprintf("%s\nCould not close the old test: %s", summary, err)
+		}
+	}
+	if err := p.postCard(ctx, run, ref, reworkText(ref.URL(), summary, verdict)); err != nil {
+		return err
+	}
+	prCards{slack: p.d.Slack, ownerID: p.d.OwnerID}.redraw(ctx, run, repos[i], prCardReplaced, "")
 	return nil
 }
 
@@ -146,8 +201,20 @@ func (p *PROpen) mention(ctx context.Context, run domain.Run, text string) error
 }
 
 func prOpenText(prURL string, verdict domain.Verdict) string {
+	return withManualChecks(fmt.Sprintf("✅ PR ready: %s", prURL), verdict)
+}
+
+func reworkText(prURL, summary string, verdict domain.Verdict) string {
+	version := ""
+	if verdict.SHA != "" {
+		version = fmt.Sprintf(" (%s)", domain.ShortSHA(verdict.SHA))
+	}
+	return withManualChecks(fmt.Sprintf("🔁 Rework done%s: %s\n%s", version, summary, prURL), verdict)
+}
+
+func withManualChecks(text string, verdict domain.Verdict) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "✅ PR ready: %s", prURL)
+	b.WriteString(text)
 	if len(verdict.Manual) > 0 {
 		b.WriteString("\nCheck by hand before you merge:")
 		for _, m := range verdict.Manual {

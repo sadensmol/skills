@@ -62,5 +62,7 @@ workspace starts **no infra**: `sadensmol-task` → *Running infra* does not app
 
 ## Session branches
 
-The rule is `sadensmol-task` → *Session branches*. Here: one runner per test or lint
-command of the project, a fixer on `RED`; one runner per PR if it has checks.
+The rule is `sadensmol-task` → *Session branches*. Run commands and waits through
+`references/checks.md`, with one completion path per independent batch. A failure that
+needs judgment gets a diagnostic branch, then a fixer when needed. Do not start a
+model agent for every test command or waiting PR.

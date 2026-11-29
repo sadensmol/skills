@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -26,10 +27,30 @@ ON CONFLICT (channel_id, request_ts) DO NOTHING`,
 	if err != nil {
 		return domain.IntakeRequest{}, fmt.Errorf("cannot claim request %s in %s: %w", requestTS, channelID, err)
 	}
+	return r.Find(ctx, channelID, requestTS)
+}
+
+// ClaimTest records a test command of repo when the message is new and returns its row either way.
+func (r *IntakeRequest) ClaimTest(ctx context.Context, channelID, requestTS, repo string, now time.Time) (domain.IntakeRequest, error) {
+	_, err := r.db.ExecContext(ctx, `
+INSERT INTO intake_request (channel_id, request_ts, state, test_repo, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT (channel_id, request_ts) DO NOTHING`,
+		channelID, requestTS, domain.IntakeClaimed, repo, formatTime(now), formatTime(now))
+	if err != nil {
+		return domain.IntakeRequest{}, fmt.Errorf("cannot claim request %s in %s: %w", requestTS, channelID, err)
+	}
+	return r.Find(ctx, channelID, requestTS)
+}
+
+// Find returns the row of a message, or domain.ErrNotFound when intake never took it.
+func (r *IntakeRequest) Find(ctx context.Context, channelID, requestTS string) (domain.IntakeRequest, error) {
 	req := domain.IntakeRequest{ChannelID: channelID, RequestTS: requestTS}
-	err = r.db.QueryRowContext(ctx, `
-SELECT state, issue_id, issue_key, issue_title, issue_url FROM intake_request WHERE channel_id = ? AND request_ts = ?`,
-		channelID, requestTS).Scan(&req.State, &req.Issue.ID, &req.Issue.Key, &req.Issue.Title, &req.Issue.URL)
+	err := r.db.QueryRowContext(ctx, `
+SELECT state, issue_id, issue_key, issue_title, issue_url, test_repo FROM intake_request WHERE channel_id = ? AND request_ts = ?`,
+		channelID, requestTS).Scan(&req.State, &req.Issue.ID, &req.Issue.Key, &req.Issue.Title, &req.Issue.URL, &req.TestRepo)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.IntakeRequest{}, fmt.Errorf("request %s in %s: %w", requestTS, channelID, domain.ErrNotFound)
+	}
 	if err != nil {
 		return domain.IntakeRequest{}, fmt.Errorf("cannot read request %s in %s: %w", requestTS, channelID, err)
 	}

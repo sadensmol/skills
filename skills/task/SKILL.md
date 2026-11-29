@@ -78,11 +78,11 @@ You need the plugin namespace `<workspace>`, which gives `<workspace>-task`. In 
 |---|---|
 | bare `/task` (no args), `help` | `references/help.md` |
 | `zed`, `code`, `console` | `references/editor-console.md` |
-| `review` (and "open plannotator" / "open annotate") | `references/review.md` |
+| `review` (and "open plannotator" / "open annotate") | `sadensmol-review` → `references/diff.md` |
 | `changes` ("show changes") | `references/changes.md` |
-| `reviewd` ("review decisions") | `references/reviewd.md` |
-| `reviewq` ("review questions") | `references/reviewq.md` |
-| `reviews` ("review the plan steps") | `references/reviews.md` |
+| `reviewd` ("review decisions") | `sadensmol-review` → `references/decisions.md` |
+| `reviewq` ("review questions") | `sadensmol-review` → `references/questions.md` |
+| `reviews` ("review the plan steps") | `sadensmol-review` → `references/plan-steps.md` |
 | `status`, `status --all`, `list`, `switch` (incl. `--pair` / `--single`) | `references/status.md` |
 | `pair` | `references/pair-mode.md` → *`pair`* |
 | `fresh` | `references/fresh.md` |
@@ -154,11 +154,12 @@ mode switches and `pair.py` mechanics: `references/pair-mode.md` and `references
 Before creating a new task, ask for Single or Pair unless the user explicitly chose one
 (`references/new.md` → *Mode*). This setup gate precedes the task's *Autonomy* rules.
 
-## Session branches — every parallel unit of work runs in a branch (MUST FOLLOW)
+## Session branches — isolate reasoning, automate waiting (MUST FOLLOW)
 
-The operator watches the branch list to see what runs and what is stuck; work done
-inline in the main session is invisible. So every self-contained unit of work gets its
-own session branch, and the main session stays a thin coordinator.
+The operator watches the branch list to see reasoning work and companion sessions to
+see commands. Use an agent branch when a unit needs independent reasoning. A build,
+test command or wait loop needs a shell process, not a new model context. Use
+`references/checks.md` for receipts, host-wide resource locks and completion delivery.
 
 **A branch is a fresh subagent with a written brief** — `spawn-subagent` as a
 `background-subagent`; its tool output stays out of the main context. It NEVER inherits
@@ -170,7 +171,7 @@ an agreed approach) into the brief or `PLAN.md`.
 **PLAN** runs from `task plan` (before the clarity gate) until the user explicitly
 approves `PLAN.md` (`references/plan.md`, step 6). **IMPL** runs after the approval. PLAN →
 IMPL is one-way: the approval ends PLAN for the task. The one exception is the user's
-`reviews` (`references/reviews.md`): it reopens PLAN, and the next approval returns to IMPL. Both main sessions (the
+`reviews` (`sadensmol-review` → `references/plan-steps.md`): it reopens PLAN, and the next approval returns to IMPL. Both main sessions (the
 writer and the pair reviewer, or the single session) run on the stage model:
 
 | Stage | Claude Code | OpenCode |
@@ -180,15 +181,21 @@ writer and the pair reviewer, or the single session) run on the stage model:
 
 After the approval (MUST FOLLOW):
 
-1. `PLAN.md` is frozen, `## Decisions` included. It is general direction only. No planner,
-   no plan diff, no plan gate, no stage change, no `PLAN.md` edit — until the user runs
-   `reviews`.
-2. All feedback is implementation work: a chat message, a code review, `reviewd` or
+1. No planner, no plan diff, no plan gate, no stage change — until the user runs `reviews`.
+2. **The user asks for a plan change → update `PLAN.md` along the way, with no discussion.**
+   The user's rule (2026-11-25): "if we request plan changes (later) we update plan along
+   the way without any discussion (in implementation mode)". In the same turn, the main
+   session edits every item of `PLAN.md` that carries the old choice (`sadensmol-plan`
+   format, `plan-links.py fix`, then `check`), logs the user's words (*User decisions
+   log*), and implements the change. The edit needs no question, no decision loop and no
+   gate. Only a user request changes `PLAN.md`: a finding or a pair objection does not.
+3. All feedback is implementation work: a chat message, a code review, `reviewd` or
    `reviewq` annotation, a pair objection, a new request, a schema change. It goes through the
    decision loop, a builder or fixer, and the review checkpoint with the code delta.
-3. A critical decision (*Autonomy*): ask the user through `ask-user`, then implement.
-   Any other design choice: decide it, log it, implement it. Never a plan gate.
-4. The truth is the code, the decision logs and `PLAN.md` as direction. A later user
+4. A critical decision (*Autonomy*): ask the user through `ask-user`, then implement. A
+   plan change that the user asked for is already decided. Any other design choice:
+   decide it, log it, implement it. Never a plan gate.
+5. The truth is the code, the decision logs and `PLAN.md` as direction. A later user
    decision wins over `PLAN.md`. Ask the user about a contradiction that the words do not
    settle.
 
@@ -197,8 +204,9 @@ In both stages, what only this task added has no old data: `sadensmol-programmin
 
 A stage change restarts the sessions: read `references/stages.md` before you run
 `pair.py stage`. `pair.py fresh` restarts them in new conversations, with a clean
-context: after the planner writes `PLAN.md`, after the plan approval, and at the start
-of `finish` (`references/fresh.md`).
+context: after the plan approval, and at the start of `finish`, where it restarts the
+writer only (`references/fresh.md`).
+The plan discussion never restarts: it stays in one session until the approval.
 The record is `.pair/config.json` (`stage`) in pair mode and `<worktree-base>/.task-stage`
 in a single session. A session older than the record counts as PLAN: its hook says so,
 and you run `fresh … --then impl` only when the user has explicitly approved `PLAN.md` —
@@ -210,47 +218,41 @@ Every branch runs on its tier's model, and a runner never edits a file. Before y
 a branch or merge one back, read `references/session-branches.md` (tiers, the brief, file
 ownership, naming, merge-back).
 
-**Mandatory — start the branch before you begin, not after it turns out slow:**
+**Delegate substantial independent reasoning, not every task part:**
 
-- Any new part of the task — a second repo, a second layer, a distinct subsystem.
-- Running tests (targeted runs included) and fixing what they find.
-- **Every interaction with an external system — no exceptions:** GitHub/PRs
-  (babysitting, review verdicts, comments, check rollups, bot replies), CI/CD
-  (`gh workflow run`, `gh run watch`, re-runs, and above all reading a failure —
-  `--log-failed`, check-run annotations), deploys (ArgoCD sync, `kubectl rollout
-  status`, promotion gates), remote test suites (e2e against dev or prod, with the
-  triage-and-re-run loop). **One branch per external thing** (per PR, per run, per gate),
-  never one for "all the CI stuff": these outputs are the worst context polluters, and a
-  red job is diagnosed in its runner and fixed by a fixer.
-- Anything that polls or waits; a code-review pass; a research sweep; a doc-and-e2e
-  update alongside implementation.
+- A new repo, layer or file alone does not require a new worker. Keep small, bounded
+  edits within an accepted decision in the main session. Delegate when the work needs
+  a substantial independent investigation, implementation or context boundary.
+- Batch related failures and fixes into one existing worker's scope. Continue that
+  worker for retries and related follow-ups; do not launch a new agent per finding.
+  Run exact commands as logged background shells, keeping full logs out of main context.
+- Independent research, implementation and review work. The compact code-review policy
+  owns review dispatch; it does not require a full reviewer fan-out.
+- Waiting and routine external status reads need no branch. Use passive shell watches,
+  one result per batch. A harness without shell completion notifications may use one
+  cheap runner for the independent batch, never one agent per PR or per poll.
 
 **Run them in parallel.** Every branch that edits owns its files, and branches that run
 at the same time never share one (`references/session-branches.md`).
 
-**Never wait on a lane's notification alone (MUST FOLLOW).** A lane can stop on a "waiting"
-message and never wake, so its silence says nothing about its work.
+**One completion path per command (MUST FOLLOW).** The command or its cheap runner
+owns the wait and reports the real exit code plus its receipt/log. Do not add a parent
+watcher for the same process. A lane's final message is its report, never "waiting".
+Silence is not success: after an interrupted session, inspect the saved process/result
+once and restore a completion path. Do not poll progress through repeated model turns.
 
-- For every test run, the main session starts its own watcher when the lane reports the log
-  path: one `run-background-shell` until-loop, `until ! pgrep -f '[t]ee .*<log>' >/dev/null; do
-  sleep 5; done`. It exits on pass, fail and crash alike. Keep the `[t]`: without it, `pgrep -f`
-  matches the watcher's own shell and the loop never ends.
-- When the watcher exits, read `^(ok|FAIL)` from the log and act on it at once.
-- A lane's final message is its report. "Waiting for the monitor" is not a report. No report
-  1 minute after the run ended → `SendMessage` the lane for it.
-- Never end a turn on "waiting" without a live watcher. A lane not listed by `ListAgents` is
-  not working, whatever it said last.
-
-**Close every branch you opened** (`stop-subagent`), pass or fail, as soon as its unit of
-work ends; a stuck branch makes the session look busy. Without `stop-subagent`, say so and
-ask the user to close it — never claim you stopped one. `cleanup` is the backstop.
+**Retain context, stop obsolete work.** Save each worker's id and scope. A completed
+worker needs no extra stop; continue it for related follow-ups. Stop a still-running
+worker only when its work is obsolete, cancelled or stuck, and close its finished test
+sessions. Without `stop-subagent`, report the running worker for the user to stop;
+never claim you stopped it. `cleanup` is the backstop.
 
 **Stays in the main session:** the plan-approval and pre-commit review gates; every
 question to the user (a branch that needs a decision reports back); `git commit` /
 `push` / `gh pr merge`; quick reads, greps and single-file edits; the one-line status read
 that decides whether to spawn or close a branch (`gh pr view <pr> --json
-state,mergedAt`, `gh run list -L 1`) — once it is "not green", the diagnosis moves into a
-branch.
+state,mergedAt`, `gh run list -L 1`) — once it needs diagnosis, that reasoning moves into
+a branch. Pending stays in a passive wait.
 
 ## User decisions log (MUST FOLLOW)
 
@@ -258,14 +260,15 @@ In both modes, every decision the user accepts — an answer to a question, a pl
 annotation, an approved suggestion, a disputed finding settled — is logged as the user's
 words, verbatim, with the date:
 
-- **PLAN:** the planner appends it to `<worktree-base>/PLAN.md` → `## Decisions` as a
+- **PLAN:** the planner appends it to `<worktree-base>/PLAN.md` → Appendix → `### Decisions` as a
   `U<n>` entry: the user's words under `asked:`, what was decided from them under
   `decided:`, and what was done according to it under `done:` (`sadensmol-plan` → *The
   logs*). Without a `PLAN.md` yet, keep the entries and write them in when the planner
   creates it.
-- **IMPL:** `PLAN.md` is frozen. Run `python3
+- **IMPL:** run `python3
   <sadensmol-task-skill-dir>/scripts/pair.py user-decided --base <worktree-base> --stdin`
-  with the user's words. It appends them to `<worktree-base>/.task-user-decisions.md`.
+  with the user's words. It appends them to `<worktree-base>/.task-user-decisions.md`. A
+  plan change also updates the `PLAN.md` items (*Stages*).
 
 Every entry is passed to the planner (PLAN) and to every builder or fixer brief verbatim,
 never paraphrased. Read both logs; a later explicit decision supersedes an earlier one.
@@ -275,20 +278,22 @@ an entry needs the user's explicit yes first.
 ## Model decisions log (MUST FOLLOW)
 
 The user reads few diffs while a task runs, so every decision the model makes without
-the user is logged, for review later with `reviewd` (`references/reviewd.md`). A model
+the user is logged, for review later with `reviewd` (`sadensmol-review` → `references/decisions.md`). A model
 decision is one of these: the approach, a new file, type, package, endpoint, table,
 migration or dependency, where code lives, reuse or replacement of existing code, a
 choice between two options, a deviation from `PLAN.md`, or how a vague request was read.
 Mechanical edits, and small changes to one existing file inside an agreed decision, are
 not logged. A decision the user made is not a model decision: it goes to the *User
-decisions log*. On PLAN both share `PLAN.md` → `## Decisions`.
+decisions log*. The model decisions log is a standalone file in every stage, and needs no
+`PLAN.md`. On PLAN the planner copies it into `PLAN.md` → Appendix → `### Decisions`, next to the
+`U<n>` entries (`references/plan.md`, step 5).
 
-- **The planner** lists its own choices in `PLAN.md` under `## Decisions` as `D<n>` entries
+- **The planner** lists its own choices in the appendix's `### Decisions` as `#### D<n>` entries
   (`references/plan.md`, step 5).
 - **Single mode:** the main session logs each one when it is made — its own, and every
   `DECISION:` line of a branch report. Only the main session logs, and only through
-  `pair.py`, which numbers the entry `D<n>` and routes it by stage: on PLAN into `PLAN.md`
-  → `## Decisions`, on IMPL into `<worktree-base>/.task-decisions.md`.
+  `pair.py`, which numbers the entry `D<n>` and appends it to
+  `<worktree-base>/.task-decisions.md`, in every stage.
 
   ```bash
   python3 <sadensmol-task-skill-dir>/scripts/pair.py model-decided --base <worktree-base> \
@@ -306,14 +311,14 @@ decisions log*. On PLAN both share `PLAN.md` → `## Decisions`.
 - **Pair mode:** the pair log `<worktree-base>/.pair/decisions.md` is the log
   (`pair.md` → *The decision loop*, step 6). The writer logs a decision of this list that
   it made alone (a clear one, `pair.md` → *Decision weight*) there too, with `pair.py
-  decided`. On PLAN, `pair.py` also shows each entry in
-  `PLAN.md` → `## Decisions` under the same heading. Do not write it a third time. Its
-  body has `decided:`, `done:` (the state when it is logged) and `where:`.
+  decided`. `pair.py` writes it nowhere else; on PLAN the planner copies it into
+  `PLAN.md`. Do not write it a second time. Its body has `decided:`, `done:` (the state
+  when it is logged) and `where:`.
 
 ## Q&A log (MUST FOLLOW)
 
 Every question of the task and its answer is logged, in both modes, for `reviewq`
-(`references/reviewq.md`): a user question to either agent, and a question an agent asks
+(`sadensmol-review` → `references/questions.md`): a user question to either agent, and a question an agent asks
 the user (an `ask-user` item or a question in reply text) with the user's answer. A
 command that only runs something (`pair.md` → *Running a command is not a decision*) is
 not a question.
@@ -336,26 +341,27 @@ MSG
   the merged answer, under `writer:` / `reviewer:` / `merged:`. A plain fact gets
   `answer:` and `result: answered alone`. A question the pair asks the user gets the joint
   recommendation under `merged:` and the user's words under `answer:`.
-- **Routing (by `pair.py`):** on PLAN into `PLAN.md` → `## Q&A`; on IMPL into
-  `<worktree-base>/.task-qa.md`. The command numbers the entry `Q<n>` and adds the date and
-  stage.
+- **Routing (by `pair.py`):** into `<worktree-base>/.task-qa.md`, in every stage, with or
+  without `PLAN.md`. The command numbers the entry `Q<n>` and adds the date and stage.
 
-On PLAN, `pair.py qa`, `model-decided` and `decided` are the only writes to `PLAN.md`
-outside the planner: they append to `## Q&A` and `## Decisions` and touch no other
-part. While `PLAN.md` does not exist yet, or plannotator shows it, they hold the entry in
-`.scratch/plan-log-pending.json`. The next write, or `pair.py plan-log-flush` before the
-plan gate opens (`references/plan.md`, step 6), puts it in. Entries still held when the
-plan closes go to the IMPL logs; the approved `PLAN.md` never changes. After the approval
-`PLAN.md` carries no new Q&A or model decision: `reviewd` and `reviewq` return all of them
-from every log.
+The logs are standalone files and the source of truth: `.task-qa.md`, `.task-decisions.md`
+(single mode) and `.pair/decisions.md` (pair mode). `pair.py qa`, `model-decided` and
+`decided` never write `PLAN.md`. Each time the planner writes or revises `PLAN.md`, it
+copies their entries into the appendix's `### Q&A` and `### Decisions`, using `####` entry
+headings (`references/plan.md`, step 5), so
+the plan gate shows them. After the approval nobody copies them, and the logs keep
+growing. `reviewd` and `reviewq` read the logs, so they work with or without `PLAN.md`.
+An older `pair.py` held PLAN-stage entries in `.scratch/plan-log-pending.json`;
+`pair.py plan-log-flush` moves them into the logs.
 
-**Item links in PLAN-stage entries.** In the agent's own fields (`decided`, `done`, `why`,
-`rejected`, `where`, `writer`, `reviewer`, `merged`), write plan item ids as `[S3]`
-(`sadensmol-plan` → *Item links*). Pipe the entry through the read-only filter before
-`pair.py`: `python3 <sadensmol-plan-skill-dir>/scripts/plan-links.py <worktree-base>/PLAN.md
-resolve <<'MSG' | python3 <pair.py> qa … --stdin`. The user's words (`asked`, `question`,
-`answer`) go in unbracketed and pass unchanged. Old entries keep their bytes. On IMPL,
-entries keep plain ids: `.task-decisions.md` and `.task-qa.md` do not hold the plan.
+**Item links in PLAN-stage entries.** While `PLAN.md` exists on PLAN, an entry that cites
+plan items writes them as `[S3]` in the agent's own fields (`decided`, `done`, `why`,
+`rejected`, `where`, `writer`, `reviewer`, `merged`; `sadensmol-plan` → *Item links*): the
+planner copies the entry into `PLAN.md`, where the links work. Pipe such an entry through
+the read-only filter before `pair.py`: `python3 <sadensmol-plan-skill-dir>/scripts/plan-links.py
+<worktree-base>/PLAN.md resolve <<'MSG' | python3 <pair.py> qa … --stdin`. The user's words
+(`asked`, `question`, `answer`) go in unbracketed and pass unchanged. Old entries keep
+their bytes. Without `PLAN.md`, and on IMPL, entries keep plain ids.
 
 ## Quote the question in every answer (MUST FOLLOW)
 
@@ -404,18 +410,36 @@ shell, and agterm creates it from the page.
   parent's name in it.
 - There is no fallback. If the helper fails, stop and report the error.
 
-## Show the user anything in a page companion (MUST FOLLOW)
+## The user sees two things only: the plan gate and the diff gate (MUST FOLLOW)
 
-Anything you show the user to look at or listen to goes in a local HTML page under the
-scratch dir, opened as a page companion of the task session. Never ask the user to open a
-scratch file, an `.md` file or any other path. Chat answers stay in chat; plannotator gates
-stay in plannotator.
+The user's rule (2026-11-19): "you show me only plans (until accepted), then diff (until
+accepted). i don't need all other shit to be shown in 'task' flow until i explicitly ask
+about it".
+
+- The task flow opens exactly two things for the user: the `PLAN.md` gate, until the user
+  approves it, and the diff gate (`references/finish.md` → §4b), until the user approves the
+  exact diff. Every later change (a review finding, CI, PR feedback) reopens only the diff
+  gate, with the delta, and then updates the PR. A pin-only re-pin needs no gate
+  (`references/finish.md` → *Authorization and the approval gate*).
+- Open nothing else unless the user asks for it: no code-review report, no review document,
+  no per-file `annotate` page, no page companion, no explainer. Findings, results and
+  reports go in the chat reply.
+- The rest of this section applies only when the user asks to see something.
+
+## Show the user anything in a page companion — only on request (MUST FOLLOW)
+
+Review documents the user asks for open in Plannotator `annotate`
+(`sadensmol-review` → `references/plannotator.md` → *Review documents*).
+
+Other material the user asks to see to look at or listen to goes in a local HTML page under
+the scratch dir, opened as a page companion of the task session. Never ask the user to
+open a scratch file, an `.md` file or any other path. Chat answers stay in chat.
 
 ```bash
 agtermctl session overlay open --html "$F" --companion --target "$AGTERM_SESSION_ID" --socket "$AGTERM_SOCKET"
 ```
 
-- Style the page in the plannotator theme (`references/plannotator.md` → *Theme*).
+- Style the page in the plannotator theme (`sadensmol-review` → `references/plannotator.md` → *Theme*).
 - No `--follow` (*Never move the user's focus*). `--cwd DIR` only when the page loads files,
   and only the directory of those files; `--js` only when the page needs it.
 - Save the printed id. Check the node in `tree --json`: `content` is `page`, `parent` is
@@ -425,7 +449,7 @@ agtermctl session overlay open --html "$F" --companion --target "$AGTERM_SESSION
   unset), run `open "$F"` on the HTML page and say so in chat.
 - `pair.py` `stage`, `fresh` and `respawn` exit 5 while a companion is open. Before a
   restart, close only this task's passive pages by saved id. For live reviews, follow
-  `references/plannotator.md`. Never restart while a current gate waits for the user.
+  `sadensmol-review` → `references/plannotator.md`. Never restart while a current gate waits for the user.
 
 ## Running infra (MUST FOLLOW)
 
@@ -433,21 +457,13 @@ Before the main session starts a local stack, read `references/infra.md` and fol
 **The main session owns every stack**: no subagent (runner, fixer, builder) ever starts or
 stops a stack or touches the lock.
 
-## Plannotator binary (shared)
+## Reviews and plannotator — `sadensmol-review` (MUST FOLLOW)
 
-Every `plannotator …` launch — `review`, `annotate`, `annotate PLAN.md --gate` — goes
-through the helper with a completion path back to the main session (MUST FOLLOW).
-Use a notifying background run, or the runner fallback in `references/plannotator.md`:
-
-```bash
-cd <worktree-base> && bash <sadensmol-task-skill-dir>/scripts/plannotator-session.sh <plannotator args…>
-```
-
-One live instance per worktree; follow the reuse and note-preservation rules in
-`references/plannotator.md`. Read
-`references/plannotator.md` before every launch, and when you edit a `.md` that an open
-`annotate` shows. A generated page follows the plannotator theme (`plannotator.md` →
-*Theme*).
+Every review of this flow lives in `sadensmol-review`: the plan gate, the diff review and
+the pre-PR diff gate, `reviewd`, `reviewq`, `reviews`, review documents, and every
+`plannotator …` launch (helper, version check, one instance per worktree, result
+delivery, theme). Load `sadensmol-review` before any of them, and before you edit a `.md`
+that an open `annotate` shows.
 
 ## Mermaid
 
@@ -458,6 +474,10 @@ block, read `references/mermaid.md` and validate every block.
 
 This overrides any workspace skill wording that asks for the whole suite earlier.
 
+- **All local tests run sequentially:** one command at a time across repos, worktrees
+  and sessions, with one worker and sequential packages/subtests. Every local test uses
+  `run-check.py --resource local-tests` (`references/checks.md`), including unit tests,
+  implementation checks and retries. CI/CD may run in parallel.
 - While the functionality is in progress (coding, iterating, fixing a finding, reworking
   after `review`), run **only** the tests that cover the code you change — the test file,
   package, suite or `-run`/`--name` filter, plus direct callers. A full-repo run here is
@@ -469,22 +489,30 @@ This overrides any workspace skill wording that asks for the whole suite earlier
 - "Never commit red" is enforced at `finish`. In-progress code may leave untouched parts
   unverified; it may not have its own tests failing.
 - No targeted run possible → run the narrowest scope that covers it and say which.
-- Every run, targeted or full, happens in a session branch.
+- Every run, targeted or full, uses a logged command and one completion path
+  (`references/checks.md`). Start a reasoning branch only for diagnosis or a fix.
 
 ## Test sessions — close what is done (MUST FOLLOW)
 
-- Capture each test session id. Read and save its result, then close a successful session
-  at once: `agtermctl session close --target <id>`. Pass `--socket "$AGTERM_SOCKET"` when set.
-- Keep a failed session open only while it helps the diagnosis. Name it in the report as a
-  session link, `[<session name>](agterm://session/<id>)`, so a ⌘-click opens it
-  (`sadensmol-agterm` → *Session links*).
-- Before you retry that run, save the failure output you need and close the old failed or
-  broken session. After `RED`, the main session closes it before it starts the new runner.
-  Start the retry as a fresh attempt.
+The user's rule (2026-11-23): "testws should always be closed once done (doesn't matter as
+failed or not)." A finished test session is closed, pass or fail. The result lives in the
+run's log file, never in an open terminal.
+
+- **The session closes itself.** Start a test run with `--command` and WITHOUT `--wait`:
+  agterm then closes the session when the command exits, pass, fail or crash, even when the
+  lane that started it stalls or dies. `tee` the output to a log file under the scratch dir
+  and read the result from that file.
+- Capture each test session id. Before a lane reports, it checks that none of its sessions
+  is left in `agtermctl tree` and closes any that is: `agtermctl session close --target
+  <id>`. Pass `--socket "$AGTERM_SOCKET"` when set.
+- **Stopping or replacing a lane closes its sessions.** The main session lists the lane's
+  test sessions in `agtermctl tree` and closes each whose run has ended. Closing an agent
+  branch does not close its agterm session.
+- A failed run is diagnosed from its log. Name the log path in the report, never an open
+  session.
 - Never hide a close error. Verify that the id left `agtermctl tree`.
 - Close only test sessions that this task opened.
-- Infra teardown and lock release still happen on pass or fail, even when a failed terminal
-  stays open. Closing an agent branch does not close its agterm session.
+- Infra teardown and lock release happen on pass or fail.
 
 ## Autonomy — the user is needed at three points only (MUST FOLLOW)
 
@@ -493,7 +521,8 @@ APPROVE ONLY CRITICAL DECISIONS." Nothing else stops the task.
 
 1. **The plan gate** (`references/plan.md`, step 6).
 2. **The pre-PR diff gate** (`references/finish.md` → §4b). Get there on your own:
-   implement, test, code-review, fix, then open it.
+   implement, test, code-review, fix, then open it. A diff with a persisted or contract
+   change first gets a short design check, before the local code review (§4).
 3. **A critical decision.** A decision is critical when it:
    - destroys data or cannot be undone: drop data, force-push over another person's
      work, delete a branch or an env, rewrite shared history;
@@ -501,6 +530,8 @@ APPROVE ONLY CRITICAL DECISIONS." Nothing else stops the task.
    - changes the scope beyond the ticket and the user's words, or adds a `Not requested`
      item;
    - reverses an explicit user decision (*User decisions log*);
+   - breaks a released contract, or drops a backward-compatibility path, even inside a
+     change the user asked for;
    - skips or bends a guard (*Guards*);
    - settles a security, money or compliance trade-off that the ticket, the code and the
      conventions do not settle;
@@ -513,11 +544,13 @@ Decide from the code, the ticket and the conventions, log it
 (*Model decisions log*), and go on. The user checks it later with `reviewd`.
 
 - Ask a critical decision through `ask-user`: the recommended option first, with its
-  reason. Ask all critical decisions that are due at the same time in one call.
+  reason. Ask all critical decisions that are due at the same time in one call. Open
+  each question with its case in one plain sentence, and spell out every code, status or
+  term it uses.
 - **On PLAN, a critical decision never stops the planning.** It goes into `PLAN.md` →
-  `## Questions to clarify` with the answer the plan assumes. The user answers these
-  after the plan is written, one question per `ask-user` call (`references/plan.md`,
-  step 6).
+  `## Open questions` with the answer the plan assumes. The user answers these
+  after the plan is written and before the plan gate opens, one question per `ask-user`
+  call (`references/plan.md`, step 6).
 - Before you ask, finish all work that does not need the answer.
 - Never end a turn on a question outside these three points. A status line is not a stop.
 - A pair agreement is never user approval. A plan approval never approves a diff.
@@ -544,14 +577,14 @@ with only "approved", "I see it", or "ready to implement". Do not require a seco
 Complete implementation, targeted checks, and pre-PR preparation; then open the diff gate.
 The plan approval does not authorize a commit, push, PR, merge, or production action.
 
-Keep a live completion path for every user gate (`references/plannotator.md`). A log file
+Keep a live completion path for every user gate (`sadensmol-review` → `references/plannotator.md`). A log file
 without a notifier or an active runner does not monitor approval. Before going idle after
 a side request, consume any completed gate result and resume the active task.
 A question about progress needs a short answer, then continued work. It does not cancel
 the task. Only an explicit pause, cancellation, or incompatible replacement stops it.
 
 Resolve routine choices from the ticket, code, conventions, and approved scope. A heading
-called "Questions to clarify" does not itself make a choice critical. Ask only questions
+called "Open questions" does not itself make a choice critical. Ask only questions
 that still meet *Autonomy*, and continue independent approved work while they remain open.
 
 ## Guards — skip only with `ask-user` permission (MUST FOLLOW)
@@ -580,16 +613,17 @@ bend it.
 Do not stop after a batch of code changes. Finish the work first: every step of
 `PLAN.md` or of the user request, its targeted tests green, then the pre-PR preparation
 of `references/finish.md` (local green gate, local code review and its fixes, task-scope
-check). Then open the gate with `review` (`references/finish.md` → §4b); it picks
-`review` or `annotate` by state, so a docs-only task gets `annotate`. No commit, push or
+check, docs). Then open the gate with `review` (`references/finish.md` → §4b). The gate
+always shows the diff with `review`, docs included; it never opens one `annotate` page per
+changed `.md` file. No commit, push or
 PR before the user approves that exact diff. A re-opened code `review` with a non-empty
-delta shows ONLY the changes since the last one (`review --patch-file`), plus a
-plannotator Guided Review and a chat notice that explain what changed and why
-(`references/review.md` → *Changes since the last review*). An empty delta opens the whole
+delta shows the whole diff, every file in the file browser, plus a plannotator Guided
+Review of the changes since the last one and a chat notice that explain what changed and why
+(`sadensmol-review` → `references/diff.md` → *Changes since the last review*). An empty delta opens the whole
 current uncommitted worktree diff, without a guide. The first review opens the whole diff
 too. Plan and code reviews keep separate baselines. Before a code `review` opens, discard
 the `go.mod`/`go.sum` changes of every repo that has no other real change
-(`references/review.md` → *Drop go mod churn before a code review*). The user can still
+(`sadensmol-review` → `references/diff.md` → *Drop go mod churn before a code review*). The user can still
 ask for `review` or `changes` at any time.
 
 **The local code review runs in the pre-PR preparation, or on the user's request (MUST
@@ -601,10 +635,13 @@ and fix it only when it is critical or trivially easy; say which P2s you fixed a
 you left. Re-run until no P0/P1 remains. Green tests, a clean plannotator review, or an
 agentic PR review never replace it. Each workspace's `finish` places this gate.
 
-## Docs — once, at the end (MUST FOLLOW)
+## Docs — once, at the end, before the diff gate (MUST FOLLOW)
 
-Never update docs while the code still changes. Docs are the last change before the
-merge: `references/finish.md` → §6a. No merge and no `cleanup` before it is done.
+Never update docs while the code still changes. The user's rule (2026-11-19): "you should
+update docs before you're merging". Write them once, when the code and its local review
+fixes are final, in the pre-PR preparation: `references/finish.md` → §6a. They are part
+of the diff the user approves at §4b and of the PR. A later code change (PR review, CI)
+updates the docs in the same delta. No merge and no `cleanup` before it is done.
 
 ## Never suggest cleanup while work remains
 
@@ -627,9 +664,10 @@ you write, review or answer. The summary in this skill is not the full rule.
 | A workspace's `new` / `plan` / `finish` / `cleanup` runs | `references/new.md`, `plan.md`, `finish.md`, `cleanup.md` |
 | You need `$root`, `$branch`, `$base`, `$WT` or `real_changes` | `references/worktree-helpers.md` |
 | You spawn a session branch or merge one back | `references/session-branches.md` |
+| You run local checks, reuse verification, or wait for CI | `references/checks.md` |
 | You change the task stage | `references/stages.md` |
 | You work in a pair session | `references/pair-mode.md` → *Pair programming*, then `pair.md` |
-| You launch plannotator, edit a `.md` that an open `annotate` shows, or generate a page for it (theme) | `references/plannotator.md` |
+| You launch plannotator, edit a `.md` that an open `annotate` shows, or generate a page for it (theme) | `sadensmol-review` → `references/plannotator.md` |
 | You start a local stack | `references/infra.md` |
 | A `.md` with a mermaid block goes to plannotator, a hand-over or a commit | `references/mermaid.md` |
 | You add a new workspace | `references/adding-a-workspace.md` |

@@ -88,6 +88,15 @@ var specs = map[string]verbSpec{
 			return socket.Request{Verb: socket.VerbPR, Key: pos[0], URL: pos[1]}, nil
 		},
 	},
+	socket.VerbRework: {
+		usage: `autopilot rework <KEY> <url> "<what changed>"`,
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if err := exactly(3)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbRework, Key: pos[0], URL: pos[1], Text: pos[2]}, nil
+		},
+	},
 	socket.VerbFix: {
 		usage: "autopilot merge-fix <KEY> <url>",
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
@@ -97,6 +106,8 @@ var specs = map[string]verbSpec{
 			return socket.Request{Verb: socket.VerbFix, Key: pos[0], URL: pos[1]}, nil
 		},
 	},
+	socket.VerbTestAnswer: testReplySpec(socket.VerbTestAnswer, "answer"),
+	socket.VerbTestBug:    testReplySpec(socket.VerbTestBug, "one-line summary", "why it is a bug"),
 	socket.VerbCancel: {
 		usage: "autopilot cancel <KEY>",
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
@@ -129,6 +140,37 @@ func repoSHASpec(verb string) verbSpec {
 				return socket.Request{}, err
 			}
 			return socket.Request{Verb: verb, Key: pos[0], Repo: flags["repo"][0], SHA: flags["sha"][0]}, nil
+		},
+	}
+}
+
+// testReplySpec takes a reply id and one or two texts; the second text goes to Body.
+func testReplySpec(verb string, texts ...string) verbSpec {
+	var usage strings.Builder
+	fmt.Fprintf(&usage, "autopilot %s <reply id>", verb)
+	for _, t := range texts {
+		fmt.Fprintf(&usage, ` "<%s>"`, t)
+	}
+	return verbSpec{
+		usage: usage.String(),
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if err := exactly(len(texts) + 1)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			id, err := strconv.ParseInt(pos[0], 10, 64)
+			if err != nil || id <= 0 {
+				return socket.Request{}, fmt.Errorf("the reply id must be a positive number: %w", errArgs)
+			}
+			for n, t := range texts {
+				if strings.TrimSpace(pos[n+1]) == "" {
+					return socket.Request{}, fmt.Errorf("the %s is empty: %w", t, errArgs)
+				}
+			}
+			req := socket.Request{Verb: verb, ID: id, Text: pos[1]}
+			if len(texts) > 1 {
+				req.Body = pos[2]
+			}
+			return req, nil
 		},
 	}
 }

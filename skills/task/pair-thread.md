@@ -10,11 +10,11 @@ and holds a reply key. Keep the key to yourself.
   `python3 <pair.py> thread send --base <base> --id <id> --key <key> --to writer --stdin`.
   Start the body with `VIEW:`, `AGREE:`, `COUNTER:`, `QUESTION:` or `ANSWER:`. Keep it
   under 4000 bytes; put anything longer in `<base>/.pair/files/` and send its path.
-- **A ping** (`QUESTION: ping — status of …`): answer at once, in one line, even in
-  the middle of research: `ANSWER: working on <what>, <what is left>`. Then finish the
-  reply. The pong keeps the request alive; the writer gives a request 10 minutes at
-  most, then decides without you.
-- Writer messages arrive here and start with `Chat from writer [<id>]:`. When
+- **Always end your turn with a reply.** The writer's side sees when your turn ends: a
+  turn that ends without `thread send` counts as no answer. Take the time the research
+  needs; nobody pings you while you work.
+- Write for the writer agent, not for a person: terse, facts and `file:line`.
+- Writer messages arrive here and start with `[pair#<n> writer <id>]`. When
   `pair.py` says the thread is settled, drop your reply: do not send it anywhere else.
 
 ## Your part of the decision

@@ -11,21 +11,15 @@ case "$sub" in
   if [ -f "$dir/new-refused" ]; then echo '{"ok":false,"error":"no such workspace"}'; exit 0; fi
   n=$(grep -c '^session	new' "$dir/argv.log")
   echo "{\"ok\":true,\"result\":{\"id\":\"sess-$n\"}}" ;;
-"session	wait")
-  id=$(printf '%s\n' "$line" | tr '\t' '\n' | grep -A1 '^--target$' | tail -n 1)
-  if [ -f "$dir/wait-$id.stderr" ]; then cat "$dir/wait-$id.stderr" >&2; fi
-  if [ -f "$dir/wait-$id.exit" ]; then exit "$(cat "$dir/wait-$id.exit")"; fi
-  if [ -f "$dir/wait-$id.status" ]; then cat "$dir/wait-$id.status"; exit 0; fi
-  exit 124 ;;
-"msg	send")
-  [ -f "$dir/msg-fails" ] && { echo "no such pane" >&2; exit 1; }
-  echo 1 ;;
 "tree	--socket"*|"tree	"*)
   n=$(grep -c '^tree' "$dir/argv.log")
   if [ -f "$dir/tree-$n.json" ]; then cat "$dir/tree-$n.json"; else cat "$dir/tree.json"; fi ;;
 "session	text")
   n=$(grep -c '^session	text' "$dir/argv.log")
   if [ -f "$dir/text-$n.txt" ]; then cat "$dir/text-$n.txt"; elif [ -f "$dir/text.txt" ]; then cat "$dir/text.txt"; fi ;;
+"session	info")
+  [ -f "$dir/info-unavailable" ] && { echo "Error: session.info is not available on agterm-server" >&2; exit 1; }
+  echo ok ;;
 "session	context")
   [ -f "$dir/context-fails" ] && { echo "boom" >&2; exit 1; }
   echo ok ;;

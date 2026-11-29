@@ -13,9 +13,26 @@ merge one back. The rule itself is `SKILL.md` → *Session branches*.
 | **liaison** | settles one decision with the pair reviewer (`pair.md` → *Liaison*) | PLAN: `planner-subagent`; IMPL: `main-subagent` |
 
 A runner never edits a file. Red for any reason other than a listed retry condition →
-it stops and reports; the main session starts a fixer with that report. After a fixer, a
-NEW runner re-runs what the fix must pass — a new lane, not a follow-up message. A runner
-closes its agterm test sessions as `SKILL.md` → *Test sessions* says.
+it stops and reports. Main handles a small bounded fix within an accepted decision;
+substantial rework goes to one fixer with the related failures together. After a fix,
+re-run only the affected checks. Use a background shell, or continue the same cheap
+runner when the harness needs one for completion delivery. Do not create a fresh agent
+for a retry. The runner closes its finished test sessions as `SKILL.md` says.
+
+**Commands and waits are not reasoning branches.** `checks.md` owns their receipts and
+passive completion path. Use one cheap runner for an independent batch only when shell
+completion cannot notify the coordinator. Create a diagnostic branch when a failure
+needs judgment, not for each PR, test command or polling interval.
+
+**Reuse before spawning.** Keep one worker id per role and related scope. Continue it
+with the new failure, changed file paths and the exact remaining question. Start fresh
+only when its context is unavailable or the work is unrelated. A new file, repo or
+finding alone is not a reason for a fresh context.
+
+**Keep briefs bounded.** Supply the goal, relevant plan sections, decisions/log paths,
+owned files and exact commands. Link existing files instead of copying full plans,
+diffs, logs or skill bodies into the prompt. Workers read the relevant inputs and
+return findings or results, not a narration of their work.
 
 **The brief, in this order:** (1) where — base, repo, branch (or PR/run URL); every path
 under the base; (2) inputs — for a fixer/builder the `PLAN.md` path, the failure or
@@ -47,10 +64,9 @@ where, a runner's label starting with `run`:
 `run tests api`, `run ci api PR 1465`, `run e2e dev regression`, `fix refund test`,
 `impl inbound bet` — never `work`, `fix` or `task`.
 
-**Waiting inside a lane.** A lane waits for a long run with one `run-background-shell`
-until-loop on the run's process, and its brief says so. Its last message is the report, never
-a status such as "waiting for the monitor". The main session watches the same run:
-`SKILL.md` → *Never wait on a lane's notification alone*.
+**Waiting inside a lane.** A lane waits through a shell command, never repeated model
+polls. Its final message is the report, not "waiting for the monitor". The main session
+does not start a second watcher for the same run (`checks.md`).
 
 **Check on them and merge back.** Use the harness's branch-management facilities to see
 what is live, steer a branch or resume a finished one; never re-spawn for a follow-up. A

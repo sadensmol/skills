@@ -94,8 +94,7 @@ Quote any `description` that contains a colon followed by a space — an unquote
 invalid YAML and tools skip the skill without failing.
 
 Agent ids also share a flat namespace. Task planning uses `task-planner`; Autopilot
-uses `autopilot-planner`, `autopilot-implementer`, `autopilot-qa-plan`,
-`autopilot-qa-verify` and `autopilot-reviewer`. Keep each filename and frontmatter `name`
+uses `autopilot-builder`, `autopilot-qa` and `autopilot-reviewer`. Keep each filename and frontmatter `name`
 equal. Never define an Autopilot worker under a generic task capability name.
 The OpenCode installer migrates the known legacy task `planner` config to `task-planner`
 and keeps its model. Restart OpenCode after changing agent definitions or config.
@@ -153,7 +152,7 @@ an installer for its own side:
 ```bash
 harness/codex/install.sh       # hook, AGENTS.md, commands, agents
 harness/opencode/install.sh    # instructions, skills.paths, the TUI plugin in tui.json
-harness/claude-code/install.sh # statusLine, subagentStatusLine
+harness/claude-code/install.sh # statusLine, subagentStatusLine, awaySummaryEnabled
 ln -s "$PWD/agents" ~/.config/opencode/agents            # OpenCode reads the markdown ones
 rm -f ~/.config/opencode/AGENTS.md
 ln -s "$PWD/instructions/AGENTS.md" ~/.config/opencode/AGENTS.md
@@ -323,7 +322,7 @@ scans `~/.claude/agents` recursively and takes a subagent's identity from the fr
 `name`, OpenCode scans `{agent,agents}/**/*.md` and takes it from the filename. Keep the two
 equal and the id is the same in both — `agents/code-reviewer/quality.md` with `name:
 quality` is the agent `quality`. The folder groups them for humans and never enters the id. `agents/autopilot/` holds the
-roles of an autopilot run (`planner`, `qa-plan`, `implementer`, `qa-verify`, `reviewer`); the
+roles of an autopilot run (`builder`, `qa`, `reviewer`); the
 `sadensmol-autopilot` skill starts them. The `~/.claude/agents` link in *Install* already
 covers them, so installing them needs no extra step.
 

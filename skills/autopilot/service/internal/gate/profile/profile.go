@@ -59,10 +59,17 @@ const (
 	StatusNotApplicable Status = "n/a"
 )
 
+// errNoMutants is what a mutation command builder returns when the change holds no code the tool mutates.
+var errNoMutants = errors.New("no code to mutate in the change")
+
 // Dirs are where a profile works: Repo is the checkout, Out takes the reports and logs.
 type Dirs struct {
 	Repo string
 	Out  string
+	// Base is the commit the change starts from; the mutation run uses it to find the changed code.
+	Base string
+	// Baseline is how long one test run took; the mutation time box grows by the test runs its tool makes first.
+	Baseline time.Duration
 }
 
 // TestRun is the raw result of the test command. Coverage is empty when the run wrote no coverage report.
@@ -70,6 +77,7 @@ type TestRun struct {
 	ExitCode int
 	JUnit    string
 	Coverage string
+	Duration time.Duration
 }
 
 // DiffCoverage is diff-cover's count of the changed lines that carry coverage data.
@@ -90,6 +98,8 @@ type Mutation struct {
 	NoCoverage int
 	Invalid    int
 	Ignored    int
+	// TimeBox is the time box a mutation run hit.
+	TimeBox time.Duration
 }
 
 func (m Mutation) total() int {
@@ -160,7 +170,9 @@ type Profile struct {
 	convert string
 	mutate  string
 	// mutateCommand builds the default mutation command when no override replaces it.
-	mutateCommand func(d Dirs, files []string) (string, error)
+	mutateCommand func(ctx context.Context, d Dirs, files []string) (string, error)
+	// baselineRuns is how often the mutation tool runs the tests before its first mutant.
+	baselineRuns int
 	mutable       func(path string) bool
 	// collect runs after the mutation command, also after a time box hit, to write the report.
 	collect string
@@ -299,6 +311,7 @@ func (p Profile) Tests(ctx context.Context, d Dirs) (TestRun, error) {
 	}
 	command := expand(p.test, map[string]string{"junit": junit, "coverage": raw, "coverage_dir": filepath.Dir(raw)})
 	logPath := filepath.Join(d.Out, "test.log")
+	start := time.Now()
 	code, err := execute(ctx, d.Repo, logPath, command)
 	if err != nil {
 		return TestRun{}, &CouldNotRunError{Step: "test command", Log: logPath, Err: err}
@@ -306,7 +319,7 @@ func (p Profile) Tests(ctx context.Context, d Dirs) (TestRun, error) {
 	if !exists(junit) {
 		return TestRun{}, &CouldNotRunError{Step: "test command (no JUnit report)", Log: logPath, ExitCode: code}
 	}
-	run := TestRun{ExitCode: code, JUnit: junit}
+	run := TestRun{ExitCode: code, JUnit: junit, Duration: time.Since(start)}
 	if !exists(raw) {
 		return run, nil
 	}
@@ -365,8 +378,8 @@ func (p Profile) DiffCoverage(ctx context.Context, d Dirs, coverage, compareRef 
 	return result, nil
 }
 
-// Mutation runs the mutation tool on the mutable files among files, within
-// Floors.MutationTimeout. For Node, call Tests first: it installs the dependencies.
+// Mutation runs the mutation tool on the mutable files among files, within Floors.MutationTimeout plus the test runs
+// the tool makes before its first mutant. For Node, call Tests first: it installs the dependencies.
 func (p Profile) Mutation(ctx context.Context, d Dirs, files []string) (Mutation, error) {
 	var mutable []string
 	for _, f := range files {
@@ -381,12 +394,16 @@ func (p Profile) Mutation(ctx context.Context, d Dirs, files []string) (Mutation
 	if err := os.Remove(report); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return Mutation{}, fmt.Errorf("cannot remove old mutation report %s: %w", report, err)
 	}
-	command, err := p.mutationCommand(d, mutable, report)
+	command, err := p.mutationCommand(ctx, d, mutable, report)
+	if errors.Is(err, errNoMutants) {
+		return Mutation{Status: StatusNotApplicable}, nil
+	}
 	if err != nil {
 		return Mutation{}, err
 	}
 
-	boxCtx, cancel := context.WithTimeout(ctx, p.Floors.MutationTimeout)
+	box := p.Floors.MutationTimeout + time.Duration(p.baselineRuns)*d.Baseline
+	boxCtx, cancel := context.WithTimeout(ctx, box)
 	defer cancel()
 	logPath := filepath.Join(d.Out, "mutation.log")
 	code, err := execute(boxCtx, d.Repo, logPath, command)
@@ -421,6 +438,7 @@ func (p Profile) Mutation(ctx context.Context, d Dirs, files []string) (Mutation
 	switch {
 	case timeBoxHit:
 		m.Status = StatusTimeBoxHit
+		m.TimeBox = box
 	case m.total() == 0:
 		m.Status = StatusNotApplicable
 	default:
@@ -429,9 +447,9 @@ func (p Profile) Mutation(ctx context.Context, d Dirs, files []string) (Mutation
 	return m, nil
 }
 
-func (p Profile) mutationCommand(d Dirs, files []string, report string) (string, error) {
+func (p Profile) mutationCommand(ctx context.Context, d Dirs, files []string, report string) (string, error) {
 	if p.mutate == "" {
-		return p.mutateCommand(d, files)
+		return p.mutateCommand(ctx, d, files)
 	}
 	quoted := make([]string, len(files))
 	for i, f := range files {

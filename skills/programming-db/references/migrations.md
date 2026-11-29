@@ -134,3 +134,8 @@ mirror. No read, filter or aggregate may compute with it.
   With FK-linked tables, move the referenced table first and the referencing table last.
 - Run a data fix on a test copy first, and record the affected row count. Compare it with
   the count from the real run.
+- Test fixtures miss the states that real rows have. Before merge, run the migration's
+  guard and row-selection queries read-only against the shared dev database, and record
+  the counts. A guard that fails there fails the deploy.
+- A check on a shared database stays read-only. Never `SET TRANSACTION READ WRITE` or run
+  DDL there, not even in a transaction you roll back, unless the user asks for it.

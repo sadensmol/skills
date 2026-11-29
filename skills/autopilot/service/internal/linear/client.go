@@ -315,6 +315,23 @@ func (c *Client) Comment(ctx context.Context, issueID, body string) error {
 	return nil
 }
 
+// SetDescription replaces the description of an issue.
+func (c *Client) SetDescription(ctx context.Context, issueID, description string) error {
+	var data struct {
+		IssueUpdate struct {
+			Success bool `json:"success"`
+		} `json:"issueUpdate"`
+	}
+	q := `mutation SetDescription($id: String!, $description: String!) { issueUpdate(id: $id, input: {description: $description}) { success } }`
+	if err := c.do(ctx, "SetDescription", q, map[string]any{"id": issueID, "description": description}, &data); err != nil {
+		return err
+	}
+	if !data.IssueUpdate.Success {
+		return errors.New("linear SetDescription: not successful")
+	}
+	return nil
+}
+
 // IssueByKey finds an issue by its identifier, such as ABC-123.
 func (c *Client) IssueByKey(ctx context.Context, key string) (Issue, error) {
 	var data struct {

@@ -1,9 +1,11 @@
 package slackpost
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/slack-go/slack"
@@ -12,6 +14,17 @@ import (
 const (
 	CancelAction = "cancel-run"
 	MergeAction  = "merge-pr"
+	TestAction   = "test-pr"
+	StopTestAction = "stop-test"
+	// StopMainTestAction stops the default branch test that a test command started.
+	StopMainTestAction = "stop-main-test"
+	// ReplaceTestAction and ReplaceMainTestAction stop the test that holds the device and start the PR test or the
+	// default branch test that found the device busy.
+	ReplaceTestAction     = "replace-test"
+	ReplaceMainTestAction = "replace-main-test"
+	// FixBugsAction and CancelBugsAction act on the bug issue of a test thread.
+	FixBugsAction    = "fix-bugs"
+	CancelBugsAction = "cancel-bugs"
 
 	ReactionWorking = "hourglass_flowing_sand"
 	ReactionDone    = "white_check_mark"
@@ -22,11 +35,18 @@ const (
 	reviewAction     = "review-pr"
 	reviewButtonText = "Review"
 	mergeButtonText  = "Merge"
+	testButtonText   = "Test"
+	stopTestText     = "Stop test"
+	replaceTestText  = "Stop it and start this test"
+	openAppAction    = "open-test-app"
+	openAppText      = "Open app"
+	fixButtonText    = "Fix"
 	channelPageSize  = 200
 )
 
 var (
 	escaper    = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	unescaper  = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&amp;", "&")
 	urlEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;", "|", "%7C", " ", "%20", "\t", "%09", "\n", "%0A", "\r", "%0D")
 )
 
@@ -74,14 +94,22 @@ func (p *Poster) Mention(ctx context.Context, channelID, threadTS, userID, text 
 	return nil
 }
 
-// PRCard is the post of an open pull request: the text, a Review link to the PR's files and a Merge button.
+// PRCard is the post of an open pull request: the text, a Review link to the PR's files, a Merge button, and a
+// Test button when the repo can be tried before the merge.
 type PRCard struct {
 	IssueKey string
 	PRURL    string
+	// Repo is the repo of the PR; the Stop test button names it.
+	Repo string
 	// UserID, when set, is mentioned at the start of the text.
 	UserID string
 	Text   string
-	// State, when set, replaces the Review and Merge buttons with this small line.
+	// TestURL, when set, adds a Test button: its click opens this page and starts the test of the PR.
+	TestURL string
+	// TestApp, when set, is the address of the running test of the PR: an Open app link and a Stop test button
+	// take the place of the Test button.
+	TestApp string
+	// State, when set, replaces the buttons with this small line.
 	State string
 }
 
@@ -125,12 +153,106 @@ func prCardBlocks(c PRCard) []slack.Block {
 	if c.State != "" {
 		return []slack.Block{section, slack.NewContextBlock("pr-state", slack.NewTextBlockObject(slack.PlainTextType, c.State, false, false))}
 	}
-	actions := slack.NewActionBlock("pr-actions",
+	value := fmt.Sprintf("%s %s", c.IssueKey, c.PRURL)
+	buttons := []slack.BlockElement{
 		slack.NewButtonBlockElement(reviewAction, c.IssueKey,
 			slack.NewTextBlockObject(slack.PlainTextType, reviewButtonText, false, false)).WithURL(fmt.Sprintf("%s/files", c.PRURL)),
-		slack.NewButtonBlockElement(MergeAction, fmt.Sprintf("%s %s", c.IssueKey, c.PRURL),
-			slack.NewTextBlockObject(slack.PlainTextType, mergeButtonText, false, false)).WithStyle(slack.StylePrimary))
-	return []slack.Block{section, actions}
+		slack.NewButtonBlockElement(MergeAction, value,
+			slack.NewTextBlockObject(slack.PlainTextType, mergeButtonText, false, false)).WithStyle(slack.StylePrimary),
+	}
+	switch {
+	case c.TestApp != "":
+		buttons = append(buttons,
+			slack.NewButtonBlockElement(openAppAction, c.IssueKey,
+				slack.NewTextBlockObject(slack.PlainTextType, openAppText, false, false)).WithURL(c.TestApp),
+			slack.NewButtonBlockElement(StopTestAction, fmt.Sprintf("%s %s", c.IssueKey, c.Repo),
+				slack.NewTextBlockObject(slack.PlainTextType, stopTestText, false, false)).WithStyle(slack.StyleDanger))
+	case c.TestURL != "":
+		// a link button still sends its click to the service, which starts the test the opened page waits for
+		buttons = append(buttons, slack.NewButtonBlockElement(TestAction, value,
+			slack.NewTextBlockObject(slack.PlainTextType, testButtonText, false, false)).WithURL(c.TestURL))
+	}
+	return []slack.Block{section, slack.NewActionBlock("pr-actions", buttons...)}
+}
+
+// TestCard is the post of a running default branch test: the text, an Open app link and a Stop test button.
+type TestCard struct {
+	// ThreadTS is the thread of the test command; the Stop test button names it.
+	ThreadTS string
+	Repo     string
+	Text     string
+	AppURL   string
+	// State, when set, replaces the buttons with this small line.
+	State string
+}
+
+// TestCard posts the card of a default branch test in its thread and returns its ts.
+func (p *Poster) TestCard(ctx context.Context, channelID string, c TestCard) (string, error) {
+	_, ts, err := p.api.PostMessageContext(ctx, channelID,
+		slack.MsgOptionText(Escape(c.Text), false),
+		slack.MsgOptionBlocks(testCardBlocks(c)...),
+		slack.MsgOptionDisableLinkUnfurl(),
+		slack.MsgOptionDisableMediaUnfurl(),
+		slack.MsgOptionTS(c.ThreadTS),
+	)
+	if err != nil {
+		return "", fmt.Errorf("cannot post the test card of %s to slack: %w", c.Repo, err)
+	}
+	return ts, nil
+}
+
+// UpdateTestCard redraws a posted test card, for example with a State and no buttons.
+func (p *Poster) UpdateTestCard(ctx context.Context, channelID, ts string, c TestCard) error {
+	if _, _, _, err := p.api.UpdateMessageContext(ctx, channelID, ts,
+		slack.MsgOptionText(Escape(c.Text), false),
+		slack.MsgOptionBlocks(testCardBlocks(c)...),
+	); err != nil {
+		return fmt.Errorf("cannot update the test card of %s in slack: %w", c.Repo, err)
+	}
+	return nil
+}
+
+func testCardBlocks(c TestCard) []slack.Block {
+	section := slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, Escape(c.Text), false, false), nil, nil)
+	if c.State != "" {
+		return []slack.Block{section, slack.NewContextBlock("test-state", slack.NewTextBlockObject(slack.PlainTextType, c.State, false, false))}
+	}
+	return []slack.Block{section, slack.NewActionBlock("test-actions",
+		slack.NewButtonBlockElement(openAppAction, c.Repo,
+			slack.NewTextBlockObject(slack.PlainTextType, openAppText, false, false)).WithURL(c.AppURL),
+		slack.NewButtonBlockElement(StopMainTestAction, fmt.Sprintf("%s %s", c.ThreadTS, c.Repo),
+			slack.NewTextBlockObject(slack.PlainTextType, stopTestText, false, false)).WithStyle(slack.StyleDanger),
+	)}
+}
+
+// BusyCard tells in a thread that another test holds the device, with a button that stops that test and starts
+// this one.
+type BusyCard struct {
+	ThreadTS string
+	Text     string
+	// Action and Value make the button: ReplaceTestAction with "<issue key> <PR URL>", or ReplaceMainTestAction with
+	// "<thread ts> <repo>".
+	Action string
+	Value  string
+}
+
+// BusyCard posts the card of a test that found the device busy in its thread.
+func (p *Poster) BusyCard(ctx context.Context, channelID string, c BusyCard) error {
+	if _, _, err := p.api.PostMessageContext(ctx, channelID,
+		slack.MsgOptionText(Escape(c.Text), false),
+		slack.MsgOptionBlocks(
+			slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, Escape(c.Text), false, false), nil, nil),
+			slack.NewActionBlock("busy-actions",
+				slack.NewButtonBlockElement(c.Action, c.Value,
+					slack.NewTextBlockObject(slack.PlainTextType, replaceTestText, false, false)).WithStyle(slack.StyleDanger)),
+		),
+		slack.MsgOptionDisableLinkUnfurl(),
+		slack.MsgOptionDisableMediaUnfurl(),
+		slack.MsgOptionTS(c.ThreadTS),
+	); err != nil {
+		return fmt.Errorf("cannot post the busy card to thread %s: %w", c.ThreadTS, err)
+	}
+	return nil
 }
 
 // React adds a reaction to a message; a reaction that is there already counts as added.
@@ -158,6 +280,19 @@ func (p *Poster) Permalink(ctx context.Context, channelID, ts string) (string, e
 		return "", fmt.Errorf("cannot get slack permalink of %s in %s: %w", ts, channelID, err)
 	}
 	return link, nil
+}
+
+// Download reads a file attached to a message. Without the files:read scope Slack answers with its
+// login page, so an HTML answer is an error.
+func (p *Poster) Download(ctx context.Context, url string) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := p.api.GetFileContext(ctx, url, &buf); err != nil {
+		return nil, fmt.Errorf("cannot download slack file %s: %w", url, err)
+	}
+	if strings.HasPrefix(http.DetectContentType(buf.Bytes()), "text/html") {
+		return nil, fmt.Errorf("cannot download slack file %s: slack answered with a page, the bot token needs the files:read scope", url)
+	}
+	return buf.Bytes(), nil
 }
 
 // Card posts the run card and returns its ts; an empty threadTS posts to the channel itself.
@@ -245,6 +380,66 @@ func cardBlocks(c Card) []slack.Block {
 				slack.NewTextBlockObject(slack.PlainTextType, cancelButtonText, false, false))))
 	}
 	return blocks
+}
+
+// BugCard is the message that shows one bug of a test thread, with the Fix and Cancel buttons of its bug issue.
+type BugCard struct {
+	IssueKey string
+	URL      string
+	Number   int
+	Summary  string
+	Why      string
+	ThreadTS string
+}
+
+// BugCard posts the card of a bug in its test thread and returns its ts.
+func (p *Poster) BugCard(ctx context.Context, channelID string, c BugCard) (string, error) {
+	_, ts, err := p.api.PostMessageContext(ctx, channelID,
+		slack.MsgOptionText(Escape(bugCardText(c)), false),
+		slack.MsgOptionBlocks(bugCardBlocks(c)...),
+		slack.MsgOptionTS(c.ThreadTS),
+		slack.MsgOptionDisableLinkUnfurl(),
+		slack.MsgOptionDisableMediaUnfurl(),
+	)
+	if err != nil {
+		return "", fmt.Errorf("cannot post bug %d of %s to slack: %w", c.Number, c.IssueKey, err)
+	}
+	return ts, nil
+}
+
+// CloseBugCard redraws a clicked bug card from its plain text, with state in place of the buttons.
+func (p *Poster) CloseBugCard(ctx context.Context, channelID, ts, text, state string) error {
+	text = Escape(unescaper.Replace(text))
+	if _, _, _, err := p.api.UpdateMessageContext(ctx, channelID, ts,
+		slack.MsgOptionText(text, false),
+		slack.MsgOptionBlocks(
+			slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, text, false, false), nil, nil),
+			slack.NewContextBlock("bug-state", slack.NewTextBlockObject(slack.PlainTextType, state, false, false)),
+		),
+	); err != nil {
+		return fmt.Errorf("cannot close bug card %s in slack: %w", ts, err)
+	}
+	return nil
+}
+
+func bugCardText(c BugCard) string {
+	return fmt.Sprintf("Bug %d added to %s: %s. Why it is a bug: %s.", c.Number, c.IssueKey, c.Summary, c.Why)
+}
+
+func bugCardBlocks(c BugCard) []slack.Block {
+	head := Escape(c.IssueKey)
+	if strings.HasPrefix(c.URL, "http://") || strings.HasPrefix(c.URL, "https://") {
+		head = fmt.Sprintf("<%s|%s>", urlEscaper.Replace(c.URL), head)
+	}
+	text := fmt.Sprintf("🐞 *Bug %d* added to *%s*: %s\n_Why it is a bug:_ %s.", c.Number, head, Escape(c.Summary), Escape(c.Why))
+	section := slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, text, false, false), nil, nil)
+	value := fmt.Sprintf("%s %s", c.ThreadTS, c.IssueKey)
+	return []slack.Block{section, slack.NewActionBlock("bug-actions",
+		slack.NewButtonBlockElement(FixBugsAction, value,
+			slack.NewTextBlockObject(slack.PlainTextType, fixButtonText, false, false)).WithStyle(slack.StylePrimary),
+		slack.NewButtonBlockElement(CancelBugsAction, value,
+			slack.NewTextBlockObject(slack.PlainTextType, cancelButtonText, false, false)).WithStyle(slack.StyleDanger),
+	)}
 }
 
 // NotPosted reports whether slack answered a post with a clear rejection, so the message is surely not in the channel.

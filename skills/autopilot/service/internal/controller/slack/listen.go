@@ -59,6 +59,7 @@ func dispatch(ctx context.Context, socket ISocket, h *Handler, evt socketmode.Ev
 			log.Ctx(ctx).Warn().Msgf("unexpected slack event data %T", evt.Data)
 			return
 		}
+		log.Ctx(ctx).Debug().Msgf("slack event %s", apiEvent.InnerEvent.Type)
 		if inner, ok := apiEvent.InnerEvent.Data.(*slackevents.MessageEvent); ok {
 			h.Message(ctx, inner)
 		}

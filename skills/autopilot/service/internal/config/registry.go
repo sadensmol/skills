@@ -56,6 +56,32 @@ type Repo struct {
 	// ProfileOverrides come from a JSON object of strings, numbers and booleans, each kept as text.
 	ProfileOverrides map[string]string
 	Deploy           RepoDeploy
+	Test             RepoTest
+}
+
+// RepoTest says how the owner tries a PR of the repo before the merge. It is empty when the repo has no test key.
+type RepoTest struct {
+	// Start is a shell command run in a checkout of the PR head; it builds and starts the app.
+	Start string
+	// Stop is a shell command run in the same checkout; it stops what Start started.
+	Stop string
+	// URL is where the browser opens the started app; the service waits until it answers, unless CheckURL is set.
+	URL string
+	// CheckURL is where the service reaches the started app when the browser's URL does not route from the service.
+	CheckURL string
+}
+
+// Probe is where the service checks that the started app answers.
+func (t RepoTest) Probe() string {
+	if t.CheckURL != "" {
+		return t.CheckURL
+	}
+	return t.URL
+}
+
+// Enabled reports whether the repo can be tried before the merge.
+func (t RepoTest) Enabled() bool {
+	return t.Start != ""
 }
 
 // RepoDeploy says how a merge of the repo goes live: Manual alone, or Job and Check (one of them at least).
@@ -265,6 +291,9 @@ func repoOf(o jsonObject) (Repo, error) {
 	if r.Deploy, err = deployOf(o); err != nil {
 		return Repo{}, fmt.Errorf("repo %s: %w", r.Name, err)
 	}
+	if r.Test, err = testOf(o); err != nil {
+		return Repo{}, fmt.Errorf("repo %s: %w", r.Name, err)
+	}
 	overrides, err := o.object("profile_overrides")
 	if err != nil || overrides.keys == nil {
 		return r, err
@@ -313,6 +342,37 @@ func deployOf(repo jsonObject) (RepoDeploy, error) {
 		d.Timeout = time.Duration(minutes) * time.Minute
 	}
 	return d, nil
+}
+
+// testOf reads the optional test object of a repo; when it is there, it needs start, stop and an http(s) url, and
+// takes an optional http(s) check_url.
+func testOf(repo jsonObject) (RepoTest, error) {
+	o, err := repo.object("test")
+	if err != nil || o.keys == nil {
+		return RepoTest{}, err
+	}
+	var t RepoTest
+	for _, k := range []struct {
+		name string
+		out  *string
+	}{
+		{name: "start", out: &t.Start},
+		{name: "stop", out: &t.Stop},
+		{name: "url", out: &t.URL},
+	} {
+		if *k.out, err = o.required(k.name); err != nil {
+			return RepoTest{}, err
+		}
+	}
+	if t.CheckURL, err = o.str("check_url"); err != nil {
+		return RepoTest{}, err
+	}
+	for name, url := range map[string]string{"url": t.URL, "check_url": t.CheckURL} {
+		if url != "" && !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+			return RepoTest{}, fmt.Errorf("key %s must start with http:// or https:// in %s", o.key(name), o.path)
+		}
+	}
+	return t, nil
 }
 
 // scalarText is the text of a JSON string, number or boolean; a number keeps its JSON spelling.

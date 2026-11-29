@@ -14,7 +14,7 @@ agtermctl session overlay open --url http://localhost:5173/ --companion --js --t
 
 A `--url` page forgets cookies on close; `--persistent` keeps logins across closes and restarts. Leave
 the page up; the user closes it. Style every page you generate in the plannotator theme
-(`sadensmol-task` → `references/plannotator.md` → *Theme*); this overrides the colour advice in
+(`sadensmol-review` → `references/plannotator.md` → *Theme*); this overrides the colour advice in
 `reference.md` → `session overlay open --html`. The theme variables the page receives
 (`--agterm-background`, `--agterm-foreground`, `--agterm-color-0`..`15`) are only for host
 integration and external pages; never declare `--agterm-*` yourself. Check load state in `tree --json --window "$AGTERM_WINDOW_ID"` under

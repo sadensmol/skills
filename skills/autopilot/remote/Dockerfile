@@ -6,6 +6,7 @@ FROM ubuntu:24.04
 ARG GO_VERSION=1.27.4
 ARG GH_VERSION=2.104.0
 ARG NODE_MAJOR=22
+ARG NVIDIA_CTK_VERSION=1.19.1-1
 ARG BOX_USER=agent
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -13,7 +14,7 @@ RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends \
       systemd systemd-sysv dbus dbus-user-session openssh-server sudo \
       zsh bash procps less vim-tiny jq git make gcc libc6-dev sqlite3 curl ca-certificates gnupg \
-      cryptsetup dmsetup e2fsprogs util-linux psmisc python3 python3-venv docker.io \
+      cryptsetup dmsetup e2fsprogs util-linux psmisc python3 python3-venv docker.io docker-compose-v2 \
  && rm -rf /var/lib/apt/lists/* /etc/ssh/ssh_host_*
 
 RUN arch="$(dpkg --print-architecture)" \
@@ -26,9 +27,31 @@ RUN arch="$(dpkg --print-architecture)" \
  && apt-get install -y -qq --no-install-recommends nodejs \
  && rm -rf /var/lib/apt/lists/* \
  && curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh \
- && npm install -g --silent @anthropic-ai/claude-code \
+ && npm install -g --silent @anthropic-ai/claude-code opencode-ai \
  && npm cache clean --force
 ENV PATH=/usr/local/go/bin:$PATH
+
+# The GPU runtime for the box's own Docker. It gives a GPU only when setup mounts the host's GPU
+# files and the host's toolkit config into the box; on a host without them it stays unused.
+RUN curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
+    | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg \
+ && echo 'deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://nvidia.github.io/libnvidia-container/stable/deb/$(ARCH) /' \
+    > /etc/apt/sources.list.d/nvidia-container-toolkit.list \
+ && apt-get update -qq \
+ && apt-get install -y -qq --no-install-recommends \
+      "nvidia-container-toolkit=${NVIDIA_CTK_VERSION}" "nvidia-container-toolkit-base=${NVIDIA_CTK_VERSION}" \
+      "libnvidia-container-tools=${NVIDIA_CTK_VERSION}" "libnvidia-container1=${NVIDIA_CTK_VERSION}" \
+ && rm -rf /var/lib/apt/lists/*
+
+# cloudflared: the service's quick tunnels (`test_page.tunnel: cloudflared`), so the test page and the test app
+# open from a browser that does not reach the host on its network.
+RUN curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o /usr/share/keyrings/cloudflare-main.gpg \
+ && echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared noble main' \
+    > /etc/apt/sources.list.d/cloudflared.list \
+ && apt-get update -qq \
+ && apt-get install -y -qq --no-install-recommends cloudflared \
+ && rm -rf /var/lib/apt/lists/*
+
 RUN printf 'export PATH="/usr/local/go/bin:$HOME/go/bin:$HOME/.local/bin:$PATH"\nexport DISABLE_AUTOUPDATER=1\nexport CLAUDE_CONFIG_DIR="$HOME/.claude"\n' \
     | tee /etc/profile.d/autopilot.sh >> /etc/zsh/zshenv
 
@@ -48,15 +71,24 @@ RUN printf '%s\n' \
       'PasswordAuthentication no' 'KbdInteractiveAuthentication no' 'PermitRootLogin no' \
       "AllowUsers $BOX_USER" > /etc/ssh/sshd_config.d/autopilot.conf
 
-# Docker in the box starts only after the disk is open, with its data on the disk.
-RUN mkdir -p /etc/docker && printf '{"data-root": "/secure/docker"}\n' > /etc/docker/daemon.json \
+# Docker in the box starts only after the disk is open, with its data on the disk. The containerd image
+# store is off: it keeps layers in /var/lib/containerd on the box's overlay root, where overlay mounts fail.
+RUN mkdir -p /etc/docker \
+ && printf '{"data-root": "/secure/docker", "features": {"containerd-snapshotter": false}, "runtimes": {"nvidia": {"path": "nvidia-container-runtime", "runtimeArgs": []}}}\n' \
+    > /etc/docker/daemon.json \
  && systemctl disable docker.service docker.socket containerd.service >/dev/null 2>&1 || true
+RUN mkdir -p /etc/systemd/system/docker.service.d \
+ && printf '[Service]\nExecStartPre=/sbin/ldconfig\n' > /etc/systemd/system/docker.service.d/ldconfig.conf
 
 COPY autopilot-disk /usr/local/sbin/autopilot-disk
 COPY autopilot-lock /usr/local/bin/
 COPY autopilot-ssh-keys.service autopilot-disk-close.service /etc/systemd/system/
 RUN chmod 0755 /usr/local/sbin/autopilot-disk /usr/local/bin/autopilot-lock \
  && systemctl enable autopilot-ssh-keys.service autopilot-disk-close.service ssh.service >/dev/null 2>&1
+
+# The fingerprint of the build context (scripts/box-image.sh): `remote` rebuilds a box whose image is older.
+ARG IMAGE_HASH=unknown
+RUN printf '%s\n' "$IMAGE_HASH" > /etc/autopilot-remote-image
 
 STOPSIGNAL SIGRTMIN+3
 CMD ["/sbin/init"]

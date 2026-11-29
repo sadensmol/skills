@@ -26,8 +26,15 @@ The service refuses to start when the folder `.workspace/autopilot` has a mode o
 3. Edit `config.yaml`. Keys:
    - `owner.slack_user_id` (required): your Slack member ID.
    - `service.source_dir` (required): the folder of this repo checkout.
-   - `repo_paths` (optional): checkout folder per repo. Default: `<workspace folder>/<repo>`.
-   - Timings, all whole numbers above zero. Defaults: `heartbeat_minutes` 30, `loop_cap` 3, `wave_timeout_minutes` 45, `pr_poll_minutes` 5, `gate_timeout_minutes` 45.
+   - `repo_paths` (optional): checkout folder per repo, relative to the workspace folder or absolute inside it.
+     Default: `<workspace folder>/<repo>`. A folder outside the workspace folder is refused: every project lives in it.
+   - `test_page` (required when a repo has a `test` key): `listen`, the address the service serves the test page
+     on, and `url`, where the browser reaches it. The **Test** button of a PR card opens this page. In place of
+     `url`, `tunnel: cloudflared` opens a cloudflared quick tunnel to the page and one to each test app at each
+     start, for a device that no browser reaches on its network. It needs `cloudflared` on `PATH` (the remote
+     box has it). The tunnel addresses are public and change at each start: the service redraws the open PR
+     cards with the new Test link.
+   - Timings, all whole numbers above zero. Defaults: `heartbeat_minutes` 30, `loop_cap` 3, `pr_poll_minutes` 5, `gate_timeout_minutes` 45.
    Unknown keys are an error.
 
 ## 4. Slack app
@@ -66,6 +73,8 @@ Copy `deploy/examples/settings.json` to `<workspace folder>/.workspace/settings.
   - `job`: the CI job on the merge commit that publishes the artifact. A failed or skipped job makes the run stuck.
   - `check`: a shell command that exits 0 when the merge commit is live, for example `ssh <host> '<cmd>' | grep -q {short_sha}`. The service replaces `{sha}` and `{short_sha}` (7 characters), runs it with `sh -c` after the job passed, and tries again each poll. One try may take 60 seconds.
   - `timeout_minutes`: a whole number above zero, default 60. The time after the merge that the service waits for the job and the check. After it, the run is stuck.
+  - On a remote box, the box's own registry holds its own `check`, and the box holds the files and ssh keys that
+    `check` reads. `/autopilot remote` sends no Mac file, key or setting for it: set them up in the box itself.
   - `manual`: the repo has no automatic deploy. The text says how a person deploys it. The run is done at the merge, and the done line shows the text.
 
   `manual` stands alone. Without it, `deploy` needs `job`, `check` or both. A missing or wrong `deploy` stops `check-config`; the error names the repo, the key and the file.
@@ -88,7 +97,7 @@ A repo in a project file can set `profile_overrides` (values are strings, number
 | `diff_coverage_min` | percent, 0 to 100 | 80 |
 | `mutation_min` | percent, 0 to 100 | 60 |
 | `assertion_pattern` | regular expression for an assertion failure | none |
-| `mutation_timeout_minutes` | whole minutes above 0 | 15 |
+| `mutation_timeout_minutes` | whole minutes above 0; mutation runs last, in this time box after `gate_timeout_minutes`. For Python the box also gets two times the gate's test run, for the two test runs mutmut makes before its first mutant | 30 |
 
 An unknown key is an error.
 
@@ -104,7 +113,10 @@ Build the program with `make build` (output in `bin/`). Then:
 
 When a request comes in, the service checks the Linear team, the Linear project (when the project names one) and the repo folders of the project first. When a part is missing, it creates no issue and posts one reply in the request thread that names the missing part.
 
-Then, in Claude Code, run `/autopilot` for the run skill.
+Then, in Claude Code or OpenCode inside agterm, run `/autopilot` for the run skill.
+The caller's harness also runs the subagents and the remote control room. OpenCode needs the
+shared commands and `agents/autopilot/` installed in its config directories, plus its
+own provider login in the remote box. The remote image includes both CLIs.
 
 ## 10. Troubleshooting
 

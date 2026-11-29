@@ -1,5 +1,10 @@
 # Dispatching the reviewers — Claude Code
 
+**Full multi-agent review only.** The default is `compact.md`, including in pair mode.
+For a finish gate, pass `lintOwner: 'gate'` and the gate receipt/log paths. Only the
+gate runs lint. Wait for all reports and send the pair reviewer one findings batch;
+send an urgent P0 immediately.
+
 Read this only in Claude Code. The neutral instructions live in `SKILL.md`; this file is
 one harness's answer to `fan-out` from the runtime contract.
 
@@ -30,16 +35,10 @@ Use the `Workflow` tool with the script below. Do not launch the reviewers by ha
   security hunters with the `Agent` tool in a **single message**, using the same briefs.
   When both hunters return, deduplicate their findings by `fingerprint`, launch the
   verifier with `verifierBrief()`, and apply `securityReport()` by hand.
-- **In pair mode (you are the pair WRITER), do not use `Workflow`.** It notifies only once,
-  when every reviewer is done, so the pair reviewer could not discuss each report as it lands.
-  Launch the seven agents with the `Agent` tool in a **single message**, all in the
-  background. Each one's `subagent_type` is its `type` in `REVIEWERS` (`security` for the
-  hunters), and its prompt is the text `brief()` or `securityBrief()` below builds, filled
-  in by hand from your inputs. Add to each brief: end with the findings as a JSON object in
-  the `FINDINGS_SCHEMA` (or `SECURITY_SCHEMA`) shape. Each general agent notifies you when it
-  finishes: hand its findings to the pair reviewer then, as `pair.md` says. Hand the
-  Security findings over only after the verifier has returned.
-  An agent that fails or returns no usable JSON is recorded as failed for its area.
+- **Pair mode:** the full workflow may return one completed batch. Send that batch to
+  the pair reviewer once, after security verification. With manual dispatch, collect the
+  same JSON reports before delivery. An urgent P0 goes immediately. Record an agent
+  that fails or returns no usable JSON as failed for its area.
 
 ## The review workflow
 
@@ -185,7 +184,7 @@ const REVIEWERS = [
   {
     area: 'Quality',
     type: 'quality',
-    focus: 'bugs and code quality. Security vulnerabilities belong to the Security reviewer — do not report them. You also own the linter — no other reviewer runs it. Find the lint command in the project docs or Makefile, run it, and report only hits in changed files, in the `linter` field. You also own junk comments — no other reviewer reports them: flag every comment this diff ADDS to a HAND-WRITTEN file that restates the code below it, narrates an obvious constructor/getter/field/const, banners a section, talks about the change itself, or is commented-out code. Generated files are exempt — skip them',
+    focus: 'bugs and code quality. Security vulnerabilities belong to the Security reviewer — do not report them. Follow the lint owner in Context: gate means read its logs and never run lint; reviewer means you alone run the project lint command. Report only hits in changed files, in the `linter` field. You also own junk comments — no other reviewer reports them: flag every comment this diff ADDS to a HAND-WRITTEN file that restates the code below it, narrates an obvious constructor/getter/field/const, banners a section, talks about the change itself, or is commented-out code. Generated files are exempt — skip them',
     p0: 'Linter errors, race conditions, resource leaks, crashes or panics, or a comment that is factually wrong about the code it sits on.',
     p1: 'Linter warnings, quality issues, missing error handling, compatibility risks, junk comments the diff adds.',
     p2: 'Style improvements, minor refactors, non-critical linter suggestions, merely redundant comments.',
@@ -221,7 +220,7 @@ const SECURITY_HUNTERS = [
 
 const SEVERITY_PRIORITY = { critical: 'P0', high: 'P0', medium: 'P1', low: 'P2', informational: 'P2' }
 
-const { filesCmd, diffCmd, branch, commits, skills = [], testReads = [], goal, security = 'review', docs = 'review' } = args
+const { filesCmd, diffCmd, branch, commits, skills = [], testReads = [], goal, security = 'review', docs = 'review', lintOwner = 'reviewer', checkLogs = [] } = args
 const ACTIVE = docs === 'skip' ? REVIEWERS.filter((r) => r.type !== 'documentation') : REVIEWERS
 
 const loadLines = (reads) => [
@@ -242,6 +241,8 @@ const changeLines = [
   goal ? `goal of this change: ${goal}` : `goal of this change: not stated — infer it from the commits.`,
   `commits:`,
   commits,
+  `lint owner: ${lintOwner}. When gate owns lint, read its logs; never run lint yourself.`,
+  `check receipts/logs: ${checkLogs.join(', ') || '(none supplied)'}`,
 ]
 
 const brief = (r) => [

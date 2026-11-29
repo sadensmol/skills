@@ -56,8 +56,7 @@ func (s *Status) Resume(ctx context.Context, key domain.IssueKey) error {
 	if !askOpen {
 		s.mirror().setOrLog(ctx, run, string(run.PreviousPhase))
 	}
-	// the wake goes to the stored run session id: part sessions share the run session's name prefix
-	if err := s.d.Sessions.Type(ctx, run.SessionID, fmt.Sprintf("autopilot resumed %s: continue the run\n", key)); err != nil {
+	if err := s.d.Waker.Deliver(ctx, key, fmt.Sprintf("autopilot resumed %s: continue the run", key)); err != nil {
 		return fmt.Errorf("run %s resumed, but cannot wake its session %s: %w", key, run.SessionID, err)
 	}
 	return nil

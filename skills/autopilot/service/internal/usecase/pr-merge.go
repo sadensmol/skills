@@ -24,6 +24,7 @@ type IPRMergeGit interface {
 // IPRMergeRuns is the part of the run store that a merge uses.
 type IPRMergeRuns interface {
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
+	ListActive(ctx context.Context) ([]domain.Run, error)
 	Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error)
 	SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error
 }
@@ -40,7 +41,9 @@ type PRMergeData struct {
 	OwnerID string
 	Slack   IPRMergeSlack
 	Runs    IPRMergeRuns
-	Now     func() time.Time
+	// TestPages keeps the Test button on a card whose buttons come back.
+	TestPages TestPages
+	Now       func() time.Time
 }
 
 // PRMerge merges a run's PR on the owner's click. It only merges: the PR watch sees the merge and finishes the run,
@@ -81,8 +84,8 @@ func (m *PRMerge) Merge(ctx context.Context, click controllerslack.MergeClick) e
 	}
 	repo := repos[i]
 	repo.PRCard.TS = click.MessageTS
-	cards := prCards{slack: m.d.Slack, ownerID: m.d.OwnerID}
-	cards.redraw(ctx, run, repo, prCardMerging)
+	cards := prCards{slack: m.d.Slack, ownerID: m.d.OwnerID, testPages: m.d.TestPages}
+	cards.redraw(ctx, run, repo, prCardMerging, "")
 	ref, err := gh.ParsePRURL(click.PRURL)
 	if err != nil {
 		return fmt.Errorf("cannot merge the PR of run %s: %w", run.IssueKey, err)
@@ -94,13 +97,36 @@ func (m *PRMerge) Merge(ctx context.Context, click controllerslack.MergeClick) e
 	if err == nil {
 		return nil
 	}
-	cards.redraw(ctx, run, repo, "")
+	cards.redraw(ctx, run, repo, "", "")
 	log.Warn().Ctx(ctx).Err(err).Msgf("cannot merge %s of run %s", click.PRURL, run.IssueKey)
 	if err := m.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, slackpost.Escape(fmt.Sprintf("could not merge %s: %s", click.PRURL, err))); err != nil {
 		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 	}
 	if err := m.d.Runs.SetLastPostAt(ctx, run.IssueKey, m.d.Now()); err != nil {
 		return fmt.Errorf("cannot store the post time of run %s: %w", run.IssueKey, err)
+	}
+	return nil
+}
+
+// RefreshCards draws the open PR cards of the active runs again, so a card posted by an older service shows the
+// buttons this one has, such as the Test button.
+func (m *PRMerge) RefreshCards(ctx context.Context) error {
+	runs, err := m.d.Runs.ListActive(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot list the active runs: %w", err)
+	}
+	cards := prCards{slack: m.d.Slack, ownerID: m.d.OwnerID, testPages: m.d.TestPages}
+	for _, run := range runs {
+		repos, err := m.d.Runs.Repos(ctx, run.IssueKey)
+		if err != nil {
+			return fmt.Errorf("cannot read the repos of run %s: %w", run.IssueKey, err)
+		}
+		for _, repo := range repos {
+			if repo.PRURL == "" || (repo.Watch.State != "" && repo.Watch.State != prOpen) {
+				continue
+			}
+			cards.redraw(ctx, run, repo, "", "")
+		}
 	}
 	return nil
 }

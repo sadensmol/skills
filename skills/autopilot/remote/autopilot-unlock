@@ -1,0 +1,23 @@
+#!/bin/bash
+# autopilot-unlock [SIZE] — open the encrypted disk (asks the passphrase at the terminal) and link the
+# logins and the workspaces into it. SIZE applies to a new disk only.
+set -euo pipefail
+sudo /usr/local/sbin/autopilot-disk open "${1:-}"
+# a plain folder at a link's place (an installer that ran while the disk was closed) moves onto the disk
+# first; what the disk already has wins
+link_into_disk() {
+  local path="$1" target="$2"
+  if [ -d "$path" ] && [ ! -L "$path" ]; then
+    cp -a --update=none "$path"/. "$target"/
+    rm -rf "$path"
+  fi
+  ln -sfn "$target" "$path"
+}
+mkdir -p "$HOME/.config" "$HOME/.local/share" /secure/home/.config/opencode \
+  /secure/home/.local/share/opencode /secure/home/.agents/skills
+link_into_disk "$HOME/.claude" /secure/home/.claude
+link_into_disk "$HOME/.config/gh" /secure/home/.config/gh
+link_into_disk "$HOME/.config/opencode" /secure/home/.config/opencode
+link_into_disk "$HOME/.local/share/opencode" /secure/home/.local/share/opencode
+link_into_disk "$HOME/.agents" /secure/home/.agents
+link_into_disk "$HOME/workspaces" /secure/home/workspaces

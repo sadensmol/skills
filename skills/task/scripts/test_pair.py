@@ -3,6 +3,7 @@
 import http.server
 import json
 import os
+import queue
 import re
 import shutil
 import socket
@@ -17,6 +18,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PAIR = HERE / "pair.py"
+REVIEW_SCRIPTS = HERE.parents[1] / "review" / "scripts"
 
 FAKE_AGTERMCTL = """#!/usr/bin/env python3
 import json, os, sys
@@ -54,14 +56,51 @@ def make_base(root, writer="claude", port=1, session="ses_test", agterm="SID", s
            "opencode": {"port": port, "session": session}, "agterm_session": agterm}
     if stage:
         cfg["stage"] = stage
-    for role in ("writer", "reviewer"):
-        (base / ".pair" / "inbox" / role / "read").mkdir(parents=True, exist_ok=True)
+    (base / ".pair").mkdir(parents=True, exist_ok=True)
     (base / ".pair" / "config.json").write_text(json.dumps(cfg))
     return base
 
 
+def journal(base):
+    """Every record of .pair/bus.jsonl, oldest first."""
+    path = Path(base) / ".pair" / "bus.jsonl"
+    if not path.exists():
+        return []
+    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+def bus_state(base):
+    path = Path(base) / ".pair" / "bus-state.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def unread(base, role, ch="main"):
+    """The records of one box above its read cursor."""
+    seen = bus_state(base).get("read", {}).get(f"{ch}:{role}", 0)
+    return [r for r in journal(base) if r["to"] == role and r["ch"] == ch and r["id"] > seen]
+
+
+def held(base, role):
+    return [h["b"] for h in bus_state(base).get("held", {}).get(role, [])]
+
+
+def queue_record(base, sender, to, body, ch="main"):
+    """Append a message to the journal without waking anyone."""
+    sys.path.insert(0, str(HERE))
+    import pair
+    return pair.bus_send(Path(base), sender, to, body, ch)
+
+
+def sse(event_type, session, **props):
+    return {"type": event_type, "properties": {"sessionID": session, **props}}
+
+
 class StubOpencode:
-    """A local stand-in for the OpenCode server that records every request."""
+    """A local stand-in for the OpenCode server that records every request.
+
+    `status` is what GET /session/status returns; `push_event` sends one SSE event to
+    every open GET /event stream.
+    """
 
     def __init__(self):
         self.requests = []
@@ -72,6 +111,10 @@ class StubOpencode:
         # answer 204 but store nothing, like a server without the prompt's agent
         self.drop_prompts = False
         self.messages = {}
+        self.status = {}
+        self.streams = []
+        self.opened = 0
+        self.closed = False
         stub = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -86,15 +129,42 @@ class StubOpencode:
                 if data:
                     self.wfile.write(data)
 
+            def _stream_events(self):
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+                self.wfile.flush()
+                events = queue.Queue()
+                stub.streams.append(events)
+                stub.opened += 1
+                try:
+                    while not stub.closed:
+                        try:
+                            event = events.get(timeout=0.1)
+                        except queue.Empty:
+                            continue
+                        if event is None:
+                            return
+                        self.wfile.write(f"data: {json.dumps(event)}\n\n".encode())
+                        self.wfile.flush()
+                except OSError:
+                    pass  # the client went away
+                finally:
+                    stub.streams.remove(events)
+
             def do_GET(self):
                 stub.requests.append(("GET", self.path, None))
+                if self.path == "/event":
+                    self._stream_events()
+                    return
                 match = re.fullmatch(r"/session/([^/]+)/message(\?limit=(\d+))?", self.path)
                 if match:
                     stored = stub.messages.get(match.group(1), [])
                     limit = int(match.group(3) or 0)
                     self._reply(200, stored[-limit:] if limit else stored)
                     return
-                replies = {"/session": stub.sessions, "/agent": stub.agents}
+                replies = {"/session": stub.sessions, "/agent": stub.agents,
+                           "/session/status": stub.status}
                 self._reply(200, replies.get(self.path, {}))
 
             def do_DELETE(self):
@@ -126,10 +196,30 @@ class StubOpencode:
         return [body for method, path, body in self.requests if path.endswith("/prompt_async")]
 
     def calls(self):
-        """The requests without the reads that confirm a prompt was stored."""
-        return [r for r in self.requests if not (r[0] == "GET" and "/message" in r[1])]
+        """The requests without the reads that confirm a prompt was stored, the status
+        checks and the event streams."""
+        return [r for r in self.requests if not (r[0] == "GET" and (
+            "/message" in r[1] or r[1] in ("/session/status", "/event")))]
+
+    def wait_for_stream(self, count=1):
+        """Block until `count` /event streams were opened since the start."""
+        deadline = time.monotonic() + 10
+        while self.opened < count:
+            if time.monotonic() > deadline:
+                raise AssertionError("no client opened the /event stream")
+            time.sleep(0.02)
+
+    def push_event(self, event):
+        for events in list(self.streams):
+            events.put(event)
+
+    def end_streams(self):
+        for events in list(self.streams):
+            events.put(None)
 
     def close(self):
+        self.closed = True
+        self.end_streams()
         self.server.shutdown()
         self.server.server_close()
 
@@ -163,6 +253,24 @@ class PairTestCase(unittest.TestCase):
         return subprocess.run([sys.executable, str(PAIR), *args], input=stdin,
                               capture_output=True, text=True, env=env, cwd=cwd, timeout=60)
 
+    def popen_pair(self, *args):
+        """Start pair.py in the background; the test reads its result with communicate."""
+        env = dict(os.environ)
+        env.pop("CLAUDE_CODE_SESSION_ID", None)
+        env.pop("OPENCODE", None)
+        env.update(self.env)
+        proc = subprocess.Popen([sys.executable, str(PAIR), *args], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=env)
+
+        def stop():
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            proc.stdout.close()
+            proc.stderr.close()
+        self.addCleanup(stop)
+        return proc
+
     def agterm_calls(self):
         if not self.log.exists():
             return []
@@ -179,21 +287,19 @@ class MailboxTests(PairTestCase):
             self.assertTrue(json.loads(r.stdout)["delivered"])
         r = self.run_pair("wait", "--base", str(base), "--role", "writer", "--timeout", "5")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertLess(r.stdout.index("Chat from reviewer: first"),
-                        r.stdout.index("Chat from reviewer: second"))
-        self.assertEqual(list((base / ".pair/inbox/writer").glob("*.md")), [])
-        self.assertEqual(len(list((base / ".pair/inbox/writer/read").glob("*.md"))), 2)
+        self.assertIn("[pair#1 reviewer] first\n[pair#2 reviewer] second", r.stdout)
+        self.assertEqual(unread(base, "writer"), [])
 
     def test_claude_without_waiter_queues_warns_and_marks_blocked(self):
         base = make_base(self.base_dir, writer="claude")
         r = self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin="hi")
         self.assertEqual(r.returncode, 3)
         self.assertIn("not listening", r.stderr)
-        self.assertEqual(len(list((base / ".pair/inbox/writer").glob("*.md"))), 1)
+        self.assertEqual([m["b"] for m in unread(base, "writer")], ["hi"])
         self.assertIn({"argv": ["session", "status", "blocked", "--target", "SID", "--pane", "left"],
                        "stdin": None}, self.agterm_calls())
         r = self.run_pair("wait", "--base", str(base), "--role", "writer", "--timeout", "5")
-        self.assertIn("Chat from reviewer: hi", r.stdout)
+        self.assertIn("[pair#1 reviewer] hi", r.stdout)
 
     def test_dead_waiter_pid_counts_as_not_listening(self):
         base = make_base(self.base_dir, writer="claude")
@@ -210,15 +316,15 @@ class MailboxTests(PairTestCase):
         self.assertEqual(stub.calls(), [
             ("POST", "/tui/select-session", {"sessionID": "ses_test"}),
             ("POST", "/session/ses_test/prompt_async", {
-                "parts": [{"type": "text", "text": "Chat from writer: step 1 ready"}],
+                "parts": [{"type": "text", "text": "[pair#1 writer] step 1 ready"}],
                 "agent": "review"})])
-        self.assertEqual(list((base / ".pair/inbox/reviewer").glob("*.md")), [])
+        self.assertEqual(unread(base, "reviewer"), [])
 
     def test_opencode_down_keeps_message_then_next_send_flushes_in_order(self):
         base = make_base(self.base_dir, writer="claude", port=free_port())
         r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin", stdin="first")
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(len(list((base / ".pair/inbox/reviewer").glob("*.md"))), 1)
+        self.assertEqual(len(unread(base, "reviewer")), 1)
         self.assertIn({"argv": ["session", "status", "blocked", "--target", "SID", "--pane", "right"],
                        "stdin": None}, self.agterm_calls())
         stub = StubOpencode()
@@ -229,7 +335,7 @@ class MailboxTests(PairTestCase):
         r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin", stdin="second")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([p["parts"][0]["text"] for p in stub.prompts()],
-                         ["Chat from writer: first", "Chat from writer: second"])
+                         ["[pair#1 writer] first\n[pair#2 writer] second"])
 
     def test_body_is_delivered_verbatim(self):
         stub = StubOpencode()
@@ -238,7 +344,7 @@ class MailboxTests(PairTestCase):
         body = 'He said "don\'t" — ok\nline 2 ✓ $(rm -rf /)'
         r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin", stdin=body)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(stub.prompts()[0]["parts"][0]["text"], "Chat from writer: " + body)
+        self.assertEqual(stub.prompts()[0]["parts"][0]["text"], "[pair#1 writer] " + body)
 
     def test_user_request_label_only_from_reviewer(self):
         base = make_base(self.base_dir, writer="claude")
@@ -246,8 +352,8 @@ class MailboxTests(PairTestCase):
         r = self.run_pair("send", "--base", str(base), "--to", "writer", "--user-request",
                           "--stdin", stdin="add a retry")
         self.assertEqual(r.returncode, 0, r.stderr)
-        msg = next((base / ".pair/inbox/writer").glob("*.md")).read_text()
-        self.assertTrue(msg.startswith("Chat from reviewer (user request): add a retry"))
+        r = self.run_pair("wait", "--base", str(base), "--role", "writer", "--timeout", "5")
+        self.assertIn("[pair#1 reviewer user-request] add a retry", r.stdout)
         r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--user-request",
                           "--stdin", stdin="x")
         self.assertEqual(r.returncode, 1)
@@ -258,7 +364,25 @@ class MailboxTests(PairTestCase):
         for body in ("x" * 4001, "   \n"):
             r = self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin=body)
             self.assertEqual(r.returncode, 1)
-        self.assertEqual(list((base / ".pair/inbox/writer").glob("*.md")), [])
+        self.assertEqual(journal(base), [])
+
+    def test_a_send_wakes_a_waiting_claude_at_once(self):
+        base = make_base(self.base_dir, writer="claude", session=None)
+        waiter = self.popen_pair("wait", "--base", str(base), "--role", "writer",
+                                 "--timeout", "10")
+        pid_file = base / ".pair/waiter-writer.pid"
+        deadline = time.monotonic() + 10
+        while not (pid_file.exists() and pid_file.read_text().strip() == str(waiter.pid)):
+            self.assertLess(time.monotonic(), deadline, "the waiter never wrote its pid")
+            time.sleep(0.02)
+        time.sleep(0.1)  # inside its first 1 s watch: a poll would wake ~0.9 s later
+        self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin="hi")
+        out, _ = waiter.communicate(timeout=10)
+        woke = time.time()
+        self.assertEqual(waiter.returncode, 0)
+        self.assertIn("[pair#1 reviewer] hi", out)
+        [rec] = journal(base)
+        self.assertLess(woke - rec["ts"] / 1000, 0.5, "the wait did not wake on the append")
 
     def test_wait_timeout_returns_4_and_removes_its_pid_file(self):
         base = make_base(self.base_dir, writer="claude")
@@ -293,13 +417,13 @@ class MailboxTests(PairTestCase):
                           stdin="ANSWER: step 1 ready")
         self.assertEqual(r.returncode, 1)
         self.assertIn("did not take the prompt", r.stderr)
-        self.assertEqual(len(list((base / ".pair/inbox/reviewer").glob("*.md"))), 1)
+        self.assertEqual(len(unread(base, "reviewer")), 1)
         stub.drop_prompts = False
         r = self.run_pair("flush", "--base", str(base), "--to", "reviewer")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([m["parts"][0]["text"] for m in stub.messages["ses_test"]],
-                         ["Chat from writer: ANSWER: step 1 ready"])
-        self.assertEqual(list((base / ".pair/inbox/reviewer").glob("*.md")), [])
+                         ["[pair#1 writer] ANSWER: step 1 ready"])
+        self.assertEqual(unread(base, "reviewer"), [])
 
     def test_a_writer_decision_on_the_main_channel_is_refused_with_an_opencode_reviewer(self):
         stub = StubOpencode()
@@ -311,7 +435,7 @@ class MailboxTests(PairTestCase):
                                   stdin=body)
                 self.assertEqual(r.returncode, 7)
                 self.assertIn("liaison thread", r.stderr)
-        self.assertEqual(list((base / ".pair/inbox/reviewer").glob("*.md")), [])
+        self.assertEqual(journal(base), [])
         self.assertEqual(stub.prompts(), [])
         for body in ("FYI: running task finish", ".pair/files/cr-quality-1.md"):
             r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin",
@@ -347,13 +471,13 @@ class ClearRecoveryTests(PairTestCase):
     def test_new_wait_retires_the_old_waiter_which_says_not_to_restart(self):
         base = make_base(self.base_dir, writer="claude")
         old = self.start_waiter(base)
-        (base / ".pair/inbox/writer/01-reviewer.md").write_text("Chat from reviewer: hi\n")
-        r = self.run_pair("wait", "--base", str(base), "--role", "writer", "--timeout", "5")
-        self.assertIn("Chat from reviewer: hi", r.stdout)
+        new = self.start_waiter(base)
         out, _ = old.communicate(timeout=10)
         self.assertEqual(old.returncode, 0)
         self.assertIn("SUPERSEDED", out)
-        self.assertNotIn("Chat from reviewer", out)
+        self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin="hi")
+        out, _ = new.communicate(timeout=10)
+        self.assertIn("[pair#1 reviewer] hi", out)
 
     def test_wait_leaves_a_recycled_pid_alone(self):
         base = make_base(self.base_dir, writer="claude")
@@ -372,8 +496,8 @@ class ClearRecoveryTests(PairTestCase):
                           stdin=json.dumps({"hook_event_name": "SessionStart", "source": "clear"}))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("PAIR MODE resumed after /clear", r.stdout)
-        self.assertIn(f"wait --follow --base {base.resolve()} --role writer", r.stdout)
-        self.assertIn("Monitor", r.stdout)
+        self.assertIn(f"wait --base {base.resolve()} --role writer", r.stdout)
+        self.assertIn("run_in_background", r.stdout)
         self.assertIn("put the reviewer pane back on the pair session", r.stdout)
         old.communicate(timeout=10)
         self.assertEqual(old.returncode, 0)
@@ -417,15 +541,15 @@ class FollowWaitTests(PairTestCase):
         base = make_base(self.base_dir, writer="claude")
         proc, lines = self.start_follow(base)
         self.assertTrue(json.loads(self.send(base, "one").stdout)["delivered"])
-        self.wait_for_line(lines, "Chat from reviewer: one")
+        self.wait_for_line(lines, "[pair#1 reviewer] one")
         self.assertIsNone(proc.poll())
         r = self.send(base, "two")
         self.assertEqual(json.loads(r.stdout), {"sent": json.loads(r.stdout)["sent"],
                                                 "delivered": True})
-        self.wait_for_line(lines, "Chat from reviewer: two")
+        self.wait_for_line(lines, "[pair#2 reviewer] two")
         self.assertIsNone(proc.poll())
         self.assertFalse(any("Start the wait again" in line for line in lines))
-        self.assertEqual(list((base / ".pair/inbox/writer").glob("*.md")), [])
+        self.assertEqual(unread(base, "writer"), [])
 
     def test_killed_follow_waiter_exits_silently_and_frees_its_pid_file(self):
         base = make_base(self.base_dir, writer="claude")
@@ -446,7 +570,7 @@ class FollowWaitTests(PairTestCase):
         self.assertIn("SUPERSEDED", "".join(old_lines))
         self.assertIsNone(new.poll())
         self.send(base, "after")
-        self.wait_for_line(new_lines, "Chat from reviewer: after")
+        self.wait_for_line(new_lines, "[pair#1 reviewer] after")
 
 
 class UserPromptHookTests(PairTestCase):
@@ -492,8 +616,8 @@ class UserPromptHookTests(PairTestCase):
         (base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
         prompt = "x" * 5000
         self.assertEqual(self.hook(base, "reviewer", prompt).returncode, 0)
-        [msg] = list((base / ".pair/inbox/writer").glob("*.md"))
-        text = msg.read_text()
+        [msg] = unread(base, "writer")
+        text = msg["b"]
         self.assertIn("long message, read it in", text)
         path = Path(text.split("read it in ", 1)[1].rstrip(")\n"))
         self.assertEqual(path.read_text().strip(), prompt)
@@ -504,8 +628,8 @@ class UserPromptHookTests(PairTestCase):
         token = "aB3dE6gH9jK2mN5pQ8sT1vW4yZ7"  # pragma: allowlist secret
         prompt = f"this is a token for production: {token}\nAPI_KEY=hunter2secret path a/b/{token}x"
         self.assertEqual(self.hook(base, "reviewer", prompt).returncode, 0)
-        [msg] = list((base / ".pair/inbox/writer").glob("*.md"))
-        text = msg.read_text()
+        [msg] = unread(base, "writer")
+        text = msg["b"]
         self.assertNotIn(f": {token}", text)
         self.assertNotIn("hunter2secret", text)
         self.assertIn("this is a token for production: [REDACTED]", text)
@@ -519,8 +643,8 @@ class UserPromptHookTests(PairTestCase):
                 base = make_base(self.base_dir / str(abs(hash(prompt))), writer="claude")
                 (base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
                 self.assertEqual(self.hook(base, "reviewer", prompt).returncode, 0)
-                [msg] = list((base / ".pair/inbox/writer").glob("*.md"))
-                text = msg.read_text()
+                [msg] = unread(base, "writer")
+                text = msg["b"]
                 self.assertNotIn(key, text)
                 self.assertNotIn("abcdef123456", text)
 
@@ -529,8 +653,8 @@ class UserPromptHookTests(PairTestCase):
         (base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
         cid = "11111111-2222-3333-4444-555555555555"
         self.assertEqual(self.hook(base, "reviewer", f"check cid: {cid}").returncode, 0)
-        [msg] = list((base / ".pair/inbox/writer").glob("*.md"))
-        self.assertIn(cid, msg.read_text())
+        [msg] = unread(base, "writer")
+        self.assertIn(cid, msg["b"])
 
     def test_failure_never_blocks_the_prompt_and_says_so(self):
         r = self.hook(self.base_dir, "writer", "hello")
@@ -542,20 +666,20 @@ class UserPromptHookTests(PairTestCase):
         r = self.hook(base, "writer", "hello")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("does not forward user messages to the reviewer", r.stdout)
-        self.assertEqual(len(list((base / ".pair/inbox/reviewer").glob("*.md"))), 0)
+        self.assertEqual(journal(base), [])
 
     def test_empty_prompt_does_nothing(self):
         base = make_base(self.base_dir, writer="claude")
         r = self.hook(base, "reviewer", "   ")
         self.assertEqual((r.returncode, r.stdout), (0, ""))
-        self.assertEqual(list((base / ".pair/inbox/writer").glob("*.md")), [])
+        self.assertEqual(journal(base), [])
 
     def test_task_notification_is_not_forwarded(self):
         base = make_base(self.base_dir, writer="claude")
         r = self.hook(base, "writer", "<task-notification>\n<task-id>b1</task-id>\n"
                                       "<status>completed</status>\n</task-notification>")
         self.assertEqual((r.returncode, r.stdout), (0, ""))
-        self.assertEqual(list((base / ".pair/inbox/reviewer").glob("*.md")), [])
+        self.assertEqual(journal(base), [])
 
 
     def test_writer_prompt_lists_the_threads_it_may_continue_newest_first(self):
@@ -572,7 +696,7 @@ class UserPromptHookTests(PairTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         # a thread of an earlier reviewer process: its subagent is gone
         stale = base / ".pair/threads/t3"
-        (stale / "inbox").mkdir(parents=True)
+        stale.mkdir(parents=True)
         (stale / "meta.json").write_text(json.dumps({
             "id": "t3", "topic": "old topic", "files": ["x.go"], "status": "closed",
             "reviewer_session": "ses_gone", "pair_session": "ses_old", "created_ms": 0}))
@@ -591,7 +715,7 @@ class UserPromptHookTests(PairTestCase):
 
     def test_reviewer_prompt_has_no_thread_routing(self):
         base = make_base(self.base_dir, writer="opencode")
-        (base / ".pair/threads/t1/inbox").mkdir(parents=True)
+        (base / ".pair/threads/t1").mkdir(parents=True)
         (base / ".pair/threads/t1/meta.json").write_text(json.dumps({
             "id": "t1", "topic": "x", "files": ["a"], "status": "open",
             "pair_session": "ses_test", "created_ms": 0}))
@@ -601,7 +725,7 @@ class UserPromptHookTests(PairTestCase):
 
 
 class WaiterGuardTests(PairTestCase):
-    """The writer's waiter dies when its Monitor expires; the hooks catch that."""
+    """The writer's wait exits after each batch or dies; the hooks catch one not restarted."""
 
     def guard(self, base, event, **extra):
         payload = {"hook_event_name": event, **extra}
@@ -663,10 +787,9 @@ class WaiterGuardTests(PairTestCase):
         out = json.loads(r.stdout)["hookSpecificOutput"]
         self.assertEqual(out["hookEventName"], "PostToolUse")
         text = out["additionalContext"]
-        self.assertLess(text.index("Chat from reviewer: first"), text.index("Chat from reviewer: second"))
-        self.assertIn(f"wait --follow --base {base.resolve()} --role writer", text)
-        self.assertEqual(list((base / ".pair/inbox/writer").glob("*.md")), [])
-        self.assertEqual(len(list((base / ".pair/inbox/writer/read").glob("*.md"))), 2)
+        self.assertIn("[pair#1 reviewer] first\n[pair#2 reviewer] second", text)
+        self.assertIn(f"wait --base {base.resolve()} --role writer", text)
+        self.assertEqual(unread(base, "writer"), [])
 
     def test_dead_waiter_without_backlog_still_says_to_rearm(self):
         base = make_base(self.base_dir, writer="claude")
@@ -681,14 +804,64 @@ class WaiterGuardTests(PairTestCase):
         self.queue(base, "first")
         r = self.guard(base, "PostToolUse", tool_name="Bash", agent_id="a1b2")
         self.assertEqual((r.returncode, r.stdout), (0, ""))
-        self.assertEqual(len(list((base / ".pair/inbox/writer").glob("*.md"))), 1)
+        self.assertEqual(len(unread(base, "writer")), 1)
 
     def test_the_monitor_call_that_starts_the_waiter_is_not_nagged(self):
         base = make_base(self.base_dir, writer="claude")
         self.queue(base, "first")
         r = self.guard(base, "PostToolUse", tool_name="Monitor")
         self.assertEqual((r.returncode, r.stdout), (0, ""))
-        self.assertEqual(len(list((base / ".pair/inbox/writer").glob("*.md"))), 1)
+        self.assertEqual(len(unread(base, "writer")), 1)
+
+    def test_the_background_shell_call_that_starts_the_wait_is_not_nagged(self):
+        base = make_base(self.base_dir, writer="claude")
+        self.queue(base, "first")
+        r = self.guard(base, "PostToolUse", tool_name="Bash", tool_input={
+            "command": f"python3 '{PAIR}' wait --base {base} --role writer",
+            "run_in_background": True})
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertEqual(len(unread(base, "writer")), 1)
+        r = self.guard(base, "PostToolUse", tool_name="Bash", tool_input={
+            "command": f"python3 {PAIR} thread wait --base {base} --id t1"})
+        self.assertIn("PAIR WAITER DOWN", r.stdout, "a thread wait does not start the waiter")
+
+    def handling(self, base, age):
+        (base / ".pair" / "waiter-writer.pid").write_text(f"handling {int(time.time() - age)}\n")
+
+    def test_a_wait_that_just_delivered_a_batch_is_silent_during_the_grace(self):
+        base = make_base(self.base_dir, writer="claude")
+        self.handling(base, 5)
+        self.queue(base, "next")
+        r = self.guard(base, "PostToolUse", tool_name="Read")
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertEqual(len(unread(base, "writer")), 1)
+
+    def test_a_wait_not_started_again_after_its_batch_is_down_after_the_grace(self):
+        base = make_base(self.base_dir, writer="claude")
+        self.handling(base, 120)
+        self.queue(base, "next")
+        r = self.guard(base, "PostToolUse", tool_name="Read")
+        text = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("[pair#1 reviewer] next", text)
+        self.assertIn("PAIR WAITER DOWN", text)
+        self.assertEqual(unread(base, "writer"), [])
+
+    def test_a_stop_after_a_batch_without_a_new_wait_is_blocked_once(self):
+        base = make_base(self.base_dir, writer="claude")
+        self.handling(base, 5)
+        r = self.guard(base, "Stop", stop_hook_active=False)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("PAIR WAITER DOWN", out["reason"])
+        r = self.guard(base, "Stop", stop_hook_active=True)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_an_idle_agent_may_stop_after_its_last_batch(self):
+        base = make_base(self.base_dir, writer="claude")
+        self.handling(base, 5)
+        self.idle(base)
+        r = self.guard(base, "Stop", stop_hook_active=False)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
 
     def test_stop_without_a_waiter_is_blocked_once(self):
         base = make_base(self.base_dir, writer="claude")
@@ -696,8 +869,8 @@ class WaiterGuardTests(PairTestCase):
         r = self.guard(base, "Stop", stop_hook_active=False)
         out = json.loads(r.stdout)
         self.assertEqual(out["decision"], "block")
-        self.assertIn("Chat from reviewer: first", out["reason"])
-        self.assertIn("wait --follow", out["reason"])
+        self.assertIn("[pair#1 reviewer] first", out["reason"])
+        self.assertIn(" wait --base", out["reason"])
         r = self.guard(base, "Stop", stop_hook_active=True)
         self.assertEqual((r.returncode, r.stdout), (0, ""))
 
@@ -732,7 +905,7 @@ class WaiterGuardTests(PairTestCase):
         r = self.guard(base, "Stop", stop_hook_active=False)
         out = json.loads(r.stdout)
         self.assertEqual(out["decision"], "block")
-        self.assertIn("Chat from reviewer: first", out["reason"])
+        self.assertIn("[pair#1 reviewer] first", out["reason"])
         self.assertIn("PAIR WAITER DOWN", out["reason"])
         self.assertFalse((base / ".pair" / "idle-writer").exists())
 
@@ -765,7 +938,7 @@ class WaiterGuardTests(PairTestCase):
                           stdin=json.dumps({"prompt": prompt, "session_id": WRITER_ID}))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(stub.prompts(), [])
-        self.assertEqual(list((base / ".pair" / "inbox" / "reviewer").glob("*.md")), [])
+        self.assertEqual(journal(base), [])
         self.assertNotIn("PAIR MODE", r.stdout)
         self.assertIn("TASK STAGE:", r.stdout)
         # the new conversation is still recorded: a later `stage` resumes it
@@ -786,7 +959,7 @@ class WaiterGuardTests(PairTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("PAIR MODE resumed after /clear", r.stdout)
         self.assertIn("idle", r.stdout)
-        self.assertNotIn("wait --follow", r.stdout)
+        self.assertNotIn(" wait --base", r.stdout)
         self.assertTrue((base / ".pair" / "idle-writer").exists())
 
     def test_user_prompt_with_a_dead_waiter_hands_over_the_backlog(self):
@@ -795,7 +968,7 @@ class WaiterGuardTests(PairTestCase):
         r = self.run_pair("user-prompt", "--base", str(base), "--role", "writer",
                           stdin=json.dumps({"prompt": "status?"}))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Chat from reviewer: first", r.stdout)
+        self.assertIn("[pair#1 reviewer] first", r.stdout)
         self.assertIn("PAIR WAITER DOWN", r.stdout)
 
 
@@ -816,8 +989,10 @@ class InitBriefTests(PairTestCase):
                                                      "agent": "review"}})
         self.assertEqual(cfg["stage"], "plan")
         self.assertIsNone(cfg["opencode"]["session"])
-        for d in ("inbox/writer/read", "inbox/reviewer/read", "files"):
-            self.assertTrue((self.base_dir / ".pair" / d).is_dir(), d)
+        self.assertTrue((self.base_dir / ".pair/files").is_dir())
+        self.assertEqual((self.base_dir / ".pair/bus.jsonl").read_text(), "")
+        self.assertEqual(bus_state(self.base_dir), {"seq": 0, "read": {}, "held": {}})
+        self.assertFalse((self.base_dir / ".pair/inbox").exists())
         hook = json.loads((self.base_dir / ".pair/claude-writer-settings.json").read_text())
         [entry] = hook["hooks"]["UserPromptSubmit"]
         self.assertIn(" user-prompt --base ", entry["hooks"][0]["command"])
@@ -880,8 +1055,9 @@ class InitBriefTests(PairTestCase):
             self.assertNotIn("'", text)
             self.assertIn(str(PAIR.parent.parent / "pair.md"), text)
         self.assertIn(f"send --base {base} --to reviewer --stdin", writer)
-        self.assertIn(f"wait --follow --base {base} --role writer", writer)
-        self.assertIn("Monitor", writer)
+        self.assertIn(f"wait --base {base} --role writer", writer)
+        self.assertIn("run_in_background", writer)
+        self.assertNotIn("timeout_ms", writer)
         self.assertIn("READ-ONLY", reviewer)
         self.assertIn("A hard opinion question", writer)
         self.assertIn("liaison", writer)
@@ -1040,7 +1216,7 @@ class ReviewFixTests(PairTestCase):
         (base / ".pair/config.json").write_text(json.dumps(cfg))
         r = self.run_pair("flush", "--base", str(base), "--to", "reviewer")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([p["parts"][0]["text"] for p in stub.prompts()], ["Chat from writer: stranded"])
+        self.assertEqual([p["parts"][0]["text"] for p in stub.prompts()], ["[pair#1 writer] stranded"])
 
     def test_launch_delivers_the_opencode_backlog(self):
         stub = StubOpencode()
@@ -1059,7 +1235,7 @@ class ReviewFixTests(PairTestCase):
         r = self.run_pair("launch", "--base", str(self.base_dir), "--session", "SID-1", "--reopen")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([p["parts"][0]["text"] for p in stub.prompts()],
-                         ["Chat from writer: queued before launch"])
+                         ["[pair#1 writer] queued before launch"])
 
 class ExistingSessionTests(PairTestCase):
     def tree_with(self, **node):
@@ -1199,7 +1375,7 @@ class ThreadTests(PairTestCase):
         self.assertNotIn("pair.md", text.replace("pair-thread.md", ""))
         self.assertIn("thread send --base", text)
         self.assertRegex(text, r"--id t1 --key \S+ --to writer --stdin")
-        self.assertTrue(text.endswith("Chat from writer [t1]: PROPOSAL: add a retry"))
+        self.assertTrue(text.endswith("\n\n[pair#1 writer t1] PROPOSAL: add a retry"))
         self.assertIn(("POST", "/session/ses_new/prompt_async", prompt), self.stub.requests)
         meta = self.meta("t1")
         self.assertEqual((meta["status"], meta["topic"], meta["files"], meta["reviewer_session"]),
@@ -1242,7 +1418,7 @@ class ThreadTests(PairTestCase):
         self.assertEqual(r.returncode, 4)
         r = self.run_pair("thread", "wait", "--base", str(self.base), "--id", "t2", "--timeout", "5")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("Chat from reviewer [t2]: AGREE: fine", r.stdout)
+        self.assertIn("THREAD t2 MESSAGES (1):\n[pair#3 reviewer t2] AGREE: fine", r.stdout)
         r = self.run_pair("thread", "wait", "--base", str(self.base), "--id", "t2", "--timeout", "1")
         self.assertEqual(r.returncode, 4)
 
@@ -1253,7 +1429,7 @@ class ThreadTests(PairTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         last = self.stub.prompts()[-1]
         self.assertEqual(last["parts"][0]["text"],
-                         "Chat from writer [t1]: ANSWER: the caller retries already")
+                         "[pair#2 writer t1] ANSWER: the caller retries already")
         self.assertEqual(self.stub.calls()[-1][1], "/session/ses_new/prompt_async")
 
     def test_send_is_refused_for_an_unknown_thread_an_oversized_body_or_a_settled_thread(self):
@@ -1284,7 +1460,7 @@ class ThreadTests(PairTestCase):
         self.run_pair("thread", "send", "--base", str(self.base), "--id", "t1", "--to",
                       "reviewer", "--stdin", stdin="second")
         self.assertEqual([p["parts"][0]["text"] for p in self.stub.prompts()[1:]],
-                         ["Chat from writer [t1]: first", "Chat from writer [t1]: second"])
+                         ["[pair#2 writer t1] first\n[pair#3 writer t1] second"])
 
     def test_opencode_down_at_open_leaves_no_thread(self):
         cfg = json.loads((self.base / ".pair/config.json").read_text())
@@ -1334,9 +1510,9 @@ class ThreadTests(PairTestCase):
         self.assertTrue(json.loads(r.stdout)["held"])
         self.open_thread()
         self.assertEqual(self.reply("t1", "VIEW: retry in the caller").returncode, 0)
-        self.assertEqual(list((self.base / ".pair/held/writer").glob("*.md")), [])
+        self.assertEqual(held(self.base, "writer"), [])
         r = self.run_pair("wait", "--base", str(self.base), "--role", "writer", "--timeout", "5")
-        self.assertIn("Chat from reviewer: FYI: ready for the plan discussion", r.stdout)
+        self.assertIn("[pair#3 reviewer] FYI: ready for the plan discussion", r.stdout)
 
     def test_reply_to_the_writer_needs_the_thread_key(self):
         self.open_thread()
@@ -1345,7 +1521,7 @@ class ThreadTests(PairTestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("--key", r.stderr)
         self.assertEqual(self.reply("t1", "AGREE: hijack", key="wrong").returncode, 1)
-        self.assertEqual(list((self.base / ".pair/threads/t1/inbox/writer").glob("*.md")), [])
+        self.assertEqual(unread(self.base, "writer", "t1"), [])
         self.assertEqual(self.reply("t1", "AGREE: real").returncode, 0)
 
     def test_neither_the_thread_brief_nor_its_key_is_on_disk(self):
@@ -1390,8 +1566,7 @@ class ThreadTests(PairTestCase):
                           "reviewer", "--stdin", stdin="second")
         self.assertEqual(r.returncode, 0, r.stderr)
         stored = [m["parts"][0]["text"] for m in self.stub.messages["ses_new"]]
-        self.assertEqual(stored[-2:], ["Chat from writer [t1]: first",
-                                       "Chat from writer [t1]: second"])
+        self.assertEqual(stored[-1], "[pair#2 writer t1] first\n[pair#3 writer t1] second")
 
     def close(self, tid, status="closed", body=None):
         extra = ("--stdin",) if body else ()
@@ -1414,7 +1589,7 @@ class ThreadTests(PairTestCase):
         method, path, body = self.stub.calls()[-1]
         self.assertEqual(path, "/session/ses_new/prompt_async")
         self.assertEqual(body["parts"][0]["text"],
-                         "Chat from writer [t1]: PROPOSAL: the retry also needs a jitter")
+                         "[pair#3 writer t1] PROPOSAL: the retry also needs a jitter")
         self.assertEqual(self.reply("t1", "AGREE: jitter is fine").returncode, 0)
 
     def test_resume_of_an_open_thread_is_refused_so_two_liaisons_never_share_it(self):
@@ -1424,7 +1599,7 @@ class ThreadTests(PairTestCase):
         self.assertEqual(r.returncode, 5)
         self.assertIn("SendMessage", r.stderr)
         self.assertEqual(len(self.stub.prompts()), before)
-        self.assertEqual(list((self.base / ".pair/threads/t1/inbox/reviewer").glob("*.md")), [])
+        self.assertEqual(unread(self.base, "reviewer", "t1"), [])
 
     def test_resume_is_refused_after_the_main_reviewer_session_changed(self):
         self.open_thread()
@@ -1453,6 +1628,92 @@ class ThreadTests(PairTestCase):
                           "reviewer", "--stdin", stdin="one more thing")
         self.assertEqual(r.returncode, 1)
         self.assertIn("thread resume --base", r.stderr)
+
+    def thread_wait(self, tid="t1", timeout="10"):
+        """A thread wait that already watches the reviewer child's events."""
+        opened = self.stub.opened
+        proc = self.popen_pair("thread", "wait", "--base", str(self.base), "--id", tid,
+                               "--timeout", timeout)
+        self.stub.wait_for_stream(opened + 1)
+        return proc
+
+    def test_thread_wait_exits_9_when_the_reviewer_child_ends_its_turn_without_a_reply(self):
+        self.env["PAIR_IDLE_GRACE_SECONDS"] = "0.2"
+        self.open_thread()
+        self.stub.status = {"ses_new": {"type": "busy"}}
+        proc = self.thread_wait()
+        self.stub.push_event(sse("session.idle", "ses_new"))
+        out, _ = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 9, out)
+        self.assertIn("THREAD t1 IDLE:", out)
+
+    def test_thread_wait_exits_9_for_a_reviewer_child_that_stopped_before_the_wait(self):
+        self.env["PAIR_IDLE_GRACE_SECONDS"] = "0.2"
+        self.open_thread()
+        r = self.run_pair("thread", "wait", "--base", str(self.base), "--id", "t1",
+                          "--timeout", "10")
+        self.assertEqual(r.returncode, 9, r.stdout)
+        self.assertIn("THREAD t1 IDLE:", r.stdout)
+
+    def test_thread_wait_exits_10_when_the_reviewer_child_fails(self):
+        self.open_thread()
+        self.stub.status = {"ses_new": {"type": "busy"}}
+        proc = self.thread_wait()
+        self.stub.push_event(sse("session.error", "ses_new",
+                                 error={"name": "ProviderAuthError", "data": {"message": "bad key"}}))
+        out, _ = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 10, out)
+        self.assertIn("THREAD t1 ERROR: the reviewer subagent failed: ProviderAuthError: bad key",
+                      out)
+
+    def test_thread_wait_ignores_the_events_of_other_sessions(self):
+        self.env["PAIR_IDLE_GRACE_SECONDS"] = "0.2"
+        self.open_thread()
+        self.stub.status = {"ses_new": {"type": "busy"}}
+        proc = self.thread_wait(timeout="2")
+        self.stub.push_event(sse("session.idle", "ses_test"))
+        self.stub.push_event(sse("session.error", "ses_other", error={"name": "X"}))
+        proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 4)
+
+    def test_a_reviewer_child_that_works_past_the_grace_then_replies_is_no_false_9(self):
+        self.env["PAIR_IDLE_GRACE_SECONDS"] = "0.2"
+        self.open_thread()
+        proc = self.thread_wait()
+        self.stub.push_event(sse("session.status", "ses_new", status={"type": "busy"}))
+        time.sleep(1.5)  # past the grace and a watch tick: it must still wait
+        self.assertIsNone(proc.poll())
+        self.assertEqual(self.reply("t1", "AGREE: retry in the caller").returncode, 0)
+        out, _ = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("THREAD t1 MESSAGES (1):\n[pair#2 reviewer t1] AGREE: retry in the caller",
+                      out)
+
+    def test_thread_wait_exits_10_when_the_server_stays_down_past_the_grace(self):
+        self.env["PAIR_DOWN_GRACE_SECONDS"] = "0.5"
+        self.open_thread()
+        cfg = json.loads((self.base / ".pair/config.json").read_text())
+        cfg["opencode"]["port"] = free_port()
+        (self.base / ".pair/config.json").write_text(json.dumps(cfg))
+        r = self.run_pair("thread", "wait", "--base", str(self.base), "--id", "t1",
+                          "--timeout", "10")
+        self.assertEqual(r.returncode, 10, r.stdout)
+        self.assertIn("THREAD t1 ERROR: the reviewer's OpenCode server does not answer", r.stdout)
+
+    def test_an_agreed_thread_traces_its_messages_in_decisions_md_and_leaves_plan_md(self):
+        make_base(self.base_dir, writer="claude", port=self.stub.port, stage="plan")
+        (self.base / "PLAN.md").write_text("# Plan\n\n## Decisions\n\n## Steps\n\nx\n")
+        self.open_thread(files="a.go")
+        self.open_thread(files="b.go", topic="cache")
+        self.assertEqual(self.reply("t1", "AGREE: retry 3 times").returncode, 0)
+        self.run_pair("thread", "wait", "--base", str(self.base), "--id", "t1", "--timeout", "5")
+        r = self.close("t1", "agreed", "Retry 3 times.")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.base / ".pair/decisions.md").read_text(),
+                         "## t1 agreed: retry [a.go]\n\nRetry 3 times.\n"
+                         "- messages: pair#1–pair#3 in .pair/bus.jsonl\n\n")
+        self.assertEqual((self.base / "PLAN.md").read_text(),
+                         "# Plan\n\n## Decisions\n\n## Steps\n\nx\n")
 
     def test_main_opencode_reviewer_brief_keeps_out_of_threads(self):
         r = self.run_pair("brief", "--base", str(self.base), "--role", "reviewer")
@@ -1549,9 +1810,9 @@ class RestartReviewerTests(PairTestCase):
     def test_stuck_opencode_reviewer_is_killed_and_started_with_the_catch_up_brief(self):
         base = self.setup_opencode_reviewer()
         # reachable but stuck: it answers HTTP, so only a restart helps
+        queue_record(base, "writer", "reviewer", "queued")
         proc = self.fake_process(*self.opencode_argv(self.old_port), port=self.old_port)
         self.assertEqual(json.loads(self.restart(base, "--check").stdout), {"alive": True})
-        (base / ".pair/inbox/reviewer/0001-writer.md").write_text("Chat from writer: queued\n")
         r = self.restart(base)
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout)
@@ -1567,12 +1828,12 @@ class RestartReviewerTests(PairTestCase):
         self.assertIn("catch up", (base / ".pair/reviewer-brief.txt").read_text().lower())
         # the backlog reached the new session
         self.assertEqual([p["parts"][0]["text"] for p in self.stub.prompts()],
-                         ["Chat from writer: queued"])
+                         ["[pair#1 writer] queued"])
 
     def test_threads_of_the_dead_reviewer_are_closed_and_refuse_late_replies(self):
         base = self.setup_opencode_reviewer()
         tdir = base / ".pair/threads/t1"
-        (tdir / "inbox/writer").mkdir(parents=True)
+        tdir.mkdir(parents=True)
         key = "k" * 16
         import hashlib
         (tdir / "meta.json").write_text(json.dumps({
@@ -1588,7 +1849,7 @@ class RestartReviewerTests(PairTestCase):
         r = self.run_pair("thread", "send", "--base", str(base), "--id", "t1", "--to", "writer",
                           "--key", key, "--stdin", stdin="AGREE: late")
         self.assertNotEqual(r.returncode, 0)
-        self.assertEqual(list((tdir / "inbox/writer").glob("*.md")), [])
+        self.assertEqual(journal(base), [])
 
     def test_failed_launch_keeps_the_generation(self):
         base = self.setup_opencode_reviewer()
@@ -1711,7 +1972,7 @@ class RealOpencodeTests(PairTestCase):
         r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin",
                           stdin="ANSWER: ping")
         self.assertEqual(r.returncode, 1)
-        self.assertEqual(len(list((base / ".pair/inbox/reviewer").glob("*.md"))), 1)
+        self.assertEqual(len(unread(base, "reviewer")), 1)
 
     def test_a_server_with_the_reviewer_agent_takes_thread_and_main_prompts(self):
         config = self.root / "opencode-reviewer.json"
@@ -2146,7 +2407,7 @@ class StageTests(PairTestCase):
         import pair
         # (recorded stage, --then, stage after, effort): the same stage resets too, and
         # no --then keeps the recorded stage
-        cases = (("plan", "plan", "plan", "xhigh"), ("impl", "impl", "impl", "high"),
+        cases = (("impl", "impl", "impl", "high"),
                  ("plan", "impl", "impl", "high"), ("plan", "finish", "impl", "high"),
                  ("impl", "finish", "impl", "high"), ("impl", None, "impl", "high"),
                  ("impl", "reviews", "plan", "xhigh"), ("plan", "reviews", "plan", "xhigh"),
@@ -2176,14 +2437,18 @@ class StageTests(PairTestCase):
                 self.assertNotIn("This task was re-opened", brief)
                 self.assertEqual((cfg["agterm_session"], cfg["opencode"]["session"]),
                                  (NEW_SID, "ses_reviewer"))
+                # finish restarts the writer only: the reviewer resumes its conversation
+                start = (base / ".pair/reviewer-start.sh").read_text()
+                self.assertEqual("--session ses_test" in start, then == "finish")
+                self.assertNotIn("reviewer_resume", cfg)
 
     def test_fresh_prompts_name_the_purpose_and_the_decisions_log_of_the_mode(self):
         sys.path.insert(0, str(HERE))
         import pair
         self.assertEqual(set(pair.FRESH_PROMPTS),
-                         {"plan", "impl", "finish", "reviews", "continue"})
+                         {"impl", "finish", "reviews", "continue"})
         self.assertEqual(set(pair.FRESH_CATCH_UPS), set(pair.FRESH_PROMPTS))
-        starts = {"plan": "Plan discussion:", "impl": "Implementation:", "finish": "Finish:",
+        starts = {"impl": "Implementation:", "finish": "Finish:",
                   "reviews": "Plan review:", "continue": "Fresh start:"}
         for purpose, text in pair.FRESH_PROMPTS.items():
             self.assertTrue(text.startswith(starts[purpose]))
@@ -2212,7 +2477,7 @@ class StageTests(PairTestCase):
 
     def test_a_later_stage_resumes_the_new_conversations(self):
         base = self.pair_base("plan")
-        self.assertEqual(self.fresh(base, "--then", "plan").returncode, 0)
+        self.assertEqual(self.fresh(base).returncode, 0)
         sid = self.cfg()["claude_session"]["writer"]
         self.transcript(sid)
         self.sessions({"id": NEW_SID, "name": "ABC-1 thing", "foreground": ["claude"],
@@ -2258,7 +2523,7 @@ class StageTests(PairTestCase):
     def test_a_later_stage_resumes_the_new_conversations_of_an_opencode_writer(self):
         base = self.pair_base("plan", writer="opencode")
         self.stub.sessions[0]["id"] = "ses_fresh"
-        self.assertEqual(self.fresh(base, "--then", "plan").returncode, 0)
+        self.assertEqual(self.fresh(base).returncode, 0)
         sid = self.cfg()["claude_session"]["reviewer"]
         self.transcript(sid)
         self.sessions({"id": NEW_SID, "name": "ABC-1 thing", "foreground": ["opencode"],
@@ -2382,7 +2647,7 @@ class StageTests(PairTestCase):
         sys.path.insert(0, str(HERE))
         import pair
         base = self.pair_base("plan")
-        (base / ".pair/inbox/writer/0001-reviewer.md").write_text("Chat from reviewer: hi\n")
+        queue_record(base, "reviewer", "writer", "hi")
         before = (base / ".pair/config.json").read_text()
         (base / ".task-stage").write_text(json.dumps({
             "stage": "plan", "claude_session": OTHER_ID,
@@ -2403,19 +2668,19 @@ class StageTests(PairTestCase):
         self.assertEqual(self.launcher_log.read_text().split(),
                          ["abc-1-thing", "--print-command", "--single"])
         self.assertEqual((base / ".pair/config.json").read_text(), before)
-        self.assertTrue((base / ".pair/inbox/writer/0001-reviewer.md").exists())
+        self.assertEqual([m["b"] for m in unread(base, "writer")], ["hi"])
         self.assertFalse(any(c["argv"][:2] == ["session", "split"] for c in self.agterm_calls()))
 
     def test_fresh_is_refused_before_any_change(self):
         base = self.pair_base("plan")
-        (base / ".pair/inbox/reviewer/0001-writer.md").write_text("Chat from writer: hi\n")
+        queue_record(base, "writer", "reviewer", "hi")
         thread = base / ".pair/threads/t1"
         thread.mkdir(parents=True)
         (thread / "meta.json").write_text(json.dumps({
             "id": "t1", "topic": "retry", "files": ["a.go"], "status": "open",
             "created_ms": 1}))
         before = (base / ".pair/config.json").read_text()
-        r = self.fresh(base, "--then", "plan")
+        r = self.fresh(base, "--then", "impl")
         self.assertEqual(r.returncode, 5, r.stderr)
         self.assertIn("t1 is open", r.stderr)
         (thread / "meta.json").write_text(json.dumps({
@@ -2425,12 +2690,12 @@ class StageTests(PairTestCase):
         del cfg["launcher"]
         self.write_cfg(cfg)
         before_launcher = (base / ".pair/config.json").read_text()
-        r = self.fresh(base, "--then", "plan")
+        r = self.fresh(base, "--then", "impl")
         self.assertEqual(r.returncode, 1)
         self.assertIn("--launcher", r.stderr)
         self.assertEqual((base / ".pair/config.json").read_text(), before_launcher)
         self.assertNotEqual(before, before_launcher)
-        self.assertTrue((base / ".pair/inbox/reviewer/0001-writer.md").exists())
+        self.assertEqual([m["b"] for m in unread(base, "reviewer")], ["hi"])
         self.assertEqual(self.agterm_calls(), [])
         # a single session outside agterm: nothing to restart, the record stays
         self.env["AGTERM_SESSION_ID"] = ""
@@ -2443,15 +2708,14 @@ class StageTests(PairTestCase):
         self.assertEqual(self.single(), single)
 
     def assert_plan_stays_closed(self, base, *extra):
-        """stage plan and fresh --then plan refuse with exit 1 and touch nothing."""
+        """stage plan refuses with exit 1 and touches nothing."""
         records = [base / ".pair/config.json", base / ".task-stage"]
         before = [p.read_bytes() if p.exists() else None for p in records]
-        for command in (("stage", "--base", str(base), "plan"),
-                        ("fresh", "--base", str(base), "--then", "plan")):
-            r = self.run_pair(*command, "--foreground", "--wait-seconds", "2", *extra)
-            self.assertEqual(r.returncode, 1, r.stderr)
-            self.assertIn("one-way", r.stderr)
-            self.assertIn("implementation work", r.stderr)
+        r = self.run_pair("stage", "--base", str(base), "plan", "--foreground",
+                          "--wait-seconds", "2", *extra)
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("one-way", r.stderr)
+        self.assertIn("implementation work", r.stderr)
         self.assertEqual([p.read_bytes() if p.exists() else None for p in records], before)
         self.assertEqual(self.agterm_calls(), [])
 
@@ -2532,8 +2796,17 @@ class StageTests(PairTestCase):
         base = self.pair_base("plan")
         self.assertEqual(json.loads(self.stage(base, "plan").stdout),
                          {"stage": "plan", "changed": False})
-        self.assertEqual(self.fresh(base, "--then", "plan").returncode, 0)
+        self.assertEqual(self.fresh(base).returncode, 0)
         self.assertEqual(self.cfg()["stage"], "plan")
+
+    def test_the_plan_discussion_has_no_restart(self):
+        base = self.pair_base("plan")
+        before = (base / ".pair/config.json").read_text()
+        r = self.fresh(base, "--then", "plan")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("invalid choice", r.stderr)
+        self.assertEqual((base / ".pair/config.json").read_text(), before)
+        self.assertEqual(self.agterm_calls(), [])
 
     def test_fresh_on_a_single_session_beside_an_impl_pair_stays_impl(self):
         base = self.pair_base("impl")
@@ -2580,7 +2853,7 @@ class StageTests(PairTestCase):
         self.assertEqual(plan_open().returncode, 1)
 
     def script(self, name, *args, **env):
-        return subprocess.run(["bash", str(HERE / name), *args], capture_output=True, text=True,
+        return subprocess.run(["bash", str(REVIEW_SCRIPTS / name), *args], capture_output=True, text=True,
                               cwd=self.base_dir, timeout=60,
                               env={k: v for k, v in {**os.environ, **env}.items()
                                    if not k.startswith("AGTERM")})
@@ -2611,20 +2884,21 @@ class StageTests(PairTestCase):
                         PLANNOTATOR="/usr/bin/true")
         self.assertEqual(r.returncode, 0, r.stderr)
 
-    def test_the_hook_line_on_impl_closes_the_plan(self):
+    def test_the_hook_line_on_impl_closes_the_plan_gate(self):
         base = self.pair_base("impl")
         r = self.run_pair("user-prompt", "--base", str(base), "--role", "writer",
                           stdin=json.dumps({"prompt": "add wildcards", "session_id": WRITER_ID}))
         self.assertIn("TASK STAGE: IMPL", r.stdout)
-        self.assertIn("PLAN.md is closed", r.stdout)
+        self.assertIn("Plan gate closed", r.stdout)
         self.assertIn("all feedback is implementation work", r.stdout)
+        self.assertIn("user plan edits: in PLAN.md", r.stdout)
 
     def test_the_hook_line_on_plan_stays_short(self):
         base = self.pair_base("plan")
         r = self.run_pair("user-prompt", "--base", str(base), "--role", "writer",
                           stdin=json.dumps({"prompt": "drop step 3", "session_id": WRITER_ID}))
         self.assertIn("TASK STAGE: PLAN (SKILL.md, Stages).", r.stdout)
-        self.assertNotIn("PLAN.md is closed", r.stdout)
+        self.assertNotIn("Plan gate closed", r.stdout)
 
     def test_the_hook_line_takes_impl_from_a_stale_record(self):
         base = self.pair_base("plan")
@@ -2634,24 +2908,22 @@ class StageTests(PairTestCase):
         self.assertIn("TASK STAGE: IMPL", r.stdout)
         self.assertEqual(self.cfg()["stage"], "impl")
 
-    def test_fresh_archives_the_backlog_so_the_new_agents_never_get_it(self):
+    def test_fresh_skips_the_backlog_so_the_new_agents_never_get_it(self):
         base = self.pair_base("plan")
-        (base / ".pair/inbox/reviewer/0001-writer.md").write_text("Chat from writer: old\n")
-        (base / ".pair/inbox/writer/0002-reviewer.md").write_text("Chat from reviewer: old\n")
-        held = base / ".pair/held/reviewer"
-        held.mkdir(parents=True)
-        (held / "0003-writer.md").write_text("Chat from writer: FYI: running fresh\n")
+        queue_record(base, "reviewer", "writer", "old")
+        queue_record(base, "writer", "reviewer", "QUESTION: old")
+        self.assertEqual(self.run_pair("send", "--base", str(base), "--to", "reviewer",
+                                       "--stdin", stdin="FYI: running fresh").returncode, 0)
+        self.assertIn("pending", bus_state(base))
         r = self.fresh(base, "--then", "impl")
         self.assertEqual(r.returncode, 0, r.stderr)
         # launch flushes an unread OpenCode backlog: nothing was left to flush
         self.assertEqual(self.stub.prompts(), [])
         for role in ("writer", "reviewer"):
-            self.assertEqual(list((base / ".pair/inbox" / role).glob("*.md")), [])
-        self.assertEqual(list(held.glob("*.md")), [])
-        self.assertTrue((base / ".pair/inbox/writer/read/0002-reviewer.md").exists())
-        archived = "".join(p.read_text() for p in (base / ".pair/inbox/reviewer/read").glob("*"))
-        self.assertIn("Chat from writer: old", archived)
-        self.assertIn("FYI: running fresh", archived)
+            self.assertEqual(unread(base, role), [])
+        self.assertEqual(held(base, "reviewer"), [])
+        self.assertNotIn("pending", bus_state(base))
+        self.assertEqual([m["b"] for m in journal(base)], ["old", "QUESTION: old"])
 
     def test_reviewer_process_is_recognised_with_either_stage_agent(self):
         sys.path.insert(0, str(HERE))
@@ -2710,17 +2982,17 @@ class HeldFyiTests(PairTestCase):
         for body in ("FYI: step 1 typed", "FYI: step 2 typed"):
             r = self.send(base, "reviewer", body)
             self.assertEqual(r.returncode, 0, r.stderr)
-            self.assertTrue(json.loads(r.stdout)["held"])
-        self.assertEqual(list((base / ".pair/inbox/reviewer").glob("*.md")), [])
+            self.assertEqual(json.loads(r.stdout), {"sent": None, "delivered": False,
+                                                    "held": True})
+        self.assertEqual(journal(base), [])
+        self.assertEqual(held(base, "reviewer"), ["FYI: step 1 typed", "FYI: step 2 typed"])
         r = self.send(base, "reviewer", "DECISION: retry policy")
         self.assertEqual(r.returncode, 0, r.stderr)
         r = self.run_pair("wait", "--base", str(base), "--role", "reviewer", "--timeout", "5")
-        self.assertIn("PAIR MESSAGES for the reviewer (2):", r.stdout)
-        out = r.stdout
-        self.assertLess(out.index("Chat from writer: FYI: step 1 typed"),
-                        out.index("Chat from writer: FYI: step 2 typed"))
-        self.assertLess(out.index("FYI: step 2 typed"), out.index("DECISION: retry policy"))
-        self.assertEqual(list((base / ".pair/held/reviewer").glob("*.md")), [])
+        self.assertIn("PAIR MESSAGES for the reviewer (2):\n"
+                      "[pair#1 writer] FYI: step 1 typed\nFYI: step 2 typed\n"
+                      "[pair#2 writer] DECISION: retry policy", r.stdout)
+        self.assertEqual(held(base, "reviewer"), [])
 
     def test_a_full_batch_goes_to_opencode_as_one_prompt(self):
         stub = StubOpencode()
@@ -2732,7 +3004,7 @@ class HeldFyiTests(PairTestCase):
         r = self.send(base, "reviewer", "FYI: b")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([p["parts"][0]["text"] for p in stub.prompts()],
-                         ["Chat from writer: FYI: a\nChat from writer: FYI: b"])
+                         ["[pair#1 writer] FYI: a\nFYI: b"])
 
     def test_idle_releases_the_held_fyis_and_a_user_message_does_not(self):
         stub = StubOpencode()
@@ -2758,7 +3030,7 @@ class HeldFyiTests(PairTestCase):
         r = self.run_pair("flush", "--base", str(base), "--to", "reviewer")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([p["parts"][0]["text"] for p in stub.prompts()],
-                         ["Chat from writer: FYI: pending"])
+                         ["[pair#1 writer] FYI: pending"])
 
 
 class EditGuardTests(PairTestCase):
@@ -2800,22 +3072,12 @@ class EditGuardTests(PairTestCase):
             with self.subTest(target=target):
                 self.assertIsNone(self.guard(target))
 
-    def test_plan_md_at_the_base_is_denied_on_impl(self):
-        for target in ("PLAN.md", str(self.base / "PLAN.md")):
-            with self.subTest(target=target):
-                out = self.guard(target, tool="Write")
-                self.assertEqual(out["permissionDecision"], "deny")
-                self.assertIn("PLAN.md is closed", out["permissionDecisionReason"])
-        self.assertIsNone(self.guard("repo/docs/PLAN.md"))
-
-    def test_plan_md_is_denied_when_only_the_single_record_is_on_impl(self):
-        make_base(self.base_dir, writer="claude", stage="plan")
-        (self.base / ".task-stage").write_text(json.dumps({"stage": "impl"}))
-        self.assertEqual(self.guard("PLAN.md")["permissionDecision"], "deny")
-
-    def test_plan_md_passes_on_plan(self):
-        make_base(self.base_dir, writer="claude", stage="plan")
-        self.assertIsNone(self.guard("PLAN.md"))
+    def test_plan_md_at_the_base_passes_in_both_stages(self):
+        for stage in ("plan", "impl"):
+            make_base(self.base_dir, writer="claude", stage=stage)
+            for target in ("PLAN.md", str(self.base / "PLAN.md")):
+                with self.subTest(stage=stage, target=target):
+                    self.assertIsNone(self.guard(target, tool="Write"))
 
     def test_bad_input_never_blocks(self):
         r = self.run_pair("edit-guard", "--base", str(self.base), "--role", "writer",
@@ -2847,7 +3109,8 @@ class DecisionLogTests(PairTestCase):
                           stdin="Key on tenant and id.")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((base / ".pair/decisions.md").read_text(),
-                         "## t1 agreed: retry [a.go]\n\nRetry 3 times in a.go Fetch.\n\n"
+                         "## t1 agreed: retry [a.go]\n\nRetry 3 times in a.go Fetch.\n"
+                         "- messages: pair#1–pair#1 in .pair/bus.jsonl\n\n"
                          "## main: cache key\n\nKey on tenant and id.\n\n")
 
     def test_user_decided_works_in_a_single_session(self):
@@ -2890,7 +3153,7 @@ PLAN_TEXT = ("# Plan\n\n## Not requested\n\nnone\n\n## Q&A\n\n"
 
 
 class PlanLogTests(PairTestCase):
-    """Q&A and model decisions: PLAN.md on PLAN, the task logs on IMPL (SKILL.md, Q&A log)."""
+    """Q&A and model decisions: the task logs in every stage, never PLAN.md (SKILL.md, Q&A log)."""
 
     def plan(self, text=PLAN_TEXT):
         (self.base_dir / "PLAN.md").write_text(text)
@@ -2899,67 +3162,22 @@ class PlanLogTests(PairTestCase):
         return self.run_pair("qa", "--base", str(self.base_dir), "--topic", topic, "--stdin",
                              stdin=body)
 
-    def section(self, heading):
-        text = (self.base_dir / "PLAN.md").read_text()
-        start = text.index(heading + "\n")
-        nxt = text.find("\n## ", start + len(heading))
-        return text[start:nxt if nxt >= 0 else len(text)]
-
-    def open_gate(self):
-        lock = self.base_dir / ".scratch/plannotator.lock"
-        lock.mkdir(parents=True)
-        (lock / "args").write_text("annotate PLAN.md --gate")
-        self.env["PLANNOTATOR"] = shutil.which("true")
-        return lock
-
-    def test_qa_on_plan_goes_to_the_qa_section_with_numbered_entries(self):
-        self.plan()
+    def test_qa_on_plan_goes_to_the_task_log_before_and_after_plan_md_exists(self):
         date = time.strftime("%Y-%m-%d")
-        for topic, body in (("scope", "- question: why?\n- answer: because"),
-                            ("retry", "- question: how many?\n- writer: 3\n- reviewer: 5\n"
-                                      "- merged: 3\n- result: agreed")):
-            r = self.qa(topic, body)
-            self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.section("## Q&A"),
-                         f"## Q&A\n\n### Q1 — scope ({date}, PLAN)\n\n- question: why?\n"
+        r = self.qa("scope", "- question: why?\n- answer: because")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["logged"], str((self.base_dir / ".task-qa.md").resolve()))
+        self.plan()
+        r = self.qa("retry", "- question: how many?\n- writer: 3\n- reviewer: 5\n"
+                             "- merged: 3\n- result: agreed")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.base_dir / ".task-qa.md").read_text(),
+                         f"### Q1 — scope ({date}, PLAN)\n\n- question: why?\n"
                          f"- answer: because\n\n### Q2 — retry ({date}, PLAN)\n\n"
                          "- question: how many?\n- writer: 3\n- reviewer: 5\n- merged: 3\n"
-                         "- result: agreed\n")
-        self.assertTrue((self.base_dir / "PLAN.md").read_text().endswith(
-            "## Steps\n\n```\n## not a heading\n```\n"))
-
-    def test_a_missing_section_is_added_and_a_fenced_heading_is_no_boundary(self):
-        self.plan("# Plan\n\n```\n## Q&A\n```\n")
-        r = self.qa("scope", "body")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        text = (self.base_dir / "PLAN.md").read_text()
-        self.assertTrue(text.startswith("# Plan\n\n```\n## Q&A\n```\n\n## Q&A\n\n### Q1 — scope"),
-                        text)
-
-    def test_qa_before_plan_md_exists_is_held_then_flushed(self):
-        r = self.qa("ticket", "- question: which env?\n- answer: prod")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("plan-log-pending.json", json.loads(r.stdout)["logged"])
-        self.plan()
-        r = self.run_pair("plan-log-flush", "--base", str(self.base_dir))
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout), {"written": 1, "held": 0})
-        self.assertIn("### Q1 — ticket", self.section("## Q&A"))
-        self.assertFalse((self.base_dir / ".scratch/plan-log-pending.json").exists())
-
-    def test_an_open_plan_gate_holds_entries_in_order(self):
-        self.plan()
-        lock = self.open_gate()
-        for topic in ("first", "second"):
-            self.assertEqual(self.qa(topic, "body").returncode, 0)
+                         "- result: agreed\n\n")
         self.assertEqual((self.base_dir / "PLAN.md").read_text(), PLAN_TEXT)
-        r = self.run_pair("plan-log-flush", "--base", str(self.base_dir))
-        self.assertEqual(json.loads(r.stdout), {"written": 0, "held": 2})
-        shutil.rmtree(lock)
-        self.assertEqual(self.qa("third", "body").returncode, 0)
-        section = self.section("## Q&A")
-        self.assertLess(section.index("### Q1 — first"), section.index("### Q2 — second"))
-        self.assertLess(section.index("### Q2 — second"), section.index("### Q3 — third"))
+        self.assertFalse((self.base_dir / ".scratch/plan-log-pending.json").exists())
 
     def test_qa_on_impl_goes_to_the_task_log_and_continues_the_numbers(self):
         self.plan(PLAN_TEXT.replace("## Q&A\n\n", "## Q&A\n\n### Q1 — old (2026-01-01, PLAN)\n\nx\n\n"))
@@ -2971,30 +3189,46 @@ class PlanLogTests(PairTestCase):
                          f"### Q2 — rename ({date}, IMPL)\n\n- question: ok?\n- answer: yes\n\n")
         self.assertNotIn("rename", (self.base_dir / "PLAN.md").read_text())
 
-    def test_model_decided_routes_by_stage_and_stays_above_reviews(self):
+    def test_model_decided_goes_to_the_task_log_in_both_stages_above_reviews(self):
         self.plan()
         date = time.strftime("%Y-%m-%d")
+        (self.base_dir / ".task-decisions.md").write_text(
+            "## Reviews\n\n- 2026-01-01 — D1 — kept\n")
         r = self.run_pair("model-decided", "--base", str(self.base_dir), "--topic", "cache",
                           "--by", "main", "--stdin",
                           stdin="- decided: I decided to use lru\n- done: not done yet")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn(f"### D2 — cache ({date}, PLAN, main)\n\n- decided: I decided to use lru\n"
-                      "- done: not done yet\n",
-                      self.section("## Decisions"))
-        self.assertNotIn("## Model decisions", (self.base_dir / "PLAN.md").read_text())
+        self.assertEqual((self.base_dir / "PLAN.md").read_text(), PLAN_TEXT)
         (self.base_dir / ".task-stage").write_text(json.dumps({"stage": "impl"}))
-        (self.base_dir / ".task-decisions.md").write_text(
-            "## Reviews\n\n- 2026-01-01 — D1 — kept\n")
         r = self.run_pair("model-decided", "--base", str(self.base_dir), "--topic", "retry",
                           "--by", "fixer", "--stdin",
                           stdin="- decided: retry 3 times\n- done: fetch.go:Fetch")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.base_dir / ".task-decisions.md").read_text(),
+                         f"### D2 — cache ({date}, PLAN, main)\n\n- decided: I decided to use lru\n"
+                         "- done: not done yet\n\n"
                          f"### D3 — retry ({date}, IMPL, fixer)\n\n- decided: retry 3 times\n"
                          "- done: fetch.go:Fetch\n\n"
                          "## Reviews\n\n- 2026-01-01 — D1 — kept\n")
+        self.assertEqual((self.base_dir / "PLAN.md").read_text(), PLAN_TEXT)
 
-    def test_a_pair_decision_on_plan_is_mirrored_into_plan_md(self):
+    def test_appendix_ids_continue_question_and_decision_numbers(self):
+        text = ("# Plan\n\n## Open questions\n\n### Q3 — still open\n\n"
+                "## Appendix\n\n### Q&A\n\n<details>\n<summary>Q&A history</summary>\n\n"
+                "#### Q7 — answered\n\n- question: why?\n- answer: because\n\n</details>\n\n"
+                "### Decisions\n\n<details>\n<summary>Decision history</summary>\n\n"
+                "#### D5 — choice\n\n- decided: keep it\n\n</details>\n")
+        self.plan(text)
+        r = self.qa("next", "- question: next?\n- answer: yes")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_pair("model-decided", "--base", str(self.base_dir), "--topic", "next",
+                          "--by", "main", "--stdin", stdin="- decided: use the existing path")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("### Q8 — next", (self.base_dir / ".task-qa.md").read_text())
+        self.assertIn("### D6 — next", (self.base_dir / ".task-decisions.md").read_text())
+        self.assertEqual((self.base_dir / "PLAN.md").read_text(), text)
+
+    def test_a_pair_decision_on_plan_stays_out_of_plan_md(self):
         stub = StubOpencode()
         self.addCleanup(stub.close)
         base = make_base(self.base_dir, writer="claude", port=stub.port, stage="plan")
@@ -3002,27 +3236,296 @@ class PlanLogTests(PairTestCase):
         r = self.run_pair("decided", "--base", str(base), "--topic", "cache key", "--stdin",
                           stdin="- decided: key on tenant and id\n- done: not done yet")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("### main: cache key\n\n- decided: key on tenant and id\n- done: not done yet\n",
-                      self.section("## Decisions"))
+        self.assertEqual((base / "PLAN.md").read_text(), PLAN_TEXT)
         self.assertEqual((base / ".pair/decisions.md").read_text(),
                          "## main: cache key\n\n- decided: key on tenant and id\n- done: not done yet\n\n")
+        self.assertFalse((base / ".scratch/plan-log-pending.json").exists())
 
-    def test_a_held_decision_is_flushed_into_decisions(self):
+    def hold(self):
+        (self.base_dir / ".scratch").mkdir(exist_ok=True)
+        (self.base_dir / ".scratch/plan-log-pending.json").write_text(json.dumps([
+            {"kind": "qa", "entry": "### Q1 — retry\n\nheld question", "mirror": False},
+            {"kind": "decision", "entry": "### main: cache\n\nmirrored", "mirror": True},
+            {"kind": "decision", "entry": "### D2 — cache\n\nsingle", "mirror": False}]))
+
+    def test_plan_log_flush_moves_held_entries_to_the_task_logs(self):
         self.plan()
-        lock = self.open_gate()
-        r = self.run_pair("model-decided", "--base", str(self.base_dir), "--topic", "cache",
-                          "--by", "main", "--stdin",
-                          stdin="- decided: I decided to use lru\n- done: not done yet")
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual((self.base_dir / "PLAN.md").read_text(), PLAN_TEXT)
-        shutil.rmtree(lock)
+        self.hold()
         r = self.run_pair("plan-log-flush", "--base", str(self.base_dir))
-        self.assertEqual(json.loads(r.stdout), {"written": 1, "held": 0})
-        self.assertIn("### D2 — cache (", self.section("## Decisions"))
-        self.assertNotIn("## Model decisions", (self.base_dir / "PLAN.md").read_text())
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout), {"written": 2, "held": 0})
+        self.assertEqual((self.base_dir / ".task-qa.md").read_text(),
+                         "### Q1 — retry\n\nheld question\n\n")
+        self.assertEqual((self.base_dir / ".task-decisions.md").read_text(),
+                         "### D2 — cache\n\nsingle\n\n")
+        self.assertFalse((self.base_dir / ".scratch/plan-log-pending.json").exists())
+        self.assertEqual((self.base_dir / "PLAN.md").read_text(), PLAN_TEXT)
+        r = self.run_pair("plan-log-flush", "--base", str(self.base_dir))
+        self.assertEqual(json.loads(r.stdout), {"written": 0, "held": 0})
+
+    def test_a_new_entry_goes_after_the_held_ones_with_the_next_number(self):
+        self.hold()
+        r = self.qa("scope", "body")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = (self.base_dir / ".task-qa.md").read_text()
+        self.assertTrue(text.startswith("### Q1 — retry\n\nheld question\n\n### Q2 — scope ("),
+                        text)
+        self.assertFalse((self.base_dir / ".scratch/plan-log-pending.json").exists())
 
     def test_qa_refuses_an_empty_entry(self):
         self.plan()
         r = self.qa("scope", " \n")
         self.assertEqual(r.returncode, 1)
         self.assertEqual((self.base_dir / "PLAN.md").read_text(), PLAN_TEXT)
+        self.assertFalse((self.base_dir / ".task-qa.md").exists())
+
+
+class LandedTests(PairTestCase):
+    """The writer's PostToolUse guard holds LANDED: <file> for the reviewer after each edit."""
+
+    def setUp(self):
+        super().setUp()
+        self.stub = StubOpencode()
+        self.addCleanup(self.stub.close)
+        self.base = make_base(self.base_dir, writer="claude", port=self.stub.port)
+        (self.base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
+
+    def edit(self, path, tool="Edit", **extra):
+        key = "notebook_path" if tool == "NotebookEdit" else "file_path"
+        payload = {"hook_event_name": "PostToolUse", "tool_name": tool,
+                   "tool_input": {key: str(path)}, **extra}
+        r = self.run_pair("guard", "--base", str(self.base), "--role", "writer",
+                          stdin=json.dumps(payload))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r
+
+    def test_an_edit_in_the_base_holds_landed_for_the_reviewer(self):
+        r = self.edit(self.base / "svc/a.go")
+        self.edit(self.base / "nb/x.ipynb", tool="NotebookEdit")
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(held(self.base, "reviewer"), ["LANDED: svc/a.go", "LANDED: nb/x.ipynb"])
+        self.assertEqual(self.stub.prompts(), [])
+
+    def test_pair_scratch_and_outside_edits_and_other_tools_land_nothing(self):
+        for path in (self.base / ".pair/files/view.md", self.base / ".scratch/notes.md",
+                     self.root / "elsewhere.go"):
+            self.edit(path)
+        self.edit(self.base / "svc/a.go", tool="Read")
+        self.assertEqual(held(self.base, "reviewer"), [])
+
+    def test_a_subagent_edit_lands_too(self):
+        r = self.edit(self.base / "svc/a.go", tool="Write", agent_id="a1b2")
+        self.assertEqual(r.stdout, "")
+        self.assertEqual(held(self.base, "reviewer"), ["LANDED: svc/a.go"])
+
+    def test_two_edits_of_one_file_count_once_toward_the_batch(self):
+        self.env["PAIR_FYI_BATCH"] = "2"
+        self.edit(self.base / "svc/a.go")
+        self.edit(self.base / "svc/a.go")
+        self.assertEqual(self.stub.prompts(), [])
+        self.edit(self.base / "svc/b.go")
+        self.assertEqual(len(self.stub.prompts()), 1)
+        self.assertEqual(held(self.base, "reviewer"), [])
+
+    def test_the_release_merges_the_landed_files_into_one_line_after_the_other_fyis(self):
+        self.env["PAIR_FYI_BATCH"] = "3"
+        self.edit(self.base / "svc/a.go")
+        r = self.run_pair("send", "--base", str(self.base), "--to", "reviewer", "--stdin",
+                          stdin="FYI: tests pass")
+        self.assertTrue(json.loads(r.stdout)["held"])
+        self.edit(self.base / "svc/a.go")
+        self.edit(self.base / "svc/b.go")
+        self.assertEqual([p["parts"][0]["text"] for p in self.stub.prompts()],
+                         ["[pair#1 writer] FYI: tests pass\nLANDED: svc/a.go, svc/b.go"])
+
+    def test_the_hook_that_delivers_a_full_batch_keeps_its_stdout_empty(self):
+        self.env["PAIR_FYI_BATCH"] = "1"
+        r = self.edit(self.base / "svc/a.go")
+        self.assertEqual(len(self.stub.prompts()), 1)
+        self.assertEqual(r.stdout, "")
+
+
+class PendingTests(PairTestCase):
+    """A writer message that asks the reviewer something waits for its reply."""
+
+    def setUp(self):
+        super().setUp()
+        self.stub = StubOpencode()
+        self.addCleanup(self.stub.close)
+        self.base = make_base(self.base_dir, writer="claude", port=self.stub.port)
+        (self.base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
+
+    def send(self, to, body):
+        r = self.run_pair("send", "--base", str(self.base), "--to", to, "--stdin", stdin=body)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_writer_question_is_pending_and_status_shows_it(self):
+        self.send("reviewer", "QUESTION: retry 3 or 5 times?")
+        self.assertEqual(bus_state(self.base)["pending"], {"id": 1, "kind": "QUESTION", "idle": 0})
+        out = json.loads(self.run_pair("status", "--base", str(self.base)).stdout)
+        self.assertEqual(out["pending"], {"id": 1, "kind": "QUESTION", "idle": 0})
+
+    def test_a_reviewer_reply_clears_the_pending_message(self):
+        self.send("reviewer", "QUESTION: retry 3 or 5 times?")
+        self.send("writer", "COUNTER: 5, the upstream drops one in four")
+        self.assertNotIn("pending", bus_state(self.base))
+
+    def test_a_reviewer_answer_or_agree_clears_the_pending_message(self):
+        for reply in ("ANSWER: 3", "AGREE: 3 holds, the caller retries too"):
+            with self.subTest(reply=reply):
+                self.send("reviewer", "QUESTION: retry 3 or 5 times?")
+                self.send("writer", reply)
+                self.assertNotIn("pending", bus_state(self.base))
+
+    def test_a_reviewer_fyi_keeps_the_pending_message(self):
+        self.send("reviewer", "QUESTION: retry 3 or 5 times?")
+        self.send("writer", "FYI: still reading the client")
+        self.run_pair("idle", "--base", str(self.base), "--role", "reviewer")  # releases it
+        self.assertTrue(journal(self.base)[-1]["b"].startswith("FYI:"))
+        self.assertEqual(bus_state(self.base)["pending"]["kind"], "QUESTION")
+
+    def test_an_fyi_or_an_answer_of_the_writer_sets_no_pending(self):
+        for body in ("FYI: tests pass", "ANSWER: the caller retries", "AGREE: fine"):
+            self.send("reviewer", body)
+        self.run_pair("flush", "--base", str(self.base), "--to", "reviewer")
+        self.assertEqual(len(journal(self.base)), 3)
+        self.assertNotIn("pending", bus_state(self.base))
+
+
+class ReviewerHealthTests(PairTestCase):
+    """The writer's wait turns the OpenCode reviewer's events into notes while a reply is due."""
+
+    def setUp(self):
+        super().setUp()
+        self.stub = StubOpencode()
+        self.addCleanup(self.stub.close)
+        self.base = make_base(self.base_dir, writer="claude", port=self.stub.port)
+        self.env["PAIR_IDLE_GRACE_SECONDS"] = "0.2"
+
+    def ask(self, body="QUESTION: retry 3 or 5 times?"):
+        r = self.run_pair("send", "--base", str(self.base), "--to", "reviewer", "--stdin",
+                          stdin=body)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def writer_wait(self, timeout="10"):
+        opened = self.stub.opened
+        proc = self.popen_pair("wait", "--base", str(self.base), "--role", "writer",
+                               "--timeout", timeout)
+        self.stub.wait_for_stream(opened + 1)
+        return proc
+
+    def idle_note(self):
+        proc = self.writer_wait()
+        self.stub.push_event(sse("session.idle", "ses_test"))
+        out, _ = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, out)
+        return out
+
+    def test_an_idle_reviewer_with_a_pending_question_gets_the_writer_to_nudge_it(self):
+        self.ask()
+        out = self.idle_note()
+        self.assertIn("[pair#2 pair] IDLE: the reviewer ended its turn without replying to "
+                      "pair#1 (QUESTION). Nudge it once", out)
+
+    def test_a_second_idle_turn_without_a_reply_says_to_restart_the_reviewer(self):
+        self.ask()
+        self.idle_note()
+        self.ask("QUESTION: still waiting: 3 or 5?")
+        out = self.idle_note()
+        self.assertIn("[pair#4 pair] IDLE: the reviewer ended 2 turns without replying to "
+                      "pair#3 (QUESTION)", out)
+        self.assertIn(f"restart-reviewer --base {self.base.resolve()}", out)
+
+    def test_an_idle_reviewer_with_nothing_pending_writes_no_note(self):
+        proc = self.writer_wait(timeout="2")
+        self.stub.push_event(sse("session.idle", "ses_test"))
+        proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(journal(self.base), [])
+
+    def test_a_busy_reviewer_gets_no_idle_note(self):
+        self.ask()
+        self.stub.status = {"ses_test": {"type": "busy"}}
+        proc = self.writer_wait(timeout="2")
+        self.stub.push_event(sse("session.idle", "ses_test"))
+        proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual([r["from"] for r in journal(self.base)], ["writer"])
+
+    def test_a_failed_reviewer_session_wakes_the_writer_with_an_error_note(self):
+        self.ask()
+        proc = self.writer_wait()
+        self.stub.push_event(sse("session.error", "ses_test",
+                                 error={"name": "ProviderAuthError", "data": {"message": "bad key"}}))
+        out, _ = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("[pair#2 pair] ERROR: the reviewer session failed (ProviderAuthError: "
+                      "bad key). Run python3 ", out)
+        self.assertIn("restart-reviewer", out)
+
+
+class MigrationTests(PairTestCase):
+    """A task started before the journal keeps its unread messages."""
+
+    def legacy(self, rel, text):
+        path = self.base_dir / ".pair" / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def test_old_inbox_held_and_thread_files_move_into_the_journal_without_labels(self):
+        make_base(self.base_dir, writer="claude", port=free_port())
+        (self.base_dir / ".pair/threads/t1").mkdir(parents=True)
+        (self.base_dir / ".pair/threads/t1/meta.json").write_text(json.dumps({
+            "id": "t1", "topic": "retry", "files": ["a.go"], "status": "open",
+            "pair_session": "ses_test", "created_ms": 0}))
+        read_before = self.legacy("inbox/writer/read/0000-reviewer.md", "Chat from reviewer: old\n")
+        inbox = [self.legacy("inbox/writer/0001-reviewer.md",
+                             "Chat from reviewer (user request): add a retry\n"),
+                 self.legacy("inbox/writer/0002-user.md", "The user said to the reviewer: why?\n"),
+                 self.legacy("inbox/reviewer/0003-writer.md", "Chat from writer: step 1 ready\n"),
+                 self.legacy("threads/t1/inbox/writer/0004-reviewer.md",
+                             "Chat from reviewer [t1]: AGREE: fine\n")]
+        held_file = self.legacy("held/reviewer/0005-writer.md", "Chat from writer: FYI: tests pass\n")
+        r = self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([(m["id"], m["ch"], m["from"], m["to"], m["b"])
+                          for m in journal(self.base_dir)], [
+            (1, "main", "reviewer", "writer", "add a retry"),
+            (2, "main", "user", "writer", "The user said to the reviewer: why?"),
+            (3, "main", "writer", "reviewer", "step 1 ready"),
+            (4, "t1", "reviewer", "writer", "AGREE: fine")])
+        self.assertEqual(held(self.base_dir, "reviewer"), ["FYI: tests pass"])
+        self.assertEqual(len(unread(self.base_dir, "writer")), 2)
+        for path in inbox:
+            self.assertFalse(path.exists(), path)
+            self.assertTrue((path.parent / "read" / path.name).exists(), path)
+        self.assertTrue(read_before.exists())
+        self.assertFalse(held_file.exists())
+        self.run_pair("status", "--base", str(self.base_dir))
+        self.assertEqual(len(journal(self.base_dir)), 4)
+
+
+class LogTests(PairTestCase):
+    def setUp(self):
+        super().setUp()
+        self.base = make_base(self.base_dir, writer="claude")
+        queue_record(self.base, "writer", "reviewer", "QUESTION: retry?")
+        queue_record(self.base, "writer", "reviewer", "DECISION: cache key", ch="t1")
+        queue_record(self.base, "reviewer", "writer", "COUNTER: 5 times")
+
+    def printed(self, *extra):
+        r = self.run_pair("log", "--base", str(self.base), *extra)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_log_prints_every_message_rendered_oldest_first(self):
+        self.assertEqual(self.printed(), "[pair#1 writer] QUESTION: retry?\n"
+                                     "[pair#2 writer t1] DECISION: cache key\n"
+                                     "[pair#3 reviewer] COUNTER: 5 times\n")
+
+    def test_log_filters_by_channel_and_keeps_the_last_n(self):
+        self.assertEqual(self.printed("--ch", "t1"), "[pair#2 writer t1] DECISION: cache key\n")
+        self.assertEqual(self.printed("--ch", "main", "--last", "1"), "[pair#3 reviewer] COUNTER: 5 times\n")
+        self.assertEqual(self.printed("--last", "2"), "[pair#2 writer t1] DECISION: cache key\n"
+                                                  "[pair#3 reviewer] COUNTER: 5 times\n")

@@ -141,6 +141,7 @@ def problems(reg):
                 if not r.get(key):
                     out.append(f"key products[{i}].repos[{j}].{key} is missing")
             out.extend(deploy_problems(f"products[{i}].repos[{j}]", r.get("deploy")))
+            out.extend(test_problems(f"products[{i}].repos[{j}]", r.get("test")))
     for i, p in enumerate(products):
         shared = sum(1 for q in products if q.get("linear_team") == p.get("linear_team")) > 1
         if shared and not p.get("linear_project"):
@@ -163,6 +164,27 @@ def deploy_problems(where, deploy):
     minutes = deploy.get("timeout_minutes")
     if minutes is not None and (isinstance(minutes, bool) or not isinstance(minutes, int) or minutes <= 0):
         out.append(f"key {where}.deploy.timeout_minutes must be a whole number above zero")
+    return out
+
+
+def test_problems(where, test):
+    if test is None:
+        return []
+    if not isinstance(test, dict):
+        return [f"key {where}.test must be an object"]
+    out = []
+    for key in ("start", "stop", "url"):
+        if not test.get(key):
+            out.append(f"key {where}.test.{key} is missing")
+        elif not isinstance(test[key], str):
+            out.append(f"key {where}.test.{key} must be a string")
+    check_url = test.get("check_url")
+    if check_url is not None and not isinstance(check_url, str):
+        out.append(f"key {where}.test.check_url must be a string")
+    for key in ("url", "check_url"):
+        url = test.get(key)
+        if isinstance(url, str) and url and not url.startswith(("http://", "https://")):
+            out.append(f"key {where}.test.{key} must start with http:// or https://")
     return out
 
 

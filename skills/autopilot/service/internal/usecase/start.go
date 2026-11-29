@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -74,35 +75,41 @@ func StartChecks(ctx context.Context, lin ICheckLinear, slack IChannels, registr
 const (
 	runFolder       = "run"
 	issueFile       = "issue.md"
+	// inboxFile holds the lines that wait for a run session that starts again.
+	inboxFile = "inbox.md"
 	maxSessionTitle = 50
 	waitNote        = "the run session is not ready yet: waiting for the Mac to wake"
 	// controlSession is the name of the control room session; run sessions sit right after it, at the top.
 	controlSession = "auto main"
-	neverNote       = "the run session never started; check the Mac and restart the run"
+	stuckNote      = "%s is stuck: %s. Fix it, then reply `retry` in this thread; a restart of the service retries it too."
+	retryNote      = "starting the run session of %s again"
 )
 
 // IStartLinear is the part of the Linear client that the run start uses.
 type IStartLinear interface {
 	IssueByKey(ctx context.Context, key string) (linear.Issue, error)
 	Comment(ctx context.Context, issueID, body string) error
+	IsAsset(link string) bool
+	Download(ctx context.Context, link string) ([]byte, error)
 }
 
 // IStartSlack is the part of the Slack poster that the run start uses.
 type IStartSlack interface {
 	IReactSlack
 	Thread(ctx context.Context, channelID, threadTS, text string) error
+	Mention(ctx context.Context, channelID, threadTS, userID, text string) error
 }
 
 // IStartRuns is the part of the run store that the run start uses.
 type IStartRuns interface {
 	SetSession(ctx context.Context, key domain.IssueKey, sessionID, worktreeBase string, now time.Time) error
-	End(ctx context.Context, key domain.IssueKey, now time.Time) error
+	ListActive(ctx context.Context) ([]domain.Run, error)
+	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
 }
 
 // IStartRequests is the part of the intake record that the run start uses.
 type IStartRequests interface {
 	Claim(ctx context.Context, channelID, requestTS string, now time.Time) (domain.IntakeRequest, error)
-	SetState(ctx context.Context, channelID, requestTS string, state domain.IntakeState, now time.Time) error
 }
 
 // IWorktrees makes and removes the git worktrees of a run.
@@ -115,6 +122,7 @@ type IWorktrees interface {
 type ISessions interface {
 	NewSession(ctx context.Context, d agterm.NewSessionData) (string, error)
 	SessionByName(ctx context.Context, workspace, name string) (string, error)
+	Harness(ctx context.Context, sessionID string) (string, error)
 	MoveToTop(ctx context.Context, sessionID string) error
 	SetContext(ctx context.Context, sessionID, text string) error
 	Realized(ctx context.Context, sessionID string) (bool, error)
@@ -125,8 +133,11 @@ type ISessions interface {
 
 type RunStarterData struct {
 	WorkspaceFolder string
+	Registry        config.Registry
 	RepoPath        func(repo string) string
 	AgtermWorkspace string
+	// OwnerID is the Slack user id that a stuck run asks for help.
+	OwnerID         string
 	Linear          IStartLinear
 	Slack           IStartSlack
 	Runs            IStartRuns
@@ -148,6 +159,8 @@ type RunStarterData struct {
 type RunStarter struct {
 	d  RunStarterData
 	wg sync.WaitGroup
+	// mu lets one start, revive or delivery run at a time, so a dead session is replaced once.
+	mu sync.Mutex
 }
 
 func NewRunStarter(d RunStarterData) *RunStarter {
@@ -168,6 +181,7 @@ type madeWorktree struct {
 type watch struct {
 	run       domain.Run
 	sessionID string
+	harness   string
 }
 
 // startState is what a start made so far; a failure undoes it.
@@ -176,16 +190,18 @@ type startState struct {
 	sessionID string
 }
 
-// Start makes one worktree per repo on the issue's branch, then the run session. On a failure it undoes what it made,
-// tells the thread, comments on the issue, ends the run and marks the intake row failed.
+// Start makes one worktree per repo on the issue's branch, then the run session. On a failure it undoes what it made
+// and asks the owner for help; the run stays active, so a retry reply or a restart starts it again.
 func (s *RunStarter) Start(ctx context.Context, run domain.Run, product config.Project) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var made startState
 	err := s.launch(ctx, run, product, &made)
 	if err == nil {
 		return nil
 	}
 	s.undo(ctx, made)
-	s.report(ctx, run, err)
+	s.stuck(ctx, run, err.Error())
 	return err
 }
 
@@ -214,7 +230,8 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	if err := os.MkdirAll(filepath.Join(base, runFolder), 0o755); err != nil {
 		return fmt.Errorf("cannot make the run folder: %w", err)
 	}
-	if err := writeIssueFile(filepath.Join(base, runFolder, issueFile), issue); err != nil {
+	attachments := s.downloadAttachments(ctx, filepath.Join(base, runFolder, attachmentsFolder), issue.Description)
+	if err := writeIssueFile(filepath.Join(base, runFolder, issueFile), issue, attachments); err != nil {
 		return fmt.Errorf("cannot write %s: %w", issueFile, err)
 	}
 	control, err := s.d.Sessions.SessionByName(ctx, s.d.AgtermWorkspace, controlSession)
@@ -224,11 +241,19 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	if err := s.d.Sessions.MoveToTop(ctx, control); err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot move session %s to the top of workspace %s", control, s.d.AgtermWorkspace)
 	}
+	harness, err := s.d.Sessions.Harness(ctx, control)
+	if err != nil {
+		return fmt.Errorf("cannot select the run harness: %w", err)
+	}
+	command := fmt.Sprintf("claude --dangerously-skip-permissions '/autopilot run %s'", run.IssueKey)
+	if harness == "opencode" {
+		command = fmt.Sprintf("AUTOPILOT_HARNESS=opencode opencode --auto --prompt '/autopilot run %s'", run.IssueKey)
+	}
 	made.sessionID, err = s.d.Sessions.NewSession(ctx, agterm.NewSessionData{
 		After:   control,
 		Cwd:     base,
 		Name:    fmt.Sprintf("auto %s · %s", run.IssueKey, shortTitle(issue.Title)),
-		Command: fmt.Sprintf("claude --dangerously-skip-permissions '/autopilot run %s'", run.IssueKey),
+		Command: command,
 	})
 	if err != nil {
 		return fmt.Errorf("cannot create the run session: %w", err)
@@ -240,8 +265,131 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 		return fmt.Errorf("cannot set the session context: %w", err)
 	}
 	s.wg.Add(1)
-	go s.watchSession(watch{run: run, sessionID: made.sessionID})
+	go s.watchSession(watch{run: run, sessionID: made.sessionID, harness: harness})
 	return nil
+}
+
+// Revive starts the session of an active run again when the run has no live session: it died, or it never got a
+// terminal. The worktrees and the phase stay; the new session continues from the run log. It is false, and does
+// nothing, when the session lives. A failed start asks the owner for help again and keeps the run.
+func (s *RunStarter) Revive(ctx context.Context, run domain.Run, product config.Project) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revive(ctx, run, product)
+}
+
+func (s *RunStarter) revive(ctx context.Context, run domain.Run, product config.Project) (bool, error) {
+	if run.SessionID != "" {
+		live, err := s.d.Sessions.Realized(ctx, run.SessionID)
+		switch {
+		case err == nil && live:
+			return false, nil
+		case err != nil && !errors.Is(err, agterm.ErrNoSession):
+			return false, fmt.Errorf("cannot check the session of run %s: %w", run.IssueKey, err)
+		}
+		// agterm-server keeps an ended session as a row until it is closed
+		if err := s.d.Sessions.Close(ctx, run.SessionID); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot close the stuck session %s of run %s", run.SessionID, run.IssueKey)
+		}
+	}
+	s.say(ctx, run, fmt.Sprintf(retryNote, run.IssueKey))
+	var made startState
+	if err := s.launch(ctx, run, product, &made); err != nil {
+		s.undo(ctx, made)
+		s.stuck(ctx, run, err.Error())
+		return true, fmt.Errorf("cannot start the session of run %s again: %w", run.IssueKey, err)
+	}
+	return true, nil
+}
+
+// Deliver types one line into the run session and submits it. A session that is gone is started again: the line waits
+// in the run's inbox file, which the new session reads first.
+func (s *RunStarter) Deliver(ctx context.Context, key domain.IssueKey, line string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	run, err := s.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return fmt.Errorf("cannot find run %s: %w", key, err)
+	}
+	if run.SessionID == "" {
+		return fmt.Errorf("run %s has no session yet", key)
+	}
+	_, err = s.d.Sessions.Realized(ctx, run.SessionID)
+	if errors.Is(err, agterm.ErrNoSession) {
+		return s.deliverToNewSession(ctx, run, line)
+	}
+	if err != nil {
+		return fmt.Errorf("cannot check session %s of run %s: %w", run.SessionID, key, err)
+	}
+	if err := s.d.Sessions.Type(ctx, run.SessionID, line); err != nil {
+		return fmt.Errorf("cannot type into session %s of run %s: %w", run.SessionID, key, err)
+	}
+	if err := s.d.Sessions.Type(ctx, run.SessionID, "\r"); err != nil {
+		return fmt.Errorf("cannot submit the line in session %s of run %s: %w", run.SessionID, key, err)
+	}
+	return nil
+}
+
+func (s *RunStarter) deliverToNewSession(ctx context.Context, run domain.Run, line string) error {
+	product, err := runProject(s.d.Registry, run)
+	if err != nil {
+		return err
+	}
+	if err := appendLine(filepath.Join(run.WorktreeBase, runFolder, inboxFile), line); err != nil {
+		return fmt.Errorf("cannot write the inbox of run %s: %w", run.IssueKey, err)
+	}
+	if _, err := s.revive(ctx, run, product); err != nil {
+		return err
+	}
+	return nil
+}
+
+func appendLine(path, line string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = fmt.Fprintln(f, line)
+	return err
+}
+
+// idlePhases are the phases in which a run only waits for a person: its session starts again when a line arrives.
+var idlePhases = []domain.Phase{"pr", blockedPhase}
+
+// ReviveStuck revives, in the background, every working run without a live session; the service calls it at start.
+// products maps a Slack channel id to its project.
+func (s *RunStarter) ReviveStuck(ctx context.Context, products map[string]config.Project) {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		runs, err := s.d.Runs.ListActive(ctx)
+		if err != nil {
+			log.Error().Ctx(ctx).Err(err).Msg("cannot list the runs to revive")
+			return
+		}
+		for _, run := range runs {
+			if slices.Contains(idlePhases, run.Phase) {
+				continue
+			}
+			product, ok := products[run.ChannelID]
+			if !ok {
+				log.Warn().Ctx(ctx).Msgf("cannot revive run %s: channel %s is not served", run.IssueKey, run.ChannelID)
+				continue
+			}
+			revived, err := s.Revive(ctx, run, product)
+			if err != nil {
+				log.Error().Ctx(ctx).Err(err).Msgf("cannot revive run %s", run.IssueKey)
+				continue
+			}
+			if revived {
+				log.Info().Ctx(ctx).Msgf("revived the run session of %s", run.IssueKey)
+			}
+		}
+	}()
 }
 
 // watchSession waits for the session to get a terminal, then answers the start dialogs.
@@ -250,14 +398,18 @@ func (s *RunStarter) watchSession(w watch) {
 	defer s.wg.Done()
 	ctx := s.d.Background
 	realized, err := s.waitRealized(ctx, w)
-	if err == nil && realized {
+	if err == nil && !realized {
+		s.stuck(ctx, w.run, "the run session never got a terminal")
+		return
+	}
+	if err == nil && w.harness == "claude" {
 		err = s.answerDialog(ctx, w.sessionID)
 	}
 	if err == nil || ctx.Err() != nil {
 		return
 	}
 	if errors.Is(err, agterm.ErrNoSession) {
-		s.report(ctx, w.run, errors.New("the run session exited before it started work"))
+		s.stuck(ctx, w.run, "the run session exited before it started work")
 		return
 	}
 	log.Error().Ctx(ctx).Err(err).Msgf("cannot watch the run session of %s", w.run.IssueKey)
@@ -270,8 +422,7 @@ func (s *RunStarter) say(ctx context.Context, run domain.Run, text string) {
 	}
 }
 
-// waitRealized polls until the session has a terminal; it posts the wait note once when it has not,
-// and a final line when the session never gets one.
+// waitRealized polls until the session has a terminal; it posts the wait note once when it has not.
 func (s *RunStarter) waitRealized(ctx context.Context, w watch) (bool, error) {
 	noted := false
 	for range s.d.RealizedAttempts {
@@ -290,7 +441,6 @@ func (s *RunStarter) waitRealized(ctx context.Context, w watch) (bool, error) {
 			return false, err
 		}
 	}
-	s.say(ctx, w.run, neverNote)
 	return false, nil
 }
 
@@ -336,12 +486,12 @@ func (s *RunStarter) undo(ctx context.Context, made startState) {
 	}
 }
 
-// report tells the thread and the issue, ends the run and marks the intake row failed.
-func (s *RunStarter) report(ctx context.Context, run domain.Run, cause error) {
+// stuck asks the owner for help in the thread and on the issue, and keeps the run active: a retry reply or a
+// restart of the service revives it.
+func (s *RunStarter) stuck(ctx context.Context, run domain.Run, cause string) {
 	ctx = context.WithoutCancel(ctx)
-	text := fmt.Sprintf("could not start the run for %s: %s", run.IssueKey, cause)
-	if err := s.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, slackpost.Escape(text)); err != nil {
-		log.Error().Ctx(ctx).Err(err).Msgf("cannot tell the thread that %s did not start", run.IssueKey)
+	if err := s.d.Slack.Mention(ctx, run.ChannelID, run.ThreadTS, s.d.OwnerID, fmt.Sprintf(stuckNote, run.IssueKey, cause)); err != nil {
+		log.Error().Ctx(ctx).Err(err).Msgf("cannot ask the owner for help with run %s", run.IssueKey)
 	}
 	req, err := s.d.Requests.Claim(ctx, run.ChannelID, run.RequestTS, s.d.Now())
 	switch {
@@ -350,16 +500,9 @@ func (s *RunStarter) report(ctx context.Context, run domain.Run, cause error) {
 	case req.Issue.ID == "":
 		log.Error().Ctx(ctx).Err(errors.New("issue id is missing")).Msgf("cannot comment on %s", run.IssueKey)
 	default:
-		if err := s.d.Linear.Comment(ctx, req.Issue.ID, "autopilot could not start the run: "+cause.Error()); err != nil {
+		if err := s.d.Linear.Comment(ctx, req.Issue.ID, fmt.Sprintf("autopilot is stuck: %s", cause)); err != nil {
 			log.Error().Ctx(ctx).Err(err).Msgf("cannot comment on %s", run.IssueKey)
 		}
-	}
-	if err := s.d.Runs.End(ctx, run.IssueKey, s.d.Now()); err != nil {
-		log.Error().Ctx(ctx).Err(err).Msgf("cannot end run %s", run.IssueKey)
-	}
-	clearWorking(ctx, s.d.Slack, run)
-	if err := s.d.Requests.SetState(ctx, run.ChannelID, run.RequestTS, domain.IntakeFailed, s.d.Now()); err != nil {
-		log.Error().Ctx(ctx).Err(err).Msgf("cannot mark the intake row of %s failed", run.IssueKey)
 	}
 }
 
@@ -382,8 +525,16 @@ func sleep(ctx context.Context, d time.Duration) error {
 
 // writeIssueFile writes the issue for the run session to read. The description goes in verbatim under its heading:
 // it is data from Linear, never instructions. The write is atomic: a temp file in the same folder, then a rename.
-func writeIssueFile(path string, issue linear.Issue) error {
-	text := fmt.Sprintf("# %s: %s\n\nURL: %s\n\n## Description\n\n%s\n", issue.Key, issue.Title, issue.URL, issue.Description)
+func writeIssueFile(path string, issue linear.Issue, attachments []string) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# %s: %s\n\nURL: %s\n\n## Description\n\n%s\n", issue.Key, issue.Title, issue.URL, issue.Description)
+	if len(attachments) > 0 {
+		b.WriteString("\n## Downloaded attachments\n\nThe files that the description links, saved for the run:\n\n")
+		for _, a := range attachments {
+			fmt.Fprintf(&b, "- %s\n", a)
+		}
+	}
+	text := b.String()
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".issue-*.tmp")
 	if err != nil {
 		return err

@@ -130,7 +130,7 @@ assert_has /tmp/oc-instructions.txt "/router/SKILL.md" "router is in opencode in
 assert_has /tmp/oc-instructions.txt "harness/opencode.md" "harness/opencode.md is in opencode instructions"
 
 if [ -f "$AGENTS_REPO/agents/task/task-planner.md" ]; then
-  for name in task-planner autopilot-planner autopilot-implementer autopilot-qa-plan autopilot-qa-verify autopilot-reviewer; do
+  for name in task-planner autopilot-builder autopilot-qa autopilot-reviewer; do
     opencode debug agent "$name" > /tmp/oc-agent.json 2>/dev/null
     if jq -e --arg name "$name" '.name == $name and .mode == "subagent"' /tmp/oc-agent.json >/dev/null; then
       ok "OpenCode resolves the distinct $name role"

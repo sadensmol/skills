@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -487,7 +488,7 @@ func TestMutation_TimeBoxHit(t *testing.T) {
 	got, err := p.Mutation(context.Background(), dirs(t, repo), []string{"calc.go"})
 
 	require.NoError(t, err)
-	assert.Equal(t, profile.Mutation{Status: profile.StatusTimeBoxHit}, got)
+	assert.Equal(t, profile.Mutation{Status: profile.StatusTimeBoxHit, TimeBox: 200 * time.Millisecond}, got)
 	assert.Less(t, time.Since(start), 10*time.Second)
 }
 
@@ -765,4 +766,156 @@ func TestDiffCoverage_ReportWithoutFileStatsCouldNotRun(t *testing.T) {
 	_, err = p.DiffCoverage(context.Background(), dirs(t, repo), "/cov/coverage.xml", "origin/main")
 
 	require.ErrorIs(t, err, profile.ErrCouldNotRun)
+}
+
+func TestMutation_FlatPythonLayoutNamesItsSourcePathsForMutmut(t *testing.T) {
+	repo := repoWith(t, "pyproject.toml")
+	writeFile(t, filepath.Join(repo, "feed", "build.py"), "x = 1\n")
+	writeFile(t, filepath.Join(repo, "voice", "hear.py"), "y = 1\n")
+	writeFile(t, filepath.Join(repo, "app.py"), "z = 1\n")
+	writeFile(t, filepath.Join(repo, "vocab.yaml"), "a: 1\n")
+	writeFile(t, filepath.Join(repo, "tests", "test_build.py"), "def test_x(): pass\n")
+	writeFile(t, filepath.Join(repo, ".venv", "lib", "site.py"), "")
+	fakePath(t, map[string]string{"uv": "true"})
+	p, err := profile.Detect(repo, nil)
+	require.NoError(t, err)
+
+	_, err = p.Mutation(context.Background(), dirs(t, repo), []string{"feed/build.py"})
+
+	require.NoError(t, err)
+	cfg, err := os.ReadFile(filepath.Join(repo, "setup.cfg"))
+	require.NoError(t, err)
+	assert.Equal(t, "\n[mutmut]\nsource_paths =\n    app.py\n    feed\n    voice\nalso_copy =\n    pyproject.toml\n    vocab.yaml\nonly_mutate =\n    feed/build.py\n", string(cfg))
+}
+
+func TestMutation_PythonRepoWithMutmutConfigIsLeftAlone(t *testing.T) {
+	repo := repoWith(t, "pyproject.toml")
+	writeFile(t, filepath.Join(repo, "pyproject.toml"), "[tool.mutmut]\nsource_paths = [\"calc\"]\n")
+	writeFile(t, filepath.Join(repo, "calc", "core.py"), "x = 1\n")
+	fakePath(t, map[string]string{"uv": "true"})
+	p, err := profile.Detect(repo, nil)
+	require.NoError(t, err)
+
+	_, err = p.Mutation(context.Background(), dirs(t, repo), []string{"calc/core.py"})
+
+	require.NoError(t, err)
+	assert.NoFileExists(t, filepath.Join(repo, "setup.cfg"))
+}
+
+func TestMutation_FlatPythonLayoutRunsOnlyTheTestsThatImportTheChangedModules(t *testing.T) {
+	repo := repoWith(t, "pyproject.toml")
+	writeFile(t, filepath.Join(repo, "feed", "build.py"), "x = 1\n")
+	writeFile(t, filepath.Join(repo, "voice", "hear.py"), "y = 1\n")
+	writeFile(t, filepath.Join(repo, "tests", "test_build.py"), "from feed.build import x\n")
+	writeFile(t, filepath.Join(repo, "tests", "test_from.py"), "from feed import build\n")
+	writeFile(t, filepath.Join(repo, "tests", "test_hear.py"), "import voice.hear\n")
+	fakePath(t, map[string]string{"uv": "true"})
+	p, err := profile.Detect(repo, nil)
+	require.NoError(t, err)
+
+	_, err = p.Mutation(context.Background(), dirs(t, repo), []string{"feed/build.py"})
+
+	require.NoError(t, err)
+	cfg, err := os.ReadFile(filepath.Join(repo, "setup.cfg"))
+	require.NoError(t, err)
+	assert.Contains(t, string(cfg), "pytest_add_cli_args_test_selection =\n    tests/test_build.py\n    tests/test_from.py\n")
+	assert.NotContains(t, string(cfg), "test_hear.py")
+}
+
+// commitAll commits every file of repo and returns the commit.
+func commitAll(t *testing.T, repo string) string {
+	t.Helper()
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}, {"-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "c"}} {
+		out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput()
+		require.NoError(t, err, string(out))
+	}
+	sha, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	require.NoError(t, err)
+	return strings.TrimSpace(string(sha))
+}
+
+// fakeUvWithPython runs `uv run python …` with the system python and records every other uv call in args.
+func fakeUvWithPython(t *testing.T, args string) {
+	t.Helper()
+	fakePathWithSystem(t, map[string]string{
+		"uv": fmt.Sprintf(`if [ "$1" = run ] && [ "$2" = python ]; then shift 2; exec python3 "$@"; fi; echo "$@" >> %s`, args),
+	})
+}
+
+const pythonCalcBase = `LIMIT = 1
+
+
+def add(a, b):
+    return a + b
+
+
+def sub(a, b):
+    return a - b
+
+
+class Calc:
+    def mul(self, a, b):
+        return a * b
+
+    def div(self, a, b):
+        return a / b
+`
+
+func TestMutation_PythonMutatesOnlyTheChangedLines(t *testing.T) {
+	repo := repoWith(t, "pyproject.toml")
+	writeFile(t, filepath.Join(repo, "calc", "core.py"), pythonCalcBase)
+	base := commitAll(t, repo)
+	writeFile(t, filepath.Join(repo, "calc", "core.py"), strings.NewReplacer("a - b", "b - a", "a * b", "b * a").Replace(pythonCalcBase))
+	commitAll(t, repo)
+	args := filepath.Join(t.TempDir(), "args")
+	fakeUvWithPython(t, args)
+	p, err := profile.Detect(repo, nil)
+	require.NoError(t, err)
+
+	out := t.TempDir()
+
+	_, err = p.Mutation(context.Background(), profile.Dirs{Repo: repo, Out: out, Base: base}, []string{"calc/core.py"})
+
+	require.NoError(t, err)
+	call, err := os.ReadFile(args)
+	require.NoError(t, err)
+	assert.Contains(t, string(call), " calc.core.x_sub* calc.core.xǁCalcǁmul*\n")
+	lines, err := os.ReadFile(filepath.Join(out, "mutmut-lines.json"))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"calc/core.py": [9, 14]}`, string(lines))
+}
+
+func TestMutation_PythonChangeOutsideEveryFunctionIsNotApplicable(t *testing.T) {
+	repo := repoWith(t, "pyproject.toml")
+	writeFile(t, filepath.Join(repo, "calc", "core.py"), pythonCalcBase)
+	base := commitAll(t, repo)
+	writeFile(t, filepath.Join(repo, "calc", "core.py"), strings.Replace(pythonCalcBase, "LIMIT = 1", "LIMIT = 2", 1))
+	commitAll(t, repo)
+	args := filepath.Join(t.TempDir(), "args")
+	fakeUvWithPython(t, args)
+	p, err := profile.Detect(repo, nil)
+	require.NoError(t, err)
+
+	got, err := p.Mutation(context.Background(), profile.Dirs{Repo: repo, Out: t.TempDir(), Base: base}, []string{"calc/core.py"})
+
+	require.NoError(t, err)
+	assert.Equal(t, profile.StatusNotApplicable, got.Status)
+	assert.NoFileExists(t, args)
+}
+
+func TestMutation_PythonTimeBoxCoversMutmutsTwoTestRunsBeforeTheMutants(t *testing.T) {
+	repo := repoWith(t, "pyproject.toml")
+	writeFile(t, filepath.Join(repo, "calc", "core.py"), pythonCalcBase)
+	fakePathWithSystem(t, map[string]string{
+		"uv": `case "$*" in *"mutmut run"*) sleep 1;; *export-cicd-stats*) mkdir -p mutants; printf '{"killed": 3, "survived": 1, "total": 4}' > mutants/mutmut-cicd-stats.json;; esac`,
+	})
+	p, err := profile.Detect(repo, nil)
+	require.NoError(t, err)
+	p.Floors.MutationTimeout = 100 * time.Millisecond
+
+	got, err := p.Mutation(context.Background(), profile.Dirs{Repo: repo, Out: t.TempDir(), Baseline: time.Second}, []string{"calc/core.py"})
+
+	require.NoError(t, err)
+	assert.Equal(t, profile.StatusMeasured, got.Status)
+	assert.Equal(t, 3, got.Killed)
 }

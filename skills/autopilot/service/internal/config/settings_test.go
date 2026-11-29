@@ -15,10 +15,10 @@ service:
   source_dir: /src/autopilot
 `
 
-const validSecrets = "SLACK_APP_TOKEN=xapp-secret-one\nSLACK_BOT_TOKEN=xoxb-secret-two\nLINEAR_API_KEY=lin-secret-three\n"  // pragma: allowlist secret
+const validSecrets = "SLACK_APP_TOKEN=xapp-secret-one\nSLACK_BOT_TOKEN=xoxb-secret-two\nLINEAR_API_KEY=lin-secret-three\n" // pragma: allowlist secret
 
 // secretValues must never appear in an error.
-var secretValues = []string{"xapp-secret-one", "xoxb-secret-two", "lin-secret-three", "U0ABC"}  // pragma: allowlist secret
+var secretValues = []string{"xapp-secret-one", "xoxb-secret-two", "lin-secret-three", "U0ABC"} // pragma: allowlist secret
 
 func newDir(t *testing.T, cfg, secrets string, dirMode, secretsMode os.FileMode) string {
 	t.Helper()
@@ -55,20 +55,26 @@ func TestLoadSettings(t *testing.T) {
 		secretsMode  os.FileMode
 		wantErr      string
 	}{
-		"valid":                   {cfg: validConfig, secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600},
-		"folder mode 755":         {cfg: validConfig, secrets: validSecrets, dirMode: 0o755, secretsMode: 0o600, wantErr: "mode 755"},
-		"secrets mode 644":        {cfg: validConfig, secrets: validSecrets, dirMode: 0o700, secretsMode: 0o644, wantErr: "secrets.env has mode 644"},
-		"missing config":          {secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "config.yaml is missing"},
-		"missing secrets file":    {cfg: validConfig, dirMode: 0o700, wantErr: "secrets.env is missing"},
-		"missing owner":           {cfg: "service:\n  source_dir: /x\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "owner.slack_user_id"},
-		"missing source dir":      {cfg: "owner:\n  slack_user_id: U0ABC\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "service.source_dir"},
-		"unknown key":             {cfg: validConfig + "permission_mode: x\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "permission_mode"},
-		"zero loop cap":           {cfg: validConfig + "loop_cap: 0\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "loop_cap"},
-		"wrong type hides value":  {cfg: validConfig + "loop_cap: hunter2\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "invalid"},
-		"missing slack bot token": {cfg: validConfig, secrets: "SLACK_APP_TOKEN=a\nLINEAR_API_KEY=c\n", dirMode: 0o700, secretsMode: 0o600, wantErr: "SLACK_BOT_TOKEN"},
-		"empty linear key":        {cfg: validConfig, secrets: "SLACK_APP_TOKEN=a\nSLACK_BOT_TOKEN=b\nLINEAR_API_KEY=\n", dirMode: 0o700, secretsMode: 0o600, wantErr: "LINEAR_API_KEY"},
-		"bad secrets line":        {cfg: validConfig, secrets: "justtext\n", dirMode: 0o700, secretsMode: 0o600, wantErr: "line 1"},
-		"products override":       {cfg: validConfig + "products:\n  blog:\n    linear_project: blog\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "products"},
+		"valid":                    {cfg: validConfig, secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600},
+		"folder mode 755":          {cfg: validConfig, secrets: validSecrets, dirMode: 0o755, secretsMode: 0o600, wantErr: "mode 755"},
+		"secrets mode 644":         {cfg: validConfig, secrets: validSecrets, dirMode: 0o700, secretsMode: 0o644, wantErr: "secrets.env has mode 644"},
+		"missing config":           {secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "config.yaml is missing"},
+		"missing secrets file":     {cfg: validConfig, dirMode: 0o700, wantErr: "secrets.env is missing"},
+		"missing owner":            {cfg: "service:\n  source_dir: /x\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "owner.slack_user_id"},
+		"missing source dir":       {cfg: "owner:\n  slack_user_id: U0ABC\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "service.source_dir"},
+		"unknown key":              {cfg: validConfig + "permission_mode: x\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "permission_mode"},
+		"zero loop cap":            {cfg: validConfig + "loop_cap: 0\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "loop_cap"},
+		"wrong type hides value":   {cfg: validConfig + "loop_cap: hunter2\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "invalid"},
+		"missing slack bot token":  {cfg: validConfig, secrets: "SLACK_APP_TOKEN=a\nLINEAR_API_KEY=c\n", dirMode: 0o700, secretsMode: 0o600, wantErr: "SLACK_BOT_TOKEN"},
+		"empty linear key":         {cfg: validConfig, secrets: "SLACK_APP_TOKEN=a\nSLACK_BOT_TOKEN=b\nLINEAR_API_KEY=\n", dirMode: 0o700, secretsMode: 0o600, wantErr: "LINEAR_API_KEY"},
+		"bad secrets line":         {cfg: validConfig, secrets: "justtext\n", dirMode: 0o700, secretsMode: 0o600, wantErr: "line 1"},
+		"test page":                {cfg: validConfig + "test_page:\n  listen: 0.0.0.0:18001\n  url: http://box.local:18001\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600},
+		"test page tunnel":         {cfg: validConfig + "test_page:\n  listen: 0.0.0.0:18001\n  tunnel: cloudflared\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600},
+		"test page tunnel and url": {cfg: validConfig + "test_page:\n  listen: 0.0.0.0:18001\n  url: http://box.local:18001\n  tunnel: cloudflared\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "test_page needs url or tunnel, not both"},
+		"test page tunnel unknown": {cfg: validConfig + "test_page:\n  listen: 0.0.0.0:18001\n  tunnel: ngrok\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "test_page.tunnel must be cloudflared"},
+		"test page without url":    {cfg: validConfig + "test_page:\n  listen: 0.0.0.0:18001\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "test_page needs both listen and url"},
+		"test page url not http":   {cfg: validConfig + "test_page:\n  listen: 0.0.0.0:18001\n  url: box.local:18001\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "test_page.url must start with http"},
+		"products override":        {cfg: validConfig + "products:\n  blog:\n    linear_project: blog\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "products"},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -100,23 +106,55 @@ func TestLoadSettings_MissingFolder(t *testing.T) {
 }
 
 func TestLoadSettings_ValuesAndDefaults(t *testing.T) {
-	cfg := validConfig + "repo_paths:\n  api: /custom/api\nloop_cap: 5\n"
+	cfg := validConfig + "repo_paths:\n  api: services/api\nloop_cap: 5\n"
 	dir := newDir(t, cfg, "# note\nexport SLACK_APP_TOKEN=\"a\"\nSLACK_BOT_TOKEN='b'\nLINEAR_API_KEY=c\n", 0o700, 0o600)
 	s, err := config.LoadSettings(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.LoopCap != 5 || s.HeartbeatMinutes != 30 || s.WaveTimeoutMinutes != 45 || s.PRPollMinutes != 5 || s.GateTimeoutMinutes != 45 {
+	if s.LoopCap != 5 || s.HeartbeatMinutes != 30 || s.PRPollMinutes != 5 || s.GateTimeoutMinutes != 45 {
 		t.Fatalf("limits = %+v", s)
 	}
 	if s.SlackAppToken != "a" || s.SlackBotToken != "b" || s.LinearAPIKey != "c" {
 		t.Fatal("secrets not read")
 	}
-	if got := s.RepoPath("api"); got != "/custom/api" {
-		t.Fatalf("RepoPath(api) = %s", got)
+	folder := filepath.Dir(filepath.Dir(dir))
+	if got, want := s.RepoPath("api"), filepath.Join(folder, "services", "api"); got != want {
+		t.Fatalf("RepoPath(api) = %s, want %s", got, want)
 	}
-	want := filepath.Join(filepath.Dir(filepath.Dir(dir)), "web")
+	want := filepath.Join(folder, "web")
 	if got := s.RepoPath("web"); got != want {
 		t.Fatalf("RepoPath(web) = %s, want %s", got, want)
+	}
+}
+
+func TestLoadSettings_RepoPathsMustStayInsideTheWorkspaceFolder(t *testing.T) {
+	tests := map[string]struct {
+		path    func(folder string) string
+		wantErr bool
+	}{
+		"absolute inside":   {path: func(folder string) string { return filepath.Join(folder, "nested", "api") }},
+		"relative inside":   {path: func(string) string { return "nested/api" }},
+		"absolute outside":  {path: func(string) string { return "/custom/api" }, wantErr: true},
+		"relative escape":   {path: func(string) string { return "../api" }, wantErr: true},
+		"the folder itself": {path: func(folder string) string { return folder }, wantErr: true},
+		"sibling prefix":    {path: func(folder string) string { return folder + "-other/api" }, wantErr: true},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := newDir(t, "", validSecrets, 0o700, 0o600)
+			folder := filepath.Dir(filepath.Dir(dir))
+			writeFile(t, filepath.Join(dir, "config.yaml"), validConfig+"repo_paths:\n  api: \""+tc.path(folder)+"\"\n", 0o600)
+			_, err := config.LoadSettings(dir)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "repo_paths.api") || !strings.Contains(err.Error(), "outside the workspace folder") {
+					t.Fatalf("error = %v, want a repo_paths.api outside error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("error = %v", err)
+			}
+		})
 	}
 }

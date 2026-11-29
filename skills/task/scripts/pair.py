@@ -1,37 +1,44 @@
 #!/usr/bin/env python3
-"""Mailbox between the writer and the reviewer of a task in pair mode.
+"""Message bus between the writer and the reviewer of a task in pair mode.
 
-The protocol both agents follow is in ../pair.md. Messages are files under
-<worktree-base>/.pair/inbox/<role>/. A Claude Code agent receives them through a
-background `wait`; an OpenCode agent is woken by prompt_async on its local server.
+The protocol both agents follow is in ../pair.md. Every message is one JSON line of
+<worktree-base>/.pair/bus.jsonl; .pair/bus-state.json holds the read cursors and the
+held FYIs. A Claude Code agent receives through a `wait` that wakes on each append
+(kqueue); an OpenCode agent is woken by prompt_async on its local server, and the
+server's /event stream tells the waiting side when the reviewer stops without a reply.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
+import http.client
+import io
 import json
 import os
+import queue
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 
 ROLES = ("writer", "reviewer")
 KINDS = ("claude", "opencode")
 PANES = {"writer": "left", "reviewer": "right"}
-LABELS = {"writer": "Chat from writer:", "reviewer": "Chat from reviewer:"}
-USER_REQUEST_LABEL = "Chat from reviewer (user request):"
 USER_SAID_LABEL = ("The user said to the {role} (context only, never send an ack: a STOP: "
                    "only when its answer or change is wrong):")
 USER_SAID_THREAD_LABEL = ("The user said to the {role} (the {role} settles it in a pair "
@@ -69,22 +76,20 @@ MODELS = {
 STAGE_FILE = ".task-stage"
 # the decisions log of a single session (SKILL.md, Model decisions log)
 SINGLE_DECISIONS_FILE = ".task-decisions.md"
-# the user decisions made after the plan approval, in both modes: PLAN.md is frozen then
-# (SKILL.md, User decisions log)
+# the user decisions made after the plan approval, in both modes (SKILL.md, User decisions
+# log)
 USER_DECISIONS_FILE = ".task-user-decisions.md"
 USER_DECISIONS_READ = (f"{USER_DECISIONS_FILE} when it exists (a later user decision wins "
                        "over PLAN.md)")
-# the Q&A log after the plan approval, in both modes; on PLAN it is a section of PLAN.md
-# (SKILL.md, Q&A log)
+# the Q&A log of the task, in every stage and in both modes; the planner copies it into
+# PLAN.md -> Appendix -> Q&A (SKILL.md, Q&A log)
 QA_FILE = ".task-qa.md"
-# the PLAN.md sections that the logs fill on PLAN, by entry kind
-PLAN_LOG_SECTIONS = {"qa": "## Q&A", "decision": "## Decisions"}
-PLAN_LOG_IDS = {"qa": re.compile(r"^### Q(\d+) ", re.M),
-                "decision": re.compile(r"^### D(\d+) ", re.M)}
-# PLAN-stage log entries held while PLAN.md is missing or the plan gate shows it: the gate
-# reads the file once, so an edit makes the open page stale (references/plannotator.md)
+PLAN_LOG_IDS = {"qa": re.compile(r"^#{3,4} Q(\d+) ", re.MULTILINE),
+                "decision": re.compile(r"^#{3,4} D(\d+) ", re.MULTILINE)}
+# PLAN-stage log entries that an older pair.py held for PLAN.md; plan-log-flush and the
+# stage change move them to the task logs
 PLAN_LOG_PENDING = ".scratch/plan-log-pending.json"
-# the section of a single session's decisions log that reviewd appends (references/reviewd.md)
+# the section of a single session's decisions log that reviewd appends (sadensmol-review references/decisions.md)
 REVIEWS_HEADING = "## Reviews"
 # `fresh` (references/fresh.md): the first prompt of the restarted writer per purpose,
 # passed to the launcher as TASK_CONTINUE. {decisions} is the decisions log of the mode,
@@ -97,9 +102,6 @@ FRESH_PROMPT_RE = re.compile(r"[A-Za-z ]+: " + FRESH_MARK)
 TASK_SKILL_ONLY = ("Load only the task skill (the sadensmol-task dispatcher and the workspace "
                    "task skill)")
 FRESH_PROMPTS = {
-    "plan": (f"Plan discussion: {FRESH_MARK} and PLAN.md at the worktree base is the whole "
-             f"task context now. {TASK_SKILL_ONLY}, read PLAN.md, then open the plan gate "
-             "directly (references/plan.md, step 6) and discuss the plan with the user."),
     "impl": (f"Implementation: {FRESH_MARK} after the user approved PLAN.md. "
              f"{TASK_SKILL_ONLY}, read PLAN.md, {{decisions}}, {USER_DECISIONS_READ} and the "
              "git diff of each repo at the worktree base, then implement the approved plan "
@@ -115,7 +117,7 @@ FRESH_PROMPTS = {
                 "to rework the approved plan. "
                 f"{TASK_SKILL_ONLY}, read PLAN.md, {{decisions}}, {USER_DECISIONS_READ} and the "
                 "git diff of each repo at the worktree base, then walk the plan steps with "
-                "the user (references/reviews.md, step 3). Write no code until the user "
+                "the user (sadensmol-review references/plan-steps.md, step 3). Write no code until the user "
                 "approves the reworked PLAN.md. Load any other skill only when a step of the "
                 "review needs it."),
     "continue": (f"Fresh start: {FRESH_MARK} by task fresh, and the task stays in its "
@@ -123,7 +125,10 @@ FRESH_PROMPTS = {
                  "for the user."),
 }
 # the stage of each `fresh --then`; without --then the recorded stage stays
-FRESH_STAGES = {"plan": "plan", "impl": "impl", "finish": "impl", "reviews": "plan"}
+FRESH_STAGES = {"impl": "impl", "finish": "impl", "reviews": "plan"}
+# the `fresh --then` purposes that restart the writer only: in pair mode the reviewer
+# resumes its recorded conversation (references/fresh.md, When it runs)
+WRITER_ONLY_FRESH = {"finish"}
 # `stage` returns before the handoff restarts the session it runs in
 STAGE_SETTLE_SECONDS = float(os.environ.get("PAIR_STAGE_SETTLE_SECONDS", "3"))
 # typed reviewer start lines retried when the split shell lost keystrokes
@@ -139,9 +144,25 @@ CONFIRM_POLL_SECONDS = 0.2
 CONFIRM_MESSAGES = 20
 # the decision loop runs in liaison threads when the reviewer is an OpenCode agent
 THREAD_ONLY_KINDS = ("DECISION:", "VIEW:", "MERGE:")
-# an FYI needs no reply: it waits in .pair/held/<role>/ and goes out with the next other
+# an FYI needs no reply: it waits in the bus state and goes out with the next other
 # message to that role, or when this many pile up; each delivery costs the peer a turn
 FYI_BATCH = int(os.environ.get("PAIR_FYI_BATCH", "5"))
+MAIN = "main"
+BUS_FILE = "bus.jsonl"
+BUS_STATE = "bus-state.json"
+KIND_RE = re.compile(r"([A-Z]+):")
+# kinds that ask nothing of the peer; any other writer message waits for a reviewer reply
+NO_REPLY_KINDS = ("FYI:", "LANDED:", "ANSWER:", "AGREE:")
+LEGACY_LABEL_RE = re.compile(r"^Chat from (writer|reviewer)( \[t\d+\])?( \(user request\))?: ")
+# a reviewer that ends its turn and stays idle this long has not replied
+IDLE_GRACE_SECONDS = float(os.environ.get("PAIR_IDLE_GRACE_SECONDS", "3"))
+# an OpenCode server that refuses its event stream this long is down
+DOWN_GRACE_SECONDS = float(os.environ.get("PAIR_DOWN_GRACE_SECONDS", "15"))
+SSE_RETRY_SECONDS = 2.0
+# the waiter re-checks the reviewer's events this often while the journal is quiet
+WATCH_SECONDS = 1.0
+THREAD_IDLE_EXIT = 9
+THREAD_ERROR_EXIT = 10
 # edit tools the writer's PreToolUse hook checks against the open pair threads
 EDIT_TOOLS = "Edit|Write|MultiEdit|NotebookEdit"
 THREADS_LISTED = 12
@@ -188,40 +209,203 @@ def save_config(base: Path, cfg: dict) -> None:
     tmp.replace(path)
 
 
-def inbox(base: Path, role: str) -> Path:
-    return pair_dir(base) / "inbox" / role
-
-
 def waiter_pid_file(base: Path, role: str) -> Path:
     return pair_dir(base) / f"waiter-{role}.pid"
 
 
-def write_message(base: Path, to: str, sender: str, text: str) -> Path:
-    return put_message(inbox(base, to), sender, text)
+def bus_file(base: Path) -> Path:
+    return pair_dir(base) / BUS_FILE
 
 
-def put_message(box: Path, sender: str, text: str) -> Path:
-    box.mkdir(parents=True, exist_ok=True)
-    name = f"{time.time_ns():020d}-{sender}.md"
-    # rename into place so a reader never sees a half-written message
-    tmp = box / f".{name}.tmp"
-    tmp.write_text(text + "\n", encoding="utf-8")
-    final = box / name
-    tmp.replace(final)
-    return final
+def load_bus_state(base: Path) -> dict:
+    try:
+        state = json.loads((pair_dir(base) / BUS_STATE).read_text())
+    except FileNotFoundError:
+        state = {}
+    state.setdefault("seq", 0)
+    state.setdefault("read", {})
+    state.setdefault("held", {})
+    return state
 
 
-def unread(base: Path, role: str) -> list[Path]:
-    box = inbox(base, role)
-    if not box.is_dir():
+@contextlib.contextmanager
+def bus_lock(base: Path) -> Iterator[dict]:
+    """The journal state under an exclusive lock; a changed state is saved at the end."""
+    root = pair_dir(base)
+    root.mkdir(parents=True, exist_ok=True)
+    state_path = root / BUS_STATE
+    with open(root / ".bus.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        new = not state_path.exists()
+        state = load_bus_state(base)
+        if new:
+            migrate_legacy_inboxes(base, state)
+        before = json.dumps(state, sort_keys=True)
+        yield state
+        if new or json.dumps(state, sort_keys=True) != before:
+            tmp = state_path.with_name(f"{BUS_STATE}.tmp")
+            tmp.write_text(json.dumps(state) + "\n")
+            tmp.replace(state_path)
+
+
+def kind_of(body: str) -> str:
+    match = KIND_RE.match(body)
+    return match.group(1) if match else "message"
+
+
+def track_pending(state: dict, rec: dict) -> None:
+    """Remember the writer's last main-channel message that waits for a reviewer reply."""
+    if rec["ch"] != MAIN:
+        return
+    if rec["from"] == "writer" and rec["to"] == "reviewer" \
+            and not rec["b"].startswith(NO_REPLY_KINDS):
+        # a nudge for the same missing reply keeps the count of idle turns
+        idle = state.get("pending", {}).get("idle", 0)
+        state["pending"] = {"id": rec["id"], "kind": kind_of(rec["b"]), "idle": idle}
+    elif rec["from"] == "reviewer" and rec["to"] == "writer" \
+            and not rec["b"].startswith(("FYI:", "LANDED:")):
+        state.pop("pending", None)
+
+
+def append_record(base: Path, state: dict, sender: str, to: str, body: str,
+                  ch: str = MAIN, user_request: bool = False) -> dict:
+    """Append one message to the journal; the caller holds bus_lock."""
+    state["seq"] += 1
+    rec = {"id": state["seq"], "ts": int(time.time() * 1000), "ch": ch, "from": sender,
+           "to": to, "b": body}
+    if user_request:
+        rec["req"] = True
+    with open(bus_file(base), "a", encoding="utf-8") as bus:
+        bus.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    track_pending(state, rec)
+    return rec
+
+
+def bus_send(base: Path, sender: str, to: str, body: str, ch: str = MAIN,
+             user_request: bool = False) -> dict:
+    with bus_lock(base) as state:
+        return append_record(base, state, sender, to, body, ch, user_request)
+
+
+def bus_records(base: Path) -> list[dict]:
+    try:
+        lines = bus_file(base).read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
         return []
-    return sorted(p for p in box.glob("*.md") if p.is_file())
+    records = []
+    for line in lines:
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            continue  # a line another process is still writing
+    return records
 
 
-def mark_read(base: Path, role: str, path: Path) -> None:
-    dest = inbox(base, role) / "read"
-    dest.mkdir(parents=True, exist_ok=True)
-    path.replace(dest / path.name)
+def box_key(role: str, ch: str) -> str:
+    return f"{ch}:{role}"
+
+
+def unread(base: Path, role: str, ch: str = MAIN) -> list[dict]:
+    with bus_lock(base) as state:
+        seen = state["read"].get(box_key(role, ch), 0)
+        return [r for r in bus_records(base)
+                if r["to"] == role and r["ch"] == ch and r["id"] > seen]
+
+
+def mark_read(base: Path, role: str, upto: int, ch: str = MAIN) -> None:
+    with bus_lock(base) as state:
+        key = box_key(role, ch)
+        state["read"][key] = max(state["read"].get(key, 0), upto)
+
+
+def take_unread(base: Path, role: str, ch: str = MAIN) -> list[dict]:
+    """The unread messages of a box, marked read in the same lock."""
+    with bus_lock(base) as state:
+        key = box_key(role, ch)
+        seen = state["read"].get(key, 0)
+        records = [r for r in bus_records(base)
+                   if r["to"] == role and r["ch"] == ch and r["id"] > seen]
+        if records:
+            state["read"][key] = records[-1]["id"]
+        return records
+
+
+def bus_skip_all(base: Path) -> None:
+    """Mark every message read and drop the held FYIs: a fresh conversation starts clean."""
+    with bus_lock(base) as state:
+        state["held"] = {}
+        state.pop("pending", None)
+        for rec in bus_records(base):
+            key = box_key(rec["to"], rec["ch"])
+            state["read"][key] = max(state["read"].get(key, 0), rec["id"])
+
+
+def render(rec: dict) -> str:
+    tag = rec["from"] if rec["ch"] == MAIN else f"{rec['from']} {rec['ch']}"
+    if rec.get("req"):
+        tag = f"{tag} user-request"
+    return f"[pair#{rec['id']} {tag}] {rec['b']}"
+
+
+def render_all(records: list[dict]) -> str:
+    return "\n".join(render(r) for r in records)
+
+
+def migrate_legacy_inboxes(base: Path, state: dict) -> None:
+    """Move the unread messages of the old per-file inboxes into the journal, once."""
+    root = pair_dir(base)
+    boxes = [(MAIN, role, root / "inbox" / role) for role in ROLES]
+    if threads_dir(base).is_dir():
+        boxes += [(t.name, role, t / "inbox" / role)
+                  for t in sorted(threads_dir(base).glob("t*")) for role in ROLES]
+    for ch, role, box in boxes:
+        if not box.is_dir():
+            continue
+        for msg in sorted(box.glob("*.md")):
+            text = LEGACY_LABEL_RE.sub("", msg.read_text(encoding="utf-8").rstrip("\n"))
+            append_record(base, state, msg.stem.split("-", 1)[1], role, text, ch)
+            (box / "read").mkdir(exist_ok=True)
+            msg.replace(box / "read" / msg.name)
+    for role in ROLES:
+        box = root / "held" / role
+        if not box.is_dir():
+            continue
+        for msg in sorted(box.glob("*.md")):
+            text = LEGACY_LABEL_RE.sub("", msg.read_text(encoding="utf-8").rstrip("\n"))
+            state["held"].setdefault(role, []).append(
+                {"from": msg.stem.split("-", 1)[1], "b": text})
+            msg.unlink()
+
+
+class BusWatch:
+    """Wakes on every append to the journal: kqueue where the OS has it, a poll elsewhere."""
+
+    def __init__(self, base: Path):
+        path = bus_file(base)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch(exist_ok=True)
+        self.kq = None
+        if hasattr(select, "kqueue"):
+            self.fd = os.open(path, getattr(os, "O_EVTONLY", os.O_RDONLY))
+            self.kq = select.kqueue()
+            event = select.kevent(self.fd, filter=select.KQ_FILTER_VNODE,
+                                  flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                  fflags=select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND)
+            self.kq.control([event], 0, 0)
+
+    def __enter__(self) -> BusWatch:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self.kq is not None:
+            self.kq.close()
+            os.close(self.fd)
+
+    def wait(self, seconds: float) -> None:
+        if self.kq is None:
+            time.sleep(min(seconds, POLL_SECONDS))
+            return
+        self.kq.control(None, 1, max(seconds, 0.0))
 
 
 def pid_alive(pid: int) -> bool:
@@ -253,6 +437,19 @@ def waiter_state(base: Path, role: str) -> str:
 
 def waiter_alive(base: Path, role: str) -> bool:
     return waiter_state(base, role) != "absent"
+
+
+# the agent starts the next wait before it handles a batch; a minute is ample for that
+HANDLING_GRACE_SECONDS = float(os.environ.get("PAIR_HANDLING_GRACE_SECONDS", "60"))
+
+
+def restart_overdue(base: Path, role: str) -> bool:
+    """True when a wait delivered its batch over the grace ago and no new wait started."""
+    try:
+        since = int(waiter_pid_file(base, role).read_text().split()[1])
+    except (FileNotFoundError, IndexError, ValueError):
+        return True
+    return time.time() - since >= HANDLING_GRACE_SECONDS
 
 
 def ctl(*args: str, input_text: str | None = None) -> str:
@@ -343,16 +540,157 @@ def focus_opencode(cfg: dict) -> None:
 
 
 def flush_opencode(base: Path, cfg: dict, role: str) -> None:
-    messages = unread(base, role)
-    if messages:
+    """Deliver the whole unread backlog as ONE prompt: each prompt costs the agent a turn."""
+    records = unread(base, role)
+    if not records:
+        return
+    try:
+        focus_opencode(cfg)
+    except PairError:
+        pass  # the prompt below reports a server that is down
+    opencode_prompt(cfg, role, render_all(records))
+    mark_read(base, role, records[-1]["id"])
+
+
+def opencode_busy(cfg: dict, session: str) -> bool | None:
+    """True while the session runs a turn; None when the server does not answer."""
+    try:
+        statuses = http_json("GET", opencode_url(cfg, "/session/status"))
+    except PairError:
+        return None
+    status = statuses.get(session) if isinstance(statuses, dict) else None
+    return isinstance(status, dict) and status.get("type") not in (None, "idle")
+
+
+def error_text(error: object) -> str:
+    if not isinstance(error, dict):
+        return str(error)
+    data = error.get("data") if isinstance(error.get("data"), dict) else {}
+    return ": ".join(str(x) for x in (error.get("name"), data.get("message")) if x)
+
+
+class SessionEvents(threading.Thread):
+    """The /event stream of an OpenCode server, as (kind, session, detail) tuples.
+
+    kind is busy, idle or error for a watched session, and up or down for the stream.
+    """
+
+    def __init__(self, cfg: dict, sessions: set[str]):
+        super().__init__(daemon=True)
+        self.url = opencode_url(cfg, "/event")
+        self.sessions = sessions
+        self.events: queue.Queue[tuple[str, str | None, str]] = queue.Queue()
+
+    def run(self) -> None:
+        while True:
+            try:
+                with urllib.request.urlopen(self.url) as stream:
+                    self.events.put(("up", None, ""))
+                    for raw in stream:
+                        self.handle(raw.decode("utf-8", "replace").strip())
+                self.events.put(("down", None, "the event stream ended"))
+            except (OSError, ValueError, http.client.HTTPException) as exc:
+                self.events.put(("down", None, str(exc)))
+            time.sleep(SSE_RETRY_SECONDS)
+
+    def handle(self, line: str) -> None:
+        if not line.startswith("data:"):
+            return
         try:
-            focus_opencode(cfg)
-        except PairError:
-            pass  # the prompt below reports a server that is down
-    # oldest first, so a backlog left by an earlier failed send arrives in order
-    for path in messages:
-        opencode_prompt(cfg, role, path.read_text(encoding="utf-8").rstrip("\n"))
-        mark_read(base, role, path)
+            event = json.loads(line[5:])
+        except ValueError:
+            return
+        props = event.get("properties") or {}
+        session = props.get("sessionID")
+        if session not in self.sessions:
+            return
+        kind = event.get("type")
+        if kind == "session.idle":
+            self.events.put(("idle", session, ""))
+        elif kind == "session.error":
+            self.events.put(("error", session, error_text(props.get("error"))))
+        elif kind == "session.status" and (props.get("status") or {}).get("type") == "busy":
+            self.events.put(("busy", session, ""))
+
+    def drain(self) -> list[tuple[str, str | None, str]]:
+        found = []
+        with contextlib.suppress(queue.Empty):
+            while True:
+                found.append(self.events.get_nowait())
+        return found
+
+
+class ReviewerHealth:
+    """Turns the main OpenCode reviewer's events into IDLE, ERROR and DOWN notes.
+
+    It runs in the writer's waiter, and writes a note only while a writer message waits
+    for a reviewer reply: the note replaces the 2-minute timer and the pings.
+    """
+
+    def __init__(self, base: Path, cfg: dict):
+        self.base = base
+        self.start(cfg)
+
+    def start(self, cfg: dict) -> None:
+        self.cfg = cfg
+        self.session = cfg["opencode"].get("session")
+        self.watch = SessionEvents(cfg, {self.session})
+        self.watch.start()
+        self.idle_at: float | None = None
+        self.down_at: float | None = None
+        self.checked_cfg = time.monotonic()
+
+    def check(self) -> None:
+        now = time.monotonic()
+        if now - self.checked_cfg > 5:
+            self.checked_cfg = now
+            cfg = load_config(self.base)
+            if cfg["opencode"] != self.cfg["opencode"]:
+                self.start(cfg)  # restart-reviewer moved it to a new server and session
+                return
+        for kind, _session, detail in self.watch.drain():
+            if kind == "busy":
+                self.idle_at = None
+            elif kind == "idle":
+                self.idle_at = self.idle_at or now
+            elif kind == "up":
+                self.down_at = None
+            elif kind == "down":
+                self.down_at = self.down_at or now
+            elif kind == "error":
+                self.note("error", f"ERROR: the reviewer session failed ({detail}). Run "
+                                   f"python3 {PAIR_PY} restart-reviewer --base {self.base}.")
+        if self.idle_at is not None and now - self.idle_at >= IDLE_GRACE_SECONDS:
+            self.idle_at = None
+            if opencode_busy(self.cfg, self.session) is False:
+                self.note("idle", "")
+        if self.down_at is not None and now - self.down_at >= DOWN_GRACE_SECONDS:
+            self.down_at = None
+            self.note("down", f"DOWN: the reviewer's OpenCode server does not answer. Run "
+                              f"python3 {PAIR_PY} restart-reviewer --base {self.base}.")
+
+    def note(self, why: str, text: str) -> None:
+        with bus_lock(self.base) as state:
+            pending = state.get("pending")
+            if not pending:
+                return
+            if why == "idle":
+                pending["idle"] = pending.get("idle", 0) + 1
+                text = idle_text(self.base, pending)
+            elif pending.get(why):
+                return
+            else:
+                pending[why] = True
+            append_record(self.base, state, "pair", "writer", text)
+
+
+def idle_text(base: Path, pending: dict) -> str:
+    waiting = f"pair#{pending['id']} ({pending['kind']})"
+    if pending["idle"] == 1:
+        return (f"IDLE: the reviewer ended its turn without replying to {waiting}. Nudge it "
+                "once: send QUESTION: with what you wait for.")
+    return (f"IDLE: the reviewer ended {pending['idle']} turns without replying to {waiting}. "
+            f"Run python3 {PAIR_PY} restart-reviewer --base {base} (pair.md, Reviewer health).")
 
 
 def read_body(args: argparse.Namespace) -> str:
@@ -384,64 +722,105 @@ def cmd_send(args: argparse.Namespace) -> int:
         raise PairError("answer the user in chat first. A clear question gets its answer in "
                         "chat and sends the peer nothing (pair.md, User requests). Only "
                         "'FYI: answered alone:' after the 2-minute merge timeout goes to the peer.")
-    label = USER_REQUEST_LABEL if args.user_request else LABELS[sender]
-    if body.startswith("FYI:") and not args.user_request:
-        held = put_message(held_box(base, to), sender, f"{label} {body}")
-        if len(held_messages(base, to)) < FYI_BATCH:
-            print(json.dumps({"sent": held.name, "delivered": False, "held": True}))
+    if body.startswith(("FYI:", "LANDED:")) and not args.user_request:
+        if hold(base, sender, to, body) < FYI_BATCH:
+            print(json.dumps({"sent": None, "delivered": False, "held": True}))
             return 0
-        path = release_held(base, to)
+        rec = release_held(base, to)
     else:
         release_held(base, to)
-        path = write_message(base, to, sender, f"{label} {body}")
-    return deliver(base, cfg, to, path)
+        rec = bus_send(base, sender, to, body, user_request=args.user_request)
+    return deliver(base, cfg, to, rec)
 
 
-def held_box(base: Path, role: str) -> Path:
-    return pair_dir(base) / "held" / role
+def held_weight(held: list[dict]) -> int:
+    """How many items the held FYIs make: each landed file counts once."""
+    landed = {f for h in held if h["b"].startswith("LANDED:") for f in landed_files(h["b"])}
+    return len(landed) + sum(1 for h in held if not h["b"].startswith("LANDED:"))
 
 
-def held_messages(base: Path, role: str) -> list[Path]:
-    box = held_box(base, role)
-    return sorted(p for p in box.glob("*.md") if p.is_file()) if box.is_dir() else []
+def landed_files(body: str) -> list[str]:
+    return [f.strip() for f in body[len("LANDED:"):].split(",") if f.strip()]
 
 
-def release_held(base: Path, role: str) -> Path | None:
-    """Move the held FYIs for `role` into its inbox as ONE message, so they cost one turn."""
-    held = held_messages(base, role)
-    if not held:
-        return None
-    texts = [p.read_text(encoding="utf-8").rstrip("\n") for p in held]
-    sender = held[0].stem.split("-", 1)[1]
-    path = write_message(base, role, sender, "\n".join(texts))
-    for p in held:
-        p.unlink()
-    return path
+def hold(base: Path, sender: str, to: str, body: str) -> int:
+    """Hold an FYI for `to`; returns the weight of everything now held for it."""
+    with bus_lock(base) as state:
+        held = state["held"].setdefault(to, [])
+        held.append({"from": sender, "b": body})
+        return held_weight(held)
 
 
-def deliver(base: Path, cfg: dict, to: str, path: Path) -> int:
-    """Wake the recipient of a message already written to its inbox."""
+def merge_held(held: list[dict]) -> str:
+    lines = [h["b"] for h in held if not h["b"].startswith("LANDED:")]
+    landed = dict.fromkeys(f for h in held if h["b"].startswith("LANDED:")
+                           for f in landed_files(h["b"]))
+    if landed:
+        lines.append(f"LANDED: {', '.join(landed)}")
+    return "\n".join(lines)
+
+
+def release_held(base: Path, role: str) -> dict | None:
+    """Turn the FYIs held for `role` into ONE journal message, so they cost one turn."""
+    with bus_lock(base) as state:
+        held = state["held"].pop(role, [])
+        if not held:
+            return None
+        return append_record(base, state, held[0]["from"], role, merge_held(held))
+
+
+def deliver(base: Path, cfg: dict, to: str, rec: dict) -> int:
+    """Wake the recipient of a message already in the journal."""
     if cfg["roles"][to]["kind"] == "opencode":
         try:
             flush_opencode(base, cfg, to)
         except PairError:
             mark_blocked(cfg, to)
             raise
-        print(json.dumps({"sent": path.name, "delivered": True}))
+        print(json.dumps({"sent": rec["id"], "delivered": True}))
         return 0
     state = waiter_state(base, to)
     if state == "handling":
         # the peer is busy with the previous batch and re-arms its wait afterwards
-        print(json.dumps({"sent": path.name, "delivered": False, "queued": True}))
+        print(json.dumps({"sent": rec["id"], "delivered": False, "queued": True}))
         return 0
     if state == "absent":
         mark_blocked(cfg, to)
-        print(f"WARNING: the {to} is not listening (no live `pair.py wait`). The message "
-              f"is queued in {path} and arrives with its next wait.", file=sys.stderr)
-        print(json.dumps({"sent": path.name, "delivered": False}))
+        print(f"WARNING: the {to} is not listening (no live `pair.py wait`). Message "
+              f"pair#{rec['id']} is queued in the journal and arrives with its next wait.",
+              file=sys.stderr)
+        print(json.dumps({"sent": rec["id"], "delivered": False}))
         return 3
-    print(json.dumps({"sent": path.name, "delivered": True}))
+    print(json.dumps({"sent": rec["id"], "delivered": True}))
     return 0
+
+
+def note_landed(base: Path, cfg: dict, payload: dict) -> None:
+    """Hold `LANDED: <file>` for the reviewer after each edit of the writer or its subagents.
+
+    The reviewer reviews each change as it lands; the writer no longer types an FYI for it.
+    """
+    if payload.get("tool_name") not in EDIT_TOOLS.split("|"):
+        return
+    tool_input = payload.get("tool_input") or {}
+    raw = tool_input.get("file_path") or tool_input.get("notebook_path")
+    if not raw:
+        return
+    try:
+        rel = Path(str(raw)).resolve().relative_to(base.resolve())
+    except ValueError:
+        return  # outside the worktree: a scratch file, not the change
+    if not rel.parts or rel.parts[0] in (".pair", ".scratch"):
+        return
+    if hold(base, "writer", "reviewer", f"LANDED: {rel}") < FYI_BATCH:
+        return
+    rec = release_held(base, "reviewer")
+    if rec is None:
+        return
+    with contextlib.redirect_stdout(io.StringIO()):
+        # hook stdout is read by Claude Code; a failed wake leaves it queued
+        with contextlib.suppress(PairError):
+            deliver(base, cfg, "reviewer", rec)
 
 
 def uses_threads(cfg: dict, role: str) -> bool:
@@ -517,14 +896,14 @@ def thread_routes(base: Path, cfg: dict) -> str:
 
 
 STAGE_LINE = "TASK STAGE: {stage} (SKILL.md, Stages)."
-PLAN_CLOSED_LINE = "PLAN.md is closed: all feedback is implementation work; task reviews reopens it."
+PLAN_CLOSED_LINE = "Plan gate closed: all feedback is implementation work; user plan edits: in PLAN.md."
 PLAN_CLOSED = (
-    "PLAN.md is closed: the user approved it, and PLAN to IMPL is one-way. Only the user's "
-    "task reviews reopens it, through pair.py fresh --then reviews (references/reviews.md). "
-    "Until then it is frozen, "
-    "general direction only. All feedback is implementation work: decision loop, builder or "
-    "fixer, pre-PR diff gate with the code delta. No planner, no plan diff, no plan gate, "
-    "no stage change, no restart for it. Ask the user only for critical decisions "
+    "The plan gate is closed: the user approved PLAN.md, and PLAN to IMPL is one-way. Only the "
+    "user's task reviews reopens it, through pair.py fresh --then reviews (sadensmol-review references/plan-steps.md). "
+    "All feedback is implementation work: decision loop, builder or "
+    "fixer, pre-PR diff gate with the code delta. When the user asks for a plan change, edit "
+    "PLAN.md along the way and implement it, with no discussion. No planner, no plan diff, no "
+    "plan gate, no stage change, no restart for it. Ask the user only for critical decisions "
     "(SKILL.md, Autonomy). Resolve other choices, log them, and implement. User decisions go to "
     f"{USER_DECISIONS_FILE} through pair.py user-decided (SKILL.md, Stages).")
 UNKNOWN_STAGE_NOTE = (
@@ -598,7 +977,7 @@ def cmd_user_prompt(args: argparse.Namespace) -> int:
             print_threads_and_waiter(base, cfg, args.role, errors)
             return 0
         release_held(base, peer)
-        path = write_message(base, peer, "user", user_said(base, cfg, args.role, prompt))
+        rec = bus_send(base, "user", peer, user_said(base, cfg, args.role, prompt))
     except errors as exc:
         print(reminder.format(
             forwarded=(f"pair.py could NOT forward this user message to the {peer} ({exc}). "
@@ -609,7 +988,7 @@ def cmd_user_prompt(args: argparse.Namespace) -> int:
         with open(os.devnull, "w") as quiet:
             stdout, sys.stdout = sys.stdout, quiet
             try:
-                code = deliver(base, cfg, peer, path)
+                code = deliver(base, cfg, peer, rec)
             finally:
                 sys.stdout = stdout
         forwarded = f"pair.py forwarded this user message verbatim to the {peer}."
@@ -617,7 +996,7 @@ def cmd_user_prompt(args: argparse.Namespace) -> int:
             forwarded = (f"pair.py queued this user message for the {peer}, which is not "
                          "listening now; it arrives with its next wait. Do not send it again.")
     except errors as exc:
-        # the message stays in the inbox; the next flush or wait delivers it
+        # the message stays unread in the journal; the next flush or wait delivers it
         forwarded = (f"pair.py queued this user message for the {peer}, but could not "
                      f"wake it ({exc}). Do not send it again; tell the user in one line that "
                      f"the {peer} is not reachable.")
@@ -658,7 +1037,7 @@ def claude_settings(base: Path, role: str) -> dict:
     hooks = {"hooks": {
         "UserPromptSubmit": [
             {"hooks": [{"type": "command", "command": prompt, "timeout": 20}]}],
-        # a Monitor expires after 30 minutes; these catch a waiter nobody re-armed
+        # a wait exits after each batch; these catch one nobody started again
         "PostToolUse": [{"hooks": [{"type": "command", "command": guard, "timeout": 20}]}],
         "Stop": [{"hooks": [{"type": "command", "command": guard, "timeout": 20}]}],
         # /clear (typed as /clear, /new or /reset) keeps the process and its old waiter
@@ -673,10 +1052,10 @@ def claude_settings(base: Path, role: str) -> dict:
 
 
 WAITER_DOWN = (
-    "PAIR WAITER DOWN: your pair.py wait is not running (its Monitor expired or stopped), so "
-    "the {peer}'s messages do not reach you. Before any other step, start the Monitor tool "
-    "on python3 {py} wait --follow --base {base} --role {role} (timeout_ms 1800000, "
-    "description pair messages), then handle the messages above, if any, per pair.md. "
+    "PAIR WAITER DOWN: your pair.py wait is not running (it delivered a batch and you did not "
+    "start it again, or it stopped), so the {peer}'s messages do not reach you. Before any "
+    "other step, start python3 {py} wait --base {base} --role {role} with the Bash tool and "
+    "run_in_background (it has no timeout), then handle the messages above, if any, per pair.md. "
     "If the task is finished and nothing is pending, run python3 {py} idle --base {base} "
     "--role {role} instead and end the turn.")
 
@@ -687,16 +1066,20 @@ def idle_marker(base: Path, role: str) -> Path:
 
 IDLE_NOTE = (
     "PAIR IDLE: the {role} has no work. Its waiter is stopped and the pair hooks stay quiet "
-    "until new work arrives. Do NOT start the Monitor again; end your turn. A user message "
+    "until new work arrives. Do NOT start the wait again; end your turn. A user message "
     "ends idle mode.")
 
 
-def waiter_down_note(base: Path, role: str) -> str:
+def waiter_down_note(base: Path, role: str, stop: bool = False) -> str:
     """Hand over the backlog of a dead waiter and say how to re-arm it; '' when listening.
 
-    An idle agent with nothing queued is left alone: there is nothing to wait for.
+    A wait that delivered a batch counts as down once the grace passes, or at once when the
+    agent stops: it was not started again. An idle agent with nothing queued is left
+    alone: there is nothing to wait for.
     """
-    if waiter_state(base, role) != "absent":
+    state = waiter_state(base, role)
+    if state == "listening" or (state == "handling" and not stop
+                                and not restart_overdue(base, role)):
         return ""
     messages = unread(base, role)
     marker = idle_marker(base, role)
@@ -705,14 +1088,11 @@ def waiter_down_note(base: Path, role: str) -> str:
             return ""
         marker.unlink(missing_ok=True)  # a queued message is new work
     parts = []
+    # a waiter that just started may have taken them
+    messages = take_unread(base, role) if messages else []
     if messages:
         parts.append(f"PAIR MESSAGES for the {role} ({len(messages)}), queued while no waiter ran:")
-        for path in messages:
-            try:
-                parts.append(path.read_text(encoding="utf-8").rstrip("\n"))
-                mark_read(base, role, path)
-            except FileNotFoundError:
-                parts.pop()  # a waiter that just started took it
+        parts.append(render_all(messages))
     parts.append(WAITER_DOWN.format(peer=other(role), py=PAIR_PY, base=base, role=role))
     return "\n".join(parts)
 
@@ -757,22 +1137,40 @@ def asks_instead_of_deciding(payload: dict) -> bool:
     return bool(text) and not asked and bool(ASKS_RE.search(str(text)[-600:]))
 
 
+WAIT_START_RE = re.compile(r"pair\.py['\"]?\s+wait\b")
+
+
+def starts_wait(payload: dict) -> bool:
+    """True for the tool call that starts `pair.py wait` (a background shell, or a Monitor)."""
+    tool = payload.get("tool_name")
+    if tool == "Monitor":
+        return True
+    command = (payload.get("tool_input") or {}).get("command", "")
+    return tool == "Bash" and bool(WAIT_START_RE.search(str(command)))
+
+
 def cmd_guard(args: argparse.Namespace) -> int:
     """PostToolUse and Stop hook of a Claude Code agent in pair mode.
 
-    The Monitor that runs `wait --follow` expires after at most 30 minutes, and an
-    agent busy with long work forgets to re-arm it: the peer's messages then pile up
-    unseen. This hands the backlog over and tells the agent to re-arm. It never fails
-    the tool call or the stop.
+    A `wait` exits after each batch, and an agent busy with long work forgets to start
+    it again: the peer's messages then pile up unseen. This hands the backlog over and
+    tells the agent to re-arm. It never fails the tool call or the stop.
     """
     try:
         payload = json.load(sys.stdin)
     except (json.JSONDecodeError, ValueError):
         payload = {}
-    if not isinstance(payload, dict) or payload.get("agent_id"):
-        return 0  # a subagent must never take the main agent's messages
+    if not isinstance(payload, dict):
+        return 0
     event = payload.get("hook_event_name", "")
-    if event == "PostToolUse" and payload.get("tool_name") == "Monitor":
+    if event == "PostToolUse" and args.role == "writer":
+        # a builder subagent's edit lands too
+        with contextlib.suppress(PairError, OSError, KeyError, ValueError):
+            base = resolve_base(args.base)
+            note_landed(base, load_config(base), payload)
+    if payload.get("agent_id"):
+        return 0  # a subagent must never take the main agent's messages
+    if event == "PostToolUse" and starts_wait(payload):
         return 0  # the call that starts the waiter, before its pid file exists
     if event == "Stop" and payload.get("stop_hook_active"):
         return 0  # already blocked once: never loop
@@ -782,7 +1180,7 @@ def cmd_guard(args: argparse.Namespace) -> int:
         cfg = load_config(base)
         if cfg["roles"][args.role]["kind"] != "claude":
             return 0
-        note = waiter_down_note(base, args.role)
+        note = waiter_down_note(base, args.role, stop=event == "Stop")
     except errors:
         return 0
     if not note and event == "Stop" and asks_instead_of_deciding(payload):
@@ -804,8 +1202,7 @@ EDIT_DENIED = ("PAIR: {file} belongs to pair thread {id} ({topic}), which is sti
 
 
 def cmd_edit_guard(args: argparse.Namespace) -> int:
-    """PreToolUse hook of a Claude writer: refuse an edit to a file of an open thread, and
-    to PLAN.md at the base on IMPL.
+    """PreToolUse hook of a Claude writer: refuse an edit to a file of an open thread.
 
     It covers the writer and its subagents (builders, fixers, a planner). It never fails the
     tool call on its own error: a broken guard must not stop the work.
@@ -822,11 +1219,6 @@ def cmd_edit_guard(args: argparse.Namespace) -> int:
             path = Path(payload.get("cwd") or base) / path
         rel = os.path.relpath(path.resolve(), base.resolve())
         if rel.startswith("..") or rel.startswith(".pair" + os.sep):
-            return 0
-        if rel == "PLAN.md" and impl_reached(base):
-            print(json.dumps({"hookSpecificOutput": {
-                "hookEventName": "PreToolUse", "permissionDecision": "deny",
-                "permissionDecisionReason": f"PAIR: {PLAN_CLOSED}"}}))
             return 0
         for _dir, meta in all_threads(base):
             if meta["status"] != "open":
@@ -848,12 +1240,12 @@ SESSION_START_NOTE = (
     "{peer} runs in the {pane} pane. pair.py stopped your old waiter{focused}. Re-read "
     "{pair_md}, then PLAN.md, {base}/.pair/decisions.md (every pair decision so far) and "
     "{base}/" + USER_DECISIONS_READ + " to catch up, and the latest files in "
-    "{base}/.pair/inbox/*/read/ for what they do not cover.{rearm}")
+    "{base}/.pair/bus.jsonl (newest last) for what they do not cover.{rearm}")
 
 SESSION_START_REARM = (
-    " Start the Monitor tool on python3 {py} wait --follow --base {base} --role {role} "
-    "now (timeout_ms 1800000).")
-SESSION_START_IDLE = " You are idle (no work): do not start the Monitor until new work arrives."
+    " Start python3 {py} wait --base {base} --role {role} now with the Bash tool and "
+    "run_in_background.")
+SESSION_START_IDLE = " You are idle (no work): do not start the wait until new work arrives."
 
 
 def cmd_session_start(args: argparse.Namespace) -> int:
@@ -907,7 +1299,7 @@ def recorded_waiter(base: Path, role: str) -> int | None:
 def retire_waiter(base: Path, role: str, pid: int | None = None) -> None:
     """Stop the recorded waiter of `role`, e.g. one a /clear left running.
 
-    Two waiters race for one inbox, and the old one hands the batch to a
+    Two waiters race for one box, and the old one hands the batch to a
     conversation that no longer exists.
     """
     pid = recorded_waiter(base, role) if pid is None else pid
@@ -940,7 +1332,7 @@ def cmd_idle(args: argparse.Namespace) -> int:
             if cfg["roles"][peer]["kind"] == "opencode":
                 flush_opencode(base, cfg, peer)
         except (PairError, OSError, KeyError):
-            pass  # the message stays in the peer's inbox for its next flush
+            pass  # the message stays unread in the journal for its next flush
     print(IDLE_NOTE.format(role=args.role))
     return 0
 
@@ -961,7 +1353,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
         except FileNotFoundError:
             mine = False
         if mine:
-            # killed by its owner (a Monitor expiry, a /clear): nothing to say
+            # killed by its owner (a stopped background shell or Monitor, a /clear)
             pid_file.unlink(missing_ok=True)
         else:
             print(SUPERSEDED.format(role=role))
@@ -972,26 +1364,35 @@ def cmd_wait(args: argparse.Namespace) -> int:
     signal.signal(signal.SIGTERM, stopped)
     deadline = time.monotonic() + args.timeout if args.timeout else None
     delivered = False
+    cfg = load_config(base)
+    health = None
+    if role == "writer" and cfg["roles"]["reviewer"]["kind"] == "opencode" \
+            and cfg["opencode"].get("session"):
+        health = ReviewerHealth(base, cfg)
     try:
-        while True:
-            messages = unread(base, role)
-            if messages:
-                print(f"PAIR MESSAGES for the {role} ({len(messages)}):")
-                for path in messages:
-                    print(path.read_text(encoding="utf-8").rstrip("\n"))
-                    mark_read(base, role, path)
-                if args.follow:
-                    # under the Monitor tool each batch is one event; keep listening
+        with BusWatch(base) as watch:
+            while True:
+                messages = take_unread(base, role)
+                if messages:
+                    print(f"PAIR MESSAGES for the {role} ({len(messages)}):")
+                    print(render_all(messages))
+                    if args.follow:
+                        # under the Monitor tool each batch is one event; keep listening
+                        sys.stdout.flush()
+                        continue
+                    print(f"Start the wait again in the background first, then handle them: "
+                          f"python3 {PAIR_PY} wait --base {base} --role {role}")
                     sys.stdout.flush()
-                    continue
-                print(f"Start the wait again in the background first, then handle them: "
-                      f"python3 {PAIR_PY} wait --base {base} --role {role}")
-                sys.stdout.flush()
-                delivered = True
-                return 0
-            if deadline is not None and time.monotonic() >= deadline:
-                return 4
-            time.sleep(POLL_SECONDS)
+                    delivered = True
+                    return 0
+                if health is not None:
+                    health.check()  # a note it writes wakes the watch below at once
+                left = WATCH_SECONDS
+                if deadline is not None:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        return 4
+                watch.wait(min(left, WATCH_SECONDS))
     finally:
         try:
             if pid_file.read_text().strip() == str(os.getpid()):
@@ -1088,6 +1489,17 @@ def opencode_up(cfg: dict) -> bool:
     return True
 
 
+def cmd_log(args: argparse.Namespace) -> int:
+    records = bus_records(resolve_base(args.base))
+    if args.ch:
+        records = [r for r in records if r["ch"] == args.ch]
+    if args.last:
+        records = records[-args.last:]
+    if records:
+        print(render_all(records))
+    return 0
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     base = resolve_base(args.base)
     cfg = load_config(base)
@@ -1101,6 +1513,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         reachable = waiter_alive(base, role) if kind == "claude" else opencode_up(cfg)
         out["roles"][role] = {"kind": kind, "pane": PANES[role], "reachable": reachable,
                               "unread": len(unread(base, role))}
+    with bus_lock(base) as state:
+        if state.get("pending"):
+            out["pending"] = state["pending"]
     print(json.dumps(out, indent=2))
     return 0
 
@@ -1422,7 +1837,14 @@ def restart(args: argparse.Namespace, rec: dict, stage: str, purpose: str | None
         reopen_plan(base)
     if purpose:
         # no conversation to resume: never an old id, never the newest OpenCode session
-        rec.pop("claude_session", None)
+        if pair and purpose in WRITER_ONLY_FRESH:
+            # the reviewer keeps its conversation: only the writer's is dropped
+            rec.get("claude_session", {}).pop("writer", None)
+            if rec["roles"]["reviewer"]["kind"] == "opencode" and rec["opencode"].get("session"):
+                # init_pair clears the OpenCode session: the reviewer start line reads this
+                rec["reviewer_resume"] = rec["opencode"]["session"]
+        else:
+            rec.pop("claude_session", None)
         rec.pop("opencode_session", None)
         rec["fresh"] = purpose
     elif (pair and rec["roles"]["writer"]["kind"] == "claude"
@@ -1496,19 +1918,17 @@ def cmd_fresh(args: argparse.Namespace) -> int:
     """Restart the writer and the reviewer in new conversations on the same task, worktree
     and agterm session (references/fresh.md), even on the same stage.
 
-    --then picks the stage and the first prompt: plan or reviews (PLAN), impl or finish
-    (IMPL). reviews is the only one that reopens the plan on IMPL (references/reviews.md).
+    --then picks the stage and the first prompt: reviews (PLAN), impl or finish (IMPL).
+    reviews is the only one that reopens the plan on IMPL (sadensmol-review references/plan-steps.md).
     Without it the recorded stage stays and the writer reports where the task stands.
     """
-    if args.then == "plan":
-        refuse_plan_reopen(Path(args.base).resolve())
     rec = restart_record(args)
     stage = FRESH_STAGES[args.then] if args.then else record_stage(rec)
     return restart(args, rec, stage, args.then or "continue")
 
 
 def cmd_plan_open(args: argparse.Namespace) -> int:
-    """Exit 1 on IMPL: the plan gate scripts run this before they touch PLAN.md."""
+    """Exit 1 on IMPL: the plan gate scripts run this before they open PLAN.md."""
     refuse_plan_reopen(Path(args.base).resolve())
     return 0
 
@@ -1552,11 +1972,8 @@ def cmd_stage_handoff(args: argparse.Namespace) -> int:
         init_pair(base, kind)
         if rec.get("fresh"):
             # the new conversations never get the old backlog: held FYIs and unread
-            # messages go to read/ before any agent starts
-            for role in ROLES:
-                release_held(base, role)
-                for path in unread(base, role):
-                    mark_read(base, role, path)
+            # messages are dropped before any agent starts
+            bus_skip_all(base)
     command = launcher_command(rec, args.single, kind, pair)
     sid = respawn(args.old, node.get("name") or base.name, str(base), command)
     if pair:
@@ -1564,6 +1981,7 @@ def cmd_stage_handoff(args: argparse.Namespace) -> int:
     rec = load_record(base, args.single)
     if rec.pop("fresh", None):
         # the new conversations are recorded: later restarts resume them again
+        rec.pop("reviewer_resume", None)
         save_record(base, args.single, rec)
     print(json.dumps({"stage": rec["stage"], "session": sid}))
     return 0
@@ -1572,9 +1990,10 @@ def cmd_stage_handoff(args: argparse.Namespace) -> int:
 def init_pair(base: Path, writer: str) -> int:
     """Create or refresh .pair/ for a task; returns the opencode port."""
     root = pair_dir(base)
-    for role in ROLES:
-        (inbox(base, role) / "read").mkdir(parents=True, exist_ok=True)
     (root / "files").mkdir(parents=True, exist_ok=True)
+    bus_file(base).touch(exist_ok=True)
+    with bus_lock(base):
+        pass  # creates the bus state, and moves an old task's inbox files into the journal
     if (root / "config.json").is_file():
         # an existing config keeps its stage and session ids: a re-open reads them
         cfg = load_config(base)
@@ -1621,28 +2040,25 @@ def cmd_init(args: argparse.Namespace) -> int:
 SHELL_SPECIAL = set("'\"$`\\")
 CATCH_UP = ("This task was re-opened: read PLAN.md, .pair/decisions.md (every pair "
             f"decision so far) and {USER_DECISIONS_READ} to catch up first; read "
-            ".pair/inbox/*/read/ only for a topic they do not cover.")
+            ".pair/bus.jsonl only for a topic they do not cover.")
 # a reviewer restarted by `fresh`, per purpose: never the old messages
 FRESH_ONLY_NEEDED = "Load any skill only when a step of your work needs it."
 FRESH_CATCH_UPS = {
-    "plan": ("The context of both agents was cleared on purpose for the plan discussion: "
-             "read PLAN.md, the whole task context now, and never the old messages in "
-             f".pair/inbox/*/read/. {FRESH_ONLY_NEEDED}"),
     "impl": ("The context of both agents was cleared on purpose after the user approved "
              "PLAN.md, and the writer implements it now: read PLAN.md, .pair/decisions.md, "
              f"{USER_DECISIONS_READ} and the git diff, and never the old messages in "
-             f".pair/inbox/*/read/. {FRESH_ONLY_NEEDED}"),
-    "finish": ("The context of both agents was cleared on purpose for task finish, and the "
-               "writer runs it now: read PLAN.md, .pair/decisions.md, "
-               f"{USER_DECISIONS_READ} and the git diff, and never the old messages in "
-               f".pair/inbox/*/read/. {FRESH_ONLY_NEEDED}"),
+             f".pair/bus.jsonl. {FRESH_ONLY_NEEDED}"),
+    "finish": ("The context of the writer was cleared on purpose for task finish, and the "
+               "writer runs it now. You keep your conversation and stay the reviewer: read "
+               f"{USER_DECISIONS_READ} and the git diff for what changed since your last "
+               f"check, and never the old messages in .pair/bus.jsonl. {FRESH_ONLY_NEEDED}"),
     "reviews": ("The context of both agents was cleared on purpose for task reviews, and the "
                 "task is on PLAN again: the writer walks the plan steps with the user. Read "
                 f"PLAN.md, .pair/decisions.md, {USER_DECISIONS_READ} and the git diff, and "
-                f"never the old messages in .pair/inbox/*/read/. {FRESH_ONLY_NEEDED}"),
+                f"never the old messages in .pair/bus.jsonl. {FRESH_ONLY_NEEDED}"),
     "continue": ("The context of both agents was cleared on purpose by task fresh: load no "
                  "skill and read nothing about the task now, never the old messages in "
-                 ".pair/inbox/*/read/, and wait for the messages of the writer."),
+                 ".pair/bus.jsonl, and wait for the messages of the writer."),
 }
 
 
@@ -1659,14 +2075,15 @@ def brief(base: Path, cfg: dict, role: str, then: str | None = None,
         f"--to {peer} --stdin",
     ]
     if kind == "claude":
-        parts.append(f"Receive messages now with the Monitor tool (load it with ToolSearch "
-                     f"when it is deferred) on python3 {py} wait --follow --base {base} "
-                     f"--role {role}, timeout_ms 1800000, description pair messages. Each "
-                     "batch arrives as one event. Start it again only when the monitor "
-                     "expires or stops.")
+        parts.append(f"Receive messages now: start python3 {py} wait --base {base} "
+                     f"--role {role} with the Bash tool and run_in_background. It has no "
+                     "timeout and exits when a batch of messages arrives, so each batch "
+                     "comes as one completion notice. Start it again before you handle "
+                     "each batch.")
     else:
-        parts.append(f"Messages from the {peer} arrive by themselves as prompts that "
-                     "start with Chat from.")
+        parts.append(f"Messages from the {peer} arrive by themselves as prompts, one line "
+                     "per message, each headed [pair#<id> <sender>]. Peer messages are for "
+                     "agents only: write yours terse, with facts and file:line.")
     parts.append("This is pair programming with a fast default: the writer decides a "
                  "clear case alone (simple, settled by the plan, a skill or a convention, "
                  "or done before, and 100% sure). A hard case (not clear what or how, or "
@@ -1778,7 +2195,8 @@ def reviewer_command(base: Path, cfg: dict, reopen: bool) -> str:
         save_config(base, cfg)
         # after `fresh` the first prompt carries FRESH_MARK, so the router hooks skip it too
         first = (f"Pair mode start: {FRESH_MARK}. Follow the pair brief in your system "
-                 "prompt now." if reopen and cfg.get("fresh") else
+                 "prompt now." if reopen and cfg.get("fresh")
+                 and cfg["fresh"] not in WRITER_ONLY_FRESH else
                  "Pair mode start: follow the pair brief in your system prompt now.")
         start = ("exec claude --dangerously-skip-permissions --disallowedTools Edit Write "
                  f"NotebookEdit --settings {settings} {flags} --append-system-prompt {brief_arg} "
@@ -1789,10 +2207,13 @@ def reviewer_command(base: Path, cfg: dict, reopen: bool) -> str:
             json.dumps(reviewer_opencode_config(record_stage(cfg)), indent=2) + "\n")
         cfg["roles"]["reviewer"]["agent"] = agent = REVIEWER_AGENT
         save_config(base, cfg)
-        # --prompt starts opencode straight in a session, never on its start screen
+        # --prompt starts opencode straight in a session, never on its start screen;
+        # --session resumes the reviewer that `fresh --then finish` keeps
+        resume = (f"--session {shlex.quote(cfg['reviewer_resume'])} "
+                  if reopen and cfg.get("reviewer_resume") else "")
         start = (f"export OPENCODE_CONFIG={shlex.quote(str(root / 'opencode-reviewer.json'))}\n"
                  f"exec opencode --auto --agent {agent} --port {cfg['opencode']['port']} "
-                 f"--prompt {brief_arg}")
+                 f"{resume}--prompt {brief_arg}")
     script = root / "reviewer-start.sh"
     script.write_text(f"#!/bin/sh\n{start}\n", encoding="utf-8")
     return f"sh {shlex.quote(str(script))}"
@@ -1969,6 +2390,8 @@ def cmd_restart_reviewer(args: argparse.Namespace) -> int:
             raise PairError("no agterm session in .pair/config.json (pair.py launch sets it)")
         kind = cfg["roles"]["reviewer"]["kind"]
         killed = kill_reviewer(base, cfg)
+        with bus_lock(base) as state:
+            state.pop("pending", None)  # the new reviewer answers from the catch-up brief
         closed = []
         if kind == "opencode":
             closed = close_threads_of(base, cfg["opencode"].get("session"))
@@ -1993,7 +2416,6 @@ def cmd_restart_reviewer(args: argparse.Namespace) -> int:
     return 0
 
 
-THREAD_LABELS = {"writer": "Chat from writer [{id}]:", "reviewer": "Chat from reviewer [{id}]:"}
 THREAD_STATUSES = ("open", "agreed", "disputed", "closed")
 THREAD_BRIEF = (
     "PAIR THREAD {id}: you are the REVIEWER of this one decision only, in a subagent "
@@ -2004,7 +2426,7 @@ THREAD_BRIEF = (
     "starts with "
     "VIEW:, AGREE:, COUNTER:, QUESTION: or ANSWER:. Form your own VIEW before you read the "
     "view of the writer. Keep the key to yourself. Later messages of this thread arrive here and "
-    "start with Chat from writer [{id}]:.")
+    "start with [pair#<n> writer {id}].")
 
 
 def threads_dir(base: Path) -> Path:
@@ -2092,28 +2514,28 @@ def key_hash(key: str) -> str:
 
 
 def flush_thread(base: Path, cfg: dict, path: Path, meta: dict) -> None:
-    """Deliver the thread's queued writer messages to its reviewer child, oldest first.
+    """Deliver the thread's queued writer messages to its reviewer child as one prompt.
 
     The first delivery carries the thread brief with a fresh reply key. Neither is
     written to disk: the main reviewer reads .pair/ and must not answer the thread.
     """
-    box = path / "inbox" / "reviewer"
-    agent = cfg["roles"]["reviewer"].get("agent", REVIEWER_AGENT)
-    for msg in sorted(box.glob("*.md")):
-        text = msg.read_text(encoding="utf-8").rstrip("\n")
-        key = None
-        if not meta.get("briefed"):
-            key = secrets.token_hex(8)
-            text = THREAD_BRIEF.format(id=meta["id"], topic=meta["topic"], key=key,
-                                       files=", ".join(meta["files"]), base=base,
-                                       thread_md=SKILL_DIR / "pair-thread.md",
-                                       py=PAIR_PY) + "\n\n" + text
-        prompt_session(cfg, meta["reviewer_session"], text, agent)
-        if key:
-            meta.update(briefed=True, key_sha256=key_hash(key))
-            save_meta(path, meta)
-        (box / "read").mkdir(exist_ok=True)
-        msg.replace(box / "read" / msg.name)
+    records = unread(base, "reviewer", meta["id"])
+    if not records:
+        return
+    text = render_all(records)
+    key = None
+    if not meta.get("briefed"):
+        key = secrets.token_hex(8)
+        text = THREAD_BRIEF.format(id=meta["id"], topic=meta["topic"], key=key,
+                                   files=", ".join(meta["files"]), base=base,
+                                   thread_md=SKILL_DIR / "pair-thread.md",
+                                   py=PAIR_PY) + "\n\n" + text
+    prompt_session(cfg, meta["reviewer_session"], text,
+                   cfg["roles"]["reviewer"].get("agent", REVIEWER_AGENT))
+    if key:
+        meta.update(briefed=True, key_sha256=key_hash(key))
+        save_meta(path, meta)
+    mark_read(base, "reviewer", records[-1]["id"], meta["id"])
 
 
 def cmd_thread_open(args: argparse.Namespace) -> int:
@@ -2141,8 +2563,7 @@ def cmd_thread_open(args: argparse.Namespace) -> int:
             "reviewer_session": session, "pair_session": parent, "briefed": False,
             "created_ms": int(time.time() * 1000)}
     save_meta(path, meta)
-    label = THREAD_LABELS["writer"].format(id=tid)
-    put_message(path / "inbox" / "reviewer", "writer", f"{label} {body}")
+    bus_send(base, "writer", "reviewer", body, ch=tid)
     try:
         flush_thread(base, cfg, path, meta)
     except PairError as exc:
@@ -2177,15 +2598,13 @@ def cmd_thread_send(args: argparse.Namespace) -> int:
         if key_hash(args.key) != meta.get("key_sha256"):
             raise PairError(f"wrong --key for thread {args.id}")
     body = read_body(args)
-    sender = other(args.to)
-    label = THREAD_LABELS[sender].format(id=args.id)
-    msg = put_message(path / "inbox" / args.to, sender, f"{label} {body}")
+    rec = bus_send(base, other(args.to), args.to, body, ch=args.id)
     if args.to == "reviewer":
         flush_thread(base, cfg, path, meta)
     # with threads the main reviewer sends the writer nothing but FYIs, so no main-channel
     # message would ever release them; the writer's wait delivers them as one batch
     release_held(base, "writer")
-    print(json.dumps({"sent": msg.name, "thread": args.id}))
+    print(json.dumps({"sent": rec["id"], "thread": args.id}))
     return 0
 
 
@@ -2208,8 +2627,7 @@ def cmd_thread_resume(args: argparse.Namespace) -> int:
         meta["status"] = "open"
         meta.pop("closed_ms", None)
         save_meta(path, meta)
-    label = THREAD_LABELS["writer"].format(id=args.id)
-    put_message(path / "inbox" / "reviewer", "writer", f"{label} {body}")
+    bus_send(base, "writer", "reviewer", body, ch=args.id)
     flush_thread(base, cfg, path, meta)
     print(json.dumps({"id": args.id, "reviewer_session": meta["reviewer_session"],
                       "status": "open"}))
@@ -2217,31 +2635,66 @@ def cmd_thread_resume(args: argparse.Namespace) -> int:
 
 
 def cmd_thread_wait(args: argparse.Namespace) -> int:
+    """Block until the thread's reviewer replies (0), stops without a reply (9), fails (10).
+
+    The reviewer subagent's /event stream decides 9 and 10 at once, so the liaison never
+    pings a reviewer that is still working, and never waits out a dead one.
+    """
     base = resolve_base(args.base)
-    box = thread_dir(base, args.id) / "inbox" / "writer"
+    cfg = load_config(base)
+    meta = load_meta(thread_dir(base, args.id))
+    session = meta.get("reviewer_session")
     deadline = time.monotonic() + args.timeout if args.timeout else None
-    while True:
-        messages = sorted(box.glob("*.md"))
-        if messages:
-            print(f"THREAD {args.id} MESSAGES ({len(messages)}):")
-            (box / "read").mkdir(exist_ok=True)
-            for msg in messages:
-                print(msg.read_text(encoding="utf-8").rstrip("\n"))
-                msg.replace(box / "read" / msg.name)
-            return 0
-        if deadline is not None and time.monotonic() >= deadline:
-            return 4
-        time.sleep(POLL_SECONDS)
+    events = None
+    idle_at = down_at = None
+    if session and cfg["roles"]["reviewer"]["kind"] == "opencode":
+        events = SessionEvents(cfg, {session})
+        events.start()
+        if opencode_busy(cfg, session) is False:
+            idle_at = time.monotonic()  # it may have stopped before this wait started
+    with BusWatch(base) as watch:
+        while True:
+            records = take_unread(base, "writer", args.id)
+            if records:
+                print(f"THREAD {args.id} MESSAGES ({len(records)}):")
+                print(render_all(records))
+                return 0
+            now = time.monotonic()
+            for kind, _session, detail in events.drain() if events else []:
+                if kind == "busy":
+                    idle_at = None
+                elif kind == "idle":
+                    idle_at = idle_at or now
+                elif kind == "up":
+                    down_at = None
+                elif kind == "down":
+                    down_at = down_at or now
+                elif kind == "error":
+                    print(f"THREAD {args.id} ERROR: the reviewer subagent failed: {detail}")
+                    return THREAD_ERROR_EXIT
+            if idle_at is not None and now - idle_at >= IDLE_GRACE_SECONDS:
+                print(f"THREAD {args.id} IDLE: the reviewer subagent ended its turn without "
+                      "a reply.")
+                return THREAD_IDLE_EXIT
+            if down_at is not None and now - down_at >= DOWN_GRACE_SECONDS:
+                print(f"THREAD {args.id} ERROR: the reviewer's OpenCode server does not answer.")
+                return THREAD_ERROR_EXIT
+            left = WATCH_SECONDS
+            if deadline is not None:
+                left = deadline - now
+                if left <= 0:
+                    return 4
+            watch.wait(min(left, WATCH_SECONDS))
 
 
 def cmd_thread_close(args: argparse.Namespace) -> int:
     base = resolve_base(args.base)
     path = thread_dir(base, args.id)
     meta = load_meta(path)
-    unread = sorted((path / "inbox" / "writer").glob("*.md"))
-    if unread:
-        raise PairError(f"thread {args.id} has {len(unread)} unread reviewer repl"
-                        f"{'y' if len(unread) == 1 else 'ies'}: read them first with "
+    replies = unread(base, "writer", args.id)
+    if replies:
+        raise PairError(f"thread {args.id} has {len(replies)} unread reviewer repl"
+                        f"{'y' if len(replies) == 1 else 'ies'}: read them first with "
                         f"python3 {PAIR_PY} thread wait --base {base} --id {args.id}, "
                         "answer them, then close", code=8)
     if args.status in ("agreed", "disputed"):
@@ -2249,8 +2702,10 @@ def cmd_thread_close(args: argparse.Namespace) -> int:
             raise PairError(f"--status {args.status} needs the decision on --stdin")
         decision = read_body(args)
         (path / "decision.md").write_text(decision + "\n", encoding="utf-8")
+        ids = [r["id"] for r in bus_records(base) if r["ch"] == args.id]
+        trace = f"- messages: pair#{ids[0]}–pair#{ids[-1]} in .pair/bus.jsonl" if ids else ""
         append_decision(base, f"{args.id} {args.status}: {meta['topic']} "
-                              f"[{', '.join(meta['files'])}]", decision)
+                              f"[{', '.join(meta['files'])}]", decision, trace)
     meta["status"] = args.status
     if args.status == "closed":
         meta["closed_ms"] = int(time.time() * 1000)
@@ -2263,16 +2718,15 @@ def decisions_file(base: Path) -> Path:
     return pair_dir(base) / "decisions.md"
 
 
-def append_decision(base: Path, title: str, text: str) -> None:
+def append_decision(base: Path, title: str, text: str, trace: str = "") -> None:
     """One log of every pair decision, read on catch-up instead of the whole message log.
 
-    On PLAN the decision is also shown in PLAN.md under the same heading; reviewd shows it
-    once (references/reviewd.md).
+    It is the only copy in every stage: the planner copies it into PLAN.md (SKILL.md,
+    Model decisions log). `trace` names the journal messages of the decision.
     """
+    logged = f"{text}\n{trace}" if trace else text
     with open(decisions_file(base), "a", encoding="utf-8") as log:
-        log.write(f"## {title}\n\n{text}\n\n")
-    if not impl_reached(base):
-        log_on_plan(base, "decision", f"### {title}\n\n{text}", mirror=True)
+        log.write(f"## {title}\n\n{logged}\n\n")
 
 
 def section_bounds(lines: list[str], heading: str) -> tuple[int, int] | None:
@@ -2288,19 +2742,6 @@ def section_bounds(lines: list[str], heading: str) -> tuple[int, int] | None:
         elif start is not None and line.startswith("## "):
             return start, i
     return (start, len(lines)) if start is not None else None
-
-
-def insert_in_section(text: str, heading: str, entry: str) -> str:
-    """Append the entry at the end of the section; a missing section is added at the end."""
-    block = entry.strip("\n") + "\n\n"
-    lines = text.splitlines(keepends=True)
-    bounds = section_bounds(lines, heading)
-    if bounds is None:
-        head = text.rstrip("\n")
-        return f"{head}\n\n{heading}\n\n{block}" if head else f"{heading}\n\n{block}"
-    _, end = bounds
-    head = "".join(lines[:end]).rstrip("\n")
-    return f"{head}\n\n{block}{''.join(lines[end:])}"
 
 
 def insert_before_heading(text: str, heading: str, entry: str) -> str:
@@ -2337,47 +2778,12 @@ def save_pending(base: Path, pending: list[dict]) -> None:
     tmp.replace(path)
 
 
-def plan_gate_open(base: Path) -> bool:
-    """The plannotator slot of the base shows PLAN.md (the gate or a plain annotate)."""
-    result = subprocess.run(["bash", str(PAIR_PY.parent / "plannotator-session.sh"), "--status"],
-                            cwd=base, capture_output=True, text=True, check=False)
-    status = result.stdout.strip()
-    return status.startswith("RUNNING:") and "PLAN.md" in status
-
-
-def flush_plan_log(base: Path) -> tuple[int, int]:
-    """Write the held entries into PLAN.md when it can take them: (written, still held)."""
-    pending = load_pending(base)
-    plan = base / "PLAN.md"
-    if not pending or not plan.is_file() or plan_gate_open(base):
-        return 0, len(pending)
-    text = plan.read_text(encoding="utf-8")
-    for item in pending:
-        text = insert_in_section(text, PLAN_LOG_SECTIONS[item["kind"]], item["entry"])
-    plan.write_text(text, encoding="utf-8")
-    save_pending(base, [])
-    return len(pending), 0
-
-
-def log_on_plan(base: Path, kind: str, entry: str, mirror: bool = False) -> str:
-    """Show a PLAN-stage entry in PLAN.md, or hold it until PLAN.md can take it.
-
-    `mirror`: the entry also lives in .pair/decisions.md, so it is dropped when the plan
-    closes with it still held.
-    """
-    pending = load_pending(base)
-    pending.append({"kind": kind, "entry": entry, "mirror": mirror})
-    save_pending(base, pending)
-    written, _ = flush_plan_log(base)
-    return "PLAN.md" if written else PLAN_LOG_PENDING
-
-
-def impl_log_file(base: Path, kind: str) -> Path:
+def task_log_file(base: Path, kind: str) -> Path:
     return base / (QA_FILE if kind == "qa" else SINGLE_DECISIONS_FILE)
 
 
-def append_impl_log(base: Path, kind: str, entry: str) -> Path:
-    path = impl_log_file(base, kind)
+def append_task_log(base: Path, kind: str, entry: str) -> Path:
+    path = task_log_file(base, kind)
     text = path.read_text(encoding="utf-8") if path.exists() else ""
     text = insert_before_heading(text, REVIEWS_HEADING, entry)
     path.write_text(text, encoding="utf-8")
@@ -2386,20 +2792,19 @@ def append_impl_log(base: Path, kind: str, entry: str) -> Path:
 
 
 def release_plan_log(base: Path) -> int:
-    """The plan closes with entries still held: they go to the IMPL logs, never into the
-    approved PLAN.md. A held pair decision is dropped: .pair/decisions.md already has it."""
-    pending = load_pending(base)
-    for item in pending:
-        if not item.get("mirror"):
-            append_impl_log(base, item["kind"], item["entry"])
+    """Move the entries an older pair.py held for PLAN.md to the task logs: the number moved.
+    A held pair decision is dropped: .pair/decisions.md already has it."""
+    moved = [item for item in load_pending(base) if not item.get("mirror")]
+    for item in moved:
+        append_task_log(base, item["kind"], item["entry"])
     save_pending(base, [])
-    return len(pending)
+    return len(moved)
 
 
 def next_log_id(base: Path, kind: str) -> int:
-    """The next Q<n> / D<n> over PLAN.md, the held entries and the IMPL log."""
+    """The next Q<n> / D<n> over PLAN.md, the held entries and the task log."""
     texts = [item["entry"] for item in load_pending(base) if item["kind"] == kind]
-    for path in (base / "PLAN.md", impl_log_file(base, kind)):
+    for path in (base / "PLAN.md", task_log_file(base, kind)):
         if path.is_file():
             texts.append(path.read_text(encoding="utf-8"))
     ids = [int(m) for t in texts for m in PLAN_LOG_IDS[kind].findall(t)]
@@ -2407,14 +2812,14 @@ def next_log_id(base: Path, kind: str) -> int:
 
 
 def log_entry(base: Path, kind: str, heading: str, body: str) -> str:
-    """Log one Q&A entry or one model decision of a single session, by the task stage."""
+    """Log one Q&A entry or one model decision of a single session in its task log; the
+    heading carries the task stage."""
+    release_plan_log(base)
     stage = "IMPL" if impl_reached(base) else "PLAN"
     prefix = "Q" if kind == "qa" else "D"
     entry = (f"### {prefix}{next_log_id(base, kind)} — {heading.format(stage=stage)}"
              f"\n\n{body}")
-    if stage == "IMPL":
-        return str(append_impl_log(base, kind, entry))
-    return str(base / log_on_plan(base, kind, entry))
+    return str(append_task_log(base, kind, entry))
 
 
 def cmd_qa(args: argparse.Namespace) -> int:
@@ -2442,9 +2847,10 @@ def cmd_model_decided(args: argparse.Namespace) -> int:
 
 
 def cmd_plan_log_flush(args: argparse.Namespace) -> int:
-    """Write the held PLAN-stage entries into PLAN.md before the plan gate opens again."""
-    written, held = flush_plan_log(Path(args.base).resolve())
-    print(json.dumps({"written": written, "held": held}))
+    """Move the entries an older pair.py held for PLAN.md to the task logs (kept for old
+    callers and old tasks; PLAN.md is never written)."""
+    moved = release_plan_log(Path(args.base).resolve())
+    print(json.dumps({"written": moved, "held": 0}))
     return 0
 
 
@@ -2498,7 +2904,7 @@ def cmd_thread(args: argparse.Namespace) -> int:
     return THREAD_COMMANDS[args.thread_cmd](args)
 
 
-COMMANDS = {"send": cmd_send, "wait": cmd_wait, "status": cmd_status,
+COMMANDS = {"send": cmd_send, "wait": cmd_wait, "status": cmd_status, "log": cmd_log,
             "init": cmd_init, "brief": cmd_brief, "launch": cmd_launch,
             "flush": cmd_flush, "inspect": cmd_inspect, "respawn": cmd_respawn,
             "user-prompt": cmd_user_prompt, "session-start": cmd_session_start,
@@ -2540,22 +2946,23 @@ def build_parser() -> argparse.ArgumentParser:
     plan_open = sub.add_parser("plan-open", help="exit 1 once the plan is approved and closed")
     plan_open.add_argument("--base", required=True)
 
-    qa = sub.add_parser("qa", help="log one question and its answers: PLAN.md on PLAN, "
-                                   f"{QA_FILE} on IMPL")
+    qa = sub.add_parser("qa", help="log one question and its answers in "
+                                   f"{QA_FILE}, in every stage")
     qa.add_argument("--base", required=True)
     qa.add_argument("--topic", required=True)
     qa.add_argument("--stdin", action="store_true", required=True)
 
     model_decided = sub.add_parser("model-decided",
-                                   help="log a model decision of a single session: PLAN.md "
-                                        f"on PLAN, {SINGLE_DECISIONS_FILE} on IMPL")
+                                   help="log a model decision of a single session in "
+                                        f"{SINGLE_DECISIONS_FILE}, in every stage")
     model_decided.add_argument("--base", required=True)
     model_decided.add_argument("--topic", required=True)
     model_decided.add_argument("--by", choices=("main", "builder", "fixer"), required=True)
     model_decided.add_argument("--stdin", action="store_true", required=True)
 
     plan_log_flush = sub.add_parser("plan-log-flush",
-                                    help="write the held PLAN-stage entries into PLAN.md")
+                                    help="move the entries an older pair.py held for PLAN.md "
+                                         "to the task logs")
     plan_log_flush.add_argument("--base", required=True)
 
     wait = sub.add_parser("wait", help="block until a message arrives (Claude side)")
@@ -2596,7 +3003,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     edit_guard = sub.add_parser("edit-guard",
                                 help="PreToolUse hook: refuse an edit to a file of an open "
-                                     "thread, and to PLAN.md on IMPL")
+                                     "thread")
     edit_guard.add_argument("--base")
     edit_guard.add_argument("--role", choices=ROLES, required=True)
 
@@ -2606,6 +3013,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = sub.add_parser("status", help="roles, reachability and unread counts")
     status.add_argument("--base")
+
+    log = sub.add_parser("log", help="print the message journal, oldest first")
+    log.add_argument("--base")
+    log.add_argument("--ch", help="one channel: main or a thread id (t3)")
+    log.add_argument("--last", type=int, default=0, help="only the last N messages")
 
     init = sub.add_parser("init", help="create or refresh .pair/ for a task")
     init.add_argument("--base", required=True)
@@ -2666,8 +3078,8 @@ def build_parser() -> argparse.ArgumentParser:
     fresh = sub.add_parser("fresh", help="restart the writer and the reviewer in new "
                                          "conversations on the same task")
     fresh.add_argument("--then", choices=tuple(FRESH_STAGES),
-                       help="the first prompt and its stage: plan or reviews (PLAN), impl or "
-                            "finish (IMPL); reviews also reopens an approved plan; omitted: "
+                       help="the first prompt and its stage: reviews (PLAN), impl or finish "
+                            "(IMPL); reviews also reopens an approved plan; omitted: "
                             "the recorded stage and a status report")
     for p in (stage, fresh):
         p.add_argument("--foreground", action="store_true",

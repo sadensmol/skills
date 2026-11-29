@@ -32,8 +32,7 @@ func (s *CancelTestSuite) SetupTest() {
 	})
 	s.Require().NoError(s.runs.SetCardTS(s.Ctx, statusRunKey, cancelCardTS, s.Clock.Now()))
 	s.Require().NoError(os.MkdirAll(filepath.Join(s.base, "run"), 0o755))
-	s.Require().NoError(os.WriteFile(filepath.Join(s.base, "run", "engine.json"),
-		[]byte(`{"key":"ACM-9","parent":"sess-1","waves":[{"status":"running","parts":[{"session_id":"part-1"}]}]}`), 0o644))
+	s.Require().NoError(os.WriteFile(filepath.Join(s.base, "run", "run-log.md"), []byte("- setup"), 0o644))
 }
 
 // clickAs sends a Cancel click through the real Slack handler and waits for its work.
@@ -71,7 +70,6 @@ func (s *CancelTestSuite) TestOwnerCancelSetsCanceledCommentsClosesSessionsAndUp
 	s.Require().Len(s.commentBodies(), 1)
 	s.Contains(s.commentBodies()[0], "Canceled")
 	log := s.agtermLogAt()
-	s.Contains(log, "session\tclose\t--socket\t/tmp/ap-test.sock\t--target\tpart-1")
 	s.Contains(log, "session\tclose\t--socket\t/tmp/ap-test.sock\t--target\tsess-1")
 	updates := s.slack.Updates()
 	s.Require().Len(updates, 1)
@@ -90,7 +88,7 @@ func (s *CancelTestSuite) TestOwnerCancelSetsCanceledCommentsClosesSessionsAndUp
 func (s *CancelTestSuite) TestWorktreeStaysAfterCancel() {
 	s.clickAs(statusOwnerID, statusChannelID, s.newCanceller(s.newAsk()))
 
-	s.FileExists(filepath.Join(s.base, "run", "engine.json"))
+	s.FileExists(filepath.Join(s.base, "run", "run-log.md"))
 }
 
 func (s *CancelTestSuite) TestClickByAnotherUserDoesNothing() {

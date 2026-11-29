@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"context"
 	"fmt"
 	"io/fs"
 	"path/filepath"
@@ -63,7 +64,7 @@ var goCrash = regexp.MustCompile(`(?m)^(panic: |fatal error: )`)
 
 // goMutateCommand limits gremlins to files: it takes no file list, so every
 // other Go source file of the module is excluded by an exact-path pattern.
-func goMutateCommand(d Dirs, files []string) (string, error) {
+func goMutateCommand(_ context.Context, d Dirs, files []string) (string, error) {
 	keep := map[string]bool{}
 	for _, f := range files {
 		keep[f] = true

@@ -131,6 +131,13 @@ you work. For any session-scoped command meant to act on *this* session — `ses
 … — pass `--target "$AGTERM_SESSION_ID"`. Omit it and
 you open overlays / type into whatever the user has selected, not your own session.
 
+## Never open agterm windows (MUST FOLLOW)
+
+Never put an agterm window on screen. This includes `window new`, `window select` on a closed window,
+`window remote open`, and any other command that opens or reopens a window. A closed window that the
+user wants back is not a request to open it. Report the window's id and state, and stop. The user opens
+windows. Work inside the existing windows: use sessions, overlays and page companions.
+
 ## Restore modes
 
 **Settings ▸ General ▸ Restore sessions** (global, applies after restarting agterm) picks **Fresh shells**,
@@ -138,6 +145,12 @@ you open overlays / type into whatever the user has selected, not your own sessi
 same process; needs zsh or fish as the login shell). **Before reasoning about what survives a quit, restart or
 crash** — capture, the cases that fall back to a fresh shell, `backedByZmx`, reattach limits — read the
 `## restore modes` section of `reference.md`.
+
+**A remote session never stays closed after agterm closes (MUST FOLLOW).** agterm never saves a row made
+by `zmx attach`, so a quit or restart drops it while the session keeps running on the host. When such a
+row is missing, attach it again: `zmx tree HOST` for its id, `zmx attach HOST ID --window "$AGTERM_WINDOW_ID"`,
+then `session move --after` the session it followed, in the same workspace. Never bring it back through a
+remote window (see *Never open agterm windows*).
 
 ## Launching a program in a session
 

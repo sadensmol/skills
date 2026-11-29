@@ -41,7 +41,7 @@ agtermctl session overlay open --html <file> --companion --target "$AGTERM_SESSI
 
 No `--follow`. Inside agterm, a failed open is an error: report it. Outside agterm
 (`AGTERM_ENABLED` unset), run `open <file>` on the HTML page and say so in chat. Style
-the page in the plannotator theme: `sadensmol-task` → `references/plannotator.md` → *Theme*.
+the page in the plannotator theme: `sadensmol-review` → `references/plannotator.md` → *Theme*.
 A PDF goes through `sadensmol-task` → `scripts/pdf-page.py`, never an iframe/embed/object.
 
 ## ⚠️ ALWAYS-ON BROWSER GATE (every turn, every project)
@@ -65,7 +65,7 @@ first `docker` command or image-building test run of the session.
 Planning runs in the harness `planner-subagent`, never on the main session's model: a
 `task plan` run, every change to a task's `PLAN.md` before the user approves it, and any
 plan the user asks for outside a task. Read `references/planning.md` before you start one.
-Autopilot run missions use their own run-engine planner, never this task-flow capability.
+Autopilot runs plan with their own `autopilot-builder`, never with this task-flow capability.
 
 ## Routing pass
 
@@ -114,6 +114,11 @@ workspace folder. A cwd under a `/work_<workspace>/` folder belongs to that work
 | `*.py` in cwd, OR `pyproject.toml` / `setup.py` / `requirements*.txt` anywhere | `sadensmol-programming-python` |
 | Any row above matched | `sadensmol-programming` too — the language-agnostic principles every language skill builds on |
 
+**Skip Section B on the plan stage of a task** (the prompt is `task plan`, or plan discussion
+or review of a task's `PLAN.md`), and for a task whose work is no code (a story split, a
+config- or docs-only change). The planner subagent and the builders load the language skills
+they need. The drift rules below still apply when you read or edit code.
+
 **C–G. Prompt intent.**
 
 | Signal | Skill |
@@ -143,7 +148,7 @@ skill that has a `sadensmol-` base.
 **Step 2.5 — BLOCKING GATE.** Use NO non-skill tool for the user's task (no reading or
 grepping code, no reference docs, no edits, no subagents) until every skill the Step 1
 output demands is loaded. Re-running Step 1 is fine. Loading a Section A workspace skill is exactly when
-the gate feels done — it is not. Cross-check: any language skill → `sadensmol-programming` too; `go.mod` → `sadensmol-programming-go`;
+the gate feels done — it is not. Cross-check (Section B only when its skip rule does not apply): any language skill → `sadensmol-programming` too; `go.mod` → `sadensmol-programming-go`;
 `tsconfig.json` → typescript; `pubspec.yaml` with `flutter:` → flutter **and** dart;
 Swift markers → swift; Python markers → python; `tests/…/*_test.go` + Go + the C intent rule → Go's `references/integration-tests.md`.
 A missing skill you cannot account for means you skipped a section — go back.
@@ -180,7 +185,7 @@ not (no need to re-run Step 1):
   discussed` or `I told you`, propose the `sadensmol-learn` edit in the same reply. This
   overrides the no-next-step rule. Edit only after the user says apply.
 - **Task fresh start.** A prompt from a `task fresh` restart says the context `was cleared
-  on purpose` (`Plan discussion:`, `Plan review:`, `Implementation:`, `Finish:`, `Fresh start:`, or a pair
+  on purpose` (`Plan review:`, `Implementation:`, `Finish:`, `Fresh start:`, or a pair
   brief that ends in one). It gets NO routing pass, from any router: load only the skills
   it names, and any other skill only when a step of its work needs it. The next user
   message routes as usual.

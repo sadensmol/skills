@@ -25,7 +25,7 @@ func mutationCheck(ctx context.Context, det Detected, dirs profile.Dirs, compare
 	switch {
 	case m.Status == profile.StatusTimeBoxHit:
 		return domain.CheckResult{Name: CheckMutation, Status: domain.CheckFail,
-			Detail: fmt.Sprintf("mutation timed out after %s (%d of %d mutants killed when it stopped)", det.Floors.MutationTimeout, detected, scored)}
+			Detail: fmt.Sprintf("mutation timed out after %s (%d of %d mutants killed when it stopped)", m.TimeBox, detected, scored)}
 	case m.Status == profile.StatusNotApplicable:
 		return domain.CheckResult{Name: CheckMutation, Status: domain.CheckNotApplicable, Detail: "no mutable code in the changed files"}
 	case scored == 0:

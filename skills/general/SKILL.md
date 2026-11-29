@@ -114,7 +114,21 @@ Rules for `.workspace/`:
 1. It is local and never committed. Give it `chmod 700`.
 2. When the workspace folder is a git repository, add `.workspace/` to `.git/info/exclude`.
 3. A skill reads `.workspace/workspace.json` and the registry. To find them, walk
-   up from the cwd to the first folder that holds `.workspace/`.
+   up from the cwd to the first folder that holds `.workspace/`. From a cwd outside every
+   workspace folder, `python3 -I <sadensmol-workspace dir>/scripts/workspace.py base` prints
+   the base directory of this session's agterm workspace.
+
+**One base directory per workspace (MUST FOLLOW).** The workspace folder (the folder that holds
+`.workspace/`) is the workspace's base directory. `settings.json` `base_dir` records it, and the
+local index `~/.agents/sadensmol-workspaces.json` maps each agterm workspace name to it
+(`sadensmol-workspace` → `workspace.py register`).
+
+- Every project repo, worktree and checkout of the workspace lives inside the base directory. A
+  repo path outside it is an error: stop and name the path. Never clone or point to one there.
+- Every session a skill or script opens for the workspace gets `--cwd` inside the base directory
+  (the base directory itself when nothing more specific applies). The agterm hook of
+  `sadensmol-workspace` moves a new plain shell there too.
+- A script that needs a working folder and has none of its own uses the base directory.
 4. When the folder or a key is missing, stop. Tell the user the key name and the file path
    that must hold it. Do not guess a value, and do not use a value from a different workspace.
 5. Print key names only, never the values.

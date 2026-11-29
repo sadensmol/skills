@@ -24,9 +24,18 @@ also invoke `sadensmol-router` and any workspace router whose cwd matches
 (`<workspace>-router`). Skip skills already loaded.
 
 
-## Linter (you own this — no other agent runs it)
+## Review scope
 
-Every project should have a linter. Before reporting, run it:
+When the dispatch assigns a compact review, cover implementation, simplicity and test
+coverage and affected docs too, unless the caller owns a later docs step. Report the
+area of each finding. Screen for affected trust boundaries and
+return them to the caller for the security specialist; do not silently omit security.
+
+## Linter (one owner)
+
+The dispatch names the lint owner. With `lint owner: gate`, read its receipt/log and
+never launch lint yourself. A running gate stays pending; a missing or failed result is
+not green. Otherwise you own lint. Before reporting, run it:
 
 1. Read `CLAUDE.md` and/or `Makefile` (and whatever your loaded skills say) for the exact lint command and any special instructions (e.g. `make lint <service_name>`). For Go the convention is `make lint`.
 2. Run the lint command.

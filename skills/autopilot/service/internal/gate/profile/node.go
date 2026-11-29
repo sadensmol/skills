@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -98,8 +99,8 @@ func vitestRunner() nodeRunner {
 
 // strykerCommand runs Stryker with its command runner, so any test runner
 // works; the config file lives in Dirs.Out to keep the checkout clean.
-func strykerCommand(testCommand string) func(d Dirs, files []string) (string, error) {
-	return func(d Dirs, files []string) (string, error) {
+func strykerCommand(testCommand string) func(ctx context.Context, d Dirs, files []string) (string, error) {
+	return func(_ context.Context, d Dirs, files []string) (string, error) {
 		config := map[string]any{
 			"testRunner":    "command",
 			"commandRunner": map[string]string{"command": testCommand},

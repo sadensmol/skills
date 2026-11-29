@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
+	"github.com/sadensmol/autopilot/internal/config"
 	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/gh"
@@ -124,4 +125,35 @@ func (s *PRMergeTestSuite) TestMerge_GHFailurePostsTheError() {
 	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
 	s.Require().NoError(err)
 	s.True(run.EndedAt.IsZero())
+}
+
+func (s *PRMergeTestSuite) refreshCards() {
+	registry := testRegistry()
+	registry.Projects[0].Repos[0].Test = config.RepoTest{Start: "true", Stop: "true", URL: "http://box.example:18000"}
+	m := usecase.NewPRMerge(usecase.PRMergeData{
+		OwnerID:   statusOwnerID,
+		Slack:     slackpost.NewPoster(s.slack.API()),
+		Runs:      s.runs,
+		TestPages: usecase.NewTestPages("http://box.example:18001", registry),
+		Now:       s.Clock.Now,
+	})
+	s.Require().NoError(m.RefreshCards(s.Ctx))
+}
+
+func (s *PRMergeTestSuite) TestRefreshCards_AddsTheTestButtonToAnOpenCardPostedWithoutIt() {
+	s.refreshCards()
+
+	updates := s.slack.Updates()
+	s.Require().Len(updates, 1)
+	s.requireCard(updates[0], "")
+	s.Contains(updates[0].Blocks, `"action_id":"`+slackpost.TestAction+`"`)
+	s.Contains(updates[0].Blocks, `"url":"http://box.example:18001/test/`+string(statusRunKey)+`/`+prRepo+`"`)
+}
+
+func (s *PRMergeTestSuite) TestRefreshCards_LeavesASettledCardAsItIs() {
+	s.Require().NoError(s.runs.SetPRWatch(s.Ctx, statusRunKey, prRepo, domain.PRWatch{State: "merged"}, s.Clock.Now()))
+
+	s.refreshCards()
+
+	s.Empty(s.slack.Updates())
 }

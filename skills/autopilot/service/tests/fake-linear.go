@@ -2,8 +2,10 @@ package tests
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -30,10 +32,13 @@ type FakeLinear struct {
 	mu       sync.Mutex
 	handlers map[string]func(vars map[string]any) LinearReply
 	requests []LinearRequest
+	// assets are the uploaded files by name, served at /assets/<name>; a PUT stores one, a GET reads it.
+	assets     map[string][]byte
+	assetAuths []string
 }
 
 func NewFakeLinear(t *testing.T) *FakeLinear {
-	f := &FakeLinear{handlers: map[string]func(map[string]any) LinearReply{}}
+	f := &FakeLinear{handlers: map[string]func(map[string]any) LinearReply{}, assets: map[string][]byte{}}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.Server.Close)
 	return f
@@ -57,7 +62,64 @@ func (f *FakeLinear) Requests() []LinearRequest {
 	return append([]LinearRequest(nil), f.requests...)
 }
 
+// AssetURL is the link of an uploaded file with this name.
+func (f *FakeLinear) AssetURL(name string) string {
+	return f.Server.URL + "/assets/" + name
+}
+
+// AddAsset stores a file as if it had been uploaded, and returns its link.
+func (f *FakeLinear) AddAsset(name string, content []byte) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.assets[name] = content
+	return f.AssetURL(name)
+}
+
+func (f *FakeLinear) Asset(name string) []byte {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.assets[name]
+}
+
+// AssetAuths returns the Authorization header of every asset download.
+func (f *FakeLinear) AssetAuths() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.assetAuths...)
+}
+
+func (f *FakeLinear) serveAsset(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimPrefix(r.URL.Path, "/assets/")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch r.Method {
+	case http.MethodPut:
+		content, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		f.assets[name] = content
+	case http.MethodGet:
+		f.assetAuths = append(f.assetAuths, r.Header.Get("Authorization"))
+		content, ok := f.assets[name]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		if _, err := w.Write(content); err != nil {
+			return
+		}
+	default:
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+	}
+}
+
 func (f *FakeLinear) serve(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/assets/") {
+		f.serveAsset(w, r)
+		return
+	}
 	var body struct {
 		OperationName string         `json:"operationName"`
 		Variables     map[string]any `json:"variables"`

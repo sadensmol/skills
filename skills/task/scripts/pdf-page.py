@@ -27,7 +27,7 @@ import sys
 from pathlib import Path
 from string import Template
 
-PALETTE = Path(__file__).resolve().parent / "plannotator-palette.css"
+PALETTE = Path(__file__).resolve().parents[2] / "review" / "scripts" / "plannotator-palette.css"
 THEMES = ("dark", "light", "system")
 PDFJS = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174"
 

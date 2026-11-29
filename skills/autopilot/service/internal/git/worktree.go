@@ -84,6 +84,29 @@ func (g *Git) RemoveWorktree(ctx context.Context, repo, dir, branch string, dele
 	return nil
 }
 
+// CheckoutRef puts ref of origin, such as a PR head (pull/12/head) or a branch, detached, in the worktree at dir
+// and returns the commit it checked out. A dir that already holds a worktree is moved to the commit, and its changes
+// to tracked files are dropped.
+func (g *Git) CheckoutRef(ctx context.Context, repo, dir, ref string) (string, error) {
+	if _, err := g.run(ctx, repo, "fetch", remote, ref); err != nil {
+		return "", fmt.Errorf("cannot fetch %s of %s: %w", ref, repo, err)
+	}
+	sha, err := g.run(ctx, repo, "rev-parse", "FETCH_HEAD")
+	if err != nil {
+		return "", fmt.Errorf("cannot read the head of %s: %w", ref, err)
+	}
+	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+		if _, err := g.run(ctx, repo, "worktree", "add", "--detach", "--", dir, sha); err != nil {
+			return "", fmt.Errorf("cannot add worktree %s: %w", dir, err)
+		}
+		return sha, nil
+	}
+	if _, err := g.run(ctx, dir, "checkout", "--detach", "--force", sha); err != nil {
+		return "", fmt.Errorf("cannot check out %s in %s: %w", sha, dir, err)
+	}
+	return sha, nil
+}
+
 func (g *Git) branchExists(ctx context.Context, repo, branch string) (bool, error) {
 	_, err := g.run(ctx, repo, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch)
 	if err == nil {

@@ -116,7 +116,7 @@ func (g *Gate) Run(ctx context.Context, key domain.IssueKey, repo, sha string) (
 	}
 	result, err := g.d.Checker.Run(ctx, gate.RunData{
 		Checkout: t.checkout, SHA: sha, RunBase: t.run.WorktreeBase, DefaultBranch: t.repo.DefaultBranch,
-		Overrides: t.repo.ProfileOverrides, Red: red, OtherCheckouts: t.others,
+		Overrides: t.repo.ProfileOverrides, ManualQA: t.repo.Test.Enabled(), Red: red, OtherCheckouts: t.others,
 		Out: filepath.Join(engine.RunFolder(t.run.WorktreeBase), "gate", repo),
 	})
 	if err != nil {
