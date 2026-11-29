@@ -117,7 +117,7 @@ func (h *Handler) BlockActions(ctx context.Context, cb slack.InteractionCallback
 			if !ok {
 				continue
 			}
-			click := StopMainTestClick{ThreadTS: threadTS, Repo: repo, ChannelID: cb.Channel.ID}
+			click := StopMainTestClick{ThreadTS: threadTS, Repo: repo, ChannelID: cb.Channel.ID, MessageTS: cb.Message.Timestamp, CardText: cb.Message.Text}
 			h.pending.Go(func() {
 				workCtx, cancel := context.WithTimeout(h.background, workTimeout)
 				defer cancel()

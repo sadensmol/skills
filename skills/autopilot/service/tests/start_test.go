@@ -381,6 +381,32 @@ func (s *StartRunTestSuite) TestStart_DownloadsTheLinearFilesTheDescriptionLinks
 	s.Equal([]string{"k"}, s.linear.AssetAuths(), "only the linear file is fetched, with the api key")
 }
 
+func (s *StartRunTestSuite) TestStart_DownloadsTheLinearFilesOfAngleBracketLinks() {
+	song := []byte("ID3 song")
+	asset := s.linear.AddAsset("a1", song)
+	s.issueWithDescription("Add it.\n\n* [Дед Мороз идет! (1).mp3](<" + asset + ">)")
+
+	s.Require().NoError(s.start())
+
+	saved := filepath.Join(s.base(), "run", "attachments", "1-Дед-Мороз-идет-1-.mp3")
+	data, err := os.ReadFile(saved)
+	s.Require().NoError(err)
+	s.Equal(song, data)
+	issue, err := os.ReadFile(filepath.Join(s.base(), "run", "issue.md"))
+	s.Require().NoError(err)
+	s.Contains(string(issue), "## Downloaded attachments")
+	s.Contains(string(issue), "- "+saved+"\n")
+}
+
+func (s *StartRunTestSuite) TestStart_LongAttachmentNameIsCutAndKeepsItsExtension() {
+	asset := s.linear.AddAsset("a1", []byte("ID3 song"))
+	s.issueWithDescription("[" + strings.Repeat("ж", 200) + ".mp3](" + asset + ")")
+
+	s.Require().NoError(s.start())
+
+	s.FileExists(filepath.Join(s.base(), "run", "attachments", "1-"+strings.Repeat("ж", 56)+".mp3"))
+}
+
 func (s *StartRunTestSuite) TestStart_AttachmentDownloadFails_RunStillStartsAndNamesIt() {
 	missing := s.linear.AssetURL("gone")
 	s.issueWithDescription("Fix the list.\n\n![shot.png](" + missing + ")")

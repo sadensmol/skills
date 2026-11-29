@@ -33,7 +33,7 @@ phase (`linear-protocol.md`).
 | `🧪 Test of <repo> is up: <url>`, with a **Stop test** button | the service | the owner's **Test** click |
 | `Did not start the test of <repo>: <repo> of <KEY> is under test on this device since <time>.`, with a **Stop it and start this test** button, or `The test of <repo> already runs since <time>. …` | the service | a **Test** click or a `test` message while the device runs a test |
 | `Test of <repo> failed: <error>. Log: <path>` | the service | a **Test** click |
-| `Stopped the test of <repo>.` | the service | the owner's **Stop test** click |
+| `Stopped the test of <repo>.` on the card in place of its buttons, or `The test of <repo> is stopped.` when it no longer ran; a PR card gets its **Test** button back | the service | the owner's **Stop test** click |
 | `🧪 Starting the test of <repo> on <default branch>. …` in the thread of the owner's `test` message, then `🧪 Test of <repo> on <default branch> (<short SHA>) is up: <url>` with **Open app** and **Stop test** | the service | the owner's `test` or `test <repo>` message (*Test the default branch*) |
 | `no test started: <reason>` | the service | a `test` message that names no repo with a `test` key, or several |
 | The answer to the owner's question in a `test` thread | the control room | `autopilot test-answer <reply id> "<answer>"` (`control-room.md` → *Test replies*) |
@@ -64,7 +64,8 @@ posts who holds it, with a **Stop it and start this test** button. The button st
 slot, even one of another service, and starts this one. The test also needs 3 GiB of free memory. The test ends with the **Stop test** button,
 or by itself: when its PR is merged or closed, or when a rework replaces its version. The service runs
 `test.stop` in the checkout and frees the slot. This also ends a test that still starts, and the default
-branch test of the run's own thread.
+branch test of the run's own thread. A restarted service takes over the test that runs: it draws the
+card again with the new app address, since a quick tunnel gets a new address on each start.
 
 ## Test the default branch
 

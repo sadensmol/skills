@@ -91,10 +91,13 @@ type StopTestClick struct {
 }
 
 // StopMainTestClick is a click on the Stop test button of a default branch test that a test command started.
+// MessageTS and CardText are the clicked card, which the click redraws without its buttons.
 type StopMainTestClick struct {
 	ThreadTS  string
 	Repo      string
 	ChannelID string
+	MessageTS string
+	CardText  string
 }
 
 // ReplaceMainTestClick is a click on the button of a test command that found the device busy: it stops the test

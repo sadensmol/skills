@@ -430,6 +430,55 @@ func (s *PRTestTestSuite) TestStopMain_RunsTheStopFreesTheSlotAndMarksTheCard() 
 	s.NotContains(last.Blocks, slackpost.StopMainTestAction)
 }
 
+func (s *PRTestTestSuite) TestStopMainClick_AfterARestartStopsTheTestAndClosesTheClickedCard() {
+	registry := s.registry(s.appTest())
+	s.testMain(s.newTester(registry), registry)
+	card := s.eventuallyTestCard()
+	posts := len(s.slack.Posts())
+
+	s.Require().NoError(s.newTester(registry).StopMainClick(s.Ctx, controllerslack.StopMainTestClick{
+		ThreadTS: mainThreadTS, Repo: prRepo, ChannelID: statusChannelID, MessageTS: card.TS, CardText: card.Text}))
+
+	s.FileExists(filepath.Join(s.workspace, "stops.log"))
+	updates := s.slack.Updates()
+	s.Require().NotEmpty(updates)
+	last := updates[len(updates)-1]
+	s.Equal(card.TS, last.TS)
+	s.Contains(last.Blocks, "Stopped the test of "+prRepo)
+	s.NotContains(last.Blocks, slackpost.StopMainTestAction)
+	s.Len(s.slack.Posts(), posts)
+}
+
+func (s *PRTestTestSuite) TestStopMainClick_OnATestThatDoesNotRunClosesTheClickedCardAndPostsNothing() {
+	registry := s.registry(s.appTest())
+	tester := s.newTester(registry)
+	s.testMain(tester, registry)
+	card := s.eventuallyTestCard()
+	_, err := tester.StopMain(s.Ctx, statusChannelID, mainThreadTS, prRepo)
+	s.Require().NoError(err)
+	posts := len(s.slack.Posts())
+
+	s.Require().NoError(tester.StopMainClick(s.Ctx, controllerslack.StopMainTestClick{
+		ThreadTS: mainThreadTS, Repo: prRepo, ChannelID: statusChannelID, MessageTS: card.TS, CardText: card.Text}))
+
+	updates := s.slack.Updates()
+	last := updates[len(updates)-1]
+	s.Equal(card.TS, last.TS)
+	s.Contains(last.Blocks, "The test of "+prRepo+" is stopped.")
+	s.NotContains(last.Blocks, slackpost.StopMainTestAction)
+	s.Len(s.slack.Posts(), posts)
+}
+
+func (s *PRTestTestSuite) TestStopClick_OnATestThatDoesNotRunGivesTheCardItsTestButtonAndPostsNothing() {
+	tester := s.newTester(s.registry(s.appTest()))
+
+	s.Require().NoError(tester.StopClick(s.Ctx, controllerslack.StopTestClick{IssueKey: string(statusRunKey), Repo: prRepo, ChannelID: statusChannelID}))
+
+	card := s.eventuallyCard(func(blocks string) bool { return strings.Contains(blocks, `"action_id":"`+slackpost.TestAction+`"`) })
+	s.NotContains(card.Blocks, slackpost.StopTestAction)
+	s.Empty(s.slack.Posts())
+}
+
 func (s *PRTestTestSuite) TestStopMain_OtherThreadStopsNothing() {
 	registry := s.registry(s.appTest())
 	tester := s.newTester(registry)
@@ -543,6 +592,88 @@ func (s *PRTestTestSuite) TestReplaceClick_OnTheRunningTestKeepsIt() {
 	state, _ := tester.State(statusRunKey, prRepo)
 	s.Equal(usecase.TestReady, state.Phase)
 	s.NoFileExists(filepath.Join(s.workspace, "stops.log"))
+}
+
+// restartedTester is the tester of a new service of the same workspace, whose test app has a new tunnel address.
+func (s *PRTestTestSuite) restartedTester(registry config.Registry, appURL string) *usecase.PRTest {
+	d := s.testerData("acme", registry)
+	d.AppURLs = map[string]string{prRepo: appURL}
+	return usecase.NewPRTest(d)
+}
+
+func (s *PRTestTestSuite) channels(registry config.Registry) map[string]config.Project {
+	return map[string]config.Project{statusChannelID: registry.Projects[0]}
+}
+
+func (s *PRTestTestSuite) TestResume_RedrawsTheDefaultBranchTestCardWithTheNewAppAddress() {
+	const newURL = "https://new-address.trycloudflare.com"
+	registry := s.registry(s.appTest())
+	s.testMain(s.newTester(registry), registry)
+	card := s.eventuallyTestCard()
+	tester := s.restartedTester(registry, newURL)
+
+	tester.Resume(s.Ctx, s.channels(registry))
+
+	updates := s.slack.Updates()
+	s.Require().NotEmpty(updates)
+	last := updates[len(updates)-1]
+	s.Equal(card.TS, last.TS)
+	s.Contains(last.Blocks, `"url":"`+newURL+`"`)
+	s.Contains(last.Blocks, slackpost.StopMainTestAction)
+	stopped, err := tester.StopMain(s.Ctx, statusChannelID, mainThreadTS, prRepo)
+	s.Require().NoError(err)
+	s.True(stopped)
+	updates = s.slack.Updates()
+	s.Contains(updates[len(updates)-1].Blocks, "Stopped the test of "+prRepo)
+}
+
+func (s *PRTestTestSuite) TestResume_PostsANewCardForADefaultBranchTestWithAnUnknownCard() {
+	const newURL = "https://new-address.trycloudflare.com"
+	registry := s.registry(s.appTest())
+	_, claimed, err := testslot.New(s.slots).Claim(domain.TestSlot{Workspace: "acme", Repo: prRepo, ThreadTS: mainThreadTS,
+		Dir: s.checkout(), Stop: s.appTest().Stop, At: time.Now()})
+	s.Require().NoError(err)
+	s.Require().True(claimed)
+
+	s.restartedTester(registry, newURL).Resume(s.Ctx, s.channels(registry))
+
+	card := s.eventuallyTestCard()
+	s.Equal(statusChannelID, card.Channel)
+	s.Contains(card.Blocks, `"url":"`+newURL+`"`)
+	slot, _, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.Equal(card.TS, slot.CardTS)
+}
+
+func (s *PRTestTestSuite) TestResume_RedrawsThePRCardWithTheNewAppAddress() {
+	const newURL = "https://new-address.trycloudflare.com"
+	registry := s.registry(s.appTest())
+	first := s.newTester(registry)
+	s.click(first)
+	s.settled(first)
+	tester := s.restartedTester(registry, newURL)
+
+	tester.Resume(s.Ctx, s.channels(registry))
+
+	card := s.eventuallyCard(func(blocks string) bool { return strings.Contains(blocks, `"url":"`+newURL+`"`) })
+	s.Contains(card.Blocks, slackpost.StopTestAction)
+	state, ok := tester.State(statusRunKey, prRepo)
+	s.True(ok)
+	s.Equal(usecase.TestState{Phase: usecase.TestReady, Detail: "the app answers", URL: newURL}, state)
+}
+
+func (s *PRTestTestSuite) TestResume_LeavesTheTestOfAnotherServiceAlone() {
+	registry := s.registry(s.appTest())
+	other := s.newTesterIn("other", registry)
+	s.click(other)
+	s.settled(other)
+	updates := len(s.slack.Updates())
+
+	s.restartedTester(registry, "https://new-address.trycloudflare.com").Resume(s.Ctx, s.channels(registry))
+
+	s.Len(s.slack.Updates(), updates)
+	_, ok := s.restartedTester(registry, "").State(statusRunKey, prRepo)
+	s.False(ok)
 }
 
 // mergeSeen polls the merged PR of the run once, with the tester as its test stopper.

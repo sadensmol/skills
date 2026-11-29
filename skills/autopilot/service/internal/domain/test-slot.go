@@ -19,6 +19,16 @@ type TestSlot struct {
 	Dir  string
 	Stop string
 	At   time.Time
+	// CardChannel and CardTS are the posted card of a default branch test, and SHA is the commit it runs, so a new
+	// service can draw the card again with its own app address.
+	CardChannel string `json:",omitempty"`
+	CardTS      string `json:",omitempty"`
+	SHA         string `json:",omitempty"`
+}
+
+// SameTest reports whether o is the same test as s: the same workspace, run or thread, and repo.
+func (s TestSlot) SameTest(o TestSlot) bool {
+	return s.Workspace == o.Workspace && s.IssueKey == o.IssueKey && s.ThreadTS == o.ThreadTS && s.Repo == o.Repo
 }
 
 // Of reports whether the slot holds the test of the repo of a run in the workspace.

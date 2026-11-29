@@ -38,21 +38,39 @@ func (s *Store) Claim(slot domain.TestSlot) (domain.TestSlot, bool, error) {
 			holder = current
 			return err
 		}
-		raw, err := json.Marshal(slot)
-		if err != nil {
-			return fmt.Errorf("cannot encode the test slot: %w", err)
-		}
-		tmp := filepath.Join(s.dir, fmt.Sprintf("%s.tmp", slotFile))
-		if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-			return fmt.Errorf("cannot write the test slot: %w", err)
-		}
-		if err := os.Rename(tmp, filepath.Join(s.dir, slotFile)); err != nil {
-			return fmt.Errorf("cannot write the test slot: %w", err)
+		if err := s.write(slot); err != nil {
+			return err
 		}
 		holder, claimed = slot, true
 		return nil
 	})
 	return holder, claimed, err
+}
+
+func (s *Store) write(slot domain.TestSlot) error {
+	raw, err := json.Marshal(slot)
+	if err != nil {
+		return fmt.Errorf("cannot encode the test slot: %w", err)
+	}
+	tmp := filepath.Join(s.dir, fmt.Sprintf("%s.tmp", slotFile))
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return fmt.Errorf("cannot write the test slot: %w", err)
+	}
+	if err := os.Rename(tmp, filepath.Join(s.dir, slotFile)); err != nil {
+		return fmt.Errorf("cannot write the test slot: %w", err)
+	}
+	return nil
+}
+
+// Save writes slot over the holder when the holder is the same test; any other holder, or a free slot, stays.
+func (s *Store) Save(slot domain.TestSlot) error {
+	return s.locked(func() error {
+		current, ok, err := s.read()
+		if err != nil || !ok || !current.SameTest(slot) {
+			return err
+		}
+		return s.write(slot)
+	})
 }
 
 // Current returns the holder of the slot, and false when the slot is free.

@@ -14,9 +14,12 @@ import (
 
 const attachmentsFolder = "attachments"
 
+// maxNameRunes keeps a name of 4-byte runes under the 255-byte limit of a file name.
+const maxNameRunes = 60
+
 var (
-	markdownLinkPattern = regexp.MustCompile(`\[([^\]]*)\]\((\S+?)\)`)
-	unsafeNamePattern   = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+	markdownLinkPattern = regexp.MustCompile(`\[([^\]]*)\]\(<?([^\s<>]+?)>?\)`)
+	unsafeNamePattern   = regexp.MustCompile(`[^\p{L}\p{M}\p{N}._-]+`)
 )
 
 // downloadAttachments saves the Linear files that the description links into dir and returns one
@@ -58,6 +61,9 @@ func (s *RunStarter) saveAttachment(ctx context.Context, file, link string) erro
 // attachmentName is a safe file name from the link text, or from the link when the text has none.
 func attachmentName(label, link string) string {
 	name := unsafeNamePattern.ReplaceAllString(strings.TrimSpace(label), "-")
+	if runes := []rune(name); len(runes) > maxNameRunes {
+		name = string(runes[len(runes)-maxNameRunes:])
+	}
 	name = strings.Trim(name, "-.")
 	if name == "" {
 		name = unsafeNamePattern.ReplaceAllString(path.Base(link), "-")

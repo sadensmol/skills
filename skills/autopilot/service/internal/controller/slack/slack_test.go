@@ -335,7 +335,7 @@ func TestBlockActions_OwnerStopMainTestClickSplitsTheValue(t *testing.T) {
 
 	run(t, newHandler(rec), clickOn(slackpost.StopMainTestAction, owner, channel, "1700000000.000100 acme-web"))
 
-	require.Equal(t, []controllerslack.StopMainTestClick{{ThreadTS: "1700000000.000100", Repo: "acme-web", ChannelID: channel}}, rec.stopMainClicks())
+	require.Equal(t, []controllerslack.StopMainTestClick{{ThreadTS: "1700000000.000100", Repo: "acme-web", ChannelID: channel, MessageTS: "5.5"}}, rec.stopMainClicks())
 }
 
 func TestBlockActions_OwnerReplaceClicksSplitTheValue(t *testing.T) {

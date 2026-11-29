@@ -91,6 +91,7 @@ type ITestShell interface {
 type ITestSlots interface {
 	Claim(slot domain.TestSlot) (domain.TestSlot, bool, error)
 	Current() (domain.TestSlot, bool, error)
+	Save(slot domain.TestSlot) error
 	Release(workspace string, key domain.IssueKey, repo string) error
 }
 
@@ -102,6 +103,7 @@ type ITestSlack interface {
 	BusyCard(ctx context.Context, channelID string, c slackpost.BusyCard) error
 	TestCard(ctx context.Context, channelID string, c slackpost.TestCard) (string, error)
 	UpdateTestCard(ctx context.Context, channelID, ts string, c slackpost.TestCard) error
+	CloseTestCard(ctx context.Context, channelID, ts, text, state string) error
 }
 
 // ITestRuns is the part of the run store that a test uses.
@@ -421,10 +423,7 @@ func (t *PRTest) run(ctx context.Context, run domain.Run, repo config.Repo, d st
 	k := testKey(run.IssueKey, repo.Name)
 	logPath := fmt.Sprintf("%s.log", d.slot.Dir)
 	_, err := t.start(ctx, k, repo, d, logPath)
-	appURL := repo.Test.URL
-	if u, ok := t.d.AppURLs[repo.Name]; ok {
-		appURL = u
-	}
+	appURL := t.appURL(repo)
 	if t.closing(k) || (err == nil && !t.ready(k, appURL)) {
 		t.closeStart(ctx, k, d.slot, logPath)
 		return
@@ -541,10 +540,7 @@ func (t *PRTest) runMain(ctx context.Context, m MainTest, slot domain.TestSlot) 
 	k := mainTestKey(m.ThreadTS, m.Repo.Name)
 	logPath := fmt.Sprintf("%s.log", slot.Dir)
 	sha, err := t.start(ctx, k, m.Repo, startData{slot: slot, ref: m.Repo.DefaultBranch}, logPath)
-	appURL := m.Repo.Test.URL
-	if u, ok := t.d.AppURLs[m.Repo.Name]; ok {
-		appURL = u
-	}
+	appURL := t.appURL(m.Repo)
 	if t.closing(k) || (err == nil && !t.ready(k, appURL)) {
 		t.closeStart(ctx, k, slot, logPath)
 		return
@@ -560,16 +556,131 @@ func (t *PRTest) runMain(ctx context.Context, m MainTest, slot domain.TestSlot) 
 		return
 	}
 	log.Info().Ctx(ctx).Msgf("test of %s on %s is up at %s", m.Repo.Name, m.Repo.DefaultBranch, appURL)
-	card := slackpost.TestCard{ThreadTS: m.ThreadTS, Repo: m.Repo.Name, AppURL: appURL,
-		Text: fmt.Sprintf("🧪 Test of %s on %s (%s) is up: %s", m.Repo.Name, m.Repo.DefaultBranch, domain.ShortSHA(sha), appURL)}
+	card := mainTestCard(m.ThreadTS, m.Repo, sha, appURL)
 	ts, err := t.d.Slack.TestCard(t.d.Background, m.ChannelID, card)
 	if err != nil {
 		log.Error().Ctx(ctx).Err(err).Msgf("cannot post the card of the test of %s to thread %s", m.Repo.Name, m.ThreadTS)
 		return
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	t.cards[k] = postedTestCard{channelID: m.ChannelID, ts: ts, card: card}
+	t.mu.Unlock()
+	slot.CardChannel, slot.CardTS, slot.SHA = m.ChannelID, ts, sha
+	if err := t.d.Slots.Save(slot); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot store the card of the test of %s: a restarted service cannot redraw it", slot.Label())
+	}
+}
+
+// mainTestCard is the card of a running default branch test; sha is empty when the commit is unknown.
+func mainTestCard(threadTS string, repo config.Repo, sha, appURL string) slackpost.TestCard {
+	text := fmt.Sprintf("🧪 Test of %s on %s is up: %s", repo.Name, repo.DefaultBranch, appURL)
+	if sha != "" {
+		text = fmt.Sprintf("🧪 Test of %s on %s (%s) is up: %s", repo.Name, repo.DefaultBranch, domain.ShortSHA(sha), appURL)
+	}
+	return slackpost.TestCard{ThreadTS: threadTS, Repo: repo.Name, AppURL: appURL, Text: text}
+}
+
+// appURL is the address of the test app of repo: its tunnel, or its test URL.
+func (t *PRTest) appURL(repo config.Repo) string {
+	if u, ok := t.d.AppURLs[repo.Name]; ok {
+		return u
+	}
+	return repo.Test.URL
+}
+
+// Resume takes over the test that a former service of this workspace left running on the device. The test page
+// shows it as up, and its card gets this service's app address, because a quick tunnel gets a new address on each
+// start. A default branch test whose card is unknown gets a new card in its thread; channels maps each served
+// channel to its project. Every failure is logged: the test itself keeps running.
+func (t *PRTest) Resume(ctx context.Context, channels map[string]config.Project) {
+	slot, ok, err := t.d.Slots.Current()
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msg("cannot read the test slot: a running test keeps its old card")
+		return
+	}
+	if !ok || slot.Workspace != t.d.Workspace {
+		return
+	}
+	if slot.IssueKey != "" {
+		t.resumePR(ctx, slot)
+		return
+	}
+	t.resumeMain(ctx, slot, channels)
+}
+
+func (t *PRTest) resumePR(ctx context.Context, slot domain.TestSlot) {
+	run, err := t.d.Runs.FindByKey(ctx, slot.IssueKey)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot find run %s: the test of %s keeps its old card", slot.IssueKey, slot.Label())
+		return
+	}
+	project, err := runProject(t.d.Registry, run)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("the test of %s keeps its old card", slot.Label())
+		return
+	}
+	repo, ok := project.Repo(slot.Repo)
+	if !ok {
+		log.Warn().Ctx(ctx).Msgf("repo %s is not in project %s: the test of %s keeps its old card", slot.Repo, run.Product, slot.Label())
+		return
+	}
+	appURL := t.appURL(repo)
+	t.setState(testKey(slot.IssueKey, slot.Repo), TestState{Phase: TestReady, Detail: "the app answers", URL: appURL})
+	repos, err := t.d.Runs.Repos(ctx, run.IssueKey)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the repos of run %s: the test of %s keeps its old card", run.IssueKey, slot.Label())
+		return
+	}
+	i := slices.IndexFunc(repos, func(r domain.RunRepo) bool { return r.Repo == slot.Repo })
+	if i < 0 {
+		return
+	}
+	prCards{slack: t.d.Slack, ownerID: t.d.OwnerID, testPages: t.d.TestPages}.redraw(ctx, run, repos[i], "", appURL)
+	log.Info().Ctx(ctx).Msgf("resumed the test of %s at %s", slot.Label(), appURL)
+}
+
+func (t *PRTest) resumeMain(ctx context.Context, slot domain.TestSlot, channels map[string]config.Project) {
+	channelID := slot.CardChannel
+	var repo config.Repo
+	found := false
+	for id, project := range channels {
+		if channelID != "" && id != channelID {
+			continue
+		}
+		if r, ok := project.Repo(slot.Repo); ok && r.Test.Enabled() {
+			channelID, repo, found = id, r, true
+			break
+		}
+	}
+	if !found {
+		log.Warn().Ctx(ctx).Msgf("no served project tests repo %s: the test of %s keeps its old card", slot.Repo, slot.Label())
+		return
+	}
+	k := mainTestKey(slot.ThreadTS, slot.Repo)
+	appURL := t.appURL(repo)
+	t.setState(k, TestState{Phase: TestReady, Detail: "the app answers", URL: appURL})
+	card := mainTestCard(slot.ThreadTS, repo, slot.SHA, appURL)
+	ts := slot.CardTS
+	if ts != "" {
+		if err := t.d.Slack.UpdateTestCard(ctx, channelID, ts, card); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot redraw the card of the test of %s", slot.Label())
+		}
+	} else {
+		posted, err := t.d.Slack.TestCard(ctx, channelID, card)
+		if err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot post a new card of the test of %s", slot.Label())
+			return
+		}
+		ts = posted
+		slot.CardChannel, slot.CardTS = channelID, ts
+		if err := t.d.Slots.Save(slot); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot store the card of the test of %s", slot.Label())
+		}
+	}
+	t.mu.Lock()
+	t.cards[k] = postedTestCard{channelID: channelID, ts: ts, card: card}
+	t.mu.Unlock()
+	log.Info().Ctx(ctx).Msgf("resumed the test of %s at %s", slot.Label(), appURL)
 }
 
 // StopMain stops the default branch test that the test command in the thread started, frees the device slot and
@@ -608,8 +719,8 @@ func (t *PRTest) StopMain(ctx context.Context, channelID, threadTS, repo string)
 	return true, nil
 }
 
-// StopMainClick takes a click on the Stop test button of a default branch test. A stop shows on the card; a stop
-// that did not happen is told in the thread.
+// StopMainClick takes a click on the Stop test button of a default branch test. The clicked card loses its buttons
+// when the test stopped or no longer runs; a stop that failed is told in the thread.
 func (t *PRTest) StopMainClick(ctx context.Context, click controllerslack.StopMainTestClick) error {
 	stopped, err := t.StopMain(ctx, click.ChannelID, click.ThreadTS, click.Repo)
 	var line string
@@ -618,10 +729,15 @@ func (t *PRTest) StopMainClick(ctx context.Context, click controllerslack.StopMa
 		line = fmt.Sprintf("The test of %s is still starting. Stop it when it is up or has failed.", click.Repo)
 	case err != nil:
 		line = fmt.Sprintf("Could not stop the test of %s: %s", click.Repo, err)
-	case stopped:
-		return nil
 	default:
-		line = fmt.Sprintf("The test of %s does not run.", click.Repo)
+		state := fmt.Sprintf("Stopped the test of %s.", click.Repo)
+		if !stopped {
+			state = fmt.Sprintf("The test of %s is stopped.", click.Repo)
+		}
+		if err := t.d.Slack.CloseTestCard(ctx, click.ChannelID, click.MessageTS, click.CardText, state); err != nil {
+			return fmt.Errorf("cannot close the card of the test of %s in thread %s: %w", click.Repo, click.ThreadTS, err)
+		}
+		return nil
 	}
 	if err := t.d.Slack.Thread(ctx, click.ChannelID, click.ThreadTS, line); err != nil {
 		return fmt.Errorf("cannot post to thread %s: %w", click.ThreadTS, err)
@@ -674,8 +790,8 @@ func (t *PRTest) showTestButton(ctx context.Context, key domain.IssueKey, repo s
 	prCards{slack: t.d.Slack, ownerID: t.d.OwnerID, testPages: t.d.TestPages}.redraw(ctx, run, repos[i], "", "")
 }
 
-// StopClick takes a click on the Stop test button of a started test. A stop shows on the PR card; a stop that
-// did not happen is told in the run's thread.
+// StopClick takes a click on the Stop test button of a started test. The PR card gets its Test button back when the
+// test stopped or no longer runs; a stop that failed is told in the run's thread.
 func (t *PRTest) StopClick(ctx context.Context, click controllerslack.StopTestClick) error {
 	run, err := t.d.Runs.FindByKey(ctx, domain.IssueKey(click.IssueKey))
 	if errors.Is(err, domain.ErrNotFound) {
@@ -699,7 +815,8 @@ func (t *PRTest) StopClick(ctx context.Context, click controllerslack.StopTestCl
 	case stopped:
 		return nil
 	default:
-		line = fmt.Sprintf("The test of %s does not run.", click.Repo)
+		t.showTestButton(ctx, run.IssueKey, click.Repo)
+		return nil
 	}
 	if err := t.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, line); err != nil {
 		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)

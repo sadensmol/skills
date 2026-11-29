@@ -171,6 +171,10 @@ type gateRun struct {
 
 // run fills the checks; it stops early when the time box ends or nothing more can run.
 func (r *gateRun) run(ctx context.Context) {
+	// set first, so a time box hit or an abort cannot turn the skipped check into a fail
+	if r.d.ManualQA {
+		r.checks.set(domain.CheckResult{Name: CheckMutation, Status: domain.CheckNotApplicable, Detail: "skipped: the owner tests this repo by hand"})
+	}
 	compare, err := fetchDefault(ctx, r.d.Checkout, r.d.DefaultBranch)
 	if err != nil {
 		r.abort(ctx, err)
@@ -211,7 +215,6 @@ func (r *gateRun) run(ctx context.Context) {
 		return
 	}
 	if r.d.ManualQA {
-		r.checks.set(domain.CheckResult{Name: CheckMutation, Status: domain.CheckNotApplicable, Detail: "skipped: the owner tests this repo by hand"})
 		return
 	}
 	r.mutation = func(ctx context.Context) domain.CheckResult {

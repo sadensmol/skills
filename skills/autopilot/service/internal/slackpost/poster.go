@@ -212,6 +212,11 @@ func (p *Poster) UpdateTestCard(ctx context.Context, channelID, ts string, c Tes
 	return nil
 }
 
+// CloseTestCard redraws a clicked test card from its plain text, with state in place of the buttons.
+func (p *Poster) CloseTestCard(ctx context.Context, channelID, ts, text, state string) error {
+	return p.UpdateTestCard(ctx, channelID, ts, TestCard{Text: unescaper.Replace(text), State: state})
+}
+
 func testCardBlocks(c TestCard) []slack.Block {
 	section := slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, Escape(c.Text), false, false), nil, nil)
 	if c.State != "" {

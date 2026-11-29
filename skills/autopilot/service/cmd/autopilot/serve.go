@@ -365,6 +365,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	if err := prMerge.RefreshCards(ctx); err != nil {
 		log.Warn().Err(err).Msg("cannot refresh the open PR cards")
 	}
+	// after the refresh, which draws a PR card without its running test
+	prTest.Resume(ctx, served)
 
 	intake := usecase.NewIntake(usecase.IntakeData{
 		BotUserID:       auth.UserID,

@@ -502,6 +502,18 @@ func (s *GateTestSuite) TestGate_TimeBoxFailsAndRemovesWorktrees() {
 	}
 }
 
+func (s *GateTestSuite) TestGate_ManualQARepoTimeBoxLeavesMutationNotApplicable() {
+	s.useManualQARepo()
+	head := s.provenRed(map[string]string{".stub/sleep": "x\n"})
+	s.uc = s.newGate(time.Second)
+
+	verdict := s.runGate(head)
+
+	s.False(verdict.Passed())
+	s.Equal(domain.CheckNotApplicable, checkOf(verdict, gate.CheckMutation).Status)
+	s.Equal(domain.CheckFail, checkOf(verdict, gate.CheckTestCount).Status)
+}
+
 func (s *GateTestSuite) TestGate_CancelRemovesWorktrees() {
 	head := s.provenRed(map[string]string{".stub/sleep": "x\n"})
 	ctx, cancel := context.WithTimeout(s.Ctx, 500*time.Millisecond)
