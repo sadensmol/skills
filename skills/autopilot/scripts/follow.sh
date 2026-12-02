@@ -3,7 +3,9 @@
 #   Every few seconds it reads the box tree over ssh. Each live session of the box workspace (named by
 #   settings.json `agterm_workspace`) that no Mac row shows is attached: a top-level one at the end of that
 #   workspace on this Mac, a companion under the row of its parent. A Mac row whose box session ended or is gone
-#   from the box is closed; the box session itself is never touched. The selected session stays selected. remote.sh and reattach.sh start it; a lock keeps one
+#   from the box is closed; the box session itself is never touched. The selected session stays selected. While the
+#   workspace is folded here nothing is attached or closed, and a folded row gets no new companion until it unfolds,
+#   because an attach selects its row and the sidebar unfolds to show it. remote.sh and reattach.sh start it; a lock keeps one
 #   follower per workspace. It stops when agterm stops answering.
 #   The Mac row of `auto main` (remote-session.json `box_session_id`) owns the follower. When the owner closes that
 #   row while agterm runs, the follower closes every other row of the box workspace here, writes `closed: true` to
@@ -87,10 +89,18 @@ while :; do
     fi
     sleep 5; continue
   fi
+  # zmx attach selects the new row, and the sidebar unfolds to show it: a folded workspace gets no attach and no
+  # close, and a folded row gets no new companion, until the owner unfolds it
+  if [ "$(jq -r --arg n "$ws" '[.result.tree.workspaces[]? | select(.name == $n) | .collapsed // false] | first // false' <<<"$mac")" = true ]; then
+    sleep 5; continue
+  fi
+  folded="$(jq -r --arg h "$alias" '.. | objects | select(.remoteSessionID? != null and (.remoteHost // $h) == $h
+    and (.collapsed // false)) | .remoteSessionID' <<<"$mac")"
   changed=0
   while read -r rid parent; do
     [ -n "$rid" ] || continue
     grep -q " $rid\$" <<<"$shown" && continue
+    [ "$parent" != - ] && grep -qx "$parent" <<<"$folded" && continue
     lid="$(C zmx attach "$alias" "$rid" --json 2>/dev/null | jq -r '.result.id // empty')"
     if [ -z "$lid" ]; then echo "follow: cannot attach $rid from $alias" >&2; continue; fi
     changed=1

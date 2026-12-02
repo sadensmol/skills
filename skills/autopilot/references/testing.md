@@ -111,6 +111,8 @@ A check is `pass`, `fail`, `n/a` (nothing to measure) or `could-not-run`.
   test (for example a QA test that cannot pass) → `qa`; every other check → the builder.
 - **A check `could-not-run`** (a tool could not install or start): run the gate once
   more. Fails again → ask the owner. It is not a code failure.
+- **Exit 76**: the run is paused for resources, and nothing ran. Follow `run.md` →
+  *Resource pause*: end the turn, and run the same line again after the resume.
 - **`gate refused`**: the precondition is wrong (HEAD, a dirty tree, missing run files, a
   missing red proof). Fix the precondition. When the run files of QA are the cause, continue
   `qa` with the refusal.

@@ -1,0 +1,314 @@
+package usecase
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/rs/zerolog/log"
+
+	"github.com/sadensmol/autopilot/internal/domain"
+)
+
+// IResourceSampler reads the memory and the load of the device.
+type IResourceSampler interface {
+	Sample(ctx context.Context) (domain.Resources, error)
+}
+
+// IRunProcesses finds, stops and continues the processes of a run.
+type IRunProcesses interface {
+	Under(ctx context.Context, dir string) ([]int, error)
+	Stop(pids []int) error
+	Continue(pids []int) error
+}
+
+// IResourceRuns is the part of the run store that the resource watch uses.
+type IResourceRuns interface {
+	ListActive(ctx context.Context) ([]domain.Run, error)
+	ListPaused(ctx context.Context) ([]domain.Run, error)
+	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
+	SetPause(ctx context.Context, key domain.IssueKey, pause domain.Pause, pids []int, now time.Time) error
+	SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error
+}
+
+// IResourceSlack posts the pause and resume lines to the thread of a run.
+type IResourceSlack interface {
+	Thread(ctx context.Context, channelID, threadTS, text string) error
+}
+
+// resumedLine is the line a run session gets when its pause ends after one of its steps was refused.
+const resumedLine = "autopilot resumed %s: continue the run"
+
+// workPhases are the phases in which a run session works and uses the device; only these runs pause.
+var workPhases = []domain.Phase{"todo", "planning", "implementing", "qa", "review"}
+
+type ResourceWatchData struct {
+	Limits domain.ResourceLimits
+	// ResumeTicks is how many calm ticks in a row let one paused run go on.
+	ResumeTicks int
+	Tick        time.Duration
+	Sampler     IResourceSampler
+	Processes   IRunProcesses
+	Runs        IResourceRuns
+	Slack       IResourceSlack
+	Waker       IRunWaker
+	Guard       IRunGuard
+	Now         func() time.Time
+	// Sleep pauses between two ticks; it returns the context's error when the context ends.
+	Sleep func(ctx context.Context, d time.Duration) error
+}
+
+// ResourceWatch keeps the device usable. The oldest working run always goes on. Under high pressure the newest
+// working run that still goes on pauses at its next step; under critical memory the newest working run that is
+// not frozen yet freezes at once. Once the device is calm for ResumeTicks ticks, the oldest paused run goes on.
+// It acts on one run per tick, so the load average can follow each change.
+type ResourceWatch struct {
+	d    ResourceWatchData
+	calm int
+}
+
+func NewResourceWatch(d ResourceWatchData) *ResourceWatch {
+	return &ResourceWatch{d: d}
+}
+
+// Run checks the device every tick until the context ends, then lets every frozen run go on to its next step:
+// no process stays stopped while no watch can continue it.
+func (w *ResourceWatch) Run(ctx context.Context) error {
+	defer w.unfreezeAll(context.WithoutCancel(ctx))
+	for {
+		if err := w.Tick(ctx); err != nil && ctx.Err() == nil {
+			log.Error().Ctx(ctx).Err(err).Msg("resource check failed")
+		}
+		if err := w.d.Sleep(ctx, w.d.Tick); err != nil {
+			return err
+		}
+	}
+}
+
+// Tick checks the device once and pauses or resumes at most one run.
+func (w *ResourceWatch) Tick(ctx context.Context) error {
+	if err := w.releaseEnded(ctx); err != nil {
+		return err
+	}
+	active, err := w.d.Runs.ListActive(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot list runs: %w", err)
+	}
+	working := slices.DeleteFunc(slices.Clone(active), func(r domain.Run) bool {
+		return !slices.Contains(workPhases, r.Phase)
+	})
+	if len(working) > 0 && working[0].Pause != domain.PauseNone {
+		w.calm = 0
+		return w.resume(ctx, working[0].IssueKey, "it is the oldest working run now")
+	}
+	sample, err := w.d.Sampler.Sample(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot read the resources: %w", err)
+	}
+	pressure := w.d.Limits.Pressure(sample)
+	if pressure != domain.PressureCalm {
+		w.calm = 0
+	}
+	switch pressure {
+	case domain.PressureCritical:
+		for _, run := range slices.Backward(working[min(1, len(working)):]) {
+			if run.Pause != domain.PauseFrozen {
+				return w.freeze(ctx, run.IssueKey, sample)
+			}
+		}
+	case domain.PressureHigh:
+		for _, run := range slices.Backward(working[min(1, len(working)):]) {
+			if run.Pause == domain.PauseNone {
+				return w.pauseStep(ctx, run.IssueKey, sample)
+			}
+		}
+	case domain.PressureCalm:
+		i := slices.IndexFunc(active, func(r domain.Run) bool { return r.Pause != domain.PauseNone })
+		if i < 0 {
+			w.calm = 0
+			return nil
+		}
+		if w.calm++; w.calm < w.d.ResumeTicks {
+			return nil
+		}
+		w.calm = 0
+		return w.resume(ctx, active[i].IssueKey, fmt.Sprintf("the device has room again (%s)", sample))
+	case domain.PressureMid:
+	}
+	return nil
+}
+
+// Release lets the processes of an ended run go on, so a cancel never leaves stopped processes behind.
+func (w *ResourceWatch) Release(ctx context.Context, key domain.IssueKey) error {
+	defer w.d.Guard.LockRun(key)()
+	run, err := w.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return fmt.Errorf("cannot find run %s: %w", key, err)
+	}
+	if run.Pause == domain.PauseNone {
+		return nil
+	}
+	if err := w.unfreeze(ctx, run); err != nil {
+		return err
+	}
+	if err := w.d.Runs.SetPause(ctx, key, domain.PauseNone, nil, w.d.Now()); err != nil {
+		return fmt.Errorf("cannot clear the pause of run %s: %w", key, err)
+	}
+	return nil
+}
+
+func (w *ResourceWatch) releaseEnded(ctx context.Context) error {
+	paused, err := w.d.Runs.ListPaused(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot list paused runs: %w", err)
+	}
+	for _, run := range paused {
+		if run.EndedAt.IsZero() {
+			continue
+		}
+		if err := w.Release(ctx, run.IssueKey); err != nil {
+			return err
+		}
+		log.Info().Ctx(ctx).Msgf("run %s ended while paused: its processes go on", run.IssueKey)
+	}
+	return nil
+}
+
+// pauseStep makes the run's next step wait.
+func (w *ResourceWatch) pauseStep(ctx context.Context, key domain.IssueKey, sample domain.Resources) error {
+	defer w.d.Guard.LockRun(key)()
+	run, err := w.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return fmt.Errorf("cannot find run %s: %w", key, err)
+	}
+	if !run.EndedAt.IsZero() || run.Pause != domain.PauseNone {
+		return nil
+	}
+	if err := w.d.Runs.SetPause(ctx, key, domain.PauseStep, nil, w.d.Now()); err != nil {
+		return fmt.Errorf("cannot pause run %s: %w", key, err)
+	}
+	log.Info().Ctx(ctx).Msgf("run %s pauses at its next step: %s", key, sample)
+	w.say(ctx, run, fmt.Sprintf("⏸️ %s pauses after its current step: the device is busy (%s). It goes on when the device has room.", key, sample))
+	return nil
+}
+
+// freeze stops every process of the run. Each process is stored before it stops, so none stays stopped unknown.
+func (w *ResourceWatch) freeze(ctx context.Context, key domain.IssueKey, sample domain.Resources) error {
+	defer w.d.Guard.LockRun(key)()
+	run, err := w.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return fmt.Errorf("cannot find run %s: %w", key, err)
+	}
+	if !run.EndedAt.IsZero() || run.Pause == domain.PauseFrozen {
+		return nil
+	}
+	var stopped []int
+	// a second pass catches the processes that a stopping parent started meanwhile
+	for range 2 {
+		found, err := w.under(ctx, run)
+		if err != nil {
+			return err
+		}
+		fresh := slices.DeleteFunc(found, func(pid int) bool { return slices.Contains(stopped, pid) })
+		if len(fresh) == 0 && len(stopped) > 0 {
+			break
+		}
+		stopped = append(stopped, fresh...)
+		if err := w.d.Runs.SetPause(ctx, key, domain.PauseFrozen, stopped, w.d.Now()); err != nil {
+			return fmt.Errorf("cannot freeze run %s: %w", key, err)
+		}
+		if err := w.d.Processes.Stop(fresh); err != nil {
+			return fmt.Errorf("cannot freeze run %s: %w", key, err)
+		}
+	}
+	log.Info().Ctx(ctx).Msgf("run %s frozen, %d process(es): %s", key, len(stopped), sample)
+	w.say(ctx, run, fmt.Sprintf("⏸️ %s is frozen: the device is short of memory (%s). It goes on when the device has room.", key, sample))
+	return nil
+}
+
+func (w *ResourceWatch) resume(ctx context.Context, key domain.IssueKey, why string) error {
+	defer w.d.Guard.LockRun(key)()
+	run, err := w.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return fmt.Errorf("cannot find run %s: %w", key, err)
+	}
+	if !run.EndedAt.IsZero() || run.Pause == domain.PauseNone {
+		return nil
+	}
+	if err := w.unfreeze(ctx, run); err != nil {
+		return err
+	}
+	if err := w.d.Runs.SetPause(ctx, key, domain.PauseNone, nil, w.d.Now()); err != nil {
+		return fmt.Errorf("cannot resume run %s: %w", key, err)
+	}
+	log.Info().Ctx(ctx).Msgf("run %s goes on: %s", key, why)
+	w.say(ctx, run, fmt.Sprintf("▶️ %s goes on: %s.", key, why))
+	if !run.PauseHit {
+		return nil
+	}
+	if err := w.d.Waker.Deliver(ctx, key, fmt.Sprintf(resumedLine, key)); err != nil {
+		return fmt.Errorf("run %s goes on, but cannot wake its session %s: %w", key, run.SessionID, err)
+	}
+	return nil
+}
+
+// unfreezeAll lets every frozen run go on to its next step, where it waits as a step pause.
+func (w *ResourceWatch) unfreezeAll(ctx context.Context) {
+	paused, err := w.d.Runs.ListPaused(ctx)
+	if err != nil {
+		log.Error().Ctx(ctx).Err(err).Msg("cannot list paused runs: frozen runs may stay stopped")
+		return
+	}
+	for _, run := range paused {
+		if run.Pause != domain.PauseFrozen {
+			continue
+		}
+		if err := w.unfreeze(ctx, run); err != nil {
+			log.Error().Ctx(ctx).Err(err).Msgf("cannot let run %s go on", run.IssueKey)
+			continue
+		}
+		if err := w.d.Runs.SetPause(ctx, run.IssueKey, domain.PauseStep, nil, w.d.Now()); err != nil {
+			log.Error().Ctx(ctx).Err(err).Msgf("cannot store the pause of run %s", run.IssueKey)
+		}
+	}
+}
+
+// unfreeze continues the stored processes of a frozen run and any process in its worktrees.
+func (w *ResourceWatch) unfreeze(ctx context.Context, run domain.Run) error {
+	if run.Pause != domain.PauseFrozen {
+		return nil
+	}
+	found, err := w.under(ctx, run)
+	if err != nil {
+		return err
+	}
+	pids := append(slices.Clone(run.PausedPIDs), found...)
+	slices.Sort(pids)
+	if err := w.d.Processes.Continue(slices.Compact(pids)); err != nil {
+		return fmt.Errorf("cannot let run %s go on: %w", run.IssueKey, err)
+	}
+	return nil
+}
+
+func (w *ResourceWatch) under(ctx context.Context, run domain.Run) ([]int, error) {
+	if run.WorktreeBase == "" {
+		return nil, nil
+	}
+	pids, err := w.d.Processes.Under(ctx, run.WorktreeBase)
+	if err != nil {
+		return nil, fmt.Errorf("cannot find the processes of run %s: %w", run.IssueKey, err)
+	}
+	return pids, nil
+}
+
+// say posts one line to the run's thread. It is best effort: the pause works without it.
+func (w *ResourceWatch) say(ctx context.Context, run domain.Run, text string) {
+	if err := w.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, text); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot post the pause line of run %s", run.IssueKey)
+		return
+	}
+	if err := w.d.Runs.SetLastPostAt(ctx, run.IssueKey, w.d.Now()); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot store the post time of run %s", run.IssueKey)
+	}
+}

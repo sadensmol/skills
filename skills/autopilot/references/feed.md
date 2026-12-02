@@ -9,6 +9,10 @@ project is deployed (each repo's `deploy` in the registry, `sadensmol-project` �
 the gate, the missions and the PR watch post nothing. The Linear status still follows the
 phase (`linear-protocol.md`).
 
+A request creates a new issue, with one exception. A request that is only `start` and one issue of the
+project's team, as a key (`start ABC-58`) or a Linear issue link, starts a run on that issue and creates
+none. A key that does not exist gets one thread reply, and no run.
+
 ## Who writes what
 
 | Line | Written by | How |
@@ -24,12 +28,14 @@ phase (`linear-protocol.md`).
 | A changed manual checklist, with an @mention | the service | `autopilot manual <KEY> --file <md>` |
 | The answer to the owner's thread message, at most 3 short lines | the run session | `autopilot post <KEY> "<answer>"` (`run.md` → *Owner message*) |
 | `▶️ <KEY> resumed: back to <phase>.` | the service | the owner's `autopilot resume <KEY>` |
+| `⏸️ <KEY> pauses after its current step: the device is busy (<memory and load>). …`, or `⏸️ <KEY> is frozen: the device is short of memory (…). …` | the service | the resource watch (`run.md` → *Resource pause*) |
+| `▶️ <KEY> goes on: <why>.` | the service | the resource watch, when the device has room again or the run became the oldest working run |
 | `🚫 <KEY> canceled.` | the service | the owner's **Cancel** click |
 | `🚫 PR closed without a merge: <url>` | the service | — |
 | `✅ <KEY> done. Deploy it by hand: <manual text>.`, after the merge, when every merged repo has a `manual` deploy | the service | — |
 | `✅ <KEY> is live (<short SHA>). Ready to test.`, when the deploy job passed and the deploy check exits 0 for every merged repo. With more than one repo: `(<repo> <short SHA>, …)` | the service | — |
 | `⛔ <KEY> is stuck: deploy of <repo> failed: <job url>.` (or `failed: job was skipped.`) when the deploy job fails again after its rerun (*Deploy recovery*), or `… not live after <n> minutes.` when the deploy is not live within its `timeout_minutes` | the service | — |
-| A failed **Merge** click: `could not merge <url>: <error>` | the service | — |
+| A failed **Merge** click: `could not merge <url>: <error>`. A conflict with the base branch is no failure: the card shows `Merging once the run resolves the conflict with the base branch…`, and the service merges the PR when it is clean and green | the service | — |
 | `🧪 Test of <repo> is up: <url>`, with a **Stop test** button | the service | the owner's **Test** click |
 | `Did not start the test of <repo>: <repo> of <KEY> is under test on this device since <time>.`, with a **Stop it and start this test** button, or `The test of <repo> already runs since <time>. …` | the service | a **Test** click or a `test` message while the device runs a test |
 | `Test of <repo> failed: <error>. Log: <path>` | the service | a **Test** click |

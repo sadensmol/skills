@@ -15,8 +15,9 @@ import (
 	"github.com/sadensmol/autopilot/internal/slackpost"
 )
 
-// IPRMergeGit merges pull requests.
+// IPRMergeGit reads and merges pull requests.
 type IPRMergeGit interface {
+	View(ctx context.Context, prURL string) (gh.PullRequest, error)
 	MergeMethod(ctx context.Context, ref gh.PRRef) (string, error)
 	Merge(ctx context.Context, prURL, method string) error
 }
@@ -27,6 +28,7 @@ type IPRMergeRuns interface {
 	ListActive(ctx context.Context) ([]domain.Run, error)
 	Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error)
 	SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error
+	SetMergeWanted(ctx context.Context, key domain.IssueKey, repo string, wanted bool, now time.Time) error
 }
 
 // IPRMergeSlack is the part of the Slack poster that a merge uses.
@@ -58,8 +60,9 @@ func NewPRMerge(d PRMergeData) *PRMerge {
 
 // Merge takes a click on the Merge button of a PR card. The click counts only when the run of the issue key is
 // active, lives in the channel of the card and has a PR with that URL; any other click changes nothing.
-// A counted click shows Merging… on the card in place of its buttons. A failed merge brings the buttons back and is
-// told in the thread.
+// A counted click shows Merging… on the card in place of its buttons. A PR that conflicts with its base branch is
+// not a failure: the card says so, the PR watch points the run at the conflict and merges the PR once it is clean.
+// Any other failed merge brings the buttons back and is told in the thread.
 func (m *PRMerge) Merge(ctx context.Context, click controllerslack.MergeClick) error {
 	run, err := m.d.Runs.FindByKey(ctx, domain.IssueKey(click.IssueKey))
 	if errors.Is(err, domain.ErrNotFound) {
@@ -96,6 +99,16 @@ func (m *PRMerge) Merge(ctx context.Context, click controllerslack.MergeClick) e
 	}
 	if err == nil {
 		return nil
+	}
+	if pr, viewErr := m.d.GH.View(ctx, click.PRURL); viewErr == nil && pr.Conflicting() {
+		if err := m.d.Runs.SetMergeWanted(ctx, run.IssueKey, repo.Repo, true, m.d.Now()); err != nil {
+			return fmt.Errorf("cannot store the merge wish of %s in run %s: %w", repo.Repo, run.IssueKey, err)
+		}
+		log.Info().Ctx(ctx).Msgf("%s of run %s conflicts with its base branch: merging it once the run resolves it", click.PRURL, run.IssueKey)
+		cards.redraw(ctx, run, repo, prCardConflict, "")
+		return nil
+	} else if viewErr != nil {
+		log.Warn().Ctx(ctx).Err(viewErr).Msgf("cannot read %s of run %s after its merge failed", click.PRURL, run.IssueKey)
 	}
 	cards.redraw(ctx, run, repo, "", "")
 	log.Warn().Ctx(ctx).Err(err).Msgf("cannot merge %s of run %s", click.PRURL, run.IssueKey)

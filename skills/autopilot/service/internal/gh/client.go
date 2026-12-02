@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -140,14 +141,27 @@ func firstSet(values ...string) string {
 
 // PullRequest is what `gh pr view` reports.
 type PullRequest struct {
-	State       string      `json:"state"`
-	HeadRefName string      `json:"headRefName"`
-	BaseRefName string      `json:"baseRefName"`
+	State       string `json:"state"`
+	HeadRefName string `json:"headRefName"`
+	HeadRefOID  string `json:"headRefOid"`
+	BaseRefName string `json:"baseRefName"`
+	// Mergeable is MERGEABLE, CONFLICTING or UNKNOWN while GitHub still computes it.
+	Mergeable   string      `json:"mergeable"`
 	CreatedAt   time.Time   `json:"createdAt"`
 	Reviews     []Review    `json:"reviews"`
 	Comments    []Comment   `json:"comments"`
 	Checks      []Check     `json:"statusCheckRollup"`
 	MergeCommit MergeCommit `json:"mergeCommit"`
+}
+
+// Conflicting is true when the pull request cannot merge into its base branch without a conflict.
+func (pr PullRequest) Conflicting() bool {
+	return pr.Mergeable == "CONFLICTING"
+}
+
+// ReadyToMerge is true when the pull request merges cleanly and every check passed.
+func (pr PullRequest) ReadyToMerge() bool {
+	return pr.Mergeable == "MERGEABLE" && !slices.ContainsFunc(pr.Checks, func(c Check) bool { return !c.Passed() })
 }
 
 // MergeCommit is the commit a merge made; it is empty while the pull request is open.
@@ -171,9 +185,10 @@ func New(bin string, timeout time.Duration) *Client {
 	return &Client{bin: bin, timeout: timeout}
 }
 
-// View reads the state, branches, merge commit, reviews, comments and checks of a pull request.
+// View reads the state, branches, head commit, mergeability, merge commit, reviews, comments and checks of a pull
+// request.
 func (c *Client) View(ctx context.Context, prURL string) (PullRequest, error) {
-	out, err := c.run(ctx, "pr", "view", prURL, "--json", "state,headRefName,baseRefName,headRefOid,mergeCommit,createdAt,reviews,comments,statusCheckRollup")
+	out, err := c.run(ctx, "pr", "view", prURL, "--json", "state,headRefName,baseRefName,headRefOid,mergeable,mergeCommit,createdAt,reviews,comments,statusCheckRollup")
 	if err != nil {
 		return PullRequest{}, err
 	}

@@ -75,6 +75,10 @@ func TestLoadSettings(t *testing.T) {
 		"test page without url":    {cfg: validConfig + "test_page:\n  listen: 0.0.0.0:18001\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "test_page needs both listen and url"},
 		"test page url not http":   {cfg: validConfig + "test_page:\n  listen: 0.0.0.0:18001\n  url: box.local:18001\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "test_page.url must start with http"},
 		"products override":        {cfg: validConfig + "products:\n  blog:\n    linear_project: blog\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "products"},
+		"resources override":       {cfg: validConfig + "resources:\n  memory_high_percent: 20\n  load_high: 2\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600},
+		"resources memory order":   {cfg: validConfig + "resources:\n  memory_high_percent: 30\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "memory_resume_percent"},
+		"resources load order":     {cfg: validConfig + "resources:\n  load_resume: 2\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "load_resume"},
+		"resources zero ticks":     {cfg: validConfig + "resources:\n  resume_ticks: 0\n", secrets: validSecrets, dirMode: 0o700, secretsMode: 0o600, wantErr: "resume_ticks"},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {

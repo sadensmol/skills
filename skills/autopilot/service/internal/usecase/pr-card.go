@@ -11,6 +11,8 @@ import (
 
 const (
 	prCardMerging = "Merging…"
+	// prCardConflict is the state of a card whose Merge click met a conflict with the base branch.
+	prCardConflict = "Merging once the run resolves the conflict with the base branch…"
 	prCardMerged  = "Merged."
 	prCardClosed  = "Closed without a merge."
 	// prCardReplaced is the state of a card that a rework replaced.

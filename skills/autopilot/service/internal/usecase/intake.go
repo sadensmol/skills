@@ -47,6 +47,8 @@ var (
 	specialPattern = regexp.MustCompile(`<!([a-z]+)(?:\|[^>]*)?>`)
 	linkPattern    = regexp.MustCompile(`<([^<>|]+)(?:\|([^<>]*))?>`)
 	spacePattern   = regexp.MustCompile(`\s+`)
+	// startPattern is a request that names an existing issue: start, then an issue key or a Linear issue link.
+	startPattern = regexp.MustCompile(`(?i)^start\s+(?:\S*/issue/)?([a-z][a-z0-9]*-[0-9]+)(?:/\S*)?$`)
 	unescaper      = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&amp;", "&")
 	bracketEscaper = strings.NewReplacer("<", `\<`, ">", `\>`)
 	linkEscaper    = strings.NewReplacer("[", "(", "]", ")", "\n", " ")
@@ -232,14 +234,8 @@ func (i *Intake) NewRequest(ctx context.Context, m controllerslack.Message) erro
 		if err := report.Err(); err != nil {
 			return i.productMissing(ctx, m, err)
 		}
-		permalink, err := i.d.Slack.Permalink(ctx, m.ChannelID, m.TS)
-		if err != nil {
-			i.tell(ctx, m, issueFailedText)
-			return err
-		}
-		issue, err := i.createIssue(ctx, report, titleOf(m.Text), descriptionOf(m.Text, permalink)+i.attachments(ctx, m))
-		if err != nil {
-			i.tell(ctx, m, issueFailedText)
+		issue, handled, err := i.requestIssue(ctx, m, product, report)
+		if handled || err != nil {
 			return err
 		}
 		req.Issue = domain.IntakeIssue{ID: issue.ID, Key: issue.Key, Title: issue.Title, URL: issue.URL}
@@ -281,6 +277,52 @@ func (i *Intake) productMissing(ctx context.Context, m controllerslack.Message, 
 	}
 	i.tell(ctx, m, "no issue was created: "+missing.Reason)
 	return nil
+}
+
+// requestIssue is the issue of a new request: the existing issue that a start request names, else a new issue.
+// handled is true when the request was refused and told in the thread.
+func (i *Intake) requestIssue(ctx context.Context, m controllerslack.Message, product config.Project, report ProductReport) (linear.Issue, bool, error) {
+	if key, ok := linkedIssueKey(m.Text, product.LinearTeam); ok {
+		issue, err := i.d.Linear.IssueByKey(ctx, key)
+		if errors.Is(err, domain.ErrNotFound) {
+			if err := i.setState(ctx, m, domain.IntakeRefused); err != nil {
+				return linear.Issue{}, true, err
+			}
+			i.tell(ctx, m, fmt.Sprintf("no run was started: issue %s does not exist", key))
+			return linear.Issue{}, true, nil
+		}
+		if err != nil {
+			i.tell(ctx, m, fmt.Sprintf("could not read issue %s", key))
+			return linear.Issue{}, false, fmt.Errorf("cannot read issue %s: %w", key, err)
+		}
+		return issue, false, nil
+	}
+	permalink, err := i.d.Slack.Permalink(ctx, m.ChannelID, m.TS)
+	if err != nil {
+		i.tell(ctx, m, issueFailedText)
+		return linear.Issue{}, false, err
+	}
+	issue, err := i.createIssue(ctx, report, titleOf(m.Text), descriptionOf(m.Text, permalink)+i.attachments(ctx, m))
+	if err != nil {
+		i.tell(ctx, m, issueFailedText)
+		return linear.Issue{}, false, err
+	}
+	return issue, false, nil
+}
+
+// linkedIssueKey reads a request that is only `start` and one issue of the product's team, as a key or a Linear
+// issue link. It returns the key in upper case.
+func linkedIssueKey(text, team string) (string, bool) {
+	line := strings.TrimSpace(spacePattern.ReplaceAllString(plainText(text), " "))
+	found := startPattern.FindStringSubmatch(line)
+	if found == nil {
+		return "", false
+	}
+	key := strings.ToUpper(found[1])
+	if !strings.HasPrefix(key, strings.ToUpper(team)+"-") {
+		return "", false
+	}
+	return key, true
 }
 
 func (i *Intake) createIssue(ctx context.Context, product ProductReport, title, description string) (linear.Issue, error) {

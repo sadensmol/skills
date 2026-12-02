@@ -28,13 +28,32 @@ type Run struct {
 	ThreadTS      string
 	CardTS        string
 	SessionID     string
+	// AgentSession is the Claude Code session of the run session, which a new run session resumes; empty in OpenCode.
+	AgentSession  string
 	WorktreeBase  string
 	Phase         Phase
 	PreviousPhase Phase
 	LastPostAt    time.Time
 	EndedAt       time.Time
 	CreatedAt     time.Time
+	Pause         Pause
+	// PauseHit is set when a step of the paused run was refused: its session then waits for a line to go on.
+	PauseHit bool
+	// PausedPIDs are the processes the resource watch stopped; they get SIGCONT when the run goes on or ends.
+	PausedPIDs []int
 }
+
+// Pause is how the resource watch holds a run while the device is short of memory or CPU. It is not a phase: the
+// phase and the Linear status stay as they are.
+type Pause string
+
+const (
+	PauseNone Pause = ""
+	// PauseStep refuses the run's next step; the step that runs now goes on to its end.
+	PauseStep Pause = "step"
+	// PauseFrozen stops every process of the run at once (SIGSTOP).
+	PauseFrozen Pause = "frozen"
+)
 
 // RedBase binds a repo's red proof to two SHAs: the commit before QA's tests and the commit that adds them.
 // TestIDs are the JUnit ids that failed by assertion on the base; the gate needs them to pass on the head.
@@ -58,10 +77,12 @@ type CriterionTest struct {
 }
 
 // PRWatch is the poll state of one PR. State is open, merged or closed. LastCommentID is the time (RFC3339) of the
-// newest feedback already pointed at the run session; only feedback newer than it is new.
+// newest feedback already pointed at the run session; only feedback newer than it is new. ConflictSHA is the head
+// commit whose conflict with the base branch was pointed at the run session; a new head that conflicts points again.
 type PRWatch struct {
 	State         string
 	LastCommentID string
+	ConflictSHA   string
 	CheckedAt     time.Time
 }
 
@@ -138,7 +159,10 @@ type RunRepo struct {
 	PRURL            string
 	PRCard           PRCard
 	Watch            PRWatch
-	Merge            Merge
+	// MergeWanted is set when the owner's Merge click met a conflict: the PR watch merges the PR once the run has
+	// resolved it.
+	MergeWanted bool
+	Merge       Merge
 }
 
 // PRCard is the posted Slack card of a repo's PR: its message ts and its text, so the card can be redrawn.

@@ -11,8 +11,8 @@ import (
 	"github.com/sadensmol/autopilot/internal/domain"
 )
 
-const runColumns = `issue_key, product, channel_id, request_ts, thread_ts, card_ts, session_id, worktree_base,
-phase, previous_phase, last_post_at, ended_at, created_at`
+const runColumns = `issue_key, product, channel_id, request_ts, thread_ts, card_ts, session_id, agent_session, worktree_base,
+phase, previous_phase, last_post_at, ended_at, created_at, pause, pause_hit, paused_pids`
 
 type Run struct {
 	db *sql.DB
@@ -97,8 +97,56 @@ func (r *Run) SetSession(ctx context.Context, key domain.IssueKey, sessionID, wo
 		sessionID, worktreeBase, formatTime(now), key)
 }
 
+func (r *Run) SetAgentSession(ctx context.Context, key domain.IssueKey, agentSession string, now time.Time) error {
+	return r.exec(ctx, key, `UPDATE run SET agent_session = ?, updated_at = ? WHERE issue_key = ?`,
+		agentSession, formatTime(now), key)
+}
+
 func (r *Run) SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error {
 	return r.exec(ctx, key, `UPDATE run SET last_post_at = ?, updated_at = ? WHERE issue_key = ?`, formatTime(at), formatTime(at), key)
+}
+
+// SetPause stores how the resource watch holds the run. PauseNone clears the hit and the stopped processes too.
+func (r *Run) SetPause(ctx context.Context, key domain.IssueKey, pause domain.Pause, pids []int, now time.Time) error {
+	if pids == nil {
+		pids = []int{}
+	}
+	encoded, err := json.Marshal(pids)
+	if err != nil {
+		return fmt.Errorf("cannot encode the paused processes of run %s: %w", key, err)
+	}
+	if pause == domain.PauseNone {
+		return r.exec(ctx, key, `UPDATE run SET pause = '', pause_hit = 0, paused_pids = '[]', updated_at = ? WHERE issue_key = ?`,
+			formatTime(now), key)
+	}
+	return r.exec(ctx, key, `UPDATE run SET pause = ?, paused_pids = ?, updated_at = ? WHERE issue_key = ?`,
+		pause, string(encoded), formatTime(now), key)
+}
+
+// SetPauseHit records that a step of the paused run was refused.
+func (r *Run) SetPauseHit(ctx context.Context, key domain.IssueKey, now time.Time) error {
+	return r.exec(ctx, key, `UPDATE run SET pause_hit = 1, updated_at = ? WHERE issue_key = ? AND pause != ''`, formatTime(now), key)
+}
+
+// ListPaused lists the paused runs, the ended ones too: a run that ended while paused still holds stopped processes.
+func (r *Run) ListPaused(ctx context.Context) ([]domain.Run, error) {
+	rows, err := r.db.QueryContext(ctx, `SELECT `+runColumns+` FROM run WHERE pause != '' ORDER BY created_at, issue_key`)
+	if err != nil {
+		return nil, fmt.Errorf("cannot list paused runs: %w", err)
+	}
+	defer rows.Close() //nolint:errcheck // a read cursor; Err() below reports the failure
+	var runs []domain.Run
+	for rows.Next() {
+		run, err := scanRun(rows)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read paused run: %w", err)
+		}
+		runs = append(runs, run)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("cannot list paused runs: %w", err)
+	}
+	return runs, nil
 }
 
 func (r *Run) End(ctx context.Context, key domain.IssueKey, now time.Time) error {
@@ -199,16 +247,26 @@ func (r *Run) SetPRCard(ctx context.Context, key domain.IssueKey, repo string, c
 // SetPRWatch stores the poll state of a repo's PR and stamps the row with now; a repo without a row gets one.
 func (r *Run) SetPRWatch(ctx context.Context, key domain.IssueKey, repo string, w domain.PRWatch, now time.Time) error {
 	_, err := r.db.ExecContext(ctx, `
-INSERT INTO run_repo (issue_key, repo, pr_state, pr_last_comment_id, pr_checked_at, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO run_repo (issue_key, repo, pr_state, pr_last_comment_id, pr_conflict_sha, pr_checked_at, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (issue_key, repo) DO UPDATE SET
     pr_state = excluded.pr_state, pr_last_comment_id = excluded.pr_last_comment_id,
-    pr_checked_at = excluded.pr_checked_at, updated_at = excluded.updated_at`,
-		key, repo, w.State, w.LastCommentID, formatOptionalTime(w.CheckedAt), formatTime(now), formatTime(now))
+    pr_conflict_sha = excluded.pr_conflict_sha, pr_checked_at = excluded.pr_checked_at, updated_at = excluded.updated_at`,
+		key, repo, w.State, w.LastCommentID, w.ConflictSHA, formatOptionalTime(w.CheckedAt), formatTime(now), formatTime(now))
 	if err != nil {
 		return fmt.Errorf("cannot store PR watch of %s in run %s: %w", repo, key, err)
 	}
 	return nil
+}
+
+// SetMergeWanted stores whether the PR watch merges a repo's PR once it can.
+func (r *Run) SetMergeWanted(ctx context.Context, key domain.IssueKey, repo string, wanted bool, now time.Time) error {
+	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET merge_wanted = ?, updated_at = ? WHERE issue_key = ? AND repo = ?`,
+		wanted, formatTime(now), key, repo)
+	if err != nil {
+		return fmt.Errorf("cannot store the merge wish of %s in run %s: %w", repo, key, err)
+	}
+	return requireAffected(result, fmt.Sprintf("repo %s of run %s", repo, key))
 }
 
 // SetMerge stores the merge of a repo's PR; a repo without a row gets one.
@@ -294,8 +352,8 @@ func (r *Run) pendingDeployKeys(ctx context.Context) ([]domain.IssueKey, error) 
 
 func (r *Run) Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error) {
 	rows, err := r.db.QueryContext(ctx, `
-SELECT repo, red_base_sha, red_tests_sha, red_test_ids, red_qa_files, red_criteria_tests, red_reproofs, pr_url, pr_card_ts, pr_card_text, pr_state, pr_last_comment_id, pr_checked_at,
-    branch, merge_sha, deploy_state, merged_at, deploy_retried_at
+SELECT repo, red_base_sha, red_tests_sha, red_test_ids, red_qa_files, red_criteria_tests, red_reproofs, pr_url, pr_card_ts, pr_card_text, pr_state, pr_last_comment_id, pr_conflict_sha, pr_checked_at,
+    merge_wanted, branch, merge_sha, deploy_state, merged_at, deploy_retried_at
 FROM run_repo WHERE issue_key = ? ORDER BY repo`, key)
 	if err != nil {
 		return nil, fmt.Errorf("cannot list repos of run %s: %w", key, err)
@@ -307,8 +365,8 @@ FROM run_repo WHERE issue_key = ? ORDER BY repo`, key)
 		var checkedAt, mergedAt, retriedAt sql.NullString
 		var ids, qaFiles, criteriaTests, reProofs string
 		if err := rows.Scan(&repo.Repo, &repo.RedBaseSHA, &repo.RedTestsSHA, &ids, &qaFiles, &criteriaTests, &reProofs,
-			&repo.PRURL, &repo.PRCard.TS, &repo.PRCard.Text, &repo.Watch.State, &repo.Watch.LastCommentID, &checkedAt,
-			&repo.Merge.Branch, &repo.Merge.SHA, &repo.Merge.DeployState, &mergedAt, &retriedAt); err != nil {
+			&repo.PRURL, &repo.PRCard.TS, &repo.PRCard.Text, &repo.Watch.State, &repo.Watch.LastCommentID, &repo.Watch.ConflictSHA, &checkedAt,
+			&repo.MergeWanted, &repo.Merge.Branch, &repo.Merge.SHA, &repo.Merge.DeployState, &mergedAt, &retriedAt); err != nil {
 			return nil, fmt.Errorf("cannot read repo of run %s: %w", key, err)
 		}
 		if repo.RedTestIDs, err = decodeStrings(ids); err != nil {
@@ -358,11 +416,18 @@ type rowScanner interface {
 func scanRun(row rowScanner) (domain.Run, error) {
 	var run domain.Run
 	var lastPostAt, endedAt sql.NullString
-	var createdAt string
+	var createdAt, pausedPIDs string
 	err := row.Scan(&run.IssueKey, &run.Product, &run.ChannelID, &run.RequestTS, &run.ThreadTS, &run.CardTS, &run.SessionID,
-		&run.WorktreeBase, &run.Phase, &run.PreviousPhase, &lastPostAt, &endedAt, &createdAt)
+		&run.AgentSession, &run.WorktreeBase,&run.Phase, &run.PreviousPhase, &lastPostAt, &endedAt, &createdAt,
+		&run.Pause, &run.PauseHit, &pausedPIDs)
 	if err != nil {
 		return domain.Run{}, err
+	}
+	if pausedPIDs == "[]" {
+		pausedPIDs = "null"
+	}
+	if err := json.Unmarshal([]byte(pausedPIDs), &run.PausedPIDs); err != nil {
+		return domain.Run{}, fmt.Errorf("cannot read the paused processes of run %s: %w", run.IssueKey, err)
 	}
 	if run.LastPostAt, err = parseOptionalTime(lastPostAt); err != nil {
 		return domain.Run{}, err

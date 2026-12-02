@@ -36,7 +36,9 @@ drops every attached box session from the Mac, while they keep running in the bo
 `scripts/follow.sh` in the background, and adds an `on app.launched` line to agterm's `hooks.conf` that runs
 `scripts/reattach.sh`, which starts the follower again. The follower attaches every live session of the box
 workspace that no Mac row shows: run sessions at the end of the workspace, companions under their parent's
-row. It closes a Mac row whose box session ended, and never touches a box session. One follower runs per
+row. It closes a Mac row whose box session ended, and never touches a box session. An attach selects its row,
+and the sidebar unfolds to show it, so the follower leaves a folded workspace alone (no attach, no close) and
+gives a folded row no new companion until the owner unfolds it. One follower runs per
 workspace (`follow.lock`); it logs to `<registry>/autopilot/follow.log` and stops when agterm stops. When box
 sessions are missing on the Mac, run `bash <this-skill-dir>/scripts/reattach.sh`. Never open the remote window
 for it.

@@ -92,7 +92,11 @@ func (h *Heartbeat) showPhase(ctx context.Context, run domain.Run) {
 	if run.SessionID == "" {
 		return
 	}
-	if err := h.d.Sessions.SetInfo(ctx, run.SessionID, fmt.Sprintf("phase: %s", run.Phase), phaseLineTicks*h.d.Tick); err != nil {
+	line := fmt.Sprintf("phase: %s", run.Phase)
+	if run.Pause != domain.PauseNone {
+		line = fmt.Sprintf("phase: %s, paused (%s)", run.Phase, run.Pause)
+	}
+	if err := h.d.Sessions.SetInfo(ctx, run.SessionID, line, phaseLineTicks*h.d.Tick); err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot show the phase of run %s", run.IssueKey)
 	}
 }

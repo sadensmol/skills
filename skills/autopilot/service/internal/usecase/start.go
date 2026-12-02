@@ -83,6 +83,8 @@ const (
 	controlSession = "auto main"
 	stuckNote      = "%s is stuck: %s. Fix it, then reply `retry` in this thread; a restart of the service retries it too."
 	retryNote      = "starting the run session of %s again"
+	// restartLine tells a resumed or still living run session to go on from its run log.
+	restartLine = "autopilot restarted %s: continue the run"
 )
 
 // IStartLinear is the part of the Linear client that the run start uses.
@@ -103,6 +105,7 @@ type IStartSlack interface {
 // IStartRuns is the part of the run store that the run start uses.
 type IStartRuns interface {
 	SetSession(ctx context.Context, key domain.IssueKey, sessionID, worktreeBase string, now time.Time) error
+	SetAgentSession(ctx context.Context, key domain.IssueKey, agentSession string, now time.Time) error
 	ListActive(ctx context.Context) ([]domain.Run, error)
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
 }
@@ -153,6 +156,10 @@ type RunStarterData struct {
 	RealizedAttempts int
 	// DialogAttempts bounds the watch for the start dialogs after the session is realized.
 	DialogAttempts int
+	// ClaudeProjects is the folder of the Claude Code transcripts; a run session resumes only a session found there.
+	ClaudeProjects string
+	// NewID makes the id of a new Claude Code session.
+	NewID func() string
 }
 
 // RunStarter makes a run's worktrees and starts its session.
@@ -245,9 +252,16 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	if err != nil {
 		return fmt.Errorf("cannot select the run harness: %w", err)
 	}
-	command := fmt.Sprintf("claude --dangerously-skip-permissions '/autopilot run %s'", run.IssueKey)
-	if harness == "opencode" {
+	var agentSession, command string
+	switch {
+	case harness == "opencode":
 		command = fmt.Sprintf("AUTOPILOT_HARNESS=opencode opencode --auto --prompt '/autopilot run %s'", run.IssueKey)
+	case s.hasTranscript(ctx, run.AgentSession):
+		agentSession = run.AgentSession
+		command = fmt.Sprintf("claude --dangerously-skip-permissions --resume %s '%s'", agentSession, fmt.Sprintf(restartLine, run.IssueKey))
+	default:
+		agentSession = s.d.NewID()
+		command = fmt.Sprintf("claude --dangerously-skip-permissions --session-id %s '/autopilot run %s'", agentSession, run.IssueKey)
 	}
 	made.sessionID, err = s.d.Sessions.NewSession(ctx, agterm.NewSessionData{
 		After:   control,
@@ -261,6 +275,9 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	if err := s.d.Runs.SetSession(ctx, run.IssueKey, made.sessionID, base, s.d.Now()); err != nil {
 		return fmt.Errorf("cannot store the run session: %w", err)
 	}
+	if err := s.d.Runs.SetAgentSession(ctx, run.IssueKey, agentSession, s.d.Now()); err != nil {
+		return fmt.Errorf("cannot store the agent session of the run: %w", err)
+	}
 	if err := s.d.Sessions.SetContext(ctx, made.sessionID, issue.URL); err != nil {
 		return fmt.Errorf("cannot set the session context: %w", err)
 	}
@@ -269,8 +286,49 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	return nil
 }
 
+// hasTranscript reports whether Claude Code stored the transcript of the session, so that it can be resumed.
+func (s *RunStarter) hasTranscript(ctx context.Context, agentSession string) bool {
+	if agentSession == "" {
+		return false
+	}
+	found, err := filepath.Glob(filepath.Join(s.d.ClaudeProjects, "*", fmt.Sprintf("%s.jsonl", agentSession)))
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot look for the transcript of agent session %s", agentSession)
+		return false
+	}
+	return len(found) > 0
+}
+
+// wake types the restart line into a living run session that shows its prompt, so a session that ended its turn
+// while the service was down goes on. An open dialog gets nothing: a key of the line could answer it.
+func (s *RunStarter) wake(ctx context.Context, run domain.Run) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	harness, err := s.d.Sessions.Harness(ctx, run.SessionID)
+	if err != nil {
+		return false, fmt.Errorf("cannot detect the harness of run %s: %w", run.IssueKey, err)
+	}
+	if harness == "claude" {
+		text, err := s.d.Sessions.Text(ctx, run.SessionID)
+		if err != nil {
+			return false, fmt.Errorf("cannot read session %s of run %s: %w", run.SessionID, run.IssueKey, err)
+		}
+		if !agterm.Ready(text) {
+			return false, nil
+		}
+	}
+	if err := s.d.Sessions.Type(ctx, run.SessionID, fmt.Sprintf(restartLine, run.IssueKey)); err != nil {
+		return false, fmt.Errorf("cannot type into session %s of run %s: %w", run.SessionID, run.IssueKey, err)
+	}
+	if err := s.d.Sessions.Type(ctx, run.SessionID, "\r"); err != nil {
+		return false, fmt.Errorf("cannot submit the line in session %s of run %s: %w", run.SessionID, run.IssueKey, err)
+	}
+	return true, nil
+}
+
 // Revive starts the session of an active run again when the run has no live session: it died, or it never got a
-// terminal. The worktrees and the phase stay; the new session continues from the run log. It is false, and does
+// terminal. The worktrees and the phase stay; the new session resumes the old Claude Code conversation when its
+// transcript exists, and continues from the run log. It is false, and does
 // nothing, when the session lives. A failed start asks the owner for help again and keeps the run.
 func (s *RunStarter) Revive(ctx context.Context, run domain.Run, product config.Project) (bool, error) {
 	s.mu.Lock()
@@ -360,8 +418,8 @@ func appendLine(path, line string) error {
 // idlePhases are the phases in which a run only waits for a person: its session starts again when a line arrives.
 var idlePhases = []domain.Phase{"pr", blockedPhase}
 
-// ReviveStuck revives, in the background, every working run without a live session; the service calls it at start.
-// products maps a Slack channel id to its project.
+// ReviveStuck revives, in the background, every working run without a live session, and wakes every working run
+// whose session lives; the service calls it at start. products maps a Slack channel id to its project.
 func (s *RunStarter) ReviveStuck(ctx context.Context, products map[string]config.Project) {
 	s.wg.Add(1)
 	go func() {
@@ -387,6 +445,16 @@ func (s *RunStarter) ReviveStuck(ctx context.Context, products map[string]config
 			}
 			if revived {
 				log.Info().Ctx(ctx).Msgf("revived the run session of %s", run.IssueKey)
+				continue
+			}
+			woke, err := s.wake(ctx, run)
+			switch {
+			case err != nil:
+				log.Error().Ctx(ctx).Err(err).Msgf("cannot wake run %s", run.IssueKey)
+			case woke:
+				log.Info().Ctx(ctx).Msgf("woke the run session of %s", run.IssueKey)
+			default:
+				log.Warn().Ctx(ctx).Msgf("did not wake run %s: session %s shows no prompt", run.IssueKey, run.SessionID)
 			}
 		}
 	}()

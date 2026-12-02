@@ -159,6 +159,10 @@ const (
 	bypassDialog   = "WARNING: Claude Code running in Bypass Permissions mode\n 1. No, exit\n 2. Yes, I accept\n"
 	trustDialog    = " Quick safety check: Is this a project you created or one you trust?\n ❯ No, exit\n   Yes, I trust this folder\n"
 	readyScreen    = "❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n"
+	commandDialog  = " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n Esc to cancel · Tab to amend\n"
+	agentSession1  = "00000000-0000-4000-8000-000000000001"
+	agentSession2  = "00000000-0000-4000-8000-000000000002"
+	restartLine    = "autopilot restarted ACM-7: continue the run"
 )
 
 const startOwnerID = "U-OWNER"
@@ -168,6 +172,9 @@ type StartRunTestSuite struct {
 	root    string
 	origins map[string]string
 	fake    string
+	// projects is the folder of the Claude Code transcripts.
+	projects string
+	ids      int
 	slack   *FakeSlack
 	linear  *FakeLinear
 	starter *usecase.RunStarter
@@ -219,6 +226,8 @@ func (s *StartRunTestSuite) SetupTest() {
 	s.makeRepo("api")
 	s.makeRepo("web")
 	s.fake = s.T().TempDir()
+	s.projects = s.T().TempDir()
+	s.ids = 0
 	s.writeFake("tree.json", treeRealized)
 	s.T().Setenv("FAKE_AGTERM_DIR", s.fake)
 	s.T().Setenv("AGTERM_SESSION_ID", "outer")
@@ -284,6 +293,11 @@ func (s *StartRunTestSuite) buildStarter(change func(*usecase.RunStarterData)) *
 		PollInterval:     time.Millisecond,
 		RealizedAttempts: 5,
 		DialogAttempts:   3,
+		ClaudeProjects:   s.projects,
+		NewID: func() string {
+			s.ids++
+			return fmt.Sprintf("00000000-0000-4000-8000-%012d", s.ids)
+		},
 	}
 	if change != nil {
 		change(&d)
@@ -438,8 +452,9 @@ func (s *StartRunTestSuite) TestStart_CallsSessionNewWithTheExactArguments() {
 	s.Equal([]string{
 		"session", "new", "--socket", "/tmp/ap-test.sock", "--json", "--after", "ctl-1", "--no-select",
 		"--cwd", s.base(), "--name", "auto ACM-7 · Add a health endpoint",
-		"--command", `zsh -lic 'claude --dangerously-skip-permissions '\''/autopilot run ACM-7'\'''`,
+		"--command", `zsh -lic 'claude --dangerously-skip-permissions --session-id ` + agentSession1 + ` '\''/autopilot run ACM-7'\'''`,
 	}, got[0])
+	s.Equal(agentSession1, s.stored().AgentSession)
 }
 
 func (s *StartRunTestSuite) TestStart_UsesTheControlRoomHarnessRatherThanTheSelectedSession() {
@@ -806,6 +821,61 @@ func (s *StartRunTestSuite) TestRevive_DeadSession_StartsANewSessionAndKeepsTheW
 	s.Contains(posts[0].Text, "starting the run session of ACM-7 again")
 }
 
+// writeTranscript writes the Claude Code transcript of a session the way Claude Code stores it: under the folder of
+// its cwd.
+func (s *StartRunTestSuite) writeTranscript(session string) {
+	dir := filepath.Join(s.projects, "-runs-ACM-7")
+	s.Require().NoError(os.MkdirAll(dir, 0o755))
+	s.Require().NoError(os.WriteFile(filepath.Join(dir, session+".jsonl"), []byte("{}\n"), 0o644))
+}
+
+func (s *StartRunTestSuite) TestRevive_DeadSessionWithATranscript_ResumesTheClaudeSession() {
+	s.Require().NoError(s.start())
+	s.writeTranscript(agentSession1)
+	s.writeFake("tree.json", treeRevived)
+
+	revived, err := s.revive()
+
+	s.Require().NoError(err)
+	s.True(revived)
+	news := s.callsOf("session", "new")
+	s.Require().Len(news, 2)
+	s.Equal(`zsh -lic 'claude --dangerously-skip-permissions --resume `+agentSession1+` '\''`+restartLine+`'\'''`, news[1][len(news[1])-1])
+	s.Equal(agentSession1, s.stored().AgentSession)
+	s.Equal("sess-2", s.stored().SessionID)
+}
+
+func (s *StartRunTestSuite) TestRevive_DeadSessionWithoutATranscript_StartsAFreshClaudeSession() {
+	s.Require().NoError(s.start())
+	s.writeFake("tree.json", treeRevived)
+
+	revived, err := s.revive()
+
+	s.Require().NoError(err)
+	s.True(revived)
+	news := s.callsOf("session", "new")
+	s.Require().Len(news, 2)
+	s.Equal(`zsh -lic 'claude --dangerously-skip-permissions --session-id `+agentSession2+` '\''/autopilot run ACM-7'\'''`, news[1][len(news[1])-1])
+	s.Equal(agentSession2, s.stored().AgentSession)
+}
+
+func (s *StartRunTestSuite) TestRevive_OpenCodeRun_StartsAFreshSessionWithoutAClaudeSession() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+	s.writeFake("tree.json", treeServerLive)
+	s.Require().NoError(s.start())
+	s.writeTranscript(agentSession1)
+	s.writeFake("tree.json", strings.Replace(treeServerLive, `"id":"sess-1"`, `"id":"sess-2"`, 1))
+
+	revived, err := s.revive()
+
+	s.Require().NoError(err)
+	s.True(revived)
+	news := s.callsOf("session", "new")
+	s.Require().Len(news, 2)
+	s.Contains(news[1][len(news[1])-1], "opencode --auto --prompt '\\''/autopilot run ACM-7'\\''")
+	s.Empty(s.stored().AgentSession)
+}
+
 func (s *StartRunTestSuite) TestRevive_LiveSession_DoesNothing() {
 	s.Require().NoError(s.start())
 
@@ -856,6 +926,49 @@ func (s *StartRunTestSuite) TestReviveStuck_RevivesARunWithoutALiveSession() {
 
 	s.Len(s.callsOf("session", "new"), 2)
 	s.Equal("sess-2", s.stored().SessionID)
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_LiveSessionAtItsPrompt_GetsTheContinueLine() {
+	s.writeFake("text.txt", readyScreen)
+	s.Require().NoError(s.start())
+	typed := len(s.callsOf("session", "type"))
+
+	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+	s.starter.Wait()
+
+	calls := s.callsOf("session", "type")[typed:]
+	s.Require().Len(calls, 2)
+	s.Equal([]string{"sess-1", restartLine}, calls[0][len(calls[0])-2:])
+	s.Equal("\r", calls[1][len(calls[1])-1])
+	s.Len(s.callsOf("session", "new"), 1)
+	s.Empty(s.slack.Posts())
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_LiveSessionWithAnOpenDialog_TypesNothing() {
+	s.writeFake("text.txt", readyScreen)
+	s.Require().NoError(s.start())
+	s.writeFake("text.txt", commandDialog)
+	typed := len(s.callsOf("session", "type"))
+
+	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+	s.starter.Wait()
+
+	s.Len(s.callsOf("session", "type"), typed)
+	s.Len(s.callsOf("session", "new"), 1)
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_LiveSessionThatWaitsForAPerson_TypesNothing() {
+	s.writeFake("text.txt", readyScreen)
+	s.Require().NoError(s.start())
+	typed := len(s.callsOf("session", "type"))
+	for _, phase := range []domain.Phase{"pr", "blocked"} {
+		s.Require().NoError(s.runs.SetPhase(s.Ctx, "ACM-7", phase, s.Clock.Now()))
+
+		s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+		s.starter.Wait()
+
+		s.Len(s.callsOf("session", "type"), typed, phase)
+	}
 }
 
 func (s *StartRunTestSuite) TestReviveStuck_SkipsARunOfAChannelNoLongerServed() {

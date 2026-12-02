@@ -17,6 +17,7 @@ const (
 	ExitUsage       = 2
 	ExitServiceDown = 3
 	ExitPending     = 75
+	ExitPaused      = 76
 )
 
 type Env struct {
@@ -35,7 +36,7 @@ func IsVerb(name string) bool {
 // Run sends one verb to the service and returns the exit code.
 func Run(args []string, env Env, stdout, stderr io.Writer) int {
 	if len(args) == 0 || !IsVerb(args[0]) {
-		fmt.Fprintln(stderr, "usage: autopilot ping | post | status | ask | red | gate | comment | pr | rework | manual | runs | cancel | resume | merge-fix | test-answer | test-bug")
+		fmt.Fprintln(stderr, "usage: autopilot ping | post | status | ask | red | gate | comment | subtask | pr | rework | manual | runs | cancel | resume | merge-fix | test-answer | test-bug")
 		return ExitUsage
 	}
 	spec := specs[args[0]]
@@ -75,6 +76,8 @@ func Run(args []string, env Env, stdout, stderr io.Writer) int {
 		return ExitOK
 	case socket.CodePending:
 		return ExitPending
+	case socket.CodePaused:
+		return ExitPaused
 	default:
 		return ExitError
 	}

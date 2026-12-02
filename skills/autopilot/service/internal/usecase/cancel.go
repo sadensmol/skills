@@ -38,6 +38,11 @@ type ICancelRuns interface {
 	End(ctx context.Context, key domain.IssueKey, now time.Time) error
 }
 
+// IRunRelease lets the stopped processes of an ended run go on.
+type IRunRelease interface {
+	Release(ctx context.Context, key domain.IssueKey) error
+}
+
 type CancellerData struct {
 	Registry config.Registry
 	Linear   ICancelLinear
@@ -46,7 +51,9 @@ type CancellerData struct {
 	Asks     IPRAsks
 	Sessions ISessionCloser
 	Guard    IRunGuard
-	Now      func() time.Time
+	// Pauses continues the processes of a frozen run before its sessions close; nil when no resource watch runs.
+	Pauses IRunRelease
+	Now    func() time.Time
 }
 
 // Canceller ends a run on the owner's request. The worktree stays: a cancel never deletes work.
@@ -99,6 +106,12 @@ func (c *Canceller) cancel(ctx context.Context, run domain.Run) error {
 	issue, ended, err := c.endLocked(ctx, run)
 	if err != nil || !ended {
 		return err
+	}
+	// a stopped process takes no signal but SIGKILL, so a frozen session would outlive its close
+	if c.d.Pauses != nil {
+		if err := c.d.Pauses.Release(ctx, run.IssueKey); err != nil {
+			log.Error().Ctx(ctx).Err(err).Msgf("cannot let the frozen processes of run %s go on", run.IssueKey)
+		}
 	}
 	closeRunSessions(ctx, c.d.Sessions, run)
 	clearWorking(ctx, c.d.Slack, run)

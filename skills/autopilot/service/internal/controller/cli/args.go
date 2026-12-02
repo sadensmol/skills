@@ -79,6 +79,26 @@ var specs = map[string]verbSpec{
 	socket.VerbGate:    repoSHASpec(socket.VerbGate),
 	socket.VerbComment: fileSpec(socket.VerbComment),
 	socket.VerbManual:  fileSpec(socket.VerbManual),
+	socket.VerbSubtask: {
+		usage:      `autopilot subtask <KEY> "<title>" --file <md>`,
+		valueFlags: []string{"file"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if err := exactly(2)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			if strings.TrimSpace(pos[1]) == "" {
+				return socket.Request{}, fmt.Errorf("the title is empty: %w", errArgs)
+			}
+			if err := required(flags, "file"); err != nil {
+				return socket.Request{}, err
+			}
+			body, err := readBody(flags["file"][0])
+			if err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbSubtask, Key: pos[0], Text: pos[1], Body: string(body)}, nil
+		},
+	},
 	socket.VerbPR: {
 		usage: "autopilot pr <KEY> <url>",
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {

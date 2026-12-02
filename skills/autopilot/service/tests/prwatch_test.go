@@ -809,3 +809,81 @@ func (s *PRWatchTestSuite) TestPRWatch_ManualRepoIsNeverPending() {
 	s.Require().NoError(err)
 	s.Empty(pending)
 }
+
+func (s *PRWatchTestSuite) TestPRWatch_ConflictPointsOncePerHeadCommit() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	watch := s.newWatch(ask)
+	s.view("OPEN", `"mergeable":"CONFLICTING","reviews":[],"comments":[],"statusCheckRollup":[]`)
+
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.Equal(1, strings.Count(s.agtermLog(), pointer), "the same conflict is pointed at once")
+
+	s.view("OPEN", `"headRefOid":"def","mergeable":"CONFLICTING","reviews":[],"comments":[],"statusCheckRollup":[]`)
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.Equal(2, strings.Count(s.agtermLog(), pointer), "a new head that still conflicts points again")
+}
+
+func (s *PRWatchTestSuite) TestPRWatch_ConflictWaitsForAnActiveSession() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	watch := s.newWatch(ask)
+	s.view("OPEN", `"mergeable":"CONFLICTING","reviews":[],"comments":[],"statusCheckRollup":[]`)
+	s.writeAgterm("tree.json", treeActive)
+
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.NotContains(s.agtermLog(), typeVerb)
+
+	s.writeAgterm("tree.json", treeIdle)
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.Equal(1, strings.Count(s.agtermLog(), pointer))
+}
+
+func (s *PRWatchTestSuite) TestPRWatch_WantedMergeHappensOnceThePRIsCleanAndGreen() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":false,"allow_squash_merge":true,"allow_rebase_merge":true}`)
+	s.Require().NoError(s.runs.SetMergeWanted(s.Ctx, statusRunKey, prRepo, true, s.Clock.Now()))
+	watch := s.newWatch(ask)
+	merge := "pr\tmerge\t" + prURL + "\t--squash\t--delete-branch\n"
+
+	s.view("OPEN", `"mergeable":"CONFLICTING","reviews":[],"comments":[],"statusCheckRollup":[]`)
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.NotContains(s.ghLog(), merge)
+
+	s.view("OPEN", `"headRefOid":"def","mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[{"status":"IN_PROGRESS"}]`)
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.NotContains(s.ghLog(), merge, "a pending check holds the merge")
+
+	s.view("OPEN", `"headRefOid":"def","mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]`)
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.Equal(1, strings.Count(s.ghLog(), merge))
+}
+
+func (s *PRWatchTestSuite) TestPRWatch_CleanPRWithoutAWantedMergeIsNotMerged() {
+	ask := s.newAsk()
+	s.openPR(ask)
+
+	s.view("OPEN", `"mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[]`)
+	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
+
+	s.NotContains(s.ghLog(), "pr\tmerge")
+}
+
+func (s *PRWatchTestSuite) TestPRWatch_FailedWantedMergeDropsTheWishAndTellsTheThread() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":true,"allow_squash_merge":true,"allow_rebase_merge":true}`)
+	s.writeGH("merge-fails", "review required")
+	s.Require().NoError(s.runs.SetMergeWanted(s.Ctx, statusRunKey, prRepo, true, s.Clock.Now()))
+	s.view("OPEN", `"mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[]`)
+
+	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
+
+	s.Contains(s.lastPost(), "could not merge "+prURL)
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Require().Len(repos, 1)
+	s.False(repos[0].MergeWanted)
+}

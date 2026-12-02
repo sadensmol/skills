@@ -116,7 +116,10 @@ the last 20 log lines. The supervisor already restarted `serve` up to 5 times. D
 restart it again unless the owner says `restart`.
 
 At each start, `serve` checks every working run. A run whose session died or never got a
-terminal gets a new run session in its run base, with no step by the control room. A run that
+terminal gets a new run session in its run base, with no step by the control room. In Claude Code
+the new session resumes the old conversation (the `agent_session` of the run) when its transcript
+exists. A working run whose session lives and shows its prompt gets the line `autopilot restarted
+<KEY>: continue the run`. A session that shows a dialog gets nothing. A run that
 waits for a person (phase `pr` or `blocked`) gets its session only when a line for it arrives:
 an owner message, PR feedback or a resume. The line waits in `run/inbox.md` of its run base. When a
 run session cannot start, the service asks the owner in the run's thread and keeps the run.
@@ -194,7 +197,7 @@ Run each verb from this session only. Never run a control-room verb from a run w
 | Verb | What to do |
 |---|---|
 | `status` | Check the supervisor: `kill -0 "$(cat <settings>/supervise.pid)"`. Then `autopilot ping` and `autopilot runs`. Report in at most 5 lines. |
-| `runs` | `autopilot runs`. Each line is `<KEY>  <phase>  <project>`. Show them as they are. |
+| `runs` | `autopilot runs`. Each line is `<KEY>  <phase>  <project>`, and `paused (step)` or `paused (frozen)` for a run that the resource watch holds (`run.md` → *Resource pause*). Show them as they are. |
 | `logs` | Show the last 40 lines of `<settings>/supervise.log` (or the number the owner gives). |
 | `cancel <KEY>` | `autopilot cancel <KEY>`. The service cancels the issue, closes the run's sessions and keeps the worktree. Report its answer. |
 | `resume <KEY>` | See *Resume a blocked run*. |

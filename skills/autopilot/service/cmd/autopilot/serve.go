@@ -18,11 +18,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rs/zerolog/log"
 	"github.com/slack-go/slack"
 	"github.com/slack-go/slack/socketmode"
 
 	"github.com/sadensmol/autopilot/internal/config"
+	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/agterm"
 	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
@@ -32,6 +34,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/gh"
 	"github.com/sadensmol/autopilot/internal/git"
 	"github.com/sadensmol/autopilot/internal/linear"
+	"github.com/sadensmol/autopilot/internal/proc"
 	"github.com/sadensmol/autopilot/internal/repository"
 	"github.com/sadensmol/autopilot/internal/shell"
 	"github.com/sadensmol/autopilot/internal/slackpost"
@@ -130,6 +133,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		PollInterval:     startPollInterval,
 		RealizedAttempts: realizedAttempts,
 		DialogAttempts:   dialogAttempts,
+		ClaudeProjects:   claudeProjects(),
+		NewID:            uuid.NewString,
 	})
 	defer func() {
 		// the watches end with starterCtx; a serve that fails earlier must stop them before the store closes
@@ -161,7 +166,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Waker:    starter,
 		Now:      timeNow,
 	})
-	mux.Register(socket.VerbStatus, socket.NewStatusHandler(status))
+	mux.Register(socket.VerbStatus, socket.PauseGuard(repository.NewRun(db), asks, timeNow, socket.NewStatusHandler(status)))
 	mux.Register(socket.VerbResume, socket.NewResumeHandler(status))
 	mux.Register(socket.VerbPost, socket.NewPostHandler(status))
 	gates := usecase.NewGate(usecase.GateData{
@@ -171,8 +176,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Checker:  gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: time.Duration(settings.GateTimeoutMinutes) * time.Minute}),
 		Now:      timeNow,
 	})
-	mux.Register(socket.VerbRed, socket.NewRedHandler(gates))
-	mux.Register(socket.VerbGate, socket.NewGateHandler(gates))
+	mux.Register(socket.VerbRed, socket.PauseGuard(repository.NewRun(db), asks, timeNow, socket.NewRedHandler(gates)))
+	mux.Register(socket.VerbGate, socket.PauseGuard(repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates)))
 	ghClient := gh.New("gh", ghTimeout)
 	pageURL, appURLs := openTunnels(ctx, settings, registry)
 	testPages := usecase.NewTestPages(pageURL, registry)
@@ -240,6 +245,36 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		}
 	}()
 
+	resourceWatch := usecase.NewResourceWatch(usecase.ResourceWatchData{
+		Limits: domain.ResourceLimits{
+			MemoryCriticalPercent: settings.Resources.MemoryCriticalPercent,
+			MemoryHighPercent:     settings.Resources.MemoryHighPercent,
+			MemoryResumePercent:   settings.Resources.MemoryResumePercent,
+			LoadHigh:              settings.Resources.LoadHigh,
+			LoadResume:            settings.Resources.LoadResume,
+		},
+		ResumeTicks: settings.Resources.ResumeTicks,
+		Tick:        resourceTick,
+		Sampler:     proc.New(),
+		Processes:   proc.New(),
+		Runs:        repository.NewRun(db),
+		Slack:       poster,
+		Waker:       starter,
+		Guard:       asks,
+		Now:         timeNow,
+		Sleep:       sleepContext,
+	})
+	resourceCtx, stopResource := context.WithCancel(ctx)
+	resourceDone := make(chan error, 1)
+	go func() { resourceDone <- resourceWatch.Run(resourceCtx) }()
+	defer func() {
+		// the loop lets every frozen run go on when it ends, so it must end before the store closes
+		stopResource()
+		if err := <-resourceDone; err != nil && !errors.Is(err, context.Canceled) {
+			log.Error().Err(err).Msg("resource watch stopped with an error")
+		}
+	}()
+
 	if settings.TestPage.Listen != "" {
 		testPageCtx, stopTestPage := context.WithCancel(ctx)
 		testPageDone := make(chan error, 1)
@@ -279,9 +314,14 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Asks:     asks,
 		Sessions: agtermClient,
 		Guard:    asks,
+		Pauses:   resourceWatch,
 		Now:      timeNow,
 	})
 	mux.Register(socket.VerbComment, socket.NewCommentHandler(usecase.NewCommenter(usecase.CommenterData{
+		Linear: linearClient,
+		Runs:   repository.NewRun(db),
+	})))
+	mux.Register(socket.VerbSubtask, socket.NewSubtaskHandler(usecase.NewSubtasker(usecase.SubtaskerData{
 		Linear: linearClient,
 		Runs:   repository.NewRun(db),
 	})))
@@ -407,6 +447,15 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	return err
 }
 
+// claudeProjects is the folder of the Claude Code transcripts of this user.
+func claudeProjects() string {
+	config := os.Getenv("CLAUDE_CONFIG_DIR")
+	if config == "" {
+		config = filepath.Join(os.Getenv("HOME"), ".claude")
+	}
+	return filepath.Join(config, "projects")
+}
+
 // startingIntake takes the test reply verbs from the start of the socket; the intake exists only after the start
 // checks, so a verb sent before that is refused.
 type startingIntake struct {
@@ -436,6 +485,8 @@ const (
 	testReplyFolder   = "test-replies"
 	startPollInterval = 5 * time.Second
 	heartbeatTick     = time.Minute
+	// resourceTick is one minute, the window of the load average that the resource watch reads.
+	resourceTick = time.Minute
 	ghTimeout         = time.Minute
 	realizedAttempts  = 720 // one hour for a sleeping Mac
 	dialogAttempts    = 12  // one minute after the session is realized

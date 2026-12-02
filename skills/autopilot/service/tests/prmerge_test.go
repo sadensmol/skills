@@ -110,6 +110,7 @@ func (s *PRMergeTestSuite) TestMerge_UnknownPRIsRefused() {
 
 func (s *PRMergeTestSuite) TestMerge_GHFailurePostsTheError() {
 	s.writeGH("merge-fails", "Pull request acme/acme-api#7 is not mergeable")
+	s.writeGH("view-7.json", `{"state":"OPEN","headRefOid":"abc","mergeable":"MERGEABLE"}`)
 
 	s.Require().NoError(s.merge(prURL))
 
@@ -125,6 +126,23 @@ func (s *PRMergeTestSuite) TestMerge_GHFailurePostsTheError() {
 	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
 	s.Require().NoError(err)
 	s.True(run.EndedAt.IsZero())
+}
+
+func (s *PRMergeTestSuite) TestMerge_ConflictWaitsForTheRunInsteadOfFailing() {
+	s.writeGH("merge-fails", "the merge commit cannot be cleanly created")
+	s.writeGH("view-7.json", `{"state":"OPEN","headRefOid":"abc","mergeable":"CONFLICTING"}`)
+
+	s.Require().NoError(s.merge(prURL))
+
+	s.Empty(s.slack.Posts())
+	updates := s.slack.Updates()
+	s.Require().Len(updates, 2)
+	s.requireCard(updates[0], "Merging…")
+	s.requireCard(updates[1], "Merging once the run resolves the conflict with the base branch…")
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Require().Len(repos, 1)
+	s.True(repos[0].MergeWanted)
 }
 
 func (s *PRMergeTestSuite) refreshCards() {

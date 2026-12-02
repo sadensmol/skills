@@ -35,6 +35,13 @@ The service refuses to start when the folder `.workspace/autopilot` has a mode o
      box has it). The tunnel addresses are public and change at each start: the service redraws the open PR
      cards with the new Test link.
    - Timings, all whole numbers above zero. Defaults: `heartbeat_minutes` 30, `loop_cap` 3, `pr_poll_minutes` 5, `gate_timeout_minutes` 45.
+   - `resources` (optional): the limits of the resource watch. Every minute it reads the free memory (`/proc/meminfo`;
+     on macOS memory counts as free) and the one-minute load per CPU. Above the limits it pauses the newest working
+     run, one per minute, and keeps the oldest working run going. A run in phase `pr` or `blocked` never pauses.
+     Defaults: `memory_critical_percent` 5 (below it a run freezes: SIGSTOP on every process in its worktrees),
+     `memory_high_percent` 12 and `load_high` 1.5 (beyond them a run pauses after its current step),
+     `memory_resume_percent` 25 and `load_resume` 0.9 (within both for `resume_ticks` 3 minutes in a row, the oldest
+     paused run goes on). The memory limits must rise, and `load_resume` must stay below `load_high`.
    Unknown keys are an error.
 
 ## 4. Slack app

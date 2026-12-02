@@ -57,9 +57,18 @@ English, facts first.
 A comment is a record, not a gate. When `autopilot comment` fails, write in the run log
 that the comment failed and why, then go on.
 
+## Child issues
+
+`autopilot subtask <KEY> "<title>" --file <md>` creates a child issue of the run's issue, in
+its team and its Linear project. The file is the child's description. The CLI prints the new
+key and its URL. Create child issues only when the issue or the owner asks for them (for
+example, an R&D issue that ends in follow-up tasks). Create each child once: record its key
+in the run log, and skip a title that the log already holds.
+
 ## Rules
 
 - Never put a secret, a token or an environment value into a comment.
 - Never edit the issue title, description, labels, assignee or project. The service owns
   them.
-- Never create, move or close an issue by yourself.
+- Never create, move or close an issue by yourself. The one exception is a child issue
+  through `autopilot subtask`, when the issue or the owner asks for it.

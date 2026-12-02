@@ -38,6 +38,20 @@ type Settings struct {
 		// cloudflared quick tunnels, for a device that no browser reaches on the network.
 		Tunnel string `yaml:"tunnel"`
 	} `yaml:"test_page"`
+	// Resources are the limits of the resource watch, which pauses runs while the device is short of memory or CPU.
+	Resources struct {
+		// MemoryCriticalPercent of free memory: below it the newest working run freezes at once.
+		MemoryCriticalPercent float64 `yaml:"memory_critical_percent"`
+		// MemoryHighPercent of free memory: below it the newest working run pauses after its current step.
+		MemoryHighPercent float64 `yaml:"memory_high_percent"`
+		// MemoryResumePercent of free memory: above it, with the load below LoadResume, a paused run goes on.
+		MemoryResumePercent float64 `yaml:"memory_resume_percent"`
+		// LoadHigh is the one-minute load per CPU above which the newest working run pauses after its current step.
+		LoadHigh   float64 `yaml:"load_high"`
+		LoadResume float64 `yaml:"load_resume"`
+		// ResumeTicks is how many calm minutes in a row let one paused run go on.
+		ResumeTicks int `yaml:"resume_ticks"`
+	} `yaml:"resources"`
 	RepoPaths          map[string]string `yaml:"repo_paths"`
 	HeartbeatMinutes   int               `yaml:"heartbeat_minutes"`
 	LoopCap            int               `yaml:"loop_cap"`
@@ -89,6 +103,12 @@ func LoadSettings(dir string) (Settings, error) {
 		PRPollMinutes:      5,
 		GateTimeoutMinutes: 45,
 	}
+	s.Resources.MemoryCriticalPercent = 5
+	s.Resources.MemoryHighPercent = 12
+	s.Resources.MemoryResumePercent = 25
+	s.Resources.LoadHigh = 1.5
+	s.Resources.LoadResume = 0.9
+	s.Resources.ResumeTicks = 3
 	if err := decodeStrict(filepath.Join(dir, configFile), &s); err != nil {
 		return Settings{}, err
 	}
@@ -137,6 +157,18 @@ func (s Settings) validate(path string) error {
 		if n.val <= 0 {
 			return fmt.Errorf("key %s must be above zero in %s", n.key, path)
 		}
+	}
+	r := s.Resources
+	if r.MemoryCriticalPercent <= 0 || r.MemoryCriticalPercent >= r.MemoryHighPercent ||
+		r.MemoryHighPercent >= r.MemoryResumePercent || r.MemoryResumePercent > 100 {
+		return fmt.Errorf("keys resources.memory_critical_percent, memory_high_percent and memory_resume_percent "+
+			"must rise from above 0 to at most 100 in %s", path)
+	}
+	if r.LoadResume <= 0 || r.LoadResume >= r.LoadHigh {
+		return fmt.Errorf("key resources.load_resume must be above 0 and below resources.load_high in %s", path)
+	}
+	if r.ResumeTicks <= 0 {
+		return fmt.Errorf("key resources.resume_ticks must be above zero in %s", path)
 	}
 	if s.TestPage.URL != "" && s.TestPage.Tunnel != "" {
 		return fmt.Errorf("key test_page needs url or tunnel, not both, in %s", path)

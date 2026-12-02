@@ -49,7 +49,8 @@ worktree." Then stop and do nothing else.
 | `remote sync-skills [--to-box]`, or "update / sync the remote skills" | remote box: sync the git skill repos both ways (box -> Mac uncommitted, then Mac -> box) | `references/remote.md` → *Sync skills* |
 | `run <KEY>` | run engine | `references/run.md`, then `testing.md`, `feed.md`, `linear-protocol.md` |
 | `PR feedback on <url>: run the follow-up loop` | run engine | `references/run.md` → *PR follow-up* |
-| `autopilot resumed <KEY>: continue the run` | run engine | `references/run.md` → *Continue after a pause* |
+| `autopilot resumed <KEY>: continue the run` (the owner's resume, or the end of a resource pause) | run engine | `references/run.md` → *Continue after a pause* |
+| `autopilot restarted <KEY>: continue the run` | run engine | `references/run.md` → *Inputs and setup*, step 8 |
 | `autopilot owner message on <KEY>: …` | run engine | `references/run.md` → *Owner message* |
 | `autopilot fault <KEY>: <text>` (typed into `auto main` by a run) | control room: fault | `references/control-room.md` → *Faults* |
 | `autopilot test reply <id> …` (typed into `auto main` by the service) | control room: test reply | `references/control-room.md` → *Test replies* |
@@ -121,5 +122,6 @@ installed, go on with this skill alone.
 - **Tracker and chat.** Every Linear and Slack action goes through the `autopilot` CLI.
   Never use a tracker or chat tool or server directly (`references/linear-protocol.md`).
 - **Exit codes of the CLI:** `0` ok, `1` error (the message says why), `2` wrong
-  arguments, `3` the service is down, `75` an ask is still open.
+  arguments, `3` the service is down, `75` an ask is still open, `76` the run is paused
+  for resources (`references/run.md` → *Resource pause*).
 - Plain English in every note, comment and PR text: short sentences, active voice.

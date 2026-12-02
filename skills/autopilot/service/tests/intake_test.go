@@ -1308,3 +1308,73 @@ func (s *IntakeTestSuite) TestIntake_TestCommandThatTagsAutopilot_StartsTheTest(
 	s.Len(s.tests.Started(), 1)
 	s.Empty(s.created)
 }
+
+// onLinkedIssue serves ACM-5 as an existing issue of the product's team.
+func (s *IntakeTestSuite) onLinkedIssue() {
+	s.onLinear(map[string]func(map[string]any) LinearReply{
+		"IssueByKey": func(vars map[string]any) LinearReply {
+			if vars["id"] != "ACM-5" {
+				return LinearReply{Data: map[string]any{"issue": nil}}
+			}
+			return LinearReply{Data: map[string]any{"issue": map[string]any{
+				"id": "iss-5", "identifier": "ACM-5", "title": "Group photos", "url": "https://linear.example/acme/issue/ACM-5/group-photos",
+				"branchName": "me/acm-5-group-photos", "state": map[string]any{"name": "Backlog"}, "description": "the whole plan",
+			}}}
+		},
+	})
+}
+
+func (s *IntakeTestSuite) TestIntake_StartWithALinkToAnIssue_RunsThatIssueAndCreatesNone() {
+	s.onLinkedIssue()
+
+	s.send(ownerMessage("1700000300.000100", "start <https://linear.app/acme/issue/ACM-5/group-photos|linear.app/acme/issue/ACM-5/group-photos>"))
+
+	s.Empty(s.created)
+	started := s.starter.Started()
+	s.Require().Len(started, 1)
+	s.Equal(domain.IssueKey("ACM-5"), started[0].Run.IssueKey)
+	posts := s.slack.Posts()
+	s.Require().Len(posts, 1)
+	s.Contains(posts[0].Blocks, `"value":"ACM-5"`)
+	s.Equal("ACM-5", s.requestRow("1700000300.000100").Issue.Key)
+}
+
+func (s *IntakeTestSuite) TestIntake_StartWithAnIssueKey_RunsThatIssueAndCreatesNone() {
+	s.onLinkedIssue()
+
+	s.send(ownerMessage("1700000300.000200", "<@UBOT> Start acm-5"))
+
+	s.Empty(s.created)
+	started := s.starter.Started()
+	s.Require().Len(started, 1)
+	s.Equal(domain.IssueKey("ACM-5"), started[0].Run.IssueKey)
+}
+
+func (s *IntakeTestSuite) TestIntake_StartWithAnIssueOfAnotherTeam_IsANewRequest() {
+	s.onLinkedIssue()
+
+	s.send(ownerMessage("1700000300.000300", "start OTH-5"))
+
+	s.Require().Len(s.created, 1)
+	s.Equal(0, s.countOps("IssueByKey"))
+}
+
+func (s *IntakeTestSuite) TestIntake_StartWithAMissingIssue_TellsTheThreadAndCreatesNone() {
+	s.onLinkedIssue()
+
+	s.send(ownerMessage("1700000300.000400", "start ACM-404"))
+
+	s.Empty(s.created)
+	s.Empty(s.starter.Started())
+	posts := s.plainPosts()
+	s.Require().Len(posts, 1)
+	s.Contains(posts[0].Text, "ACM-404")
+}
+
+func (s *IntakeTestSuite) TestIntake_StartFollowedByMoreWords_IsANewRequest() {
+	s.onLinkedIssue()
+
+	s.send(ownerMessage("1700000300.000500", "start ACM-5 and also add a map"))
+
+	s.Require().Len(s.created, 1)
+}

@@ -94,6 +94,15 @@ type CreateIssueData struct {
 	LabelIDs    []string
 	StateID     string
 	ProjectID   string
+	// ParentID makes the new issue a child of that issue.
+	ParentID string
+}
+
+// Placement is where an issue lives: its id, its team and its project (empty when it has none).
+type Placement struct {
+	IssueID   string
+	TeamID    string
+	ProjectID string
 }
 
 // Client talks to Linear's GraphQL API with one API key.
@@ -267,6 +276,9 @@ func (c *Client) CreateIssue(ctx context.Context, d CreateIssueData) (Issue, err
 	if d.ProjectID != "" {
 		input["projectId"] = d.ProjectID
 	}
+	if d.ParentID != "" {
+		input["parentId"] = d.ParentID
+	}
 	var data struct {
 		IssueCreate struct {
 			Success bool       `json:"success"`
@@ -281,6 +293,33 @@ func (c *Client) CreateIssue(ctx context.Context, d CreateIssueData) (Issue, err
 		return Issue{}, errors.New("linear CreateIssue: not successful")
 	}
 	return data.IssueCreate.Issue.toIssue(), nil
+}
+
+// IssuePlacement reads the id, the team and the project of the issue with this key.
+func (c *Client) IssuePlacement(ctx context.Context, key string) (Placement, error) {
+	var data struct {
+		Issue *struct {
+			ID   string `json:"id"`
+			Team *struct {
+				ID string `json:"id"`
+			} `json:"team"`
+			Project *struct {
+				ID string `json:"id"`
+			} `json:"project"`
+		} `json:"issue"`
+	}
+	q := `query IssuePlacement($id: String!) { issue(id: $id) { id team { id } project { id } } }`
+	if err := c.do(ctx, "IssuePlacement", q, map[string]any{"id": key}, &data); err != nil {
+		return Placement{}, err
+	}
+	if data.Issue == nil || data.Issue.Team == nil {
+		return Placement{}, fmt.Errorf("linear issue %s: %w", key, domain.ErrNotFound)
+	}
+	p := Placement{IssueID: data.Issue.ID, TeamID: data.Issue.Team.ID}
+	if data.Issue.Project != nil {
+		p.ProjectID = data.Issue.Project.ID
+	}
+	return p, nil
 }
 
 func (c *Client) SetState(ctx context.Context, issueID, stateID string) error {

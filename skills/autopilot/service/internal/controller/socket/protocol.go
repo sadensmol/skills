@@ -14,6 +14,8 @@ const (
 	VerbRed     = "red"
 	VerbGate    = "gate"
 	VerbComment = "comment"
+	// VerbSubtask creates a child issue under the issue of a run.
+	VerbSubtask = "subtask"
 	VerbPR      = "pr"
 	VerbManual  = "manual"
 	VerbRework  = "rework"
@@ -29,7 +31,7 @@ const (
 // Verbs lists every verb the service knows; a verb without a handler answers "not implemented yet".
 var Verbs = []string{
 	VerbPing, VerbPost, VerbStatus, VerbAsk, VerbAskWait, VerbRed, VerbGate,
-	VerbComment, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFix,
+	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFix,
 	VerbTestAnswer, VerbTestBug,
 }
 
@@ -38,6 +40,8 @@ const (
 	CodeOK      = 0
 	CodeError   = 1
 	CodePending = 75
+	// CodePaused refuses a step of a run that the resource watch paused.
+	CodePaused = 76
 )
 
 type Option struct {
