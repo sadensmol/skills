@@ -51,13 +51,13 @@ cases.
 
 The full text of SKILL.md → *Testing*.
 
-- **All local tests run sequentially (MUST FOLLOW).** Start the next command only after
-  the current one exits, across repos, worktrees and sessions. Use one test worker and
-  sequential packages/subtests. This applies to unit, integration and local e2e runs,
-  during implementation, review, finish and retries. Follow the workspace's shared
-  execution lock when it provides one. Keep CI/CD parallel; do not copy local-only
-  scheduling flags into CI/CD configuration. Avoid resource contention and repeated
-  failure diagnosis; do not assume serialization alone reduces model tokens.
+- **Local tests run in parallel, like CI (MUST FOLLOW).** Use the project's own package
+  and subtest parallelism (its CI values, at least 4 workers); never force one worker. A
+  suite of parallel subtests that wait on worker timers runs them one by one at one
+  worker: a 14-minute CI suite then takes over 40 minutes. Several test commands may run
+  at the same time across repos, worktrees and sessions; each suite owns its isolated
+  stack. This applies to unit, integration and local e2e runs, during implementation,
+  review, finish and retries.
 - **Test-first applies to BUG FIXES ONLY (MUST FOLLOW).** The behaviour exists and is
   wrong: write the failing test, watch it fail, then fix. **New logic is
   implementation-first:** write the code, then cover it. Never invoke

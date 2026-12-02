@@ -1,12 +1,14 @@
 # Local check receipts and resource ownership
 
 Use `scripts/run-check.py` for local build, lint and test commands. It logs full output
-under `<base>/.scratch/checks/` and returns one JSON result. Run long commands through
+under `<base>/.scratch/checks/` and returns one JSON result. On a terminal (a test
+session) it streams the command's own output and prints no JSON: a test session shows
+the tests only. Read the result from the receipt and the log. Run long commands through
 the harness's background shell, in the normal companion test session when required.
 
 ```bash
 python3 <task-skill-dir>/scripts/run-check.py --base <base> --repo <repo> \
-  --name lint --resource local-tests --context '<toolchain version and local config identity>' \
+  --name lint --context '<toolchain version and local config identity>' \
   --reuse -- make lint
 ```
 
@@ -31,21 +33,18 @@ python3 <task-skill-dir>/scripts/run-check.py --base <base> --repo <repo> \
 
 The finish gate owns lint. Give reviewers its receipt and log paths with `lint owner:
 gate`; they never run it again. Outside finish, assign one reviewer as the lint owner.
-All local tests use `--resource local-tests`: unit, integration and local e2e runs,
-during implementation, review, finish and retries. Run one command at a time across
-repos, tasks and sessions. Use one worker and sequential packages/subtests: Go
-`-p 1 -parallel 1`, or the test runner's equivalent.
+Local tests run in parallel, like CI: unit, integration and local e2e runs, during
+implementation, review, finish and retries. Use the project's own package and subtest
+parallelism (Go: default `-p`, the `-parallel` value its CI uses, at least 4). Never force
+one worker: a suite of parallel subtests that wait on worker timers then runs them one by
+one, and a 14-minute CI suite takes over 40 minutes. Several test, build and lint commands
+may run at the same time across repos, tasks and sessions; each suite owns its isolated
+stack and teardown. CI/CD keeps its own parallel jobs and workers.
 
-During local code review, build, typecheck and lint commands share this same resource
-and run sequentially too. Review agents may still read code alongside a check. CI/CD
-keeps its parallel jobs and workers. Do not add local scheduling flags or locks to
-CI/CD configurations.
-
-`--resource local-tests` serializes all local tests and local review checks across worktrees.
-It is a host-wide process lock, not a container-count preflight: simultaneous launches
-cannot both acquire it. The lock survives in the child command until it exits, even if
-its coordinator dies. Never delete a live lock file. The OS releases the lock when its
-holders exit. Each suite still owns its isolated stack and teardown.
+`--resource <name>` is for a truly exclusive resource only (one device, one fixed port, one
+shared manual stack). It is a host-wide process lock: simultaneous launches cannot both
+acquire it, and the lock survives in the child command until it exits. Never delete a live
+lock file; the OS releases it when its holders exit.
 
 ## Waiting needs no model
 

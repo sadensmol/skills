@@ -90,7 +90,7 @@ def run(args: argparse.Namespace) -> int:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                print(json.dumps({"status": "QUEUED", "name": args.name}), flush=True)
+                report({"status": "QUEUED", "name": args.name})
                 fcntl.flock(lock, fcntl.LOCK_EX)
             locks.append(lock.fileno())
         before = fingerprint(repos, args.context, command)
@@ -106,51 +106,70 @@ def run(args: argparse.Namespace) -> int:
                 and isinstance(previous.get("log"), str)
                 and Path(previous["log"]).is_file()
             ):
-                print(
-                    json.dumps(
-                        {
-                            "status": "REUSED",
-                            "receipt": str(receipt),
-                            "log": previous["log"],
-                        }
-                    )
+                report(
+                    {
+                        "status": "REUSED",
+                        "receipt": str(receipt),
+                        "log": previous["log"],
+                    }
                 )
                 return 0
 
         receipt.unlink(missing_ok=True)
         log = folder / f"{key}-{time.time_ns()}.log"
-        print(
-            json.dumps({"status": "RUNNING", "log": str(log), "receipt": str(receipt)}),
-            flush=True,
-        )
-        with log.open("wb") as output:
-            result = subprocess.run(
-                command,
-                check=False,
-                cwd=repo,
-                stdout=output,
-                stderr=subprocess.STDOUT,
-                pass_fds=locks,
-            )
+        report({"status": "RUNNING", "log": str(log), "receipt": str(receipt)})
+        returncode = execute(command, repo, log, locks)
         after = fingerprint(repos, args.context, command)
-        passed = result.returncode == 0 and before == after
+        passed = returncode == 0 and before == after
         record = {
             "fingerprint": before,
             "passed": passed,
-            "exit_code": result.returncode,
+            "exit_code": returncode,
             "inputs_unchanged": before == after,
             "log": str(log),
         }
         temporary = receipt.with_suffix(".tmp")
         temporary.write_text(json.dumps(record), encoding="utf-8")
         temporary.replace(receipt)
-        status = "PASS" if passed else "FAIL" if result.returncode else "STALE"
-        print(json.dumps({"status": status, "receipt": str(receipt), **record}))
-        if result.returncode:
+        status = "PASS" if passed else "FAIL" if returncode else "STALE"
+        report({"status": status, "receipt": str(receipt), **record})
+        if returncode:
             return (
-                result.returncode if result.returncode > 0 else 128 - result.returncode
+                returncode if returncode > 0 else 128 - returncode
             )
         return 0 if passed else 3
+
+
+def report(status: dict) -> None:
+    if not sys.stdout.isatty():
+        print(json.dumps(status), flush=True)
+
+
+def execute(command: list[str], repo: Path, log: Path, locks: list[int]) -> int:
+    with log.open("wb") as output:
+        if not sys.stdout.isatty():
+            return subprocess.run(
+                command,
+                check=False,
+                cwd=repo,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                pass_fds=locks,
+            ).returncode
+        process = subprocess.Popen(
+            command,
+            cwd=repo,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            pass_fds=locks,
+        )
+        assert process.stdout is not None
+        for chunk in iter(lambda: process.stdout.read1(65536), b""):
+            output.write(chunk)
+            output.flush()
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+        return process.wait()
 
 
 def main() -> int:

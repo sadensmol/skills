@@ -161,9 +161,9 @@ rules live in `sadensmol-programming-api`.
 
 **Full rules:** read `references/testing.md` before you write a test, compute an expected value, or assert on an error.
 
-- **All local tests run sequentially (MUST FOLLOW).** Run one test command at a time,
-  across repos and sessions, with one worker and sequential packages/subtests. This
-  applies during implementation, review, finish and retries. CI/CD may run in parallel.
+- **Local tests run in parallel, like CI (MUST FOLLOW).** Use the project's own package
+  and subtest parallelism (its CI values, at least 4 workers); never force one worker.
+  Several test commands may run at the same time across repos and sessions.
 - **Test-first applies to BUG FIXES ONLY (MUST FOLLOW).** Does the behaviour already exist
   and misbehave? Yes → test first. No → code first. Never invoke
   `superpowers:test-driven-development` for new functionality.

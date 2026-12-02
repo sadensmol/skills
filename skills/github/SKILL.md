@@ -17,6 +17,24 @@ you write, review or answer. The summary in this skill is not the full rule.
 |---|---|
 | You create, view, update, register or merge a stack of PRs, or decide whether to stack | `references/stacked-prs.md` |
 
+## Public release notes (MUST FOLLOW)
+
+A release description that people outside the team read (a GitHub release, a public API
+changelog for partners) is a short public summary. It is not an engineering diff.
+
+- **Range:** compare the new tag with the last *published* release (`gh release list`, the
+  `Latest` row), not with the previous tag. Unpublished tags in between belong to the new
+  description.
+- **Source:** when the repository keeps a public changelog, take its entries for that range
+  and shorten them. Otherwise read the diff of the public contract (specs, docs), not the code.
+- **Write** one short line per change that the reader sees: a new or changed field, value,
+  endpoint, behaviour or error code. Group the lines by public API or area.
+- **Leave out:** ticket and issue ids, PR numbers, commit SHAs, branch names, internal service
+  and repository names, generated-client and version-string bumps, CI, tooling, build and
+  doc-site changes, "documentation only" notes, and any internal reasoning.
+- **Deliver** only the description text, ready to paste. No analysis, range notes or
+  follow-up remarks around it.
+
 ## Reading Files from GitHub
 
 To read file contents from GitHub repositories, use the GitHub API via `gh` command:

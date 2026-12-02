@@ -156,9 +156,10 @@ on meaning) are in `sadensmol-programming` → *Testing*.
 - Test-data constants: lowercase when local to one test, uppercase when shared.
 - Run tests the way the project defines (`make test`, a script, the editor's test task
   named in the project docs). Only when the project defines no way, use `go test`.
-- Local test commands use `-p 1 -parallel 1`, including retries. Pass them through the
-  project's test entry point. Run commands one at a time across sessions, following
-  the workspace lock. CI/CD keeps its parallel execution.
+- Local test commands run in parallel, like CI: Go's default `-p` and the project's own
+  `-parallel` (the value its CI uses, at least 4). Never force `-p 1` or `-parallel 1`.
+  Pass them through the project's test entry point. Several test commands may run at the
+  same time across sessions; each suite owns its isolated stack.
 - Integration tests (under `tests/`) → read `references/integration-tests.md` (only then).
 
 ## Read on demand

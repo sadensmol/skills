@@ -141,9 +141,9 @@ side" are not passes. **[hook]** the exact commands per repo and language.
   (`references/checks.md`). A successful receipt for identical inputs satisfies this
   gate. Include local dependency repositories and toolchain/environment identity.
   A stash/apply or staging change alone never invalidates a green result.
-- **Sequential local checks.** Run build, typecheck, lint and test commands one at a
-  time, across repos and tasks. Every command shares the host-wide `local-tests`
-  resource. Use Go `-p 1 -parallel 1` for tests, or equivalent single-worker settings.
+- **Parallel local checks.** Build, typecheck, lint and test commands may run at the
+  same time, across repos and tasks, each through `run-check.py`. Tests use the project's
+  own parallelism (Go: default `-p`, the CI `-parallel` value, at least 4).
   The gate owns lint and passes its receipts to reviewers. Read-only review may run
   alongside a check. Wait for all checks and findings before editing. CI/CD keeps its
   parallel execution; these flags and locks apply only locally.

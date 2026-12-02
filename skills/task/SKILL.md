@@ -474,10 +474,11 @@ block, read `references/mermaid.md` and validate every block.
 
 This overrides any workspace skill wording that asks for the whole suite earlier.
 
-- **All local tests run sequentially:** one command at a time across repos, worktrees
-  and sessions, with one worker and sequential packages/subtests. Every local test uses
-  `run-check.py --resource local-tests` (`references/checks.md`), including unit tests,
-  implementation checks and retries. CI/CD may run in parallel.
+- **Local tests run in parallel, like CI:** the project's own package and subtest
+  parallelism (its CI values, at least 4 workers; never one). Several test commands may
+  run at the same time across repos, worktrees and sessions. Every local test goes
+  through `run-check.py` (`references/checks.md`) for its receipt and log, including
+  unit tests, implementation checks and retries.
 - While the functionality is in progress (coding, iterating, fixing a finding, reworking
   after `review`), run **only** the tests that cover the code you change — the test file,
   package, suite or `-run`/`--name` filter, plus direct callers. A full-repo run here is

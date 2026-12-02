@@ -28,8 +28,9 @@ stage, the decision logs, the Q&A log and `pair.py` belong to it.
 
 - **Version check first.** Before every launch, run
   `bash <sadensmol-review-skill-dir>/scripts/plannotator-update.sh check`. When a newer
-  release exists, ask the user whether to update, and update before the launch on yes
-  (`references/plannotator.md` → *Version check before launch*).
+  release exists, ask the user: update now, keep the installed version, or skip that
+  release for the whole workspace (`references/plannotator.md` → *Version check before
+  launch*).
 - **Only through the helper.** Every launch goes through
   `bash <sadensmol-review-skill-dir>/scripts/plannotator-session.sh <args…>` from the
   worktree base, with a result path back to the main session. Never a bare binary.
@@ -46,7 +47,7 @@ stage, the decision logs, the Q&A log and `pair.py` belong to it.
 
 | Script | Does |
 |---|---|
-| `scripts/plannotator-update.sh` | `check` for a newer release; `install` it (only after the user says yes) |
+| `scripts/plannotator-update.sh` | `check` for a newer release; `install` it (only after the user says yes); `skip <v>` for the workspace (only after the user chose it) |
 | `scripts/plannotator-session.sh` | launch in a review companion session; `--status`, `--close` |
 | `scripts/review-snapshot.sh` | code and plan baselines, `delta` / `plan-delta`, guide check and inject |
 | `scripts/guide-open.sh` | opener wrapper: loads the guide, promotes the baseline |

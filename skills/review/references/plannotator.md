@@ -62,13 +62,20 @@ Before every launch, check for a newer release:
 bash <sadensmol-review-skill-dir>/scripts/plannotator-update.sh check
 ```
 
-- `UP_TO_DATE` → launch.
-- `UPDATE_AVAILABLE` → ask the user whether to update now, with the `CURRENT` and
-  `LATEST` versions in the question. On yes, run
-  `bash <sadensmol-review-skill-dir>/scripts/plannotator-update.sh install`, wait for it,
-  and launch after `INSTALLED <v>`. On `INSTALL_FAILED`, report it in one line, then
-  launch the installed version. On no, launch the installed version, and do not ask
-  again for the same `LATEST` version in this session.
+- `UP_TO_DATE` or `SKIPPED` → launch. `SKIPPED` means the workspace skips `LATEST`.
+- `UPDATE_AVAILABLE` → ask the user, with the `CURRENT` and `LATEST` versions in the
+  question. Give three options:
+  1. **Update now** → run
+     `bash <sadensmol-review-skill-dir>/scripts/plannotator-update.sh install`, wait for it,
+     and launch after `INSTALLED <v>`. On `INSTALL_FAILED`, report it in one line, then
+     launch the installed version.
+  2. **Keep `CURRENT`** → launch the installed version. Do not ask again for the same
+     `LATEST` version in this session.
+  3. **Skip `LATEST` (workspace-wide)** → run
+     `bash <sadensmol-review-skill-dir>/scripts/plannotator-update.sh skip <LATEST>`, then
+     launch the installed version. It writes `plannotator.skip_version` to the workspace's
+     `.workspace/workspace.json`, so no session of this workspace asks for that version
+     again. A newer release asks again. On `SKIP_FAILED`, report it in one line and launch.
 - `CHECK_FAILED` → report it in one line and launch. A failed check never blocks a gate.
 - The main session asks, never a runner subagent. A relaunch for a stale `annotate`
   needs no second check in the same turn.
