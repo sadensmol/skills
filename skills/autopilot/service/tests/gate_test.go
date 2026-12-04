@@ -414,10 +414,54 @@ func (s *GateTestSuite) TestGate_TestCountRunsBeforeMutation() {
 	s.Contains(s.stub.OutsBeforeMutation(), "base")
 }
 
+func (s *GateTestSuite) TestGate_TestCountHasItsOwnTimeBoxAfterTheGateTimeBox() {
+	head := s.provenRed(nil)
+	s.uc = s.newGate(2 * time.Second)
+	s.stub.DelayTests("head", 700*time.Millisecond)
+	s.stub.DelayTests("head-again", 700*time.Millisecond)
+	s.stub.DelayTests("base", 1200*time.Millisecond)
+
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+}
+
+func (s *GateTestSuite) TestGate_TestCountTimeBoxHitCouldNotRun() {
+	head := s.provenRed(nil)
+	s.uc = s.newGate(time.Second)
+	s.stub.DelayTests("base", time.Hour)
+
+	verdict := s.runGate(head)
+
+	s.False(verdict.Passed())
+	for _, c := range verdict.Checks {
+		if c.Name == gate.CheckTestCount {
+			s.Equal(domain.CheckCouldNotRun, c.Status, c.Detail)
+			s.Contains(c.Detail, "time box")
+			continue
+		}
+		s.Contains([]domain.CheckStatus{domain.CheckPass, domain.CheckNotApplicable}, c.Status, "%s: %s", c.Name, c.Detail)
+	}
+}
+
 func (s *GateTestSuite) TestGate_FewerTestsThanMainFails() {
 	head := s.provenRed(map[string]string{oldTestFile: ""})
 
 	s.requireOnlyFailing(s.runGate(head), gate.CheckTestCount, "2 tests on the head, 3 on main")
+}
+
+func (s *GateTestSuite) TestGate_MainGainingTestsAfterTheBranchStartPasses() {
+	head := s.provenRed(nil)
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	s.commit("main adds tests", map[string]string{
+		"tests/newer_test.stub": "acme.newer TestA pass\nacme.newer TestB pass\nacme.newer TestC pass\nacme.newer TestD pass\nacme.newer TestE pass\n",
+	})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+
+	verdict := s.runGate(head)
+
+	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckTestCount).Status, checkOf(verdict, gate.CheckTestCount).Detail)
 }
 
 func (s *GateTestSuite) TestGate_NewSkipMarkerFails() {
@@ -881,6 +925,110 @@ func (s *GateTestSuite) TestRed_ReProofDroppingAStoredCriteriaTestIsRefused() {
 
 	s.Require().ErrorIs(err, gate.ErrRefused)
 	s.Contains(err.Error(), "T2")
+}
+
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeOfMainProvesTheNewCriteriaOnTheMergedMain() {
+	s.provenRed(nil)
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	newMain := s.commit("main moves on", map[string]string{"src/core.txt": "core v2\n"})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	const testAddZero = "acme.add.TestAddZero"
+	reworked := s.commit("qa reworks the tests for the merged main", map[string]string{
+		addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddZero needs:src/add.txt\n",
+	})
+	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
+		{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
+		{ID: "T3", Level: engine.LevelUnit, Kind: engine.KindNegative, File: addTestFile, JUnitName: testAddZero},
+	}}}})
+
+	red, err := s.uc.Red(s.Ctx, gateKey, gateRepo, reworked)
+
+	s.Require().NoError(err)
+	s.Equal(newMain, red.BaseSHA)
+	s.Equal(reworked, red.TestsSHA)
+	s.Equal([]string{testAdd, testAddZero}, red.TestIDs)
+	s.Require().Len(red.ReProofs, 1)
+	s.Contains(red.ReProofs[0], newMain)
+	s.Contains(red.ReProofs[0], "main")
+	verdict := s.runGate(reworked)
+	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckRedGreen).Status, checkOf(verdict, gate.CheckRedGreen).Detail)
+}
+
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeOfMainKeepsTheContractOnTheMergedMain() {
+	contract := s.commit("contract stubs", map[string]string{"src/contract.txt": "stub\n"})
+	s.provenRed(nil)
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	newMain := s.commit("main moves on", map[string]string{"src/core.txt": "core v2\n"})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	reworked := s.commit("qa reworks the tests for the merged main", map[string]string{
+		addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddZero needs:src/add.txt\n",
+	})
+	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
+		{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
+		{ID: "T3", Level: engine.LevelUnit, Kind: engine.KindNegative, File: addTestFile, JUnitName: "acme.add.TestAddZero"},
+	}}}})
+
+	red, err := s.uc.Red(s.Ctx, gateKey, gateRepo, reworked)
+
+	s.Require().NoError(err)
+	s.Equal(fmt.Sprintf("%s %s", newMain, contract), s.git(s.checkout, "log", "-1", "--format=%P", red.BaseSHA))
+	s.Equal("stub", s.git(s.checkout, "show", red.BaseSHA+":src/contract.txt"))
+	s.Equal("core v2", s.git(s.checkout, "show", red.BaseSHA+":src/core.txt"))
+	verdict := s.runGate(reworked)
+	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckRedGreen).Status, checkOf(verdict, gate.CheckRedGreen).Detail)
+}
+
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeKeepsBothSidesOfAContractConflict() {
+	s.commit("contract stubs", map[string]string{"src/core.txt": "core\nregister contract api\n"})
+	s.provenRed(nil)
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	s.commit("main moves on", map[string]string{"src/core.txt": "core\nregister main api\n"})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	reworked := s.commit("qa reworks the tests for the merged main", map[string]string{
+		addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddZero needs:src/add.txt\n",
+	})
+	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
+		{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
+		{ID: "T3", Level: engine.LevelUnit, Kind: engine.KindNegative, File: addTestFile, JUnitName: "acme.add.TestAddZero"},
+	}}}})
+
+	red, err := s.uc.Red(s.Ctx, gateKey, gateRepo, reworked)
+
+	s.Require().NoError(err)
+	core := s.git(s.checkout, "show", red.BaseSHA+":src/core.txt")
+	s.Contains(core, "register contract api")
+	s.Contains(core, "register main api")
+}
+
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeOfMainMustBeRedOnTheMergedMain() {
+	s.provenRed(nil)
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	s.commit("main gets the add", map[string]string{"src/add.txt": "add\n"})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	reworked := s.commit("qa drops a test", map[string]string{addTestFile: "acme.add TestAdd needs:src/add.txt\n"})
+	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "adds two numbers", Tests: []engine.TestRef{
+		{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
+	}}}})
+
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, reworked)
+
+	s.Require().ErrorIs(err, gate.ErrNotRed)
+	s.Contains(err.Error(), testAdd+" passes")
+	repos, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Equal(s.qaSHA, repos[0].RedTestsSHA)
 }
 
 func (s *GateTestSuite) TestRed_ReProofIsListedInTheVerdict() {

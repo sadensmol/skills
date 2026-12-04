@@ -6,6 +6,9 @@ type IntakeState string
 const (
 	// IntakeClaimed: the message is taken, no issue is recorded yet.
 	IntakeClaimed IntakeState = "claimed"
+	// IntakeDeciding: the control room decides what the message asks: an answer, a test or an issue. Its answers and
+	// questions keep this state, and every owner reply in the thread goes to the control room too.
+	IntakeDeciding IntakeState = "deciding"
 	// IntakeIssued: the issue exists and is recorded; the run and card are still to do. In a test thread the issue
 	// collects the bugs until the owner replies fix.
 	IntakeIssued IntakeState = "issued"

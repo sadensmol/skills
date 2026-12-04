@@ -112,6 +112,35 @@ func (h *Handler) BlockActions(ctx context.Context, cb slack.InteractionCallback
 					log.Ctx(workCtx).Error().Err(err).Msgf("cannot %s the bugs of %s in thread %s", name, click.IssueKey, click.ThreadTS)
 				}
 			})
+		case slackpost.BoardMergeAction:
+			key, prURL, ok := strings.Cut(action.Value, " ")
+			if !ok {
+				continue
+			}
+			click := BoardMergeClick{IssueKey: key, PRURL: prURL, Row: boardRow(cb, action)}
+			h.pending.Go(func() {
+				workCtx, cancel := context.WithTimeout(h.background, workTimeout)
+				defer cancel()
+				if err := h.board.MergeClick(workCtx, click); err != nil {
+					log.Ctx(workCtx).Error().Err(err).Msgf("cannot merge %s of %s from the status board", click.PRURL, click.IssueKey)
+				}
+			})
+		case slackpost.BoardStopTestAction, slackpost.BoardStopMainTestAction:
+			owner, repo, ok := strings.Cut(action.Value, " ")
+			if !ok {
+				continue
+			}
+			click := BoardStopTestClick{IssueKey: owner, Repo: repo, Row: boardRow(cb, action)}
+			if action.ActionID == slackpost.BoardStopMainTestAction {
+				click = BoardStopTestClick{ThreadTS: owner, Repo: repo, Row: boardRow(cb, action)}
+			}
+			h.pending.Go(func() {
+				workCtx, cancel := context.WithTimeout(h.background, workTimeout)
+				defer cancel()
+				if err := h.board.StopTestClick(workCtx, click); err != nil {
+					log.Ctx(workCtx).Error().Err(err).Msgf("cannot stop the test of %s from the status board", click.Repo)
+				}
+			})
 		case slackpost.StopMainTestAction:
 			threadTS, repo, ok := strings.Cut(action.Value, " ")
 			if !ok {
@@ -126,5 +155,17 @@ func (h *Handler) BlockActions(ctx context.Context, cb slack.InteractionCallback
 				}
 			})
 		}
+	}
+}
+
+// boardRow is the row of the clicked button: the board message and the block that holds the button.
+func boardRow(cb slack.InteractionCallback, action *slack.BlockAction) slackpost.BoardRow {
+	return slackpost.BoardRow{
+		ChannelID: cb.Channel.ID,
+		TS:        cb.Message.Timestamp,
+		ThreadTS:  cb.Message.ThreadTimestamp,
+		Text:      cb.Message.Text,
+		Blocks:    cb.Message.Blocks.BlockSet,
+		BlockID:   action.BlockID,
 	}
 }

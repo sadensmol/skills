@@ -166,7 +166,36 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Waker:    starter,
 		Now:      timeNow,
 	})
-	mux.Register(socket.VerbStatus, socket.PauseGuard(repository.NewRun(db), asks, timeNow, socket.NewStatusHandler(status)))
+	steps := socket.NewSteps()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("cannot find the home folder for the test slot: %w", err)
+	}
+	testSlots := testslot.New(filepath.Join(home, testSlotFolder))
+	resourceWatch := usecase.NewResourceWatch(usecase.ResourceWatchData{
+		Limits: domain.ResourceLimits{
+			MemoryCriticalPercent: settings.Resources.MemoryCriticalPercent,
+			MemoryHighPercent:     settings.Resources.MemoryHighPercent,
+			MemoryResumePercent:   settings.Resources.MemoryResumePercent,
+			LoadHigh:              settings.Resources.LoadHigh,
+			LoadResume:            settings.Resources.LoadResume,
+		},
+		ResumeTicks: settings.Resources.ResumeTicks,
+		Tick:        resourceTick,
+		Sampler:     proc.New(),
+		Processes:   proc.New(),
+		Runs:        repository.NewRun(db),
+		Slack:       poster,
+		Waker:       starter,
+		Tests:       testSlots,
+		Steps:       steps,
+		Sessions:    agtermClient,
+		Guard:       asks,
+		Now:         timeNow,
+		Sleep:       sleepContext,
+	})
+	mux.Register(socket.VerbStatus, socket.PauseGuard(repository.NewRun(db), asks, timeNow,
+		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewStatusHandler(status))))
 	mux.Register(socket.VerbResume, socket.NewResumeHandler(status))
 	mux.Register(socket.VerbPost, socket.NewPostHandler(status))
 	gates := usecase.NewGate(usecase.GateData{
@@ -176,15 +205,13 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Checker:  gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: time.Duration(settings.GateTimeoutMinutes) * time.Minute}),
 		Now:      timeNow,
 	})
-	mux.Register(socket.VerbRed, socket.PauseGuard(repository.NewRun(db), asks, timeNow, socket.NewRedHandler(gates)))
-	mux.Register(socket.VerbGate, socket.PauseGuard(repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates)))
+	mux.Register(socket.VerbRed, socket.PauseGuard(repository.NewRun(db), asks, timeNow,
+		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewRedHandler(gates))))
+	mux.Register(socket.VerbGate, socket.PauseGuard(repository.NewRun(db), asks, timeNow,
+		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates))))
 	ghClient := gh.New("gh", ghTimeout)
 	pageURL, appURLs := openTunnels(ctx, settings, registry)
 	testPages := usecase.NewTestPages(pageURL, registry)
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return fmt.Errorf("cannot find the home folder for the test slot: %w", err)
-	}
 	prTest := usecase.NewPRTest(usecase.PRTestData{
 		Workspace:       registry.AgtermWorkspace,
 		WorkspaceFolder: settings.WorkspaceFolder,
@@ -192,7 +219,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		RepoPath:        settings.RepoPath,
 		Git:             git.New(),
 		Shell:           shell.New(),
-		Slots:           testslot.New(filepath.Join(home, testSlotFolder)),
+		Slots:           testSlots,
+		Priority:        resourceWatch,
 		Slack:           poster,
 		OwnerID:         settings.Owner.SlackUserID,
 		TestPages:       testPages,
@@ -245,25 +273,6 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		}
 	}()
 
-	resourceWatch := usecase.NewResourceWatch(usecase.ResourceWatchData{
-		Limits: domain.ResourceLimits{
-			MemoryCriticalPercent: settings.Resources.MemoryCriticalPercent,
-			MemoryHighPercent:     settings.Resources.MemoryHighPercent,
-			MemoryResumePercent:   settings.Resources.MemoryResumePercent,
-			LoadHigh:              settings.Resources.LoadHigh,
-			LoadResume:            settings.Resources.LoadResume,
-		},
-		ResumeTicks: settings.Resources.ResumeTicks,
-		Tick:        resourceTick,
-		Sampler:     proc.New(),
-		Processes:   proc.New(),
-		Runs:        repository.NewRun(db),
-		Slack:       poster,
-		Waker:       starter,
-		Guard:       asks,
-		Now:         timeNow,
-		Sleep:       sleepContext,
-	})
 	resourceCtx, stopResource := context.WithCancel(ctx)
 	resourceDone := make(chan error, 1)
 	go func() { resourceDone <- resourceWatch.Run(resourceCtx) }()
@@ -326,9 +335,28 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Runs:   repository.NewRun(db),
 	})))
 	mux.Register(socket.VerbCancel, socket.NewCancelHandler(canceller))
+	mux.Register(socket.VerbFinish, socket.NewFinishHandler(usecase.NewFinisher(usecase.FinisherData{
+		Registry: registry,
+		Linear:   linearClient,
+		Slack:    poster,
+		Runs:     repository.NewRun(db),
+		Asks:     asks,
+		Sessions: agtermClient,
+		Guard:    asks,
+		Now:      timeNow,
+	})))
 	testReplies := new(startingIntake)
 	mux.Register(socket.VerbTestAnswer, socket.NewTestAnswerHandler(testReplies))
 	mux.Register(socket.VerbTestBug, socket.NewTestBugHandler(testReplies))
+	mux.Register(socket.VerbRequestAnswer, socket.NewRequestAnswerHandler(testReplies))
+	mux.Register(socket.VerbRequestTest, socket.NewRequestTestHandler(testReplies))
+	mux.Register(socket.VerbRequestIssue, socket.NewRequestIssueHandler(testReplies))
+	mux.Register(socket.VerbStart, socket.NewStartHandler(testReplies))
+	mux.Register(socket.VerbPriority, socket.NewPriorityHandler(usecase.NewRunPriority(usecase.RunPriorityData{
+		Linear: linearClient,
+		Runs:   repository.NewRun(db),
+		Now:    timeNow,
+	})))
 	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
 		GH:        ghClient,
 		OwnerID:   settings.Owner.SlackUserID,
@@ -408,6 +436,15 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	// after the refresh, which draws a PR card without its running test
 	prTest.Resume(ctx, served)
 
+	board := usecase.NewBoard(usecase.BoardData{
+		Linear: linearClient,
+		Slack:  poster,
+		Runs:   repository.NewRun(db),
+		Asks:   repository.NewAsk(db),
+		Tests:  prTest,
+		Merger: prMerge,
+		Now:    timeNow,
+	})
 	intake := usecase.NewIntake(usecase.IntakeData{
 		BotUserID:       auth.UserID,
 		Registry:        registry,
@@ -420,6 +457,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Starter:         starter,
 		Replies:         asks,
 		Tests:           prTest,
+		Board:           board,
 		Usable:          profile.Usable,
 		AgtermWorkspace: registry.AgtermWorkspace,
 		Sessions:        agtermClient,
@@ -438,6 +476,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Canceller:  canceller,
 		Merger:     prMerge,
 		Tester:     prTest,
+		Board:      board,
 	})
 	starter.ReviveStuck(ctx, served)
 	socket := socketmode.New(api)
@@ -456,7 +495,7 @@ func claudeProjects() string {
 	return filepath.Join(config, "projects")
 }
 
-// startingIntake takes the test reply verbs from the start of the socket; the intake exists only after the start
+// startingIntake takes the test reply and request verbs from the start of the socket; the intake exists only after the start
 // checks, so a verb sent before that is refused.
 type startingIntake struct {
 	intake atomic.Pointer[usecase.Intake]
@@ -480,8 +519,40 @@ func (s *startingIntake) FileTestBug(ctx context.Context, id int64, summary, why
 	return intake.FileTestBug(ctx, id, summary, why)
 }
 
+func (s *startingIntake) StartIssue(ctx context.Context, key domain.IssueKey) error {
+	intake := s.intake.Load()
+	if intake == nil {
+		return errIntakeStarting
+	}
+	return intake.StartIssue(ctx, key)
+}
+
+func (s *startingIntake) DecideAnswer(ctx context.Context, id int64, answer string) error {
+	intake := s.intake.Load()
+	if intake == nil {
+		return errIntakeStarting
+	}
+	return intake.DecideAnswer(ctx, id, answer)
+}
+
+func (s *startingIntake) DecideTest(ctx context.Context, id int64, repo string) error {
+	intake := s.intake.Load()
+	if intake == nil {
+		return errIntakeStarting
+	}
+	return intake.DecideTest(ctx, id, repo)
+}
+
+func (s *startingIntake) DecideIssue(ctx context.Context, id int64, title string) error {
+	intake := s.intake.Load()
+	if intake == nil {
+		return errIntakeStarting
+	}
+	return intake.DecideIssue(ctx, id, title)
+}
+
 const (
-	// testReplyFolder, in the settings folder, keeps the files of the test thread replies the control room reads.
+	// testReplyFolder, in the settings folder, keeps the files of the owner messages and test thread replies the control room reads.
 	testReplyFolder   = "test-replies"
 	startPollInterval = 5 * time.Second
 	heartbeatTick     = time.Minute

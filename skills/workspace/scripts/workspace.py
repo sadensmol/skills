@@ -9,7 +9,7 @@ Usage:
       DIR is a git repository. Existing files and keys are kept, never overwritten.
   workspace.py set --folder DIR [--file settings|workspace] <dotted.key> <value>
       set one key of DIR/.workspace/settings.json (default) or workspace.json
-      (value parsed as JSON when it parses)
+      (value parsed as JSON when it parses); a missing .workspace/ (700) or file (600) is created
   workspace.py status --folder DIR
       one line per setup item: "ok <item>" or "missing <item>"; exit 0 either way
   workspace.py register --folder DIR [--name NAME]
@@ -202,9 +202,10 @@ def cmd_init(a):
 
 
 def cmd_set(a):
-    path = paths(os.path.abspath(os.path.expanduser(a.folder)))[a.file]
-    if not os.path.exists(path):
-        fail(f"{path} is missing; run init first")
+    p = paths(os.path.abspath(os.path.expanduser(a.folder)))
+    path = p[a.file]
+    # A missing .workspace/ or file is created, never an error.
+    os.makedirs(p["ws"], mode=0o700, exist_ok=True)
     settings = read_json(path, {})
     try:
         value = json.loads(a.value)

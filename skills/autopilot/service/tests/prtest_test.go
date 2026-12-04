@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"sync"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -43,6 +44,30 @@ type PRTestTestSuite struct {
 	app       *httptest.Server
 	free      uint64
 	slots     string
+	priority  *testPriority
+}
+
+// testPriority counts the tests that took the QA lane; freeze runs on each call, as the freed memory.
+type testPriority struct {
+	mu     sync.Mutex
+	calls  int
+	freeze func()
+}
+
+func (p *testPriority) ForTest(context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	if p.freeze != nil {
+		p.freeze()
+	}
+	return nil
+}
+
+func (p *testPriority) Calls() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
 }
 
 func TestPRTestTestSuite(t *testing.T) {
@@ -53,6 +78,7 @@ func (s *PRTestTestSuite) SetupTest() {
 	s.statusBase.SetupTest()
 	s.workspace = s.T().TempDir()
 	s.free = plenty
+	s.priority = &testPriority{}
 	s.slots = s.T().TempDir()
 	s.app = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
 	s.T().Cleanup(s.app.Close)
@@ -119,6 +145,7 @@ func (s *PRTestTestSuite) testerData(workspace string, registry config.Registry)
 		Git:             git.New(),
 		Shell:           shell.New(),
 		Slots:           testslot.New(s.slots),
+		Priority:        s.priority,
 		Slack:           slackpost.NewPoster(s.slack.API()),
 		OwnerID:         statusOwnerID,
 		TestPages:       usecase.NewTestPages(testPageBase, registry),
@@ -302,6 +329,17 @@ func (s *PRTestTestSuite) TestTest_FailedStartIsShownAndToldInTheThreadWithTheLo
 		_, held, err := testslot.New(s.slots).Current()
 		return err == nil && !held
 	}, 5*time.Second, 10*time.Millisecond)
+}
+
+func (s *PRTestTestSuite) TestTest_StartFreezesTheRunsAndUsesTheMemoryTheyFree() {
+	s.free = 1 << 30
+	s.priority.freeze = func() { s.free = plenty }
+	tester := s.newTester(s.registry(s.appTest()))
+
+	s.click(tester)
+
+	s.Equal(usecase.TestReady, s.settled(tester).Phase)
+	s.Equal(1, s.priority.Calls())
 }
 
 func (s *PRTestTestSuite) TestTest_LowMemoryRefusesTheStart() {

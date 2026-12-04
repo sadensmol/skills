@@ -128,6 +128,25 @@ var specs = map[string]verbSpec{
 	},
 	socket.VerbTestAnswer: testReplySpec(socket.VerbTestAnswer, "answer"),
 	socket.VerbTestBug:    testReplySpec(socket.VerbTestBug, "one-line summary", "why it is a bug"),
+	socket.VerbRequestAnswer: testReplySpec(socket.VerbRequestAnswer, "answer or question"),
+	socket.VerbRequestIssue:  testReplySpec(socket.VerbRequestIssue, "issue title"),
+	socket.VerbRequestTest: {
+		usage: "autopilot request-test <reply id> [<repo>]",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if len(pos) < 1 || len(pos) > 2 {
+				return socket.Request{}, errArgs
+			}
+			id, err := strconv.ParseInt(pos[0], 10, 64)
+			if err != nil || id <= 0 {
+				return socket.Request{}, fmt.Errorf("the reply id must be a positive number: %w", errArgs)
+			}
+			req := socket.Request{Verb: socket.VerbRequestTest, ID: id}
+			if len(pos) == 2 {
+				req.Repo = strings.TrimSpace(pos[1])
+			}
+			return req, nil
+		},
+	},
 	socket.VerbCancel: {
 		usage: "autopilot cancel <KEY>",
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
@@ -135,6 +154,33 @@ var specs = map[string]verbSpec{
 				return socket.Request{}, err
 			}
 			return socket.Request{Verb: socket.VerbCancel, Key: pos[0]}, nil
+		},
+	},
+	socket.VerbStart: {
+		usage: "autopilot start <KEY>",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if err := exactly(1)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbStart, Key: pos[0]}, nil
+		},
+	},
+	socket.VerbPriority: {
+		usage: "autopilot priority <KEY> <urgent|high|medium|low|none>",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if err := exactly(2)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbPriority, Key: pos[0], Text: pos[1]}, nil
+		},
+	},
+	socket.VerbFinish: {
+		usage: "autopilot finish <KEY>",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if err := exactly(1)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbFinish, Key: pos[0]}, nil
 		},
 	},
 	socket.VerbResume: {

@@ -35,14 +35,14 @@ The arguments are the text after `/autopilot`, or the message that loaded this s
 
 **A run worktree never enters the control room (MUST FOLLOW).** Check this before you use
 the table. When a part of the cwd path is `.autopilot-runs`, refuse every control-room
-mode (empty, `status`, `runs`, `logs`, `stop`, `restart`, `cancel <KEY>`, `resume <KEY>`, `remote …`).
+mode (empty, `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `priority <KEY> <level>`, `cancel <KEY>`, `resume <KEY>`, `remote …`).
 Say in one line: "Control-room verbs run only in the `auto main` session, not in a run
 worktree." Then stop and do nothing else.
 
 | Arguments or message | Mode | Read |
 |---|---|---|
 | empty | control room: start | `references/control-room.md` → *Start* |
-| `status`, `runs`, `logs`, `stop`, `restart`, `cancel <KEY>`, `resume <KEY>` | control room: verb | `references/control-room.md` → *Verbs* |
+| `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `priority <KEY> <level>`, `cancel <KEY>`, `resume <KEY>` | control room: verb | `references/control-room.md` → *Verbs* |
 | `remote [--size SIZE]` | remote box: check every step, fix what is missing, show `auto main` | `references/remote.md` → *Remote* |
 | `remote setup <ssh-host> [--port N] [--alias NAME]` | remote box: install or upgrade | `references/remote.md` → *Setup* |
 | `remote migrate [--force]` | remote box: move `.workspace/` in again | `references/remote.md` → *Migrate* |
@@ -53,6 +53,7 @@ worktree." Then stop and do nothing else.
 | `autopilot restarted <KEY>: continue the run` | run engine | `references/run.md` → *Inputs and setup*, step 8 |
 | `autopilot owner message on <KEY>: …` | run engine | `references/run.md` → *Owner message* |
 | `autopilot fault <KEY>: <text>` (typed into `auto main` by a run) | control room: fault | `references/control-room.md` → *Faults* |
+| `autopilot request <id> …` (typed into `auto main` by the service) | control room: request | `references/control-room.md` → *Requests* |
 | `autopilot test reply <id> …` (typed into `auto main` by the service) | control room: test reply | `references/control-room.md` → *Test replies* |
 | `control room: <text>; continue the run` (typed into a run session) | run engine | `references/run.md` → the step that sent the fault |
 

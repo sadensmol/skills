@@ -16,6 +16,13 @@ import (
 type IHeartbeatRuns interface {
 	ListActive(ctx context.Context) ([]domain.Run, error)
 	SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error
+	SetPriority(ctx context.Context, key domain.IssueKey, priority domain.Priority, now time.Time) error
+}
+
+// IHeartbeatLinear reads the Linear status and the priority of the runs' issues.
+type IHeartbeatLinear interface {
+	IMirrorLinear
+	Priorities(ctx context.Context, keys []string) (map[string]int, error)
 }
 
 // IHeartbeatSessions shows the phase of a run under its run session's sidebar row.
@@ -32,7 +39,7 @@ type HeartbeatData struct {
 	Quiet time.Duration
 	// Tick is the pause between two checks of the runs.
 	Tick   time.Duration
-	Linear IMirrorLinear
+	Linear IHeartbeatLinear
 	Runs   IHeartbeatRuns
 	Asks   IOpenAsks
 	Guard  IRunGuard
@@ -71,6 +78,7 @@ func (h *Heartbeat) Tick(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("cannot list runs: %w", err)
 	}
+	h.syncPriorities(ctx, runs)
 	var firstErr error
 	for _, run := range runs {
 		h.showPhase(ctx, run)
@@ -87,9 +95,45 @@ func (h *Heartbeat) Tick(ctx context.Context) error {
 	return firstErr
 }
 
+// syncPriorities copies the Linear priority of each run's issue to the run, so the owner orders the QA lane in Linear.
+// It is best effort: a failed read keeps the stored priorities until the next tick.
+func (h *Heartbeat) syncPriorities(ctx context.Context, runs []domain.Run) {
+	if len(runs) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(runs))
+	for _, run := range runs {
+		keys = append(keys, string(run.IssueKey))
+	}
+	read, err := h.d.Linear.Priorities(ctx, keys)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msg("cannot read the linear priorities of the runs")
+		return
+	}
+	for _, run := range runs {
+		n, ok := read[string(run.IssueKey)]
+		if !ok {
+			continue
+		}
+		priority, err := domain.PriorityOf(n)
+		if err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot use the linear priority of run %s", run.IssueKey)
+			continue
+		}
+		if priority == run.Priority {
+			continue
+		}
+		if err := h.d.Runs.SetPriority(ctx, run.IssueKey, priority, h.d.Now()); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot store the priority of run %s", run.IssueKey)
+			continue
+		}
+		log.Info().Ctx(ctx).Msgf("run %s priority %s -> %s", run.IssueKey, run.Priority, priority)
+	}
+}
+
 // showPhase refreshes the phase line of a run's session. It is best effort: the line only informs the user.
 func (h *Heartbeat) showPhase(ctx context.Context, run domain.Run) {
-	if run.SessionID == "" {
+	if run.SessionID == "" || run.Pause.SessionClosed() {
 		return
 	}
 	line := fmt.Sprintf("phase: %s", run.Phase)

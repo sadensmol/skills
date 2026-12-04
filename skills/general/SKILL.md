@@ -69,8 +69,10 @@ started in a different folder. Read that file before you change a base skill.
 - A base skill can hold a defaults section: a generic workflow for its subject. It reads every
   workspace fact (workspace names, projects, teams, issue prefixes, statuses, channels, repos,
   history) from the workspace registry (`.workspace/settings.json` and `.workspace/projects/<project>.json`). It never writes one down.
-- The user sets the registry up once, when the workspace is created. A missing file or key:
-  stop, name the key and the file path. Never guess a value.
+- The user sets the registry up once, when the workspace is created. A missing folder or
+  file: create it (folder 700, file 600) and go on — never stop or fail on it. A missing
+  key that a skill writes: write it. A missing key that a skill must read: ask the user for
+  the value once, write it, and go on. Never guess a value.
 - A loaded `<workspace>-<name>` skill replaces the defaults section of its subject whole. Do
   not mix the two. Example: `/task` in a workspace with no `<workspace>-task` skill follows the
   default flow of `sadensmol-task` with that workspace's registry. In the `acme` workspace with
@@ -129,8 +131,9 @@ local index `~/.agents/sadensmol-workspaces.json` maps each agterm workspace nam
   (the base directory itself when nothing more specific applies). The agterm hook of
   `sadensmol-workspace` moves a new plain shell there too.
 - A script that needs a working folder and has none of its own uses the base directory.
-4. When the folder or a key is missing, stop. Tell the user the key name and the file path
-   that must hold it. Do not guess a value, and do not use a value from a different workspace.
+4. When the folder or a file is missing, create it and go on. When a key you must read is
+   missing, ask the user for it once and write it. Do not guess a value, and do not use a
+   value from a different workspace.
 5. Print key names only, never the values.
 
 ## Hooks — how a base skill reaches workspace detail

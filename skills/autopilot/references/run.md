@@ -176,6 +176,12 @@ Only the run session commits. Subagents never commit.
    build order). Check every repo with `--role reader`.
 3. Comment the plan summary on the issue (`linear-protocol.md` → *Comments*). The builder's
    final message gives it.
+4. **No code change** (the issue asks only for child issues, such as a story split, or for a
+   written answer): `plan.json` lists no repo. Create the child issues
+   (`linear-protocol.md` → *Child issues*), post the result in the thread, then run
+   `autopilot finish <KEY>`. The service sets the issue and the run to done and closes the
+   sessions. Never wait for the owner to close such a run: no PR merge ever ends it. The
+   service refuses `finish` once the run left `planning` or has a PR.
 
 ### 2. Each changed repo, one after another
 
@@ -310,6 +316,19 @@ first. Nothing of this is the run's choice: never check the device yourself.
   at once (SIGSTOP) and continues them later (SIGCONT). The session does nothing: it goes
   on where it stopped. A test or a gate that ran over its timeout meanwhile fails; run it
   again once.
+- **QA lane.** The device runs one QA or test step at a time: one run in phase `qa`, or one
+  `autopilot red` or `autopilot gate`. Planning, implementing and PR work go on beside it.
+  While the owner tests an app by hand, no run holds the lane. A step that does not get the
+  lane (`autopilot status <KEY> qa`, `autopilot red`, `autopilot gate`) exits `76`: end the
+  turn, and run the same command again after the resume line. When the owner starts a
+  test, a running `red` or `gate` stops and exits `76`. A run that waits for the lane
+  parks: the service closes its session and ends its processes to free the memory. When
+  the lane is free, the service gives it to the waiting run with the highest Linear priority
+  (then the oldest), and starts that session again from its transcript with the
+  resume line (*Inputs and setup*, step 8). A run parked for the owner's test starts again
+  as soon as the test ends. A background tool that a test started in the run base, such
+  as a model server, keeps running while a QA step holds the lane, and the service ends
+  it once no QA step runs or the owner starts a test.
 
 **Exit 76 (MUST FOLLOW):** the command did not run. Write the refused command in the run
 log as the next step, start no subagent and no mission, and end the turn. Never retry it

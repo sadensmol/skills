@@ -1,6 +1,10 @@
 package domain
 
-import "time"
+import (
+	"errors"
+	"fmt"
+	"time"
+)
 
 // RunsFolder is the folder of the workspace folder that holds the worktrees of the runs.
 const RunsFolder = ".autopilot-runs"
@@ -41,6 +45,48 @@ type Run struct {
 	PauseHit bool
 	// PausedPIDs are the processes the resource watch stopped; they get SIGCONT when the run goes on or ends.
 	PausedPIDs []int
+	// Priority is the Linear priority of the issue: a run with a higher one gets the QA lane first.
+	Priority Priority
+}
+
+// Priority is a Linear issue priority, with Linear's numbers: 0 none, 1 urgent, 2 high, 3 medium, 4 low.
+type Priority int
+
+const (
+	PriorityNone   Priority = 0
+	PriorityUrgent Priority = 1
+	PriorityHigh   Priority = 2
+	PriorityMedium Priority = 3
+	PriorityLow    Priority = 4
+)
+
+var priorityNames = map[Priority]string{
+	PriorityNone: "none", PriorityUrgent: "urgent", PriorityHigh: "high", PriorityMedium: "medium", PriorityLow: "low",
+}
+
+// ParsePriority reads a priority name: none, urgent, high, medium or low.
+func ParsePriority(name string) (Priority, error) {
+	for p, n := range priorityNames {
+		if n == name {
+			return p, nil
+		}
+	}
+	return PriorityNone, fmt.Errorf("priority %q: %w", name, ErrInvalidPriority)
+}
+
+// ErrInvalidPriority refuses a priority name or number that Linear does not have.
+var ErrInvalidPriority = errors.New("not a priority: use urgent, high, medium, low or none")
+
+// PriorityOf checks a priority number that Linear sent.
+func PriorityOf(n int) (Priority, error) {
+	if _, ok := priorityNames[Priority(n)]; !ok {
+		return PriorityNone, fmt.Errorf("priority %d: %w", n, ErrInvalidPriority)
+	}
+	return Priority(n), nil
+}
+
+func (p Priority) String() string {
+	return priorityNames[p]
 }
 
 // Pause is how the resource watch holds a run while the device is short of memory or CPU. It is not a phase: the
@@ -53,7 +99,30 @@ const (
 	PauseStep Pause = "step"
 	// PauseFrozen stops every process of the run at once (SIGSTOP).
 	PauseFrozen Pause = "frozen"
+	// PauseLane makes the run wait for the QA lane: the device runs one QA or test step at a time, and none while an
+	// owner's test runs. Its session still lives.
+	PauseLane Pause = "lane"
+	// PauseParked is a run that waits for the QA lane with its session closed and its processes ended, so their
+	// memory is free. The session starts again from its transcript when the lane is free.
+	PauseParked Pause = "parked"
+	// PauseTest is a run parked for an owner's test: its session starts again as soon as the test ends.
+	PauseTest Pause = "test"
 )
+
+// Frozen reports whether the processes of the run are stopped.
+func (p Pause) Frozen() bool {
+	return p == PauseFrozen
+}
+
+// SessionClosed reports whether the pause closed the run's session; the resume starts it again.
+func (p Pause) SessionClosed() bool {
+	return p == PauseParked || p == PauseTest
+}
+
+// WaitsForLane reports whether the run waits for the QA lane.
+func (p Pause) WaitsForLane() bool {
+	return p == PauseLane || p == PauseParked || p == PauseTest
+}
 
 // RedBase binds a repo's red proof to two SHAs: the commit before QA's tests and the commit that adds them.
 // TestIDs are the JUnit ids that failed by assertion on the base; the gate needs them to pass on the head.

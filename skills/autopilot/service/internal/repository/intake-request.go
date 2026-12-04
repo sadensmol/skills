@@ -42,6 +42,16 @@ ON CONFLICT (channel_id, request_ts) DO NOTHING`,
 	return r.Find(ctx, channelID, requestTS)
 }
 
+// SetTestRepo makes the message a test command of repo.
+func (r *IntakeRequest) SetTestRepo(ctx context.Context, channelID, requestTS, repo string, now time.Time) error {
+	result, err := r.db.ExecContext(ctx, `UPDATE intake_request SET test_repo = ?, updated_at = ? WHERE channel_id = ? AND request_ts = ?`,
+		repo, formatTime(now), channelID, requestTS)
+	if err != nil {
+		return fmt.Errorf("cannot set the test repo of request %s in %s: %w", requestTS, channelID, err)
+	}
+	return requireAffected(result, fmt.Sprintf("request %s in %s", requestTS, channelID))
+}
+
 // Find returns the row of a message, or domain.ErrNotFound when intake never took it.
 func (r *IntakeRequest) Find(ctx context.Context, channelID, requestTS string) (domain.IntakeRequest, error) {
 	req := domain.IntakeRequest{ChannelID: channelID, RequestTS: requestTS}

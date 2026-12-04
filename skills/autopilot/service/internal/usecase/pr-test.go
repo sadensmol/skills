@@ -25,7 +25,14 @@ const (
 	testsFolder = ".autopilot-tests"
 	// minTestMemory is the free memory a test start needs: a board that runs out of memory stops answering.
 	minTestMemory = 3 << 30
+	// memoryPolls is how many poll intervals a test start waits for the memory that the frozen runs free.
+	memoryPolls = 24
 )
+
+// ITestPriority gives an owner's test the whole device: it takes the QA lane from every run.
+type ITestPriority interface {
+	ForTest(ctx context.Context) error
+}
 
 // TestPhase is where the test of a PR is.
 type TestPhase string
@@ -121,6 +128,7 @@ type PRTestData struct {
 	Git             ITestGit
 	Shell           ITestShell
 	Slots           ITestSlots
+	Priority        ITestPriority
 	Slack           ITestSlack
 	// OwnerID and TestPages redraw the PR card, which shows the running test.
 	OwnerID   string
@@ -286,6 +294,30 @@ func (t *PRTest) StopCurrent(ctx context.Context) (bool, error) {
 // State is the test state of a run's repo; false when no test was clicked since the service started.
 func (t *PRTest) State(key domain.IssueKey, repo string) (TestState, bool) {
 	return t.stateOf(testKey(key, repo))
+}
+
+// RunningTest is the test of this service that holds the device slot, and how far it got.
+type RunningTest struct {
+	Slot  domain.TestSlot
+	State TestState
+}
+
+// Running is the test of this service that holds the device slot; false when the slot is free or a test of another
+// service holds it.
+func (t *PRTest) Running() (RunningTest, bool, error) {
+	slot, ok, err := t.d.Slots.Current()
+	if err != nil {
+		return RunningTest{}, false, fmt.Errorf("cannot read the test slot: %w", err)
+	}
+	if !ok || slot.Workspace != t.d.Workspace {
+		return RunningTest{}, false, nil
+	}
+	k := testKey(slot.IssueKey, slot.Repo)
+	if slot.IssueKey == "" {
+		k = mainTestKey(slot.ThreadTS, slot.Repo)
+	}
+	state, _ := t.stateOf(k)
+	return RunningTest{Slot: slot, State: state}, true, nil
 }
 
 func (t *PRTest) stateOf(k string) (TestState, bool) {
@@ -471,12 +503,11 @@ func (t *PRTest) start(ctx context.Context, k string, repo config.Repo, d startD
 	if err != nil {
 		return "", fmt.Errorf("cannot check out %s: %w", d.ref, err)
 	}
-	free, err := t.d.FreeMemory()
-	if err != nil {
-		return "", fmt.Errorf("cannot read the free memory: %w", err)
+	if err := t.d.Priority.ForTest(ctx); err != nil {
+		log.Error().Ctx(ctx).Err(err).Msgf("cannot freeze the runs for the test of %s", repo.Name)
 	}
-	if free < minTestMemory {
-		return "", fmt.Errorf("only %d MiB of memory is free, a test needs %d MiB: stop the other stack first", free>>20, minTestMemory>>20)
+	if err := t.waitMemory(ctx); err != nil {
+		return "", err
 	}
 	t.setState(k, TestState{Phase: TestStarting, Detail: "building and starting the app"})
 	if err := t.d.Shell.RunIn(ctx, d.slot.Dir, logPath, repo.Test.Start); err != nil {
@@ -489,6 +520,25 @@ func (t *PRTest) start(ctx context.Context, k string, repo config.Repo, d startD
 		}
 		if err := t.d.Sleep(ctx, t.d.PollInterval); err != nil {
 			return "", fmt.Errorf("the app at %s did not answer in time", repo.Test.Probe())
+		}
+	}
+}
+
+// waitMemory waits until minTestMemory is free, while the red proofs and gates of the frozen runs end.
+func (t *PRTest) waitMemory(ctx context.Context) error {
+	for poll := 0; ; poll++ {
+		free, err := t.d.FreeMemory()
+		if err != nil {
+			return fmt.Errorf("cannot read the free memory: %w", err)
+		}
+		if free >= minTestMemory {
+			return nil
+		}
+		if poll == memoryPolls {
+			return fmt.Errorf("only %d MiB of memory is free with every run frozen, a test needs %d MiB: stop the other stack first", free>>20, minTestMemory>>20)
+		}
+		if err := t.d.Sleep(ctx, t.d.PollInterval); err != nil {
+			return err
 		}
 	}
 }

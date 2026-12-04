@@ -86,16 +86,72 @@ func (s *System) Sample(ctx context.Context) (domain.Resources, error) {
 // Under lists the processes whose working folder is dir or inside it, with all their descendants. The service
 // itself and its ancestors are never listed.
 func (s *System) Under(ctx context.Context, dir string) ([]int, error) {
+	found, _, err := under(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	return sortedKeys(found, func(int) bool { return true }), nil
+}
+
+// Tools lists the processes of Under that run detached from any session: each tree whose root the system adopted,
+// such as a model server that a test started in the background. Other sessions may still use such a tool.
+func (s *System) Tools(ctx context.Context, dir string) ([]int, error) {
+	found, parents, err := under(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	rootOf := func(pid int) int {
+		for found[parents[pid]] {
+			pid = parents[pid]
+		}
+		return pid
+	}
+	sessions := map[int]bool{}
+	for pid := range found {
+		if sessionProgram(pid) {
+			sessions[rootOf(pid)] = true
+		}
+	}
+	return sortedKeys(found, func(pid int) bool {
+		root := rootOf(pid)
+		return !sessions[root] && adopter(parents[root])
+	}), nil
+}
+
+// a terminal host such as zmx also hangs under the user's systemd, so a tree that holds the
+// session's own program is the run session, never a tool
+func sessionProgram(pid int) bool {
+	comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+	if err != nil {
+		return false
+	}
+	switch strings.TrimSpace(string(comm)) {
+	case "zmx", "claude", "opencode":
+		return true
+	}
+	return false
+}
+
+// adopter reports whether pid adopts orphans: init, or a service manager that is a child subreaper.
+func adopter(pid int) bool {
+	if pid <= 1 {
+		return true
+	}
+	comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+	return err == nil && strings.TrimSpace(string(comm)) == "systemd"
+}
+
+func under(ctx context.Context, dir string) (map[int]bool, map[int]int, error) {
 	if real, err := filepath.EvalSymlinks(dir); err == nil {
 		dir = real
 	}
 	parents, err := parentsOf(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	cwds, err := cwdsOf(ctx, parents)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	children := map[int][]int{}
 	for pid, ppid := range parents {
@@ -121,12 +177,18 @@ func (s *System) Under(ctx context.Context, dir string) ([]int, error) {
 			walk(pid)
 		}
 	}
+	return found, parents, nil
+}
+
+func sortedKeys(found map[int]bool, keep func(pid int) bool) []int {
 	pids := make([]int, 0, len(found))
 	for pid := range found {
-		pids = append(pids, pid)
+		if keep(pid) {
+			pids = append(pids, pid)
+		}
 	}
 	slices.Sort(pids)
-	return pids, nil
+	return pids
 }
 
 // Stop sends SIGSTOP to each process; a process that is gone is skipped.
@@ -137,6 +199,11 @@ func (s *System) Stop(pids []int) error {
 // Continue sends SIGCONT to each process; a process that is gone is skipped.
 func (s *System) Continue(pids []int) error {
 	return signal(pids, syscall.SIGCONT)
+}
+
+// Kill sends SIGKILL to each process; a process that is gone is skipped.
+func (s *System) Kill(pids []int) error {
+	return signal(pids, syscall.SIGKILL)
 }
 
 func signal(pids []int, sig syscall.Signal) error {

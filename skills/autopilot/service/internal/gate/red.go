@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/rs/zerolog/log"
 
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/engine"
@@ -15,11 +18,13 @@ import (
 )
 
 // RedData is what one red proof needs. SHA is the commit that adds QA's tests; its first parent is the red base.
-// Previous is the repo's stored proof when this is a re-proof: it keeps that proof's red base.
+// Previous is the repo's stored proof when this is a re-proof: it keeps that proof's red base, unless SHA merged
+// newer commits of DefaultBranch.
 type RedData struct {
-	Checkout  string
-	SHA       string
-	Previous  domain.RedBase
+	Checkout      string
+	SHA           string
+	Previous      domain.RedBase
+	DefaultBranch string
 	RunBase   string
 	Overrides map[string]string
 	Out       string
@@ -33,7 +38,8 @@ type RedResult struct {
 
 // Red applies only QA's test files of SHA onto the red base and runs the tests there. Every criterion test in
 // those files must fail by assertion: an error, a skip, a pass or a missing testcase is ErrNotRed. A re-proof must
-// keep every QA test file, red test and criterion test of the previous proof.
+// keep every QA test file, red test and criterion test of the previous proof. A re-proof after a merge of newer
+// default branch commits proves the whole criteria set again, on the merged default branch commit plus the contract.
 func (g *Gate) Red(ctx context.Context, d RedData) (RedResult, error) {
 	proof, changed, err := g.red(ctx, d)
 	return RedResult{Proof: proof, ChangedQAFiles: changed}, err
@@ -60,10 +66,21 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, er
 	if len(ids) == 0 {
 		return domain.RedBase{}, nil, fmt.Errorf("%w: no criterion test of run/criteria.json is in a QA test file of %s at %s", ErrRefused, d.Checkout, sha)
 	}
-	if problems := droppedFromProof(d.Previous, files, tests); len(problems) > 0 {
-		return domain.RedBase{}, nil, fmt.Errorf("%w: a re-proof keeps every test of the proof at %s:\n  - %s", ErrRefused, d.Previous.TestsSHA, strings.Join(problems, "\n  - "))
+	base := d.Previous.BaseSHA
+	if d.Previous.TestsSHA != "" {
+		merged, err := mergedDefault(ctx, d.Checkout, sha, d.DefaultBranch, d.Previous.BaseSHA)
+		if err != nil {
+			return domain.RedBase{}, nil, err
+		}
+		if merged != "" {
+			if base, err = mergedBase(ctx, d.Checkout, merged, d.Previous.BaseSHA); err != nil {
+				return domain.RedBase{}, nil, err
+			}
+		} else if problems := droppedFromProof(d.Previous, files, tests); len(problems) > 0 {
+			return domain.RedBase{}, nil, fmt.Errorf("%w: a re-proof keeps every test of the proof at %s:\n  - %s", ErrRefused, d.Previous.TestsSHA, strings.Join(problems, "\n  - "))
+		}
 	}
-	parent, err := redBase(ctx, d.Checkout, sha, d.Previous.BaseSHA)
+	parent, err := redBase(ctx, d.Checkout, sha, base)
 	if err != nil {
 		return domain.RedBase{}, nil, err
 	}
@@ -153,14 +170,125 @@ func redBase(ctx context.Context, checkout, sha, base string) (string, error) {
 		}
 		return parent, nil
 	}
-	if _, err := git(ctx, checkout, "merge-base", "--is-ancestor", "--end-of-options", base, sha); err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 {
-			return "", fmt.Errorf("%w: the red base %s is not an ancestor of %s", ErrRefused, base, sha)
+	parents, err := git(ctx, checkout, "rev-list", "--no-walk", "--parents", "--end-of-options", base)
+	if err != nil {
+		return "", fmt.Errorf("cannot read the red base %s: %w", base, err)
+	}
+	// a red base built after a merge is not on the branch, but its parents are
+	tips := []string{base}
+	if fields := strings.Fields(parents); builtRedBase(ctx, checkout, base) && len(fields) > 1 {
+		tips = fields[1:]
+	}
+	for _, tip := range tips {
+		if _, err := git(ctx, checkout, "merge-base", "--is-ancestor", "--end-of-options", tip, sha); err != nil {
+			var exit *exec.ExitError
+			if errors.As(err, &exit) && exit.ExitCode() == 1 {
+				return "", fmt.Errorf("%w: the red base %s is not an ancestor of %s", ErrRefused, tip, sha)
+			}
+			return "", fmt.Errorf("cannot compare the red base %s with %s: %w", tip, sha, err)
 		}
-		return "", fmt.Errorf("cannot compare the red base %s with %s: %w", base, sha, err)
 	}
 	return base, nil
+}
+
+const redBaseSubject = "autopilot red base:"
+
+// builtRedBase tells whether commit is a red base that mergedBase wrote: its parents are the merged default branch
+// commit and the branch commit with the contract
+func builtRedBase(ctx context.Context, checkout, commit string) bool {
+	subject, err := git(ctx, checkout, "log", "-1", "--format=%s", "--end-of-options", commit)
+	return err == nil && strings.HasPrefix(subject, redBaseSubject)
+}
+
+// mergeTree merges the red base previous with merged. A conflict, such as both sides adding a line at one place,
+// is merged again keeping the lines of both sides. It is empty when even that conflicts, as a binary file does.
+func mergeTree(ctx context.Context, checkout, previous, merged string) (string, error) {
+	tree, err := git(ctx, checkout, "merge-tree", "--write-tree", "--no-messages", previous, merged)
+	if err == nil {
+		return strings.Fields(tree)[0], nil
+	}
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		return "", fmt.Errorf("cannot merge the red base %s with %s: %w", previous, merged, err)
+	}
+	attributes, err := os.CreateTemp("", "autopilot-union-*")
+	if err != nil {
+		return "", fmt.Errorf("cannot write the union merge attributes: %w", err)
+	}
+	defer func() {
+		if err := os.Remove(attributes.Name()); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot remove %s", attributes.Name())
+		}
+	}()
+	_, err = attributes.WriteString("* merge=union\n")
+	if closeErr := attributes.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", fmt.Errorf("cannot write the union merge attributes: %w", err)
+	}
+	tree, err = git(ctx, checkout, "-c", fmt.Sprintf("core.attributesFile=%s", attributes.Name()),
+		"merge-tree", "--write-tree", "--no-messages", previous, merged)
+	if err == nil {
+		return strings.Fields(tree)[0], nil
+	}
+	if errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return "", nil
+	}
+	return "", fmt.Errorf("cannot merge the red base %s with %s: %w", previous, merged, err)
+}
+
+// mergedBase is the red base of a re-proof after a merge: the merged default branch commit with the branch's
+// work before QA's tests (the contract stubs) on top, since QA's tests import those stubs. It is merged itself
+// when the previous red base is part of the default branch, and the previous red base when the two cannot merge.
+func mergedBase(ctx context.Context, checkout, merged, previous string) (string, error) {
+	if _, err := git(ctx, checkout, "merge-base", "--is-ancestor", "--end-of-options", previous, merged); err == nil {
+		return merged, nil
+	}
+	tree, err := mergeTree(ctx, checkout, previous, merged)
+	if err != nil {
+		return "", err
+	}
+	if tree == "" {
+		return previous, nil
+	}
+	contract := previous
+	if builtRedBase(ctx, checkout, previous) {
+		if contract, err = git(ctx, checkout, "rev-parse", "--verify", "--end-of-options", fmt.Sprintf("%s^2", previous)); err != nil {
+			return "", fmt.Errorf("cannot read the contract commit of the red base %s: %w", previous, err)
+		}
+	}
+	commit, err := git(ctx, checkout, "-c", "user.name=autopilot", "-c", "user.email=autopilot@localhost",
+		"commit-tree", tree, "-p", merged, "-p", contract,
+		"-m", fmt.Sprintf("%s %s with the contract of %s", redBaseSubject, merged, contract))
+	if err != nil {
+		return "", fmt.Errorf("cannot write the red base of %s and %s: %w", merged, previous, err)
+	}
+	if _, err := git(ctx, checkout, "update-ref", fmt.Sprintf("refs/autopilot/red-base/%s", commit), commit); err != nil {
+		return "", fmt.Errorf("cannot keep the red base %s: %w", commit, err)
+	}
+	return commit, nil
+}
+
+// mergedDefault is the newest default branch commit that sha merged, when the red base base does not hold it yet;
+// it is empty when sha merged nothing newer of the default branch than base already has.
+func mergedDefault(ctx context.Context, checkout, sha, branch, base string) (string, error) {
+	tip, err := fetchDefault(ctx, checkout, branch)
+	if err != nil {
+		return "", err
+	}
+	merged, err := git(ctx, checkout, "merge-base", "--end-of-options", sha, tip)
+	if err != nil {
+		return "", fmt.Errorf("cannot find the merge base of %s and origin/%s: %w", sha, branch, err)
+	}
+	if _, err := git(ctx, checkout, "merge-base", "--is-ancestor", "--end-of-options", merged, base); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return merged, nil
+		}
+		return "", fmt.Errorf("cannot compare %s with the red base %s: %w", merged, base, err)
+	}
+	return "", nil
 }
 
 type redRunData struct {

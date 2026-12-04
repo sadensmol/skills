@@ -38,8 +38,10 @@ type fakeDevice struct {
 	mu        sync.Mutex
 	sample    domain.Resources
 	pids      map[string][]int
+	tools     map[string][]int
 	stopped   []int
 	continued []int
+	killed    []int
 }
 
 func (d *fakeDevice) Sample(context.Context) (domain.Resources, error) {
@@ -68,6 +70,31 @@ func (d *fakeDevice) Continue(pids []int) error {
 	return nil
 }
 
+func (d *fakeDevice) Tools(_ context.Context, dir string) ([]int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]int(nil), d.tools[dir]...), nil
+}
+
+func (d *fakeDevice) Kill(pids []int) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.killed = append(d.killed, pids...)
+	return nil
+}
+
+type fakeCloser struct {
+	mu     sync.Mutex
+	closed []string
+}
+
+func (c *fakeCloser) Close(_ context.Context, sessionID string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed = append(c.closed, sessionID)
+	return nil
+}
+
 type fakeWaker struct {
 	lines []string
 }
@@ -77,10 +104,32 @@ func (w *fakeWaker) Deliver(_ context.Context, key domain.IssueKey, line string)
 	return nil
 }
 
+// fakeTestSlot is the device test slot.
+type fakeTestSlot struct {
+	mu   sync.Mutex
+	slot domain.TestSlot
+	held bool
+}
+
+func (t *fakeTestSlot) Current() (domain.TestSlot, bool, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.slot, t.held, nil
+}
+
+func (t *fakeTestSlot) set(held bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.slot, t.held = domain.TestSlot{Workspace: "acme", Repo: "widgets-app"}, held
+}
+
 type ResourceTestSuite struct {
 	statusBase
 	device *fakeDevice
 	waker  *fakeWaker
+	tests  *fakeTestSlot
+	steps  *socket.Steps
+	closer *fakeCloser
 	watch  *usecase.ResourceWatch
 }
 
@@ -91,8 +140,11 @@ func TestResourceTestSuite(t *testing.T) {
 func (s *ResourceTestSuite) SetupTest() {
 	s.statusBase.SetupTest()
 	s.Require().NoError(s.runs.End(s.Ctx, statusRunKey, s.Clock.Now()))
-	s.device = &fakeDevice{sample: calmDevice, pids: map[string][]int{}}
+	s.device = &fakeDevice{sample: calmDevice, pids: map[string][]int{}, tools: map[string][]int{}}
 	s.waker = &fakeWaker{}
+	s.tests = &fakeTestSlot{}
+	s.steps = socket.NewSteps()
+	s.closer = &fakeCloser{}
 	for i, key := range []domain.IssueKey{oldRunKey, midRunKey, newRunKey} {
 		s.Clock.Advance(time.Minute)
 		_, err := s.runs.Create(s.Ctx, domain.Run{
@@ -113,6 +165,9 @@ func (s *ResourceTestSuite) SetupTest() {
 		Runs:        s.runs,
 		Slack:       slackpost.NewPoster(s.slack.API()),
 		Waker:       s.waker,
+		Tests:       s.tests,
+		Steps:       s.steps,
+		Sessions:    s.closer,
 		Guard:       s.newAsk(),
 		Now:         s.Clock.Now,
 		Sleep: func(ctx context.Context, d time.Duration) error {
@@ -286,4 +341,221 @@ func (s *ResourceTestSuite) TestTheRunsListShowsThePause() {
 
 	s.Contains(resp.Output, "ACM-3\timplementing\twidgets\tpaused (step)\n")
 	s.Contains(resp.Output, "ACM-1\timplementing\twidgets\n")
+}
+
+// lane wraps handler in the QA lane of the watch.
+func (s *ResourceTestSuite) lane(handler socket.HandlerFunc) socket.HandlerFunc {
+	return socket.QALane(s.watch, s.steps, s.runs, s.newAsk(), s.Clock.Now, handler)
+}
+
+// runningGate starts a gate of key that runs until it is stopped, and returns its answer.
+func (s *ResourceTestSuite) runningGate(key domain.IssueKey) <-chan socket.Response {
+	started := make(chan struct{})
+	answer := make(chan socket.Response, 1)
+	gate := s.lane(func(ctx context.Context, _ socket.Request) socket.Response {
+		close(started)
+		<-ctx.Done()
+		return socket.Response{Code: socket.CodeError, Error: "gate stopped"}
+	})
+	go func() { answer <- gate(s.Ctx, socket.Request{Verb: socket.VerbGate, Key: string(key)}) }()
+	select {
+	case <-started:
+	case resp := <-answer:
+		s.FailNow("the gate did not start", resp.Error)
+	}
+	return answer
+}
+
+func (s *ResourceTestSuite) enterQA(key domain.IssueKey) socket.Response {
+	return s.lane(func(ctx context.Context, req socket.Request) socket.Response {
+		s.Require().NoError(s.runs.SetPhase(ctx, domain.IssueKey(req.Key), "qa", s.Clock.Now()))
+		return socket.Response{}
+	})(s.Ctx, socket.Request{Verb: socket.VerbStatus, Key: string(key), Phase: "qa"})
+}
+
+func (s *ResourceTestSuite) TestOnlyOneRunEntersQA() {
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+
+	resp := s.enterQA(oldRunKey)
+
+	s.Equal(socket.CodePaused, resp.Code)
+	s.Contains(resp.Error, "ACM-3 is in QA")
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: domain.PauseLane, midRunKey: "", newRunKey: ""}, s.pauses())
+}
+
+func (s *ResourceTestSuite) TestPlanningAndImplementingGoOnBesideQA() {
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, oldRunKey, "planning", s.Clock.Now()))
+
+	s.tick(calmDevice)
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: ""}, s.pauses())
+}
+
+func (s *ResourceTestSuite) TestARedProofWaitsWhileAnotherRunIsInQA() {
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+
+	resp := s.lane(func(context.Context, socket.Request) socket.Response {
+		return socket.Response{Output: "red ran"}
+	})(s.Ctx, socket.Request{Verb: socket.VerbRed, Key: string(oldRunKey)})
+
+	s.Equal(socket.CodePaused, resp.Code)
+	s.Equal(domain.PauseLane, s.pauses()[oldRunKey])
+}
+
+func (s *ResourceTestSuite) TestRunsAlreadyInQAKeepOnlyTheOldestAndParkTheRest() {
+	for _, key := range []domain.IssueKey{oldRunKey, midRunKey, newRunKey} {
+		s.Require().NoError(s.runs.SetPhase(s.Ctx, key, "qa", s.Clock.Now()))
+	}
+
+	s.tick(calmDevice)
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: domain.PauseParked, newRunKey: domain.PauseParked}, s.pauses())
+	s.ElementsMatch([]int{201, 202, 301, 302}, s.device.killed)
+	s.ElementsMatch([]string{"sess-ACM-2", "sess-ACM-3"}, s.closer.closed)
+}
+
+func (s *ResourceTestSuite) TestARefusedRunParksWhileTheLaneStaysTaken() {
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
+
+	s.tick(calmDevice)
+
+	s.Equal(domain.PauseParked, s.pauses()[oldRunKey])
+	s.Equal([]string{"sess-ACM-1"}, s.closer.closed)
+}
+
+func (s *ResourceTestSuite) TestAParkedRunStartsAgainWithTheResumeLineWhenTheLaneIsFree() {
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
+	s.tick(calmDevice)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "review", s.Clock.Now()))
+
+	s.tick(calmDevice)
+
+	s.Equal(domain.PauseNone, s.pauses()[oldRunKey])
+	s.Equal([]string{"ACM-1: autopilot resumed ACM-1: continue the run"}, s.waker.lines)
+}
+
+func (s *ResourceTestSuite) TestTheLaneGoesToTheOldestWaitingRunWhenQAEnds() {
+	s.Equal(socket.CodeOK, s.enterQA(midRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, midRunKey, "review", s.Clock.Now()))
+
+	s.tick(busyDevice)
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: domain.PauseLane}, s.pauses())
+	s.Equal([]string{"ACM-1: autopilot resumed ACM-1: continue the run"}, s.waker.lines)
+}
+
+func (s *ResourceTestSuite) TestAnOwnersTestFreezesTheQARunAndStopsItsGate() {
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	gate := s.runningGate(oldRunKey)
+	s.tests.set(true)
+
+	s.Require().NoError(s.watch.ForTest(s.Ctx))
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: domain.PauseTest, midRunKey: "", newRunKey: ""}, s.pauses())
+	s.ElementsMatch([]int{101, 102}, s.device.killed)
+	resp := <-gate
+	s.Equal(socket.CodePaused, resp.Code, resp.Error)
+	s.Contains(s.texts(), "⏸️ ACM-1 waits for the QA lane: the owner tests widgets-app on the device. Its session is closed to free the memory, and it starts again when the test ends.")
+}
+
+func (s *ResourceTestSuite) TestAnOwnersTestStopsARedProofOutsideQA() {
+	gate := s.runningGate(newRunKey)
+	s.tests.set(true)
+
+	s.tick(calmDevice)
+
+	s.Equal(socket.CodePaused, (<-gate).Code)
+	s.Equal(domain.PauseTest, s.pauses()[newRunKey])
+	s.Equal([]string{"sess-ACM-3"}, s.closer.closed)
+}
+
+func (s *ResourceTestSuite) TestNoRunEntersQAWhileTheOwnerTests() {
+	s.tests.set(true)
+
+	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
+}
+
+func (s *ResourceTestSuite) TestTheEndOfATestGivesTheLaneBack() {
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	gate := s.runningGate(oldRunKey)
+	s.tests.set(true)
+	s.tick(calmDevice)
+	<-gate
+	s.tests.set(false)
+
+	s.tick(busyDevice)
+
+	s.Equal(domain.PauseNone, s.pauses()[oldRunKey])
+	s.Equal([]string{"ACM-1: autopilot resumed ACM-1: continue the run"}, s.waker.lines)
+}
+
+func (s *ResourceTestSuite) TestABusyDeviceNeverPausesTheRunInQA() {
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+
+	s.tick(busyDevice)
+	s.tick(busyDevice)
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: domain.PauseStep, midRunKey: domain.PauseStep, newRunKey: ""}, s.pauses())
+}
+
+// startTool makes pid a detached tool in the worktree of key.
+func (s *ResourceTestSuite) startTool(key domain.IssueKey, pid int) {
+	base := fmt.Sprintf("/runs/%s", key)
+	s.device.pids[base] = append(s.device.pids[base], pid)
+	s.device.tools[base] = append(s.device.tools[base], pid)
+}
+
+func (s *ResourceTestSuite) TestAParkedRunLeavesItsToolsToTheLaneHolder() {
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "qa", s.Clock.Now()))
+	s.startTool(newRunKey, 399)
+
+	s.tick(calmDevice)
+
+	s.Equal(domain.PauseParked, s.pauses()[newRunKey])
+	s.ElementsMatch([]int{301, 302}, s.device.killed)
+}
+
+func (s *ResourceTestSuite) TestToolsEndWhenNoQAStepNeedsThem() {
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.startTool(oldRunKey, 199)
+	s.startTool(newRunKey, 399)
+	s.tick(calmDevice)
+	s.Empty(s.device.killed)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, oldRunKey, "review", s.Clock.Now()))
+
+	s.tick(calmDevice)
+
+	s.ElementsMatch([]int{199, 399}, s.device.killed)
+}
+
+func (s *ResourceTestSuite) TestAnOwnersTestEndsTheTools() {
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.startTool(midRunKey, 299)
+	s.tests.set(true)
+
+	s.Require().NoError(s.watch.ForTest(s.Ctx))
+
+	s.Contains(s.device.killed, 299)
+}
+
+func (s *ResourceTestSuite) TestTheEndOfATestRestoresEveryRunParkedForItButNotTheQueue() {
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(midRunKey).Code)
+	s.tick(calmDevice)
+	s.tests.set(true)
+	s.tick(calmDevice)
+	s.Equal(domain.PauseTest, s.pauses()[oldRunKey])
+	s.tests.set(false)
+
+	s.tick(calmDevice)
+	s.tick(calmDevice)
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: domain.PauseParked, newRunKey: ""}, s.pauses())
+	s.Equal([]string{"ACM-1: autopilot resumed ACM-1: continue the run"}, s.waker.lines)
 }

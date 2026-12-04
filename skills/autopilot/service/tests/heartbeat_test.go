@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/sadensmol/autopilot/internal/agterm"
+	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/linear"
 	"github.com/sadensmol/autopilot/internal/repository"
 	"github.com/sadensmol/autopilot/internal/usecase"
@@ -52,6 +53,32 @@ func (s *HeartbeatTestSuite) TestEveryTickShowsThePhaseUnderTheRunSession() {
 	s.Require().NoError(err)
 	s.Contains(strings.Split(strings.TrimSpace(string(data)), "\n"),
 		"session\tinfo\t--socket\t/tmp/ap-test.sock\t--target\tsess-1\t--hide-after\t180\tphase: implementing")
+}
+
+func (s *HeartbeatTestSuite) TestParkedRunGetsNoPhaseLineBecauseItsSessionIsClosed() {
+	s.Require().NoError(s.runs.SetPause(s.Ctx, statusRunKey, domain.PauseParked, nil, s.Clock.Now()))
+	hb := s.newHeartbeat(s.newAsk())
+
+	s.Require().NoError(hb.Tick(s.Ctx))
+
+	data, err := os.ReadFile(filepath.Join(os.Getenv("FAKE_AGTERM_DIR"), "argv.log"))
+	if err != nil {
+		s.Require().ErrorIs(err, os.ErrNotExist)
+	}
+	s.NotContains(string(data), "session\tinfo")
+}
+
+func (s *HeartbeatTestSuite) TestTickCopiesTheLinearPriorityToTheRun() {
+	s.linear.On("Priorities", func(vars map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"i0": map[string]any{"identifier": vars["k0"], "priority": 2}}}
+	})
+	hb := s.newHeartbeat(s.newAsk())
+
+	s.Require().NoError(hb.Tick(s.Ctx))
+
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Equal(domain.PriorityHigh, run.Priority)
 }
 
 func (s *HeartbeatTestSuite) TestPhaseLineIsSkippedWhenAgtermServesNoInfoLine() {

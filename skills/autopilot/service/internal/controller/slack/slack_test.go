@@ -36,6 +36,29 @@ type recorder struct {
 
 	bugFixes   []controllerslack.BugClick
 	bugCancels []controllerslack.BugClick
+
+	boardMerges []controllerslack.BoardMergeClick
+	boardStops  []controllerslack.BoardStopTestClick
+}
+
+func (r *recorder) MergeClick(_ context.Context, c controllerslack.BoardMergeClick) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.boardMerges = append(r.boardMerges, c)
+	return nil
+}
+
+func (r *recorder) StopTestClick(_ context.Context, c controllerslack.BoardStopTestClick) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.boardStops = append(r.boardStops, c)
+	return nil
+}
+
+func (r *recorder) boardClicks() ([]controllerslack.BoardMergeClick, []controllerslack.BoardStopTestClick) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]controllerslack.BoardMergeClick(nil), r.boardMerges...), append([]controllerslack.BoardStopTestClick(nil), r.boardStops...)
 }
 
 func (r *recorder) NewRequest(_ context.Context, m controllerslack.Message) error {
@@ -153,7 +176,7 @@ func (r *recorder) counts() (int, int, int) {
 
 func newHandler(rec *recorder) *controllerslack.Handler {
 	return controllerslack.NewHandler(context.Background(), controllerslack.HandlerData{
-		OwnerID: owner, ChannelIDs: []string{channel}, Intake: rec, Canceller: rec, Merger: rec, Tester: rec,
+		OwnerID: owner, ChannelIDs: []string{channel}, Intake: rec, Canceller: rec, Merger: rec, Tester: rec, Board: rec,
 	})
 }
 
@@ -388,4 +411,39 @@ func TestBlockActions_MergeClickOfOtherUserIgnored(t *testing.T) {
 
 	require.Empty(t, rec.mergeClicks())
 	require.Equal(t, []string{"env-c"}, sock.Acks())
+}
+
+// boardClick is a click on a button of a status board: the board is a thread reply, and the button sits in a block.
+func boardClick(actionID, value, blockID string) socketmode.Event {
+	cb := slack.InteractionCallback{Type: slack.InteractionTypeBlockActions}
+	cb.User.ID = owner
+	cb.Channel.ID = channel
+	cb.Message.Timestamp = "5.5"
+	cb.Message.ThreadTimestamp = "4.4"
+	cb.Message.Text = "Autopilot status"
+	cb.ActionCallback.BlockActions = []*slack.BlockAction{{ActionID: actionID, Value: value, BlockID: blockID}}
+	return socketmode.Event{Type: socketmode.EventTypeInteractive, Request: &socketmode.Request{EnvelopeID: "env-c"}, Data: cb}
+}
+
+func TestBlockActions_BoardClicksSplitTheValueAndKeepTheRow(t *testing.T) {
+	rec := &recorder{}
+
+	run(t, newHandler(rec),
+		boardClick(slackpost.BoardMergeAction, "ACME-1 https://github.com/o/r/pull/7", "board-pr-0"),
+		boardClick(slackpost.BoardStopTestAction, "ACME-1 acme-web", "board-test"),
+		boardClick(slackpost.BoardStopMainTestAction, "1700000000.000100 acme-web", "board-test"),
+	)
+
+	merges, stops := rec.boardClicks()
+	row := func(blockID string) slackpost.BoardRow {
+		return slackpost.BoardRow{ChannelID: channel, TS: "5.5", ThreadTS: "4.4", Text: "Autopilot status", BlockID: blockID}
+	}
+	require.Equal(t, []controllerslack.BoardMergeClick{{IssueKey: "ACME-1", PRURL: "https://github.com/o/r/pull/7", Row: row("board-pr-0")}}, merges)
+	require.ElementsMatch(t, []controllerslack.BoardStopTestClick{
+		{IssueKey: "ACME-1", Repo: "acme-web", Row: row("board-test")},
+		{ThreadTS: "1700000000.000100", Repo: "acme-web", Row: row("board-test")},
+	}, stops)
+	require.Empty(t, rec.mergeClicks())
+	require.Empty(t, rec.stopClicks())
+	require.Empty(t, rec.stopMainClicks())
 }

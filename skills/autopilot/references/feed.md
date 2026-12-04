@@ -9,15 +9,26 @@ project is deployed (each repo's `deploy` in the registry, `sadensmol-project` �
 the gate, the missions and the PR watch post nothing. The Linear status still follows the
 phase (`linear-protocol.md`).
 
-A request creates a new issue, with one exception. A request that is only `start` and one issue of the
-project's team, as a key (`start ABC-58`) or a Linear issue link, starts a run on that issue and creates
-none. A key that does not exist gets one thread reply, and no run.
+A message never creates an issue by itself. Three messages need no decision. A message that is only `start` and
+one issue of the project's team, as a key (`start ABC-58`) or a Linear issue link, starts a run on that issue
+and creates none. A key that does not exist gets one thread reply, and no run. A message that is only `test` or
+`test <repo>` starts a test (*Test the default branch*). A message that is only `status`, with or without the app
+mention, gets the status board of the project (*Status board*). The control room verb `start <KEY>` does the same as a
+`start` message: the service posts a start line in the project's channel and runs the issue in its thread.
+
+The service types every other top-level message into `auto main`, and the control room decides what the owner
+wants (`control-room.md` → *Requests*). A question gets an answer in the thread and no issue. A wish to try the
+app starts a test and no issue. Only work that the owner clearly asks for creates an issue and starts a run. When
+the wish is not clear, the control room asks in the thread. Until the control room creates an issue or starts a
+test, each owner reply in the thread goes to `auto main` too.
 
 ## Who writes what
 
 | Line | Written by | How |
 |---|---|---|
-| Request card with the issue link and **Cancel** | the service, at intake | — |
+| The answer to the owner's question, or the control room's question when the wish is not clear | the control room | `autopilot request-answer <id> "<text>"` (`control-room.md` → *Requests*) |
+| Request card with the issue link and **Cancel** | the service, when the control room creates the issue | `autopilot request-issue <id> "<title>"` |
+| `Could not pass this message to the control room, so nothing was done: <error>. …` | the service | a top-level message, or a reply in its thread, while `auto main` is not there |
 | `⛔ <KEY> is stuck: <reason>. Resume it from the control room when it is fixed.` | the service | a loop passes its cap, or `autopilot status <KEY> blocked` (no reason then) |
 | `<KEY> is stuck: <cause>. Fix it, then reply `+"`retry`"+` in this thread; a restart of the service retries it too.`, with an @mention and the same cause as an issue comment, when the run session cannot start, never gets a terminal or exits before it starts work. The run stays active | the service | — |
 | `starting the run session of <KEY> again`, then a new run session in the same run base | the service | the owner's `retry` reply in the thread, a service start that finds a working run without a live session, or a line for a run that waits for a person (phase `pr` or `blocked`) whose session is gone |
@@ -76,7 +87,8 @@ card again with the new app address, since a quick tunnel gets a new address on 
 ## Test the default branch
 
 An owner's top-level message `test` in `#<project>` tests the default branch of the repo with a `test` key. With
-more than one such repo, the owner writes `test <repo>`. Any longer message is a normal request. The service checks
+more than one such repo, the owner writes `test <repo>`. Any longer message goes to the control room (*Who writes what*), which starts the same test with
+`autopilot request-test <id> [<repo>]` when the owner wants to try the app. The service checks
 out the head of the repo's `default_branch` in `<workspace folder>/.autopilot-tests/<repo>-test` and starts it the
 same way as a PR test (*Test a PR*): the same `test.start`, check URL, device slot, memory check and log. It
 creates no issue and starts no run.
@@ -90,6 +102,25 @@ reads every bug. Each bug gets a card with its summary, the reason it is a bug, 
 thread reply `fix`) stops the test and starts a normal run on that issue, in the same thread. **Cancel** cancels the
 issue in Linear and keeps the test running; the next bug starts a new issue. A click on the card of an issue that is
 canceled, or whose fix runs already, does nothing and says so on the card. From then on the thread is the run's feed. A `test` message that finds the device busy ends there.
+
+## Status board
+
+An owner's top-level message `status` (or `@autopilot status`) in `#<project>` gets one reply in its thread: the
+status board of that project. It goes to no control room and changes no run. The board has three parts:
+
+- **Test running**: the test of this workspace that holds the device, when it is a PR test of the project's run or
+  the default branch test of one of its repos. It shows how long the test runs, an **Open app** link and a
+  **Stop test** button.
+- **Ready to merge**: each open PR of an active run, with the issue title, the repo, the run's thread and a **Merge**
+  button. A PR whose run reworks it says `rework: <phase>`. A PR whose merge waits for a conflict fix has no button.
+- **In progress**: each other active run, with the issue title, its phase, a link to its thread, and what it waits
+  for: an open ask, a resume of a blocked run, a resource pause or the QA lane. Gate, review and PR loops above zero
+  and an urgent or high priority are shown too.
+
+A board button does what the card button does: **Merge** merges the PR, and the PR card shows `Merging…` and the
+result. **Stop test** stops the test and redraws its card. The clicked row of the board shows a short line in place
+of its button; the other rows stay. A test that still starts, or a stop that fails, is told in the board's thread.
+The board is a snapshot: send `status` again for a fresh one.
 
 ## Deploy recovery
 

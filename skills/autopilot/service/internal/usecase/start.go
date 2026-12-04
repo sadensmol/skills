@@ -430,7 +430,8 @@ func (s *RunStarter) ReviveStuck(ctx context.Context, products map[string]config
 			return
 		}
 		for _, run := range runs {
-			if slices.Contains(idlePhases, run.Phase) {
+			// a parked run starts again when the QA lane is free
+			if slices.Contains(idlePhases, run.Phase) || (run.Pause == domain.PauseParked || run.Pause == domain.PauseTest) {
 				continue
 			}
 			product, ok := products[run.ChannelID]

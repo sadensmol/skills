@@ -16,10 +16,15 @@ import (
 
 var hunkHeader = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
 
-// testCountCheck is check (f): no fewer tests run on the head than on the default branch, and the change adds no
-// skip marker of the profile. Skipped testcases do not count as run.
+// testCountCheck is check (f): no fewer tests run on the head than on its merge base with the default branch, and the
+// change adds no skip marker of the profile. Tests the default branch gained after the merge base are not the change's
+// to keep. Skipped testcases do not count as run.
 func (r *gateRun) testCountCheck(ctx context.Context, det Detected, compare string, head junitResults) domain.CheckResult {
-	baseRan, err := r.baseTestCount(ctx, compare)
+	mergeBase, err := git(ctx, r.d.Checkout, "merge-base", "--end-of-options", r.sha, compare)
+	if err != nil {
+		return stepResult(ctx, CheckTestCount, fmt.Errorf("cannot find the merge base of %s and origin/%s: %w", r.sha, r.d.DefaultBranch, err))
+	}
+	baseRan, err := r.baseTestCount(ctx, mergeBase)
 	if err != nil {
 		return stepResult(ctx, CheckTestCount, err)
 	}
@@ -29,7 +34,7 @@ func (r *gateRun) testCountCheck(ctx context.Context, det Detected, compare stri
 	}
 	var problems []string
 	if head.ran < baseRan {
-		problems = append(problems, fmt.Sprintf("%d tests on the head, %d on %s", head.ran, baseRan, r.d.DefaultBranch))
+		problems = append(problems, fmt.Sprintf("%d tests on the head, %d on %s at the merge base %s", head.ran, baseRan, r.d.DefaultBranch, mergeBase))
 	}
 	for _, at := range markers {
 		problems = append(problems, fmt.Sprintf("new skip marker at %s", at))
@@ -38,10 +43,10 @@ func (r *gateRun) testCountCheck(ctx context.Context, det Detected, compare stri
 		return domain.CheckResult{Name: CheckTestCount, Status: domain.CheckFail, Detail: strings.Join(problems, "; ")}
 	}
 	return domain.CheckResult{Name: CheckTestCount, Status: domain.CheckPass,
-		Detail: fmt.Sprintf("%d tests on the head, %d on %s, no new skip marker", head.ran, baseRan, r.d.DefaultBranch)}
+		Detail: fmt.Sprintf("%d tests on the head, %d on %s at the merge base %s, no new skip marker", head.ran, baseRan, r.d.DefaultBranch, mergeBase)}
 }
 
-// baseTestCount runs the tests of the default branch; a default branch with no test profile has no tests.
+// baseTestCount runs the tests of the base commit; a default branch with no test profile has no tests.
 func (r *gateRun) baseTestCount(ctx context.Context, compare string) (int, error) {
 	dir, err := r.trees.add(ctx, "base", compare)
 	if err != nil {
