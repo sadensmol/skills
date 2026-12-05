@@ -87,6 +87,9 @@ type ResourceWatch struct {
 	calm int
 	// lane serializes every decision about the QA lane
 	lane sync.Mutex
+	// granted is the run that took the lane from a lower priority: no other run gets the lane before it enters QA
+	granted   domain.IssueKey
+	grantedAt time.Time
 }
 
 func NewResourceWatch(d ResourceWatchData) *ResourceWatch {

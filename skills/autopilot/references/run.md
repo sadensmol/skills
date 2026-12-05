@@ -325,7 +325,9 @@ first. Nothing of this is the run's choice: never check the device yourself.
   parks: the service closes its session and ends its processes to free the memory. When
   the lane is free, the service gives it to the waiting run with the highest Linear priority
   (then the oldest), and starts that session again from its transcript with the
-  resume line (*Inputs and setup*, step 8). A run parked for the owner's test starts again
+  resume line (*Inputs and setup*, step 8). A waiting run with a higher priority than the run in
+  `qa` takes the lane once no red proof or gate of that run runs: the run in `qa` parks, and no other run gets the lane before the
+  waiting run enters `qa` (at most 30 minutes). A run parked for the owner's test starts again
   as soon as the test ends. A background tool that a test started in the run base, such
   as a model server, keeps running while a QA step holds the lane, and the service ends
   it once no QA step runs or the owner starts a test.

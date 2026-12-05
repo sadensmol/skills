@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/rs/zerolog/log"
 
@@ -62,6 +63,9 @@ func (w *ResourceWatch) laneTaken(active []domain.Run, key domain.IssueKey) (str
 	if testing {
 		return fmt.Sprintf("the owner tests %s on the device", test.Repo), nil
 	}
+	if w.granted != "" && w.granted != key {
+		return fmt.Sprintf("%s takes the lane first", w.granted), nil
+	}
 	for _, other := range w.d.Steps.Running() {
 		if other != key {
 			return fmt.Sprintf("%s runs its tests", other), nil
@@ -94,9 +98,9 @@ func (w *ResourceWatch) waitForLane(ctx context.Context, key domain.IssueKey) er
 	return nil
 }
 
-// balanceLane keeps at most one lane holder: during an owner's test none, else the oldest run in phase qa. Each other
-// holder and each waiting run with a live session parks; a free lane goes to the oldest waiting run. It reports
-// whether it acted.
+// balanceLane keeps at most one lane holder: during an owner's test none, else the first run in phase qa by priority.
+// Each other holder and each waiting run with a live session parks; a free lane goes to the first waiting run, and a
+// waiting run with a higher priority than the holder takes the lane from it once no red proof or gate of a holder runs. It reports whether it acted.
 func (w *ResourceWatch) balanceLane(ctx context.Context, active []domain.Run) (bool, error) {
 	w.lane.Lock()
 	defer w.lane.Unlock()
@@ -108,6 +112,14 @@ func (w *ResourceWatch) balanceLane(ctx context.Context, active []domain.Run) (b
 	holders := slices.DeleteFunc(slices.Clone(active), func(r domain.Run) bool {
 		return r.Pause.WaitsForLane() || (r.Phase != qaPhase && !slices.Contains(running, r.IssueKey))
 	})
+	w.endGrant(active)
+	if !testing && len(holders) > 0 {
+		i := slices.IndexFunc(active, func(r domain.Run) bool { return r.Pause.WaitsForLane() })
+		stepRuns := slices.ContainsFunc(holders, func(r domain.Run) bool { return slices.Contains(running, r.IssueKey) })
+		if i >= 0 && !stepRuns && active[i].Priority.Before(holders[0].Priority) {
+			return true, w.takeLane(ctx, active[i], holders)
+		}
+	}
 	keep, why := 1, ""
 	switch {
 	case testing:
@@ -128,6 +140,9 @@ func (w *ResourceWatch) balanceLane(ctx context.Context, active []domain.Run) (b
 		}
 	}
 	if why == "" {
+		if w.granted != "" {
+			return false, nil
+		}
 		i := slices.IndexFunc(active, func(r domain.Run) bool { return r.Pause.WaitsForLane() })
 		if i < 0 {
 			return false, nil
@@ -154,6 +169,33 @@ func (w *ResourceWatch) balanceLane(ctx context.Context, active []domain.Run) (b
 	}
 	return acted, nil
 }
+
+// takeLane parks every holder and starts the waiting run with the higher priority. No other run gets the lane before
+// that run enters QA.
+func (w *ResourceWatch) takeLane(ctx context.Context, waiter domain.Run, holders []domain.Run) error {
+	why := fmt.Sprintf("%s has a higher priority", waiter.IssueKey)
+	for _, run := range holders {
+		if err := w.park(ctx, run.IssueKey, domain.PauseParked, why); err != nil {
+			return err
+		}
+	}
+	w.granted, w.grantedAt = waiter.IssueKey, w.d.Now()
+	return w.resume(ctx, waiter.IssueKey, fmt.Sprintf("it takes the QA lane with priority %s", waiter.Priority))
+}
+
+// endGrant frees the lane of a granted run once it holds the lane, waits again, ended, or did not come within
+// grantTimeout.
+func (w *ResourceWatch) endGrant(active []domain.Run) {
+	if w.granted == "" {
+		return
+	}
+	i := slices.IndexFunc(active, func(r domain.Run) bool { return r.IssueKey == w.granted })
+	if i < 0 || active[i].Phase == qaPhase || active[i].Pause.WaitsForLane() || w.d.Now().Sub(w.grantedAt) > grantTimeout {
+		w.granted = ""
+	}
+}
+
+const grantTimeout = 30 * time.Minute
 
 // park makes the run wait for the lane with no memory in use: its red proof or gate stops, its sessions close and
 // every process left in its worktrees ends. The resume starts the session again from its transcript.

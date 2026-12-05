@@ -449,6 +449,35 @@ func (s *ResourceTestSuite) TestTheLaneGoesToTheOldestWaitingRunWhenQAEnds() {
 	s.Equal([]string{"ACM-1: autopilot resumed ACM-1: continue the run"}, s.waker.lines)
 }
 
+func (s *ResourceTestSuite) TestAWaitingRunWithAHigherPriorityTakesTheLaneFromTheRunInQA() {
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+	s.Require().NoError(s.runs.SetPriority(s.Ctx, newRunKey, domain.PriorityUrgent, s.Clock.Now()))
+
+	s.tick(calmDevice)
+	s.tick(calmDevice)
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: domain.PauseParked, midRunKey: "", newRunKey: ""}, s.pauses())
+	s.Equal([]string{"ACM-3: autopilot resumed ACM-3: continue the run"}, s.waker.lines)
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+}
+
+func (s *ResourceTestSuite) TestAHigherPriorityWaitsForTheRunningGateOfTheRunInQA() {
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	gate := s.runningGate(oldRunKey)
+	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+	s.Require().NoError(s.runs.SetPriority(s.Ctx, newRunKey, domain.PriorityUrgent, s.Clock.Now()))
+
+	s.tick(calmDevice)
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: domain.PauseParked}, s.pauses())
+	select {
+	case resp := <-gate:
+		s.Fail("the gate stopped", resp.Error)
+	default:
+	}
+}
+
 func (s *ResourceTestSuite) TestAnOwnersTestFreezesTheQARunAndStopsItsGate() {
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	gate := s.runningGate(oldRunKey)

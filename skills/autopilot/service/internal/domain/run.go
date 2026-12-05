@@ -89,6 +89,17 @@ func (p Priority) String() string {
 	return priorityNames[p]
 }
 
+// Before says whether p comes first in the QA lane: urgent, high, medium, low, then none.
+func (p Priority) Before(other Priority) bool {
+	rank := func(p Priority) int {
+		if p == PriorityNone {
+			return 5
+		}
+		return int(p)
+	}
+	return rank(p) < rank(other)
+}
+
 // Pause is how the resource watch holds a run while the device is short of memory or CPU. It is not a phase: the
 // phase and the Linear status stay as they are.
 type Pause string
