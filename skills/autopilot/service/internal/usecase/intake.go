@@ -260,7 +260,7 @@ func (i *Intake) NewRequest(ctx context.Context, m controllerslack.Message) erro
 		return i.startTest(ctx, m, product, repo)
 	}
 	key := m.ChannelID + "|" + m.TS
-	if strings.EqualFold(strings.TrimSpace(plainText(m.Text)), statusWord) {
+	if strings.EqualFold(strings.TrimRight(strings.TrimSpace(plainText(m.Text)), "?!. "), statusWord) {
 		if !i.begin(key) {
 			return nil
 		}

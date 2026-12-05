@@ -610,7 +610,7 @@ func (s *IntakeTestSuite) TestIntake_MentionOfAutopilotStarts() {
 }
 
 func (s *IntakeTestSuite) TestIntake_StatusCommandShowsTheBoardWithNoControlRoom() {
-	for _, text := range []string{"<@" + botUserID + "> status", "Status"} {
+	for _, text := range []string{"<@" + botUserID + "> status", "Status", "<@" + botUserID + "> status?"} {
 		s.Run(text, func() {
 			s.boards.shown, s.boards.projects = nil, nil
 

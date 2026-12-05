@@ -12,7 +12,7 @@ phase (`linear-protocol.md`).
 A message never creates an issue by itself. Three messages need no decision. A message that is only `start` and
 one issue of the project's team, as a key (`start ABC-58`) or a Linear issue link, starts a run on that issue
 and creates none. A key that does not exist gets one thread reply, and no run. A message that is only `test` or
-`test <repo>` starts a test (*Test the default branch*). A message that is only `status`, with or without the app
+`test <repo>` starts a test (*Test the default branch*). A message that is only `status` (an end `?`, `!` or `.` is fine), with or without the app
 mention, gets the status board of the project (*Status board*). The control room verb `start <KEY>` does the same as a
 `start` message: the service posts a start line in the project's channel and runs the issue in its thread.
 
