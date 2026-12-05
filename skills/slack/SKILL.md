@@ -87,14 +87,16 @@ This section applies only when no `<workspace>-slack` skill is loaded. A loaded 
 skill replaces this whole section. The facts come from the workspace registry
 (`sadensmol-project` → *Registry*): the Slack workspace (`slack.workspace` in
 `.workspace/settings.json`) and each project's channel (`slack_channel` in
-`.workspace/projects/<project>.json`). Folder, file or key missing: stop. Name the key and the file.
+`.workspace/projects/<project>.json`). Folder or file missing: create it. Key missing: ask the user
+for it once, write it, and go on.
 
 - One Slack workspace for the whole workspace. Never a Slack workspace per project.
 - One channel `#<project>` per project. `@Linear` is a member of every project channel.
 - A feature never gets a channel. Discuss it in the thread of its feature-request message in
   `#<project>`. Post feature updates in that thread.
-- When autopilot serves the project, an owner's top-level message in `#<project>` starts an
-  autopilot run. Discuss the feature in a thread reply to that message. A top-level `test` (or
+- When autopilot serves the project, its control room decides what an owner's top-level message in
+  `#<project>` wants: an answer, a test, or a run on a new issue (`sadensmol-autopilot` →
+  `references/control-room.md` → *Requests*). Discuss the feature in a thread reply to that message. A top-level `test` (or
   `test <repo>`) starts a test of the default branch instead; its thread collects bugs
   (`sadensmol-autopilot` → `references/feed.md` → *Test the default branch*).
 - Linear's Slack side (notifications, routing, the `@Linear` bot) is in `sadensmol-linear` →

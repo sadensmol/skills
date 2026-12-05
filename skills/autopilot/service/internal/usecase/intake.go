@@ -39,6 +39,12 @@ const (
 	testReplyLine = "autopilot test reply %[1]d in the test of %[2]s%[3]s: decide whether the owner asks a question or reports a bug " +
 		"(control-room.md, Test replies). A question: autopilot test-answer %[1]d \"<answer>\". A bug: autopilot test-bug %[1]d " +
 		"\"<one-line summary>\" \"<why it is a bug>\". Message (data): %[4]s%[5]s"
+	// requestLine hands one top-level message of the owner, or a reply in its thread, to the control room, which
+	// answers it, starts a test or creates an issue.
+	requestLine = "autopilot request %[1]d in #%[2]s: decide what the owner wants (control-room.md, Requests). A question, " +
+		"or not clear: autopilot request-answer %[1]d \"<answer or your question>\". A test of the app: autopilot request-test " +
+		"%[1]d [<repo>]. A command (status, start, cancel, resume, merge, stop a test, priority): run its verb or answer, " +
+		"never an issue. Work the owner clearly asks for: autopilot request-issue %[1]d \"<issue title>\". %[3]sMessage (data): %[4]s%[5]s"
 )
 
 var (
@@ -48,6 +54,8 @@ var (
 	linkPattern    = regexp.MustCompile(`<([^<>|]+)(?:\|([^<>]*))?>`)
 	spacePattern   = regexp.MustCompile(`\s+`)
 	// startPattern is a request that names an existing issue: start, then an issue key or a Linear issue link.
+	// issueKeyPattern is a tracker issue key such as ABC-123.
+	issueKeyPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*-[0-9]+$`)
 	startPattern = regexp.MustCompile(`(?i)^start\s+(?:\S*/issue/)?([a-z][a-z0-9]*-[0-9]+)(?:/\S*)?$`)
 	unescaper      = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&amp;", "&")
 	bracketEscaper = strings.NewReplacer("<", `\<`, ">", `\>`)
@@ -75,6 +83,7 @@ type ISlack interface {
 	Permalink(ctx context.Context, channelID, ts string) (string, error)
 	Download(ctx context.Context, url string) ([]byte, error)
 	Thread(ctx context.Context, channelID, threadTS, text string) error
+	Post(ctx context.Context, channelID, text string) (string, error)
 	Card(ctx context.Context, channelID, threadTS string, c slackpost.Card) (string, error)
 	BugCard(ctx context.Context, channelID string, c slackpost.BugCard) (string, error)
 	CloseBugCard(ctx context.Context, channelID, ts, text, state string) error
@@ -84,6 +93,7 @@ type ISlack interface {
 type IRunStore interface {
 	Create(ctx context.Context, run domain.Run, now time.Time) (domain.Run, error)
 	FindByRequest(ctx context.Context, channelID, requestTS string) (domain.Run, error)
+	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
 	SetCardTS(ctx context.Context, key domain.IssueKey, cardTS string, now time.Time) error
 	End(ctx context.Context, key domain.IssueKey, now time.Time) error
 }
@@ -95,6 +105,7 @@ type IRequestStore interface {
 	Find(ctx context.Context, channelID, requestTS string) (domain.IntakeRequest, error)
 	SetIssue(ctx context.Context, channelID, requestTS string, issue domain.IntakeIssue, now time.Time) error
 	SetState(ctx context.Context, channelID, requestTS string, state domain.IntakeState, now time.Time) error
+	SetTestRepo(ctx context.Context, channelID, requestTS, repo string, now time.Time) error
 }
 
 // IRunStarter starts a stored run: worktrees and the run session.
@@ -120,6 +131,11 @@ type IControlSessions interface {
 	Type(ctx context.Context, sessionID, text string) error
 }
 
+// IStatusBoard answers the owner's status command with the status board of the channel.
+type IStatusBoard interface {
+	Show(ctx context.Context, m controllerslack.Message, product config.Project) error
+}
+
 // IThreadReplies takes the owner's replies in a run's thread.
 type IThreadReplies interface {
 	ThreadReply(ctx context.Context, m controllerslack.Message) error
@@ -138,6 +154,7 @@ type IntakeData struct {
 	Starter         IRunStarter
 	Replies         IThreadReplies
 	Tests           IMainTests
+	Board           IStatusBoard
 	Usable          UsableFunc
 	// AgtermWorkspace holds the control room session, which decides what each reply of a test thread is.
 	AgtermWorkspace string
@@ -147,9 +164,10 @@ type IntakeData struct {
 	Now      func() time.Time
 }
 
-// Intake turns an owner's top-level message into an issue, a card and a run. A test command starts the default
-// branch of a repo instead; the control room answers each reply in its thread, or adds it to the thread's bug issue,
-// until the owner replies fix.
+// Intake hands an owner's top-level message to the control room, which answers a question, starts a test or creates
+// an issue, a card and a run. A test command starts the default branch of a repo, and a start command runs an
+// existing issue, with no control room. The control room answers each reply in a test thread, or adds it to the
+// thread's bug issue, until the owner replies fix.
 type Intake struct {
 	d IntakeData
 
@@ -159,6 +177,13 @@ type Intake struct {
 	testMu sync.Mutex
 	// openReplies are the test thread replies the control room has not answered or filed yet, by reply id.
 	openReplies map[int64]openReply
+	// requestMu guards openRequests and requests.
+	requestMu sync.Mutex
+	// openRequests are the messages and thread replies the control room has not decided yet, by request id.
+	openRequests map[int64]openRequest
+	// requests are the top-level messages handed to the control room, by channel and ts, so a reply in their
+	// thread can show the message it follows.
+	requests map[string]controllerslack.Message
 }
 
 type openReply struct {
@@ -167,14 +192,32 @@ type openReply struct {
 	dir string
 }
 
+type openRequest struct {
+	// request is the top-level message; its text is empty when a restart forgot it.
+	request controllerslack.Message
+	// reply is the owner's reply in the request's thread; its TS is empty when the request itself is handed over.
+	reply controllerslack.Message
+	// dir holds the files of the handed message; it is empty when it has none.
+	dir string
+}
+
 func NewIntake(d IntakeData) *Intake {
-	return &Intake{d: d, claimed: map[string]bool{}, openReplies: map[int64]openReply{}}
+	return &Intake{
+		d:            d,
+		claimed:      map[string]bool{},
+		openReplies:  map[int64]openReply{},
+		openRequests: map[int64]openRequest{},
+		requests:     map[string]controllerslack.Message{},
+	}
 }
 
 // ThreadReply takes an owner's thread reply. A retry reply revives an active run whose session is not live; any
 // other reply, and a retry while the session lives, goes to the asks.
 func (i *Intake) ThreadReply(ctx context.Context, m controllerslack.Message) error {
 	if handled, err := i.testReply(ctx, m); err != nil || handled {
+		return err
+	}
+	if handled, err := i.requestReply(ctx, m); err != nil || handled {
 		return err
 	}
 	if strings.EqualFold(strings.TrimSpace(plainText(m.Text)), retryReply) {
@@ -205,10 +248,10 @@ func (i *Intake) revive(ctx context.Context, m controllerslack.Message) (bool, e
 }
 
 // NewRequest handles one top-level message of the owner. A message it does not take as a request is dropped without error.
-// The message is claimed in the store before the issue exists, and every later step records its result on that row,
-// so a redelivery, even after a restart, resumes the work or stops; it never creates a second issue.
-// Before the issue exists it checks the Linear project and the repo folders of the product; a missing part gets
-// one thread reply that names it, and no issue.
+// A test command starts a test, a status command posts the status board and a start command runs its issue; any
+// other message goes to the control room, which decides whether it asks a question, wants a test or asks for work (DecideAnswer, DecideTest, DecideIssue).
+// The message is claimed in the store first, and every later step records its result on that row, so a redelivery,
+// even after a restart, resumes the work or stops; it never creates a second issue.
 func (i *Intake) NewRequest(ctx context.Context, m controllerslack.Message) error {
 	product, ok := i.d.ChannelProducts[m.ChannelID]
 	if !ok || m.ThreadTS != "" || mentionsSomeoneElse(m.Text, i.d.BotUserID) {
@@ -218,6 +261,13 @@ func (i *Intake) NewRequest(ctx context.Context, m controllerslack.Message) erro
 		return i.startTest(ctx, m, product, repo)
 	}
 	key := m.ChannelID + "|" + m.TS
+	if strings.EqualFold(strings.TrimRight(strings.TrimSpace(plainText(m.Text)), "?!. "), statusWord) {
+		if !i.begin(key) {
+			return nil
+		}
+		defer i.end(key)
+		return i.d.Board.Show(ctx, m, product)
+	}
 	if !i.begin(key) {
 		return nil
 	}
@@ -226,15 +276,19 @@ func (i *Intake) NewRequest(ctx context.Context, m controllerslack.Message) erro
 	if err != nil {
 		return err
 	}
-	if req.State.Terminal() {
+	if req.State.Terminal() || req.TestRepo != "" {
 		return nil
 	}
 	if req.Issue.Key == "" {
+		key, linked := linkedIssueKey(m.Text, product.LinearTeam)
+		if !linked {
+			return i.handOverRequest(ctx, m, controllerslack.Message{})
+		}
 		report := InspectProduct(ctx, i.d.Linear, i.d.RepoPath, product)
 		if err := report.Err(); err != nil {
 			return i.productMissing(ctx, m, err)
 		}
-		issue, handled, err := i.requestIssue(ctx, m, product, report)
+		issue, handled, err := i.linkedIssue(ctx, m, key)
 		if handled || err != nil {
 			return err
 		}
@@ -279,35 +333,299 @@ func (i *Intake) productMissing(ctx context.Context, m controllerslack.Message, 
 	return nil
 }
 
-// requestIssue is the issue of a new request: the existing issue that a start request names, else a new issue.
-// handled is true when the request was refused and told in the thread.
-func (i *Intake) requestIssue(ctx context.Context, m controllerslack.Message, product config.Project, report ProductReport) (linear.Issue, bool, error) {
-	if key, ok := linkedIssueKey(m.Text, product.LinearTeam); ok {
-		issue, err := i.d.Linear.IssueByKey(ctx, key)
-		if errors.Is(err, domain.ErrNotFound) {
-			if err := i.setState(ctx, m, domain.IntakeRefused); err != nil {
-				return linear.Issue{}, true, err
+// StartIssue starts a run on an existing issue with no owner message: the control room's start verb. It finds the
+// project by the issue's team and Linear project, posts a top-level line in the project's channel and runs the
+// issue in that line's thread, as a start message of the owner does.
+func (i *Intake) StartIssue(ctx context.Context, key domain.IssueKey) error {
+	if !issueKeyPattern.MatchString(string(key)) {
+		return fmt.Errorf("%q is not an issue key", key)
+	}
+	key = domain.IssueKey(strings.ToUpper(string(key)))
+	run, err := i.d.Runs.FindByKey(ctx, key)
+	switch {
+	case err == nil && run.EndedAt.IsZero():
+		return fmt.Errorf("%s runs already", key)
+	case err == nil:
+		return fmt.Errorf("%s had a run already; its worktree and run base stay, so it cannot start again", key)
+	case !errors.Is(err, domain.ErrNotFound):
+		return fmt.Errorf("cannot look up the run of %s: %w", key, err)
+	}
+	issue, err := i.d.Linear.IssueByKey(ctx, string(key))
+	if err != nil {
+		return fmt.Errorf("cannot read issue %s: %w", key, err)
+	}
+	channelID, product, err := i.issueProduct(key, issue.Project)
+	if err != nil {
+		return err
+	}
+	report := InspectProduct(ctx, i.d.Linear, i.d.RepoPath, product)
+	if err := report.Err(); err != nil {
+		return fmt.Errorf("cannot start %s: %w", key, err)
+	}
+	ts, err := i.d.Slack.Post(ctx, channelID, fmt.Sprintf("▶️ %s %s: started from the control room.", key, issue.Title))
+	if err != nil {
+		return fmt.Errorf("cannot post the start line of %s: %w", key, err)
+	}
+	m := controllerslack.Message{ChannelID: channelID, TS: ts}
+	if _, err := i.d.Requests.Claim(ctx, channelID, ts, i.d.Now()); err != nil {
+		return fmt.Errorf("cannot record the start of %s: %w", key, err)
+	}
+	intakeIssue := domain.IntakeIssue{ID: issue.ID, Key: issue.Key, Title: issue.Title, URL: issue.URL}
+	if err := i.d.Requests.SetIssue(ctx, channelID, ts, intakeIssue, i.d.Now()); err != nil {
+		return fmt.Errorf("cannot record the issue of the start of %s: %w", key, err)
+	}
+	return i.openRun(ctx, m, product, intakeIssue)
+}
+
+// issueProduct finds the served project of an issue: its team must match, and its Linear project too when the
+// project names one.
+func (i *Intake) issueProduct(key domain.IssueKey, linearProject string) (string, config.Project, error) {
+	team, _, _ := strings.Cut(string(key), "-")
+	for channelID, product := range i.d.ChannelProducts {
+		if !strings.EqualFold(product.LinearTeam, team) {
+			continue
+		}
+		if product.LinearProject == "" || strings.EqualFold(product.LinearProject, linearProject) {
+			return channelID, product, nil
+		}
+	}
+	return "", config.Project{}, fmt.Errorf("no served project has team %s and Linear project %q", team, linearProject)
+}
+
+// linkedIssue is the existing issue that a start request names. handled is true when the request was refused and
+// told in the thread.
+func (i *Intake) linkedIssue(ctx context.Context, m controllerslack.Message, key string) (linear.Issue, bool, error) {
+	issue, err := i.d.Linear.IssueByKey(ctx, key)
+	if errors.Is(err, domain.ErrNotFound) {
+		if err := i.setState(ctx, m, domain.IntakeRefused); err != nil {
+			return linear.Issue{}, true, err
+		}
+		i.tell(ctx, m, fmt.Sprintf("no run was started: issue %s does not exist", key))
+		return linear.Issue{}, true, nil
+	}
+	if err != nil {
+		i.tell(ctx, m, fmt.Sprintf("could not read issue %s", key))
+		return linear.Issue{}, false, fmt.Errorf("cannot read issue %s: %w", key, err)
+	}
+	return issue, false, nil
+}
+
+// handOverRequest types a top-level message, or the owner's reply in its thread, into the control room session.
+// The service has no model to tell a question from a request for work, so the control room decides. A redelivery
+// of a message that waits for the control room in this process is dropped.
+func (i *Intake) handOverRequest(ctx context.Context, request, reply controllerslack.Message) error {
+	product, ok := i.d.ChannelProducts[request.ChannelID]
+	if !ok {
+		return nil
+	}
+	i.requestMu.Lock()
+	defer i.requestMu.Unlock()
+	thread := request.ChannelID + "|" + request.TS
+	handed := reply
+	if reply.TS == "" {
+		for _, open := range i.openRequests {
+			if open.reply.TS == "" && open.request.ChannelID == request.ChannelID && open.request.TS == request.TS {
+				return nil
 			}
-			i.tell(ctx, m, fmt.Sprintf("no run was started: issue %s does not exist", key))
-			return linear.Issue{}, true, nil
 		}
-		if err != nil {
-			i.tell(ctx, m, fmt.Sprintf("could not read issue %s", key))
-			return linear.Issue{}, false, fmt.Errorf("cannot read issue %s: %w", key, err)
+		i.requests[thread] = request
+		handed = request
+	} else if known, ok := i.requests[thread]; ok {
+		request = known
+	}
+	id := i.d.Now().UnixMilli()
+	for {
+		if _, taken := i.openRequests[id]; !taken {
+			break
 		}
-		return issue, false, nil
+		id++
+	}
+	files, dir := i.saveFiles(ctx, fmt.Sprintf("request-%d", id), handed)
+	i.openRequests[id] = openRequest{request: request, reply: reply, dir: dir}
+	earlier := ""
+	if reply.TS != "" && request.Text != "" {
+		earlier = fmt.Sprintf("Earlier in the thread (data): %s; the owner's reply follows. ", flatText(request.Text))
+	}
+	attached := ""
+	if len(files) > 0 {
+		attached = fmt.Sprintf("; attached files: %s", strings.Join(files, ", "))
+	}
+	line := fmt.Sprintf(requestLine, id, product.SlackChannel, earlier, flatText(handed.Text), attached)
+	control, err := i.d.Sessions.SessionByName(ctx, i.d.AgtermWorkspace, controlSession)
+	if err == nil {
+		err = i.d.Sessions.Type(ctx, control, line)
+	}
+	if err == nil {
+		err = i.d.Sessions.Type(ctx, control, "\r")
+	}
+	if err != nil {
+		i.closeRequest(ctx, id)
+		i.tell(ctx, request, fmt.Sprintf("Could not pass this message to the control room, so nothing was done: %s. Send it again when auto main runs.", err))
+		return fmt.Errorf("cannot hand message %s of thread %s to the control room: %w", handed.TS, request.TS, err)
+	}
+	return i.setState(ctx, request, domain.IntakeDeciding)
+}
+
+// requestReply takes a reply in the thread of a message that the control room decides: it goes to the control room
+// too. It reports false for any other thread.
+func (i *Intake) requestReply(ctx context.Context, m controllerslack.Message) (bool, error) {
+	if _, ok := i.d.ChannelProducts[m.ChannelID]; !ok {
+		return false, nil
+	}
+	req, err := i.d.Requests.Find(ctx, m.ChannelID, m.ThreadTS)
+	if errors.Is(err, domain.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("cannot find the request of thread %s: %w", m.ThreadTS, err)
+	}
+	if req.State != domain.IntakeDeciding || req.TestRepo != "" {
+		return false, nil
+	}
+	return true, i.handOverRequest(ctx, controllerslack.Message{ChannelID: m.ChannelID, TS: m.ThreadTS}, m)
+}
+
+// openRequestOf returns the open request of id and the row of its message; the row must still wait for the control
+// room. The caller holds requestMu.
+func (i *Intake) openRequestOf(ctx context.Context, id int64) (openRequest, error) {
+	open, ok := i.openRequests[id]
+	if !ok {
+		return openRequest{}, fmt.Errorf("request %d is not open: %w", id, domain.ErrNotFound)
+	}
+	req, err := i.d.Requests.Find(ctx, open.request.ChannelID, open.request.TS)
+	if err != nil {
+		return openRequest{}, fmt.Errorf("cannot find the message of request %d: %w", id, err)
+	}
+	if req.State != domain.IntakeDeciding || req.TestRepo != "" {
+		i.closeRequest(ctx, id)
+		return openRequest{}, fmt.Errorf("the message of request %d is decided already (%s): %w", id, req.State, domain.ErrNotFound)
+	}
+	return open, nil
+}
+
+// DecideAnswer posts the control room's answer to a question, or its question when the owner's wish is not clear, in
+// the thread of the message. It creates no issue; a later reply in the thread goes to the control room again.
+func (i *Intake) DecideAnswer(ctx context.Context, id int64, answer string) error {
+	if strings.TrimSpace(answer) == "" {
+		return errors.New("the answer is empty")
+	}
+	i.requestMu.Lock()
+	defer i.requestMu.Unlock()
+	open, err := i.openRequestOf(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := i.d.Slack.Thread(ctx, open.request.ChannelID, open.request.TS, answer); err != nil {
+		return fmt.Errorf("cannot post the answer to request %d: %w", id, err)
+	}
+	i.closeRequest(ctx, id)
+	return nil
+}
+
+// DecideTest starts the default branch test of the named repo, or of the one repo with a test, for a message that
+// asks for a test. Its thread then collects the owner's bugs, as the thread of a test command does. It creates no issue.
+func (i *Intake) DecideTest(ctx context.Context, id int64, name string) error {
+	i.requestMu.Lock()
+	defer i.requestMu.Unlock()
+	open, err := i.openRequestOf(ctx, id)
+	if err != nil {
+		return err
+	}
+	m := open.request
+	product, ok := i.d.ChannelProducts[m.ChannelID]
+	if !ok {
+		return fmt.Errorf("channel %s of request %d is not served", m.ChannelID, id)
+	}
+	if name != "" {
+		if _, ok := product.Repo(name); !ok {
+			return fmt.Errorf("project %s has no repo %s", product.SlackChannel, name)
+		}
+	}
+	repo, reason := testRepo(product, name)
+	if reason != "" {
+		return fmt.Errorf("no test started: %s", reason)
+	}
+	key := m.ChannelID + "|" + m.TS
+	if !i.begin(key) {
+		return fmt.Errorf("request %d is in work already", id)
+	}
+	defer i.end(key)
+	if err := i.d.Requests.SetTestRepo(ctx, m.ChannelID, m.TS, repo.Name, i.d.Now()); err != nil {
+		return fmt.Errorf("cannot record the test of request %d: %w", id, err)
+	}
+	i.closeRequest(ctx, id)
+	return i.runMainTest(ctx, m, repo)
+}
+
+// DecideIssue creates the issue of a message that asks for work, with the control room's title and the owner's words,
+// then posts its card and starts its run, as a request did before. A failure before the issue exists leaves the
+// request open, so the control room can try again.
+func (i *Intake) DecideIssue(ctx context.Context, id int64, title string) error {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return errors.New("the issue title is empty")
+	}
+	i.requestMu.Lock()
+	defer i.requestMu.Unlock()
+	open, err := i.openRequestOf(ctx, id)
+	if err != nil {
+		return err
+	}
+	m := open.request
+	product, ok := i.d.ChannelProducts[m.ChannelID]
+	if !ok {
+		return fmt.Errorf("channel %s of request %d is not served", m.ChannelID, id)
+	}
+	key := m.ChannelID + "|" + m.TS
+	if !i.begin(key) {
+		return fmt.Errorf("request %d is in work already", id)
+	}
+	defer i.end(key)
+	report := InspectProduct(ctx, i.d.Linear, i.d.RepoPath, product)
+	if err := report.Err(); err != nil {
+		if err := i.productMissing(ctx, m, err); err != nil {
+			return err
+		}
+		i.closeRequest(ctx, id)
+		return nil
 	}
 	permalink, err := i.d.Slack.Permalink(ctx, m.ChannelID, m.TS)
 	if err != nil {
 		i.tell(ctx, m, issueFailedText)
-		return linear.Issue{}, false, err
+		return fmt.Errorf("cannot read the permalink of request %d: %w", id, err)
 	}
-	issue, err := i.createIssue(ctx, report, titleOf(m.Text), descriptionOf(m.Text, permalink)+i.attachments(ctx, m))
+	description := descriptionOf(m.Text, permalink) + i.attachments(ctx, m)
+	if open.reply.TS != "" {
+		description = fmt.Sprintf("%s\n\nThe owner's reply in the thread:\n\n%s%s", description, quoteOf(open.reply.Text), i.attachments(ctx, open.reply))
+	}
+	issue, err := i.createIssue(ctx, report, titleOf(title), description)
 	if err != nil {
 		i.tell(ctx, m, issueFailedText)
-		return linear.Issue{}, false, err
+		return err
 	}
-	return issue, false, nil
+	intakeIssue := domain.IntakeIssue{ID: issue.ID, Key: issue.Key, Title: issue.Title, URL: issue.URL}
+	i.closeRequest(ctx, id)
+	if err := i.d.Requests.SetIssue(ctx, m.ChannelID, m.TS, intakeIssue, i.d.Now()); err != nil {
+		return i.failAfterIssue(ctx, m, intakeIssue, "could not record the request", err)
+	}
+	return i.openRun(ctx, m, product, intakeIssue)
+}
+
+// closeRequest forgets an open request and removes its files. The caller holds requestMu.
+func (i *Intake) closeRequest(ctx context.Context, id int64) {
+	open := i.openRequests[id]
+	delete(i.openRequests, id)
+	if open.dir == "" {
+		return
+	}
+	if err := os.RemoveAll(open.dir); err != nil {
+		log.Ctx(ctx).Warn().Err(err).Msgf("cannot remove the files of request %d", id)
+	}
+}
+
+// flatText is the plain text of a message on one line.
+func flatText(text string) string {
+	return strings.TrimSpace(spacePattern.ReplaceAllString(plainText(text), " "))
 }
 
 // linkedIssueKey reads a request that is only `start` and one issue of the product's team, as a key or a Linear
@@ -443,6 +761,11 @@ func (i *Intake) startTest(ctx context.Context, m controllerslack.Message, produ
 	if req.State != domain.IntakeClaimed {
 		return nil
 	}
+	return i.runMainTest(ctx, m, repo)
+}
+
+// runMainTest starts the default branch test of repo in the thread of the message and records whether it started.
+func (i *Intake) runMainTest(ctx context.Context, m controllerslack.Message, repo config.Repo) error {
 	started, err := i.d.Tests.TestMain(ctx, MainTest{ChannelID: m.ChannelID, ThreadTS: m.TS, Repo: repo})
 	if err != nil {
 		return fmt.Errorf("cannot start the test of request %s: %w", m.TS, err)
@@ -534,7 +857,7 @@ func (i *Intake) handOver(ctx context.Context, m controllerslack.Message, req do
 		}
 		id++
 	}
-	files, dir := i.saveFiles(ctx, id, m)
+	files, dir := i.saveFiles(ctx, strconv.FormatInt(id, 10), m)
 	i.openReplies[id] = openReply{msg: m, dir: dir}
 	issue := ""
 	if req.Issue.Key != "" {
@@ -562,13 +885,13 @@ func (i *Intake) handOver(ctx context.Context, m controllerslack.Message, req do
 	return nil
 }
 
-// saveFiles copies the files of a reply into its own folder, so the control room can read them. A file that cannot
+// saveFiles copies the files of a message into its own folder, so the control room can read them. A file that cannot
 // be copied is left out.
-func (i *Intake) saveFiles(ctx context.Context, id int64, m controllerslack.Message) ([]string, string) {
+func (i *Intake) saveFiles(ctx context.Context, folder string, m controllerslack.Message) ([]string, string) {
 	if len(m.Files) == 0 {
 		return nil, ""
 	}
-	dir := filepath.Join(i.d.FilesDir, strconv.FormatInt(id, 10))
+	dir := filepath.Join(i.d.FilesDir, folder)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		log.Ctx(ctx).Warn().Err(err).Msgf("cannot create the file folder of reply %s in %s", m.TS, m.ChannelID)
 		return nil, ""
@@ -1006,10 +1329,15 @@ func (i *Intake) copyFile(ctx context.Context, f controllerslack.File) (string, 
 }
 
 func descriptionOf(text, permalink string) string {
+	return fmt.Sprintf("Slack: %s\n\n%s", permalink, quoteOf(text))
+}
+
+// quoteOf is the message as a markdown quote, with angle brackets escaped.
+func quoteOf(text string) string {
 	body := bracketEscaper.Replace(strings.TrimSpace(plainText(text)))
 	lines := strings.Split(body, "\n")
 	for n, line := range lines {
 		lines[n] = strings.TrimRight("> "+line, " ")
 	}
-	return fmt.Sprintf("Slack: %s\n\n%s", permalink, strings.Join(lines, "\n"))
+	return strings.Join(lines, "\n")
 }

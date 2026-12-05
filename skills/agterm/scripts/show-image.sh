@@ -114,4 +114,5 @@ abs=$(cd "$(dirname "$img")" && pwd)/$(basename "$img")
 sq() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
 
 # open an overlay that re-invokes this script in --emit mode inside the overlay's pty.
-agtermctl session overlay open "/bin/bash $(sq "$self") --emit $(sq "$abs")" --size-percent "$size"
+agtermctl session overlay open "/bin/bash $(sq "$self") --emit $(sq "$abs")" --size-percent "$size" \
+  --target "${AGTERM_SESSION_ID:?show-image.sh: not inside an agterm session}"

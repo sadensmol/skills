@@ -971,6 +971,17 @@ func (s *StartRunTestSuite) TestReviveStuck_LiveSessionThatWaitsForAPerson_Types
 	}
 }
 
+func (s *StartRunTestSuite) TestReviveStuck_SkipsAParkedRun() {
+	s.Require().NoError(s.start())
+	s.writeFake("tree.json", treeRevived)
+	s.Require().NoError(s.runs.SetPause(s.Ctx, "ACM-7", domain.PauseParked, nil, s.Clock.Now()))
+
+	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+	s.starter.Wait()
+
+	s.Len(s.callsOf("session", "new"), 1)
+}
+
 func (s *StartRunTestSuite) TestReviveStuck_SkipsARunOfAChannelNoLongerServed() {
 	s.Require().NoError(s.start())
 	s.writeFake("tree.json", treeRevived)

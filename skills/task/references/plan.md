@@ -136,6 +136,12 @@ until the user approves the plan.
    4. **Then open one gate.** The user reviews the plan with the answers in it. Gate
       annotations go to the planner (step 5), and the gate opens again with the delta.
 
+   **Migrations at the plan gate (MUST FOLLOW).** `PLAN.md` adds or changes a DB schema or
+   data migration → the gate message in chat names each one and says whether the task asks
+   for it. An unrequested one is a critical open question (step 2): "The task does not ask
+   for a migration. Approve <migration>?", with the option without it. Plan approval never
+   approves a migration (`SKILL.md` → *DB and data migrations*).
+
    The user approves the plan while a question is still open → first repeat the
    source/noncritical check in step 1. A question's heading is not proof that it needs
    the user. Resolve routine scope-preserving choices yourself. Ask only the remaining

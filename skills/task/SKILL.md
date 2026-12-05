@@ -537,10 +537,11 @@ APPROVE ONLY CRITICAL DECISIONS." Nothing else stops the task.
    - settles a security, money or compliance trade-off that the ticket, the code and the
      conventions do not settle;
    - depends on a missing fact that changes the deliverable or its acceptance, after you
-     searched every source.
+     searched every source;
+   - adds or changes a DB schema or data migration (*DB and data migrations*).
 
-Every other decision is yours: the approach, a new file, type, package, endpoint, table,
-migration or dependency, how to read a vague request, a pair dispute, a review finding.
+Every other decision is yours: the approach, a new file, type, package, endpoint or
+dependency, how to read a vague request, a pair dispute, a review finding.
 Decide from the code, the ticket and the conventions, log it
 (*Model decisions log*), and go on. The user checks it later with `reviewd`.
 
@@ -635,6 +636,28 @@ not when tests go green, not on pair agreement. There, **fix every P0 and every 
 and fix it only when it is critical or trivially easy; say which P2s you fixed and which
 you left. Re-run until no P0/P1 remains. Green tests, a clean plannotator review, or an
 agentic PR review never replace it. Each workspace's `finish` places this gate.
+
+## DB and data migrations — the user approves each one explicitly (MUST FOLLOW)
+
+The user's rule (2026-12-04): every DB or data migration is named at the gate, its diff is
+shown, and the user approves it explicitly. Agents add migrations that the task does not need.
+
+- A migration is any schema migration file, data migration, backfill, or one-off data-change
+  script, new or changed.
+- **Unrequested = a deviation.** The task (title, description, criteria, comments) and the
+  user's words do not ask for a migration → the migration diverges from the task. Say so in
+  every question about it: "The task does not ask for a migration." Offer the option without
+  the migration too.
+- **Plan gate** (`references/plan.md`, step 6): `PLAN.md` lists each migration. The gate
+  message in chat names each one. An unrequested migration is a critical open question
+  that the user answers before the gate opens.
+- **Diff gate** (`references/finish.md` → §4a, §4b): the chat message lists each migration
+  file and shows its full diff inline. Ask one `ask-user` per migration: approve or drop.
+- A plan approval or a diff approval never approves a migration. Only the user's explicit
+  answer about that migration does. Log it (*User decisions log*).
+- Dropped → remove the migration and its dependent code. It is new code: targeted gate,
+  `review`, then the gate again. A new migration, or a change to an approved one, needs a
+  new approval.
 
 ## Docs — once, at the end, before the diff gate (MUST FOLLOW)
 

@@ -22,17 +22,27 @@ const (
 	VerbRuns    = "runs"
 	VerbCancel  = "cancel"
 	VerbResume  = "resume"
+	// VerbFinish ends a run that changes no code, so no PR merge ends it.
+	VerbFinish = "finish"
 	VerbFix     = "merge-fix"
 	// VerbTestAnswer and VerbTestBug are the control room's decision on one reply of a test thread.
 	VerbTestAnswer = "test-answer"
 	VerbTestBug    = "test-bug"
+	// VerbRequestAnswer, VerbRequestTest and VerbRequestIssue are the control room's decision on one owner message.
+	VerbRequestAnswer = "request-answer"
+	VerbRequestTest   = "request-test"
+	VerbRequestIssue  = "request-issue"
+	// VerbStart starts a run on an existing issue from the control room, with no owner message.
+	VerbStart = "start"
+	// VerbPriority sets the Linear priority of a run's issue; the QA lane goes to the highest priority first.
+	VerbPriority = "priority"
 )
 
 // Verbs lists every verb the service knows; a verb without a handler answers "not implemented yet".
 var Verbs = []string{
 	VerbPing, VerbPost, VerbStatus, VerbAsk, VerbAskWait, VerbRed, VerbGate,
-	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFix,
-	VerbTestAnswer, VerbTestBug,
+	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFinish, VerbFix,
+	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbStart, VerbPriority,
 }
 
 // response codes; the CLI uses them as exit codes.

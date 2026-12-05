@@ -54,12 +54,27 @@ autopilot item close <base>                                  # close every row t
 - `<id>` matches `[a-z][a-z0-9-]*` and is unique in the run (`fb2-toggle`). The label names the
   problem in the owner's words, at most 40 characters, with its source in front:
   `Feedback · Toggle buttons`, `PR · CI test job`, `Gate · diff coverage`, `Review · B1 null user`.
+- **Every step gets a row (MUST FOLLOW).** The owner sees each stage of the run in the list;
+  a step that runs with no row is a bug.
 - **`plan`, `contract`, `implement`, `tests`, `verify`, `review`:** one item each (`Plan`, `QA
   tests`, `Build`, `QA verify`, `Review`). You open and start it just before the mission, and
   end it just after, in the same command as the step next to it.
+- **`red` and `gate`:** one item each run of them. The label starts with the phase that the
+  session line shows (`phase: <phase>`), so the two never disagree: `Planning · Red proof`,
+  `QA · Gate`. Open and start it in the same command that starts `red` or `gate`.
+- **Every row shows live output (MUST FOLLOW).** The owner must see that a step works, its
+  progress, and every error with its time. A subagent's row shows its work by itself. A step
+  that this session runs (`red`, `gate`) shows nothing by itself, so give its row one live log:
+  `<base>/run/<step>-<repo>.live.log`, with the command's own output and every report file it
+  writes (`run/gate/<repo>/**`, `run/red/<repo>/**`), each part headed by its file and time.
+  Follow it in the row: `agtermctl session overlay open --target <row id> --text <log>
+  --follow-file --tail 400` (the row id is the row's `id` under this session in
+  `agtermctl tree --json`). The log stays after the step ends, so a failure shows why and when.
 - **`fix`:** one item per problem. You open them all in one command and give their ids in the
   mission. The builder starts and ends each one while it works.
-- Close the rows when the PR is posted or a PR round is done (`autopilot item close <base>`).
+- **Close a row as soon as its step passes (MUST FOLLOW):** `autopilot item done <base> <id>`,
+  then `autopilot item close <base>` in the same command. A green row never stays in the list.
+  Close the rest when the PR is posted or a PR round is done.
 - After a restart of this session, open the unfinished items again with the same ids.
 - A `WARN` from an `item` command never stops the work. Do not retry it.
 
@@ -176,6 +191,12 @@ Only the run session commits. Subagents never commit.
    build order). Check every repo with `--role reader`.
 3. Comment the plan summary on the issue (`linear-protocol.md` → *Comments*). The builder's
    final message gives it.
+4. **No code change** (the issue asks only for child issues, such as a story split, or for a
+   written answer): `plan.json` lists no repo. Create the child issues
+   (`linear-protocol.md` → *Child issues*), post the result in the thread, then run
+   `autopilot finish <KEY>`. The service sets the issue and the run to done and closes the
+   sessions. Never wait for the owner to close such a run: no PR merge ever ends it. The
+   service refuses `finish` once the run left `planning` or has a PR.
 
 ### 2. Each changed repo, one after another
 
@@ -310,6 +331,21 @@ first. Nothing of this is the run's choice: never check the device yourself.
   at once (SIGSTOP) and continues them later (SIGCONT). The session does nothing: it goes
   on where it stopped. A test or a gate that ran over its timeout meanwhile fails; run it
   again once.
+- **QA lane.** The device runs one QA or test step at a time: one run in phase `qa`, or one
+  `autopilot red` or `autopilot gate`. Planning, implementing and PR work go on beside it.
+  While the owner tests an app by hand, no run holds the lane. A step that does not get the
+  lane (`autopilot status <KEY> qa`, `autopilot red`, `autopilot gate`) exits `76`: end the
+  turn, and run the same command again after the resume line. When the owner starts a
+  test, a running `red` or `gate` stops and exits `76`. A run that waits for the lane
+  parks: the service closes its session and ends its processes to free the memory. When
+  the lane is free, the service gives it to the waiting run with the highest Linear priority
+  (then the oldest), and starts that session again from its transcript with the
+  resume line (*Inputs and setup*, step 8). A waiting run with a higher priority than the run in
+  `qa` takes the lane once no red proof or gate of that run runs: the run in `qa` parks, and no other run gets the lane before the
+  waiting run enters `qa` (at most 30 minutes). A run parked for the owner's test starts again
+  as soon as the test ends. A background tool that a test started in the run base, such
+  as a model server, keeps running while a QA step holds the lane, and the service ends
+  it once no QA step runs or the owner starts a test.
 
 **Exit 76 (MUST FOLLOW):** the command did not run. Write the refused command in the run
 log as the next step, start no subagent and no mission, and end the turn. Never retry it

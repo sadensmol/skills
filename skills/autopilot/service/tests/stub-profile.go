@@ -42,6 +42,17 @@ type StubProfile struct {
 	testOuts      []string
 	// outsBeforeMutation are the test report folders that existed when the first mutation run started.
 	outsBeforeMutation []string
+	delays             map[string]time.Duration
+}
+
+// DelayTests makes every test run whose report folder is named out take d, or stop when its context ends first.
+func (p *StubProfile) DelayTests(out string, d time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.delays == nil {
+		p.delays = map[string]time.Duration{}
+	}
+	p.delays[out] = d
 }
 
 // StubTestDuration is how long every stub test run reports it took.
@@ -126,6 +137,16 @@ func (p *StubProfile) Tests(ctx context.Context, d profile.Dirs) (profile.TestRu
 	if stubExists(d.Repo, ".stub/sleep") {
 		<-ctx.Done()
 		return profile.TestRun{}, &profile.CouldNotRunError{Step: "test command", Err: fmt.Errorf("command stopped: %w", ctx.Err())}
+	}
+	p.mu.Lock()
+	delay := p.delays[filepath.Base(d.Out)]
+	p.mu.Unlock()
+	if delay > 0 {
+		select {
+		case <-ctx.Done():
+			return profile.TestRun{}, &profile.CouldNotRunError{Step: "test command", Err: fmt.Errorf("command stopped: %w", ctx.Err())}
+		case <-time.After(delay):
+		}
 	}
 	p.mu.Lock()
 	if p.testRuns == nil {

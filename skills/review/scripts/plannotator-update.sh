@@ -11,7 +11,8 @@
 #   UPDATE_AVAILABLE        exit 10
 #   CHECK_FAILED: <reason>  exit 2  (offline, rate limit, unknown version format)
 # skip records <v> for the whole workspace: key plannotator.skip_version of
-# <workspace base>/.workspace/workspace.json (sadensmol-workspace → workspace.py).
+# <workspace base>/.workspace/workspace.json (sadensmol-workspace → workspace.py),
+# created (folder 700, file 600) when it is missing.
 # check then stays silent for <v> only; a release newer than <v> asks again.
 # skip prints `SKIP_SET <v>`, or `SKIP_FAILED: <reason>` with exit 1.
 # install runs the official installer non-interactively (it reuses the answers saved

@@ -28,7 +28,8 @@ Never set these phases:
 - `todo` — the service sets it at intake.
 - `blocked` — the service shows this status while an ask is open, and sets this phase
   when a loop passes the cap.
-- `done` — the service sets it when the PR is merged.
+- `done` — the service sets it when the PR is merged, or on `autopilot finish` for a run that
+  changes no code (`run.md` → *1. Plan*).
 - `canceled` — the service sets it on **Cancel** or `autopilot cancel`.
 
 ## Loops and the cap

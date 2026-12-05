@@ -152,7 +152,8 @@ side" are not passes. **[hook]** the exact commands per repo and language.
   and migrations, new API fields, new files, and the lines changed per repo. Start the
   review only after the user says that it matches. The suites can run while the question
   waits. The delta has no persisted or contract change (no table, column, migration or
-  API field) → do not ask; start the review at once.
+  API field) → do not ask; start the review at once. This check never approves a
+  migration: §4a and §4b still ask for each one (`SKILL.md` → *DB and data migrations*).
 - **Local code-review gate** (SKILL.md → *Pre-PR diff gate*): runs here, before §4b.
   Run `sadensmol-code-review` in Local mode over every changed repo's diff, concurrently
   with the suites, using its compact default, `lint owner: gate` and `docs: 'skip'`
@@ -180,8 +181,11 @@ the comment through the workspace's tracker skill; the task is the one the branc
    `tb_diff_base`): **in scope** (a requirement asks for it), **additional** (nothing
    asks for it) or **different** (it replaces or contradicts a requirement). Also list
    each requirement the diff does **not** deliver. Doc updates are not missing here:
-   they come in §6a.
-3. **All in scope, nothing missing** → continue to §4b.
+   they come in §6a. **List every DB or data migration on its own line**, also when it is
+   in scope. A migration that the task does not ask for is **additional**
+   (`SKILL.md` → *DB and data migrations*).
+3. **All in scope, nothing missing** → continue to §4b. Migrations still get their
+   explicit approval at §4b.
 4. **Any deviation** → a critical decision (`SKILL.md` → *Autonomy*). Ask it through
    `ask-user` when §4b opens, in the same stop, one line per item: what the task asked,
    what the diff does, why. This gate covers deviations already found in the diff. Never
@@ -206,6 +210,11 @@ message, tell the user in chat:
 - the local code-review result: P0/P1 fixed, P2s fixed and left, disputed findings with
   both positions;
 - the task-scope result: in scope, or the deviations (their `ask-user` is due now, §4a).
+- **every DB or data migration:** its file and its full diff inline, and whether the task
+  asks for it. Ask one `ask-user` per migration in the same stop: approve or drop. An
+  unrequested one says "The task does not ask for a migration." Approval of the diff never
+  approves a migration; commit only after each migration has its explicit approval
+  (`SKILL.md` → *DB and data migrations*).
 
 Approved = the gate returns JSON `decision: "approved"`, or the user says so in chat
 ("approved", "lgtm", "go", "ship"). Launch with `review --gate --json` through the review

@@ -12,7 +12,7 @@ import (
 )
 
 const runColumns = `issue_key, product, channel_id, request_ts, thread_ts, card_ts, session_id, agent_session, worktree_base,
-phase, previous_phase, last_post_at, ended_at, created_at, pause, pause_hit, paused_pids`
+phase, previous_phase, last_post_at, ended_at, created_at, pause, pause_hit, paused_pids, priority`
 
 type Run struct {
 	db *sql.DB
@@ -62,8 +62,11 @@ func (r *Run) FindByRequest(ctx context.Context, channelID, requestTS string) (d
 	return run, nil
 }
 
+// ListActive lists the runs that have not ended: the highest Linear priority first and no priority last, then the
+// oldest. The QA lane goes to the runs in this order.
 func (r *Run) ListActive(ctx context.Context) ([]domain.Run, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT `+runColumns+` FROM run WHERE ended_at IS NULL ORDER BY created_at, issue_key`)
+	rows, err := r.db.QueryContext(ctx, `SELECT `+runColumns+` FROM run WHERE ended_at IS NULL
+ORDER BY CASE priority WHEN 0 THEN 5 ELSE priority END, created_at, issue_key`)
 	if err != nil {
 		return nil, fmt.Errorf("cannot list active runs: %w", err)
 	}
@@ -104,6 +107,11 @@ func (r *Run) SetAgentSession(ctx context.Context, key domain.IssueKey, agentSes
 
 func (r *Run) SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error {
 	return r.exec(ctx, key, `UPDATE run SET last_post_at = ?, updated_at = ? WHERE issue_key = ?`, formatTime(at), formatTime(at), key)
+}
+
+// SetPriority stores the Linear priority of the run's issue.
+func (r *Run) SetPriority(ctx context.Context, key domain.IssueKey, priority domain.Priority, now time.Time) error {
+	return r.exec(ctx, key, `UPDATE run SET priority = ?, updated_at = ? WHERE issue_key = ?`, priority, formatTime(now), key)
 }
 
 // SetPause stores how the resource watch holds the run. PauseNone clears the hit and the stopped processes too.
@@ -419,7 +427,7 @@ func scanRun(row rowScanner) (domain.Run, error) {
 	var createdAt, pausedPIDs string
 	err := row.Scan(&run.IssueKey, &run.Product, &run.ChannelID, &run.RequestTS, &run.ThreadTS, &run.CardTS, &run.SessionID,
 		&run.AgentSession, &run.WorktreeBase,&run.Phase, &run.PreviousPhase, &lastPostAt, &endedAt, &createdAt,
-		&run.Pause, &run.PauseHit, &pausedPIDs)
+		&run.Pause, &run.PauseHit, &pausedPIDs, &run.Priority)
 	if err != nil {
 		return domain.Run{}, err
 	}

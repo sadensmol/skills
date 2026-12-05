@@ -8,6 +8,8 @@ import (
 
 	"github.com/rs/zerolog/log"
 	"github.com/slack-go/slack/slackevents"
+
+	"github.com/sadensmol/autopilot/internal/slackpost"
 )
 
 const workTimeout = 10 * time.Minute
@@ -64,7 +66,8 @@ type ICanceller interface {
 	Cancel(ctx context.Context, c CancelClick) error
 }
 
-// MergeClick is a click on the Merge button of a PR card.
+// MergeClick is a click on the Merge button of a PR card. MessageTS is the clicked card; it is empty for a click on
+// a status board, and the stored card of the PR is redrawn then.
 type MergeClick struct {
 	IssueKey  string
 	PRURL     string
@@ -116,6 +119,28 @@ type ITester interface {
 	StopMainClick(ctx context.Context, c StopMainTestClick) error
 }
 
+// BoardMergeClick is a click on the Merge button of a row of a status board.
+type BoardMergeClick struct {
+	IssueKey string
+	PRURL    string
+	Row      slackpost.BoardRow
+}
+
+// BoardStopTestClick is a click on the Stop test button of a status board: the PR test of a run when IssueKey is
+// set, else the default branch test of the test command in ThreadTS.
+type BoardStopTestClick struct {
+	IssueKey string
+	ThreadTS string
+	Repo     string
+	Row      slackpost.BoardRow
+}
+
+// IBoard takes the clicks on a status board.
+type IBoard interface {
+	MergeClick(ctx context.Context, c BoardMergeClick) error
+	StopTestClick(ctx context.Context, c BoardStopTestClick) error
+}
+
 type HandlerData struct {
 	OwnerID    string
 	ChannelIDs []string
@@ -123,6 +148,7 @@ type HandlerData struct {
 	Canceller  ICanceller
 	Merger     IMerger
 	Tester     ITester
+	Board      IBoard
 }
 
 // Handler gates events to the owner and the served channels, then runs the work after the ack.
@@ -133,6 +159,7 @@ type Handler struct {
 	canceller  ICanceller
 	merger     IMerger
 	tester     ITester
+	board      IBoard
 	background context.Context
 	pending    sync.WaitGroup
 }
@@ -146,6 +173,7 @@ func NewHandler(background context.Context, d HandlerData) *Handler {
 		canceller:  d.Canceller,
 		merger:     d.Merger,
 		tester:     d.Tester,
+		board:      d.Board,
 		background: background,
 	}
 }

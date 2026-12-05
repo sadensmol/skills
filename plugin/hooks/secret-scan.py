@@ -10,7 +10,8 @@ Runs in two modes:
                 call is a `git commit`, scan the staged (and, for `-a`, the
                 unstaged tracked) diff. Exit 2 to BLOCK the commit, 0 to allow.
 
-Only ADDED lines are scanned. Findings are reported as file:line with a reason.
+Only ADDED lines are scanned. In a merge, a file staged exactly as MERGE_HEAD has it is
+skipped: its code was scanned on its own branch. Findings are reported as file:line with a reason.
 
 Suppress a false positive with any of:
   * an inline marker on the line:  `pragma: allowlist secret`  (or `secret-scan: allow`)
@@ -151,6 +152,19 @@ def git(args):
     return subprocess.run(["git", *args], capture_output=True, text=True).stdout
 
 
+def staged_diff():
+    """The staged diff; in a merge, without the files staged exactly as the merged commit has them,
+    since that code was scanned when it was committed on its own branch."""
+    paths = git(["diff", "--cached", "--name-only", "-z"]).split("\0")
+    if subprocess.run(["git", "rev-parse", "-q", "--verify", "MERGE_HEAD"], capture_output=True).returncode == 0:
+        changed = set(git(["diff", "--cached", "--name-only", "-z", "MERGE_HEAD"]).split("\0"))
+        paths = [p for p in paths if p in changed]
+    paths = [p for p in paths if p]
+    if not paths:
+        return ""
+    return git(["--literal-pathspecs", "diff", "--cached", "-U0", "--no-color", "--", *paths])
+
+
 def repo_root():
     r = git(["rev-parse", "--show-toplevel"]).strip()
     return r or os.getcwd()
@@ -185,7 +199,7 @@ def main():
         command = (payload.get("tool_input") or {}).get("command", "")
         if not re.search(r"\bgit(\s+-[Cc]\s+\S+)*\s+commit\b", command):
             return 0
-        diff = git(["diff", "--cached", "-U0", "--no-color"])
+        diff = staged_diff()
         if re.search(r"(^|\s)(-a\b|--all\b|-[a-zA-Z]*a[a-zA-Z]*\b)", command):
             diff += "\n" + git(["diff", "-U0", "--no-color"])
         findings = scan(diff, repo_root())
@@ -195,7 +209,7 @@ def main():
         return 0
 
     # default: real git pre-commit hook
-    diff = git(["diff", "--cached", "-U0", "--no-color"])
+    diff = staged_diff()
     findings = scan(diff, repo_root())
     if findings:
         report(findings)

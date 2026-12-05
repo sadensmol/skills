@@ -122,6 +122,27 @@ func (m *mainTests) Stopped() []string {
 	return append([]string(nil), m.stopped...)
 }
 
+// shownBoards stands in for the status board: it keeps the status commands and their projects.
+type shownBoards struct {
+	mu       sync.Mutex
+	shown    []controllerslack.Message
+	projects []config.Project
+}
+
+func (b *shownBoards) Show(_ context.Context, m controllerslack.Message, product config.Project) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.shown = append(b.shown, m)
+	b.projects = append(b.projects, product)
+	return nil
+}
+
+func (b *shownBoards) Shown() ([]controllerslack.Message, []config.Project) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]controllerslack.Message(nil), b.shown...), append([]config.Project(nil), b.projects...)
+}
+
 // controlRoom stands in for the agterm control room session: it keeps the lines typed into it.
 type controlRoom struct {
 	mu    sync.Mutex
@@ -158,6 +179,7 @@ type IntakeTestSuite struct {
 	starter       *runStarter
 	replies       *countedReplies
 	tests         *mainTests
+	boards        *shownBoards
 	runs          *repository.Run
 	product       config.Project
 	repoRoot      string
@@ -165,6 +187,7 @@ type IntakeTestSuite struct {
 	intake        *usecase.Intake
 	created       []map[string]any
 	failRunCreate bool
+	decideErr     error
 }
 
 // failingRuns makes the run store fail on Create, as a full disk would.
@@ -195,10 +218,12 @@ func (s *IntakeTestSuite) SetupTest() {
 	s.starter = &runStarter{}
 	s.replies = &countedReplies{}
 	s.tests = &mainTests{}
+	s.boards = &shownBoards{}
 	s.control = &controlRoom{}
 	s.filesDir = s.T().TempDir()
 	s.runs = repository.NewRun(s.DB)
 	s.created = nil
+	s.decideErr = nil
 	s.repoRoot = s.T().TempDir()
 	s.product = config.Project{
 		SlackChannel:  "widgets",
@@ -315,6 +340,7 @@ func (s *IntakeTestSuite) newHandler() *controllerslack.Handler {
 		Starter:         s.starter,
 		Replies:         s.replies,
 		Tests:           s.tests,
+		Board:           s.boards,
 		Usable:          profile.Usable,
 		AgtermWorkspace: "acme",
 		Sessions:        s.control,
@@ -327,6 +353,15 @@ func (s *IntakeTestSuite) newHandler() *controllerslack.Handler {
 func (s *IntakeTestSuite) send(e slackevents.MessageEvent) {
 	s.handler.Message(s.Ctx, &e)
 	s.handler.Wait()
+}
+
+// request sends a top-level message and lets the control room decide that it asks for work, with its first line as
+// the issue title. decideErr keeps the error of the decision.
+func (s *IntakeTestSuite) request(e slackevents.MessageEvent) {
+	s.send(e)
+	ids := s.handedRequests()
+	s.Require().NotEmpty(ids, "the message did not reach the control room")
+	s.decideErr = s.intake.DecideIssue(s.Ctx, ids[len(ids)-1], strings.Split(e.Text, "\n")[0])
 }
 
 func ownerMessage(ts, text string) slackevents.MessageEvent {
@@ -366,7 +401,7 @@ func (s *IntakeTestSuite) countOps(op string) int {
 }
 
 func (s *IntakeTestSuite) TestIntake_OwnerRequest_CreatesIssueCardAndRun() {
-	s.send(ownerMessage("1700000100.000100", "Add a health endpoint to the API\nso the load balancer can probe it"))
+	s.request(ownerMessage("1700000100.000100", "Add a health endpoint to the API\nso the load balancer can probe it"))
 
 	s.Require().Len(s.created, 1)
 	in := s.created[0]
@@ -408,7 +443,7 @@ func (s *IntakeTestSuite) TestIntake_AttachedImage_IsUploadedAndShownInTheIssue(
 	link := s.slack.AddFile("shot.png", png)
 	uploads := s.onFileUpload("up-1")
 
-	s.send(fileMessage("1700000150.000150", "fix the order of the list", slack.File{Name: "shot.png", Mimetype: "image/png", URLPrivateDownload: link}))
+	s.request(fileMessage("1700000150.000150", "fix the order of the list", slack.File{Name: "shot.png", Mimetype: "image/png", URLPrivateDownload: link}))
 
 	s.Require().Len(s.created, 1)
 	s.Contains(s.created[0]["description"], "![shot.png]("+s.linear.AssetURL("up-1")+")")
@@ -424,7 +459,7 @@ func (s *IntakeTestSuite) TestIntake_AttachedFile_IsALinkInTheIssue() {
 	link := s.slack.AddFile("log.txt", []byte("panic: boom"))
 	s.onFileUpload("up-2")
 
-	s.send(fileMessage("1700000160.000160", "fix the crash", slack.File{Name: "log.txt", Mimetype: "text/plain", URLPrivateDownload: link}))
+	s.request(fileMessage("1700000160.000160", "fix the crash", slack.File{Name: "log.txt", Mimetype: "text/plain", URLPrivateDownload: link}))
 
 	s.Require().Len(s.created, 1)
 	s.Contains(s.created[0]["description"], "- [log.txt]("+s.linear.AssetURL("up-2")+")")
@@ -436,7 +471,7 @@ func (s *IntakeTestSuite) TestIntake_AttachmentSlackWillNotServe_IssueStillStart
 	link := s.slack.AddFile("shot.png", []byte("<!DOCTYPE html><html><body>sign in</body></html>"))
 	uploads := s.onFileUpload("up-3")
 
-	s.send(fileMessage("1700000170.000170", "fix the order of the list", slack.File{Name: "shot.png", Mimetype: "image/png", URLPrivateDownload: link}))
+	s.request(fileMessage("1700000170.000170", "fix the order of the list", slack.File{Name: "shot.png", Mimetype: "image/png", URLPrivateDownload: link}))
 
 	s.Require().Len(s.created, 1)
 	s.Contains(s.created[0]["description"], "- shot.png: not copied from Slack")
@@ -448,7 +483,7 @@ func (s *IntakeTestSuite) TestIntake_NoLinearProject_IssueHasNoProject() {
 	s.product.LinearProject = ""
 	s.handler = s.newHandler()
 
-	s.send(ownerMessage("1700000155.000155", "Add a health endpoint"))
+	s.request(ownerMessage("1700000155.000155", "Add a health endpoint"))
 
 	s.Require().Len(s.created, 1)
 	s.NotContains(s.created[0], "projectId")
@@ -461,7 +496,7 @@ func (s *IntakeTestSuite) TestIntake_LinearProjectMissing_NoIssueAndOneReply() {
 	s.handler = s.newHandler()
 	m := ownerMessage("1700000160.000160", "Add a health endpoint")
 
-	s.send(m)
+	s.request(m)
 	s.send(m)
 
 	s.Empty(s.created)
@@ -482,6 +517,9 @@ func (s *IntakeTestSuite) TestIntake_MissingPart_IsAHandledRefusalNotAnError() {
 	err := s.intake.NewRequest(s.Ctx, controllerslack.Message{ChannelID: channelID, UserID: ownerID, Text: "Add a health endpoint", TS: "1700000165.000165"})
 
 	s.Require().NoError(err)
+	ids := s.handedRequests()
+	s.Require().Len(ids, 1)
+	s.Require().NoError(s.intake.DecideIssue(s.Ctx, ids[0], "Add a health endpoint"))
 	s.Len(s.plainPosts(), 1)
 	s.Equal(domain.IntakeRefused, s.requestRow("1700000165.000165").State)
 }
@@ -492,7 +530,7 @@ func (s *IntakeTestSuite) TestIntake_RepoMissing_NoIssueAndReplyNamesEveryMissin
 	s.Require().NoError(os.RemoveAll(filepath.Join(s.repoRoot, "api", ".git")))
 	s.handler = s.newHandler()
 
-	s.send(ownerMessage("1700000170.000170", "Add a health endpoint"))
+	s.request(ownerMessage("1700000170.000170", "Add a health endpoint"))
 
 	s.Empty(s.created)
 	s.Empty(s.starter.Started())
@@ -519,7 +557,7 @@ func (s *IntakeTestSuite) TestIntake_ProjectLookupFails_RetryWorksAfterRecovery(
 	})
 	m := ownerMessage("1700000180.000180", "Add a health endpoint")
 
-	s.send(m)
+	s.request(m)
 
 	s.Empty(s.created)
 	posts := s.plainPosts()
@@ -529,7 +567,7 @@ func (s *IntakeTestSuite) TestIntake_ProjectLookupFails_RetryWorksAfterRecovery(
 	s.False(s.requestRow("1700000180.000180").State.Terminal())
 
 	fail = false
-	s.send(m)
+	s.request(m)
 
 	s.Require().Len(s.created, 1)
 	s.Equal("pr-widgets", s.created[0]["projectId"])
@@ -564,17 +602,44 @@ func (s *IntakeTestSuite) TestIntake_Ignored() {
 }
 
 func (s *IntakeTestSuite) TestIntake_MentionOfAutopilotStarts() {
-	s.send(ownerMessage("1700000200.000200", "<@"+botUserID+"> add a health endpoint"))
+	s.request(ownerMessage("1700000200.000200", "<@"+botUserID+"> add a health endpoint"))
 
 	s.Require().Len(s.created, 1)
 	s.Equal("add a health endpoint", s.created[0]["title"])
 	s.Len(s.starter.Started(), 1)
 }
 
+func (s *IntakeTestSuite) TestIntake_StatusCommandShowsTheBoardWithNoControlRoom() {
+	for _, text := range []string{"<@" + botUserID + "> status", "Status", "<@" + botUserID + "> status?"} {
+		s.Run(text, func() {
+			s.boards.shown, s.boards.projects = nil, nil
+
+			s.send(ownerMessage("1700000300.000300", text))
+
+			shown, projects := s.boards.Shown()
+			s.Require().Len(shown, 1)
+			s.Equal("1700000300.000300", shown[0].TS)
+			s.Equal([]config.Project{s.product}, projects)
+			s.Empty(s.control.Typed())
+			s.Empty(s.created)
+		})
+	}
+}
+
+func (s *IntakeTestSuite) TestIntake_MessageThatOnlyStartsWithStatusGoesToTheControlRoom() {
+	s.send(ownerMessage("1700000300.000400", "status of the login work?"))
+
+	shown, _ := s.boards.Shown()
+	s.Empty(shown)
+	typed := s.control.Typed()
+	s.Require().NotEmpty(typed)
+	s.Contains(typed[0], "Message (data): status of the login work?")
+}
+
 func (s *IntakeTestSuite) TestIntake_NoProfile() {
 	s.Require().NoError(os.Remove(filepath.Join(s.repoRoot, "web", "go.mod")))
 
-	s.send(ownerMessage("1700000300.000300", "Add a health endpoint"))
+	s.request(ownerMessage("1700000300.000300", "Add a health endpoint"))
 
 	s.Require().Len(s.created, 1, "the card needs the issue link")
 	s.Equal("st-todo", s.created[0]["stateId"])
@@ -594,7 +659,7 @@ func (s *IntakeTestSuite) TestIntake_NoProfile() {
 func (s *IntakeTestSuite) TestIntake_NoProfile_MissingRuntime() {
 	s.useTools("uvx")
 
-	s.send(ownerMessage("1700000400.000400", "Add a health endpoint"))
+	s.request(ownerMessage("1700000400.000400", "Add a health endpoint"))
 
 	s.Require().Len(s.slack.Posts(), 1)
 	s.Contains(s.slack.Posts()[0].Text, `"go"`)
@@ -604,7 +669,7 @@ func (s *IntakeTestSuite) TestIntake_NoProfile_MissingRuntime() {
 func (s *IntakeTestSuite) TestIntake_SameMessageTwice() {
 	m := ownerMessage("1700000500.000500", "Add a health endpoint")
 
-	s.send(m)
+	s.request(m)
 	s.send(m)
 
 	s.Len(s.created, 1)
@@ -618,6 +683,9 @@ func (s *IntakeTestSuite) TestIntake_SameMessageConcurrently() {
 	s.handler.Message(s.Ctx, &m)
 	s.handler.Message(s.Ctx, &m)
 	s.handler.Wait()
+	ids := s.handedRequests()
+	s.Require().Len(ids, 1, "a redelivery waits for the same decision")
+	s.Require().NoError(s.intake.DecideIssue(s.Ctx, ids[0], "Add a health endpoint"))
 
 	s.Len(s.created, 1)
 	s.Len(s.starter.Started(), 1)
@@ -625,7 +693,7 @@ func (s *IntakeTestSuite) TestIntake_SameMessageConcurrently() {
 
 func (s *IntakeTestSuite) TestIntake_SameMessageAfterRestart() {
 	m := ownerMessage("1700000700.000700", "Add a health endpoint")
-	s.send(m)
+	s.request(m)
 	s.handler = s.newHandler() // a new process: no memory, only the store
 
 	s.send(m)
@@ -639,7 +707,7 @@ func (s *IntakeTestSuite) TestIntake_LinearFails() {
 		"CreateIssue": func(map[string]any) LinearReply { return LinearReply{Status: 503, Body: "down"} },
 	})
 
-	s.send(ownerMessage("1700000800.000800", "Add a health endpoint"))
+	s.request(ownerMessage("1700000800.000800", "Add a health endpoint"))
 
 	posts := s.slack.Posts()
 	s.Require().Len(posts, 1)
@@ -661,10 +729,10 @@ func (s *IntakeTestSuite) TestIntake_LinearFails_RetryWorksAfterRecovery() {
 		},
 	})
 	m := ownerMessage("1700000900.000900", "Add a health endpoint")
-	s.send(m)
+	s.request(m)
 	fail = false
 
-	s.send(m)
+	s.request(m)
 
 	s.Len(s.starter.Started(), 1)
 }
@@ -672,7 +740,7 @@ func (s *IntakeTestSuite) TestIntake_LinearFails_RetryWorksAfterRecovery() {
 func (s *IntakeTestSuite) TestIntake_StartFails_CardStaysAndErrorIsReturned() {
 	s.starter.err = os.ErrPermission
 
-	s.send(ownerMessage("1700001000.001000", "Add a health endpoint"))
+	s.request(ownerMessage("1700001000.001000", "Add a health endpoint"))
 
 	s.Equal(1, s.CountRows("run"))
 	s.Len(s.slack.Posts(), 1)
@@ -714,9 +782,9 @@ func (s *IntakeTestSuite) TestIntake_RowIsClaimedBeforeTheIssue() {
 		},
 	})
 
-	s.send(ownerMessage("1700001100.001100", "Add a health endpoint"))
+	s.request(ownerMessage("1700001100.001100", "Add a health endpoint"))
 
-	s.Equal(domain.IntakeClaimed, seen.State)
+	s.Equal(domain.IntakeDeciding, seen.State)
 }
 
 func (s *IntakeTestSuite) TestIntake_LinearFails_RestartRetries() {
@@ -733,11 +801,11 @@ func (s *IntakeTestSuite) TestIntake_LinearFails_RestartRetries() {
 		},
 	})
 	m := ownerMessage("1700001200.001200", "Add a health endpoint")
-	s.send(m)
+	s.request(m)
 	fail = false
 	s.restart()
 
-	s.send(m)
+	s.request(m)
 
 	s.Len(s.created, 1)
 	s.Len(s.starter.Started(), 1)
@@ -747,7 +815,7 @@ func (s *IntakeTestSuite) TestIntake_CardFails_TellsThreadAndRestartDoesNotDupli
 	s.slack.RejectCards = true
 	m := ownerMessage("1700001300.001300", "Add a health endpoint")
 
-	s.send(m)
+	s.request(m)
 
 	s.Len(s.created, 1)
 	plain := s.plainPosts()
@@ -775,7 +843,7 @@ func (s *IntakeTestSuite) TestIntake_RunStoreFails_NoCancelCardAndRestartDoesNot
 	s.failRunCreate = true
 	m := ownerMessage("1700001400.001400", "Add a health endpoint")
 
-	s.send(m)
+	s.request(m)
 
 	s.Len(s.created, 1)
 	plain := s.plainPosts()
@@ -798,7 +866,7 @@ func (s *IntakeTestSuite) TestIntake_RunStoreFails_NoCancelCardAndRestartDoesNot
 func (s *IntakeTestSuite) TestIntake_NoProfile_RestartDoesNotDuplicate() {
 	s.Require().NoError(os.Remove(filepath.Join(s.repoRoot, "web", "go.mod")))
 	m := ownerMessage("1700001500.001500", "Add a health endpoint")
-	s.send(m)
+	s.request(m)
 	s.restart()
 
 	s.send(m)
@@ -858,7 +926,7 @@ func (s *IntakeTestSuite) crashAfterRun(ts string) error {
 func (s *IntakeTestSuite) TestIntake_DescriptionIsPlainMarkdown() {
 	text := "<@" + botUserID + "> see <https://example.com/a?b=1|the doc> and <https://example.com/x> &lt;b&gt; <#C1|general>\n```\nunbalanced fence"
 
-	s.send(ownerMessage("1700001800.001800", text))
+	s.request(ownerMessage("1700001800.001800", text))
 
 	s.Require().Len(s.created, 1)
 	desc := s.created[0]["description"].(string)
@@ -871,7 +939,7 @@ func (s *IntakeTestSuite) TestIntake_DescriptionIsPlainMarkdown() {
 }
 
 func (s *IntakeTestSuite) TestIntake_StartedRunGetsTheWorkingReaction() {
-	s.send(ownerMessage("1700000100.000100", "Add a health endpoint"))
+	s.request(ownerMessage("1700000100.000100", "Add a health endpoint"))
 
 	s.Equal([]SlackReaction{{Method: "add", Name: slackpost.ReactionWorking, Channel: channelID, TS: "1700000100.000100"}}, s.slack.Reactions())
 }
@@ -883,7 +951,7 @@ func threadReply(ts, threadTS, text string) slackevents.MessageEvent {
 }
 
 func (s *IntakeTestSuite) TestIntake_RetryReply_RevivesTheStuckRun() {
-	s.send(ownerMessage("1700001000.001000", "Add a health endpoint"))
+	s.request(ownerMessage("1700001000.001000", "Add a health endpoint"))
 
 	s.send(threadReply("1700001000.002000", "1700001000.001000", " Retry "))
 
@@ -895,7 +963,7 @@ func (s *IntakeTestSuite) TestIntake_RetryReply_RevivesTheStuckRun() {
 }
 
 func (s *IntakeTestSuite) TestIntake_RetryReplyWhileTheSessionLives_GoesToTheAsks() {
-	s.send(ownerMessage("1700001000.001000", "Add a health endpoint"))
+	s.request(ownerMessage("1700001000.001000", "Add a health endpoint"))
 	s.starter.live = true
 
 	s.send(threadReply("1700001000.002000", "1700001000.001000", "retry"))
@@ -905,7 +973,7 @@ func (s *IntakeTestSuite) TestIntake_RetryReplyWhileTheSessionLives_GoesToTheAsk
 }
 
 func (s *IntakeTestSuite) TestIntake_OtherThreadReply_RevivesNothing() {
-	s.send(ownerMessage("1700001000.001000", "Add a health endpoint"))
+	s.request(ownerMessage("1700001000.001000", "Add a health endpoint"))
 
 	s.send(threadReply("1700001000.002000", "1700001000.001000", "please retry later"))
 
@@ -914,7 +982,7 @@ func (s *IntakeTestSuite) TestIntake_OtherThreadReply_RevivesNothing() {
 }
 
 func (s *IntakeTestSuite) TestIntake_RetryReplyOnAnEndedRun_RevivesNothing() {
-	s.send(ownerMessage("1700001000.001000", "Add a health endpoint"))
+	s.request(ownerMessage("1700001000.001000", "Add a health endpoint"))
 	s.Require().NoError(s.runs.End(s.Ctx, "ACM-7", s.Clock.Now()))
 
 	s.send(threadReply("1700001000.002000", "1700001000.001000", "retry"))
@@ -1039,13 +1107,14 @@ func (s *IntakeTestSuite) TestIntake_TestCommandOfARepoWithoutTest_StartsNothing
 	s.Contains(s.plainPosts()[0].Text, "repo api has no test key")
 }
 
-func (s *IntakeTestSuite) TestIntake_TestFollowedByOtherWords_IsARequest() {
+func (s *IntakeTestSuite) TestIntake_TestFollowedByOtherWords_GoesToTheControlRoom() {
 	s.testable("web")
 
 	s.send(ownerMessage(testThreadTS, "test the login page on mobile"))
 
 	s.Empty(s.tests.Started())
-	s.Len(s.created, 1)
+	s.Empty(s.created)
+	s.Len(s.handedRequests(), 1)
 }
 
 var replyIDPattern = regexp.MustCompile(`^autopilot test reply (\d+) `)
@@ -1353,7 +1422,7 @@ func (s *IntakeTestSuite) TestIntake_StartWithAnIssueKey_RunsThatIssueAndCreates
 func (s *IntakeTestSuite) TestIntake_StartWithAnIssueOfAnotherTeam_IsANewRequest() {
 	s.onLinkedIssue()
 
-	s.send(ownerMessage("1700000300.000300", "start OTH-5"))
+	s.request(ownerMessage("1700000300.000300", "start OTH-5"))
 
 	s.Require().Len(s.created, 1)
 	s.Equal(0, s.countOps("IssueByKey"))
@@ -1374,7 +1443,186 @@ func (s *IntakeTestSuite) TestIntake_StartWithAMissingIssue_TellsTheThreadAndCre
 func (s *IntakeTestSuite) TestIntake_StartFollowedByMoreWords_IsANewRequest() {
 	s.onLinkedIssue()
 
-	s.send(ownerMessage("1700000300.000500", "start ACM-5 and also add a map"))
+	s.request(ownerMessage("1700000300.000500", "start ACM-5 and also add a map"))
 
 	s.Require().Len(s.created, 1)
+}
+
+const questionTS = "1700004000.000100"
+
+var requestIDPattern = regexp.MustCompile(`^autopilot request (\d+) `)
+
+// handedRequests are the ids of the top-level messages and their thread replies typed into the control room, in order.
+func (s *IntakeTestSuite) handedRequests() []int64 {
+	var ids []int64
+	for _, line := range s.control.Typed() {
+		if found := requestIDPattern.FindStringSubmatch(line); found != nil {
+			id, err := strconv.ParseInt(found[1], 10, 64)
+			s.Require().NoError(err)
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+func (s *IntakeTestSuite) TestIntake_Question_GoesToTheControlRoomAndCreatesNoIssue() {
+	s.send(ownerMessage(questionTS, "in library i have 92 photos of the same person, but the tribute shows only 39. why so?"))
+
+	s.Empty(s.created)
+	s.Empty(s.slack.Posts())
+	s.Empty(s.starter.Started())
+	s.Equal(0, s.CountRows("run"))
+	typed := s.control.Typed()
+	s.Require().Len(typed, 2)
+	s.Contains(typed[0], "in #widgets")
+	s.Contains(typed[0], "autopilot request-answer")
+	s.Contains(typed[0], "autopilot request-test")
+	s.Contains(typed[0], "autopilot request-issue")
+	s.True(strings.HasSuffix(typed[0], "Message (data): in library i have 92 photos of the same person, but the tribute shows only 39. why so?"), typed[0])
+	s.Equal("\r", typed[1])
+}
+
+func (s *IntakeTestSuite) TestIntake_AnsweredQuestion_PostsTheAnswerInTheThreadAndCreatesNoIssue() {
+	s.send(ownerMessage(questionTS, "why does the tribute show only 39 photos?"))
+	ids := s.handedRequests()
+	s.Require().Len(ids, 1)
+
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, ids[0], "The tribute keeps one photo per day."))
+
+	posts := s.plainPosts()
+	s.Require().Len(posts, 1)
+	s.Equal(questionTS, posts[0].ThreadTS)
+	s.Equal("The tribute keeps one photo per day.", posts[0].Text)
+	s.Empty(s.created)
+	s.Empty(s.starter.Started())
+	s.ErrorIs(s.intake.DecideAnswer(s.Ctx, ids[0], "again"), domain.ErrNotFound)
+	s.ErrorIs(s.intake.DecideIssue(s.Ctx, ids[0], "a title"), domain.ErrNotFound)
+}
+
+func (s *IntakeTestSuite) TestIntake_ReplyAfterAnAnswer_GoesToTheControlRoomWithTheQuestion() {
+	s.send(ownerMessage(questionTS, "why does the tribute show only 39 photos?"))
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, s.handedRequests()[0], "The tribute keeps one photo per day."))
+
+	s.send(threadReply("1700004000.000200", questionTS, "ok, show all of them then"))
+
+	ids := s.handedRequests()
+	s.Require().Len(ids, 2)
+	last := s.control.Typed()[2]
+	s.Contains(last, "Earlier in the thread (data): why does the tribute show only 39 photos?")
+	s.True(strings.HasSuffix(last, "Message (data): ok, show all of them then"), last)
+	s.Zero(s.replies.Count())
+
+	s.Require().NoError(s.intake.DecideIssue(s.Ctx, ids[1], "Show every photo in the tribute"))
+
+	s.Require().Len(s.created, 1)
+	s.Equal("Show every photo in the tribute", s.created[0]["title"])
+	desc := s.created[0]["description"].(string)
+	s.Contains(desc, "> why does the tribute show only 39 photos?")
+	s.Contains(desc, "> ok, show all of them then")
+	started := s.starter.Started()
+	s.Require().Len(started, 1)
+	s.Equal(questionTS, started[0].Run.ThreadTS)
+}
+
+func (s *IntakeTestSuite) TestIntake_RequestForATest_StartsTheTestAndCreatesNoIssue() {
+	s.testable("web")
+	s.send(ownerMessage(questionTS, "please run the app so I can try the new login"))
+
+	s.Require().NoError(s.intake.DecideTest(s.Ctx, s.handedRequests()[0], ""))
+
+	started := s.tests.Started()
+	s.Require().Len(started, 1)
+	s.Equal("web", started[0].Repo.Name)
+	s.Equal(questionTS, started[0].ThreadTS)
+	s.Empty(s.created)
+	s.Equal(domain.IntakeTesting, s.requestRow(questionTS).State)
+
+	s.send(threadReply("1700004000.000200", questionTS, "the login button does nothing"))
+
+	s.Len(s.handedReplies(), 1, "the thread is a test thread now")
+	s.Len(s.handedRequests(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_RequestForATestOfAnUnknownRepo_StartsNothingAndStaysOpen() {
+	s.testable("web")
+	s.send(ownerMessage(questionTS, "run the app"))
+	id := s.handedRequests()[0]
+
+	s.Require().Error(s.intake.DecideTest(s.Ctx, id, "mobile"))
+	s.Require().Error(s.intake.DecideTest(s.Ctx, id, "api"))
+
+	s.Empty(s.tests.Started())
+	s.Require().NoError(s.intake.DecideTest(s.Ctx, id, "web"))
+	s.Len(s.tests.Started(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_MessageWithoutAControlRoom_TellsTheThreadAndCreatesNoIssue() {
+	s.control.err = errors.New("no session named auto main")
+
+	s.send(ownerMessage(questionTS, "why only 39 photos?"))
+
+	s.Empty(s.created)
+	posts := s.plainPosts()
+	s.Require().Len(posts, 1)
+	s.Equal(questionTS, posts[0].ThreadTS)
+	s.Contains(posts[0].Text, "Could not pass this message to the control room")
+}
+
+// onProjectIssue serves ACM-5 as an existing issue of the Linear project.
+func (s *IntakeTestSuite) onProjectIssue(project string) {
+	s.onLinear(map[string]func(map[string]any) LinearReply{
+		"IssueByKey": func(map[string]any) LinearReply {
+			return LinearReply{Data: map[string]any{"issue": map[string]any{
+				"id": "iss-5", "identifier": "ACM-5", "title": "Group photos", "url": "https://linear.example/acme/issue/ACM-5/group-photos",
+				"branchName": "me/acm-5-group-photos", "state": map[string]any{"name": "Todo"}, "description": "the whole plan",
+				"project": map[string]any{"name": project},
+			}}}
+		},
+	})
+}
+
+func (s *IntakeTestSuite) TestIntake_StartVerb_RunsTheIssueInANewThreadOfItsProjectChannel() {
+	s.onProjectIssue("widgets")
+
+	s.Require().NoError(s.intake.StartIssue(s.Ctx, "acm-5"))
+
+	posts := s.slack.Posts()
+	s.Require().Len(posts, 2)
+	s.Equal(channelID, posts[0].Channel)
+	s.Empty(posts[0].ThreadTS)
+	s.Contains(posts[0].Text, "ACM-5 Group photos")
+	s.Equal(posts[0].TS, posts[1].ThreadTS)
+	s.Contains(posts[1].Blocks, `"value":"ACM-5"`)
+	s.Empty(s.created)
+	run, err := s.runs.FindByKey(s.Ctx, "ACM-5")
+	s.Require().NoError(err)
+	s.Equal(posts[0].TS, run.RequestTS)
+	s.Equal(posts[0].TS, run.ThreadTS)
+	s.Len(s.starter.Started(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_StartVerbTwice_StartsOneRun() {
+	s.onProjectIssue("widgets")
+	s.Require().NoError(s.intake.StartIssue(s.Ctx, "ACM-5"))
+
+	s.Require().Error(s.intake.StartIssue(s.Ctx, "ACM-5"))
+
+	s.Len(s.starter.Started(), 1)
+	s.Len(s.slack.Posts(), 2)
+}
+
+func (s *IntakeTestSuite) TestIntake_StartVerbOfAnIssueOfAnotherProject_StartsNothing() {
+	s.onProjectIssue("gizmos")
+
+	s.Require().Error(s.intake.StartIssue(s.Ctx, "ACM-5"))
+
+	s.Empty(s.slack.Posts())
+	s.Empty(s.starter.Started())
+}
+
+func (s *IntakeTestSuite) TestIntake_StartVerbWithABadKey_StartsNothing() {
+	s.Require().Error(s.intake.StartIssue(s.Ctx, "ACM 5; rm"))
+
+	s.Equal(0, s.countOps("IssueByKey"))
+	s.Empty(s.slack.Posts())
 }

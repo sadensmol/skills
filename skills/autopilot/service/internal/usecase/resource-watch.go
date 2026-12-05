@@ -1,9 +1,11 @@
 package usecase
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -21,6 +23,8 @@ type IRunProcesses interface {
 	Under(ctx context.Context, dir string) ([]int, error)
 	Stop(pids []int) error
 	Continue(pids []int) error
+	Kill(pids []int) error
+	Tools(ctx context.Context, dir string) ([]int, error)
 }
 
 // IResourceRuns is the part of the run store that the resource watch uses.
@@ -29,7 +33,19 @@ type IResourceRuns interface {
 	ListPaused(ctx context.Context) ([]domain.Run, error)
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
 	SetPause(ctx context.Context, key domain.IssueKey, pause domain.Pause, pids []int, now time.Time) error
+	SetPauseHit(ctx context.Context, key domain.IssueKey, now time.Time) error
 	SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error
+}
+
+// ITestHolder tells whether an owner's test holds the device.
+type ITestHolder interface {
+	Current() (domain.TestSlot, bool, error)
+}
+
+// IRunSteps lists and stops the red proofs and gates that the service runs; a stopped step answers exit 76.
+type IRunSteps interface {
+	Running() []domain.IssueKey
+	Stop(key domain.IssueKey)
 }
 
 // IResourceSlack posts the pause and resume lines to the thread of a run.
@@ -53,6 +69,9 @@ type ResourceWatchData struct {
 	Runs        IResourceRuns
 	Slack       IResourceSlack
 	Waker       IRunWaker
+	Tests       ITestHolder
+	Steps       IRunSteps
+	Sessions    ISessionCloser
 	Guard       IRunGuard
 	Now         func() time.Time
 	// Sleep pauses between two ticks; it returns the context's error when the context ends.
@@ -62,10 +81,15 @@ type ResourceWatchData struct {
 // ResourceWatch keeps the device usable. The oldest working run always goes on. Under high pressure the newest
 // working run that still goes on pauses at its next step; under critical memory the newest working run that is
 // not frozen yet freezes at once. Once the device is calm for ResumeTicks ticks, the oldest paused run goes on.
-// It acts on one run per tick, so the load average can follow each change.
+// It acts on one run per tick, so the load average can follow each change. The QA lane (qa-lane.go) comes first.
 type ResourceWatch struct {
 	d    ResourceWatchData
 	calm int
+	// lane serializes every decision about the QA lane
+	lane sync.Mutex
+	// granted is the run that took the lane from a lower priority: no other run gets the lane before it enters QA
+	granted   domain.IssueKey
+	grantedAt time.Time
 }
 
 func NewResourceWatch(d ResourceWatchData) *ResourceWatch {
@@ -95,8 +119,16 @@ func (w *ResourceWatch) Tick(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("cannot list runs: %w", err)
 	}
+	if acted, err := w.balanceLane(ctx, active); err != nil || acted {
+		w.calm = 0
+		return err
+	}
 	working := slices.DeleteFunc(slices.Clone(active), func(r domain.Run) bool {
-		return !slices.Contains(workPhases, r.Phase)
+		return !slices.Contains(workPhases, r.Phase) || r.Pause.WaitsForLane()
+	})
+	// the QA lane holder counts as the oldest working run, so the pressure never stalls the lane
+	slices.SortStableFunc(working, func(a, b domain.Run) int {
+		return cmp.Compare(boolRank(a.Phase != qaPhase), boolRank(b.Phase != qaPhase))
 	})
 	if len(working) > 0 && working[0].Pause != domain.PauseNone {
 		w.calm = 0
@@ -114,7 +146,8 @@ func (w *ResourceWatch) Tick(ctx context.Context) error {
 	case domain.PressureCritical:
 		for _, run := range slices.Backward(working[min(1, len(working)):]) {
 			if run.Pause != domain.PauseFrozen {
-				return w.freeze(ctx, run.IssueKey, sample)
+				return w.freeze(ctx, run.IssueKey, domain.PauseFrozen,
+					fmt.Sprintf("⏸️ %s is frozen: the device is short of memory (%s). It goes on when the device has room.", run.IssueKey, sample))
 			}
 		}
 	case domain.PressureHigh:
@@ -124,7 +157,7 @@ func (w *ResourceWatch) Tick(ctx context.Context) error {
 			}
 		}
 	case domain.PressureCalm:
-		i := slices.IndexFunc(active, func(r domain.Run) bool { return r.Pause != domain.PauseNone })
+		i := slices.IndexFunc(active, func(r domain.Run) bool { return r.Pause != domain.PauseNone && !r.Pause.WaitsForLane() })
 		if i < 0 {
 			w.calm = 0
 			return nil
@@ -193,37 +226,41 @@ func (w *ResourceWatch) pauseStep(ctx context.Context, key domain.IssueKey, samp
 	return nil
 }
 
-// freeze stops every process of the run. Each process is stored before it stops, so none stays stopped unknown.
-func (w *ResourceWatch) freeze(ctx context.Context, key domain.IssueKey, sample domain.Resources) error {
+// freeze stops every process of the run and stores pause; line goes to the thread. Each process is stored before it
+// stops, so none stays stopped unknown.
+func (w *ResourceWatch) freeze(ctx context.Context, key domain.IssueKey, pause domain.Pause, line string) error {
 	defer w.d.Guard.LockRun(key)()
 	run, err := w.d.Runs.FindByKey(ctx, key)
 	if err != nil {
 		return fmt.Errorf("cannot find run %s: %w", key, err)
 	}
-	if !run.EndedAt.IsZero() || run.Pause == domain.PauseFrozen {
+	if !run.EndedAt.IsZero() || run.Pause == pause {
 		return nil
 	}
 	var stopped []int
+	if run.Pause.Frozen() {
+		stopped = slices.Clone(run.PausedPIDs)
+	}
 	// a second pass catches the processes that a stopping parent started meanwhile
-	for range 2 {
+	for pass := range 2 {
 		found, err := w.under(ctx, run)
 		if err != nil {
 			return err
 		}
 		fresh := slices.DeleteFunc(found, func(pid int) bool { return slices.Contains(stopped, pid) })
-		if len(fresh) == 0 && len(stopped) > 0 {
+		if pass > 0 && len(fresh) == 0 {
 			break
 		}
 		stopped = append(stopped, fresh...)
-		if err := w.d.Runs.SetPause(ctx, key, domain.PauseFrozen, stopped, w.d.Now()); err != nil {
+		if err := w.d.Runs.SetPause(ctx, key, pause, stopped, w.d.Now()); err != nil {
 			return fmt.Errorf("cannot freeze run %s: %w", key, err)
 		}
 		if err := w.d.Processes.Stop(fresh); err != nil {
 			return fmt.Errorf("cannot freeze run %s: %w", key, err)
 		}
 	}
-	log.Info().Ctx(ctx).Msgf("run %s frozen, %d process(es): %s", key, len(stopped), sample)
-	w.say(ctx, run, fmt.Sprintf("⏸️ %s is frozen: the device is short of memory (%s). It goes on when the device has room.", key, sample))
+	log.Info().Ctx(ctx).Msgf("run %s frozen (%s), %d process(es)", key, pause, len(stopped))
+	w.say(ctx, run, line)
 	return nil
 }
 
@@ -261,7 +298,7 @@ func (w *ResourceWatch) unfreezeAll(ctx context.Context) {
 		return
 	}
 	for _, run := range paused {
-		if run.Pause != domain.PauseFrozen {
+		if !run.Pause.Frozen() {
 			continue
 		}
 		if err := w.unfreeze(ctx, run); err != nil {
@@ -276,7 +313,7 @@ func (w *ResourceWatch) unfreezeAll(ctx context.Context) {
 
 // unfreeze continues the stored processes of a frozen run and any process in its worktrees.
 func (w *ResourceWatch) unfreeze(ctx context.Context, run domain.Run) error {
-	if run.Pause != domain.PauseFrozen {
+	if !run.Pause.Frozen() {
 		return nil
 	}
 	found, err := w.under(ctx, run)
@@ -311,4 +348,11 @@ func (w *ResourceWatch) say(ctx context.Context, run domain.Run, text string) {
 	if err := w.d.Runs.SetLastPostAt(ctx, run.IssueKey, w.d.Now()); err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot store the post time of run %s", run.IssueKey)
 	}
+}
+
+func boolRank(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

@@ -70,8 +70,8 @@ func (g *Gate) Red(ctx context.Context, key domain.IssueKey, repo, sha string) (
 		return domain.RedBase{}, err
 	}
 	result, err := g.d.Checker.Red(ctx, gate.RedData{
-		Checkout: t.checkout, SHA: sha, Previous: previous, RunBase: t.run.WorktreeBase, Overrides: t.repo.ProfileOverrides,
-		Out: filepath.Join(engine.RunFolder(t.run.WorktreeBase), "red", repo),
+		Checkout: t.checkout, SHA: sha, Previous: previous, DefaultBranch: t.repo.DefaultBranch, RunBase: t.run.WorktreeBase,
+		Overrides: t.repo.ProfileOverrides, Out: filepath.Join(engine.RunFolder(t.run.WorktreeBase), "red", repo),
 	})
 	if err != nil {
 		return domain.RedBase{}, fmt.Errorf("cannot prove red for %s in run %s: %w", repo, key, err)
@@ -85,6 +85,10 @@ func (g *Gate) Red(ctx context.Context, key domain.IssueKey, repo, sha string) (
 		}
 		reProof := fmt.Sprintf("%s: red re-proven at %s on base %s; QA test files changed since %s: %s",
 			repo, red.TestsSHA, red.BaseSHA, previous.TestsSHA, changed)
+		if red.BaseSHA != previous.BaseSHA {
+			reProof = fmt.Sprintf("%s: red re-proven at %s on base %s, the merged %s, after the base %s; QA test files changed since %s: %s",
+				repo, red.TestsSHA, red.BaseSHA, t.repo.DefaultBranch, previous.BaseSHA, previous.TestsSHA, changed)
+		}
 		red.ReProofs = append(append([]string(nil), previous.ReProofs...), reProof)
 	}
 	if err := g.d.Runs.SetRedBase(ctx, key, red, g.d.Now()); err != nil {
@@ -134,7 +138,7 @@ func (g *Gate) Run(ctx context.Context, key domain.IssueKey, repo, sha string) (
 
 // previousProof returns the repo's stored proof, empty for a first proof. The proof is write-once, so a later
 // commit cannot swap it for a weaker one; only a run back in QA, where QA verify may change its tests, proves red
-// again, and then on the original red base, before any implementation.
+// again, and then on the original red base, before any implementation, or on the default branch commit it merged.
 func (g *Gate) previousProof(ctx context.Context, run domain.Run, repo string) (domain.RedBase, error) {
 	repos, err := g.d.Runs.Repos(ctx, run.IssueKey)
 	if err != nil {

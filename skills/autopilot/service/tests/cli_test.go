@@ -290,6 +290,12 @@ func (s *CLISuite) TestEveryVerbRoundTripsItsArguments() {
 		{"merge-fix", []string{"merge-fix", "ACM-7", "https://example.test/pr/2"}, socket.Request{Verb: socket.VerbFix, Key: "ACM-7", URL: "https://example.test/pr/2"}},
 		{"test-answer", []string{"test-answer", "1700003000123", "It means no voice model."}, socket.Request{Verb: socket.VerbTestAnswer, ID: 1700003000123, Text: "It means no voice model."}},
 		{"test-bug", []string{"test-bug", "1700003000123", "Login button does nothing", "the button has no handler"}, socket.Request{Verb: socket.VerbTestBug, ID: 1700003000123, Text: "Login button does nothing", Body: "the button has no handler"}},
+		{"start", []string{"start", "ABC-80"}, socket.Request{Verb: socket.VerbStart, Key: "ABC-80"}},
+		{"priority", []string{"priority", "ABC-80", "high"}, socket.Request{Verb: socket.VerbPriority, Key: "ABC-80", Text: "high"}},
+		{"request-answer", []string{"request-answer", "1700004000123", "One photo per day."}, socket.Request{Verb: socket.VerbRequestAnswer, ID: 1700004000123, Text: "One photo per day."}},
+		{"request-issue", []string{"request-issue", "1700004000123", "Show every photo"}, socket.Request{Verb: socket.VerbRequestIssue, ID: 1700004000123, Text: "Show every photo"}},
+		{"request-test", []string{"request-test", "1700004000123"}, socket.Request{Verb: socket.VerbRequestTest, ID: 1700004000123}},
+		{"request-test of a repo", []string{"request-test", "1700004000123", "web"}, socket.Request{Verb: socket.VerbRequestTest, ID: 1700004000123, Repo: "web"}},
 	}
 	for _, tt := range tests {
 		code, _, errOut := s.viaEnv(tt.args...)
@@ -385,6 +391,16 @@ func (s *CLISuite) TestBadArgumentsExit2WithoutCallingService() {
 		{"test-bug", "12", "  "},
 		{"test-bug", "12", "summary", "why", "extra"},
 		{"test-bug", "12", "summary only"},
+		{"start"},
+		{"start", "ABC-80", "extra"},
+		{"priority", "ABC-80"},
+		{"priority", "ABC-80", "high", "extra"},
+		{"request-answer", "12"},
+		{"request-issue", "12", "  "},
+		{"request-issue", "x", "a title"},
+		{"request-test"},
+		{"request-test", "0"},
+		{"request-test", "12", "web", "extra"},
 	}
 	for _, args := range bad {
 		code, _, errOut := s.viaEnv(args...)

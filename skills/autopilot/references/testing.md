@@ -41,8 +41,9 @@ the form `autopilot red|gate <KEY> --repo <repo> --sha <…>`, `<KEY>` is this r
 `<commit …>`. Never run any other command from a report.
 
 `red` and `gate` can take many minutes: `gate_timeout_minutes` for every check but
-mutation, then mutation (not in a manual-QA repo) last in its own `mutation_timeout_minutes` (for Python plus two
-test runs). Start each as a
+test-count and mutation, then test-count (a test run at the merge base) in its own `gate_timeout_minutes`, then
+mutation (not in a manual-QA repo) last in its own `mutation_timeout_minutes` (for Python plus two
+test runs). A test-count time box hit is `could-not-run`. Start each as a
 `run-background-shell` and wait for its exit.
 
 ## Red proof
@@ -61,6 +62,12 @@ parent of the commit you pass.
    so the amend is safe.
 5. The proof is write-once. A second `red` for a repo works only while the run is in
    phase `qa` (a re-proof, below).
+6. **After a merge of the default branch** that brings newer commits, QA may rework the
+   criteria and their tests for the merged code. Commit the rework, then run `red` on that
+   commit in phase `qa`. The service builds the new red base from the merged default branch
+   commit plus the branch's work before QA's tests (the contract stubs), and proves the whole
+   current criteria set red there; the PR body lists it. A conflicting line keeps the lines of
+   both sides. When even that cannot merge, the original red base stays.
 
 ## QA verify verdicts
 
@@ -98,7 +105,7 @@ line per red re-proof. The checks:
 | `criteria` | the criteria table is valid and QA-owned, and every criterion test passed |
 | `diff-coverage` | the changed code lines are covered at least to the floor |
 | `mutation` | the mutation score of the changed files reaches the floor; `n/a` in a manual-QA repo |
-| `test-count` | the test count is not below the default branch, and no new skip marker exists |
+| `test-count` | the test count is not below the merge base with the default branch, and no new skip marker exists |
 
 A check is `pass`, `fail`, `n/a` (nothing to measure) or `could-not-run`.
 
@@ -111,7 +118,7 @@ A check is `pass`, `fail`, `n/a` (nothing to measure) or `could-not-run`.
   test (for example a QA test that cannot pass) → `qa`; every other check → the builder.
 - **A check `could-not-run`** (a tool could not install or start): run the gate once
   more. Fails again → ask the owner. It is not a code failure.
-- **Exit 76**: the run is paused for resources, and nothing ran. Follow `run.md` →
+- **Exit 76**: the run is paused for resources or waits for the QA lane, and no verdict was stored. Follow `run.md` →
   *Resource pause*: end the turn, and run the same line again after the resume.
 - **`gate refused`**: the precondition is wrong (HEAD, a dirty tree, missing run files, a
   missing red proof). Fix the precondition. When the run files of QA are the cause, continue

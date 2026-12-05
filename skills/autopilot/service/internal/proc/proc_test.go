@@ -2,6 +2,7 @@ package proc_test
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
 	"slices"
 	"strconv"
@@ -97,5 +98,95 @@ func TestSampleReadsTheLoad(t *testing.T) {
 	}
 	if r.CPUs <= 0 || r.Load1 < 0 || r.MemAvailable > r.MemTotal {
 		t.Fatalf("sample = %+v", r)
+	}
+}
+
+func TestToolsListsOnlyTheDetachedProcesses(t *testing.T) {
+	dir := t.TempDir()
+	session := exec.Command("sh", "-c", "sleep 60 & wait")
+	session.Dir = dir
+	if err := session.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := session.Process.Kill(); err != nil {
+			t.Logf("cannot kill the test shell: %v", err)
+		}
+		if err := session.Wait(); err != nil {
+			t.Logf("test shell ended: %v", err)
+		}
+	})
+	out, err := exec.Command("sh", "-c", fmt.Sprintf("cd %s && sleep 61 >/dev/null 2>&1 & echo $!", dir)).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := proc.New().Kill([]int{tool}); err != nil {
+			t.Logf("cannot kill the test tool: %v", err)
+		}
+	})
+	sys := proc.New()
+	var all []int
+	deadline := time.Now().Add(5 * time.Second)
+	for len(all) < 3 && time.Now().Before(deadline) {
+		if all, err = sys.Under(context.Background(), dir); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	tools, err := sys.Tools(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !slices.Equal(tools, []int{tool}) {
+		t.Fatalf("tools = %v, want only the detached sleep %d (all: %v)", tools, tool, all)
+	}
+}
+
+func TestToolsLeavesASessionUnderADetachedTerminalHost(t *testing.T) {
+	dir := t.TempDir()
+	host := fmt.Sprintf("%s/zmx", t.TempDir())
+	if out, err := exec.Command("cp", "/bin/sleep", host).CombinedOutput(); err != nil {
+		t.Fatalf("cannot copy sleep: %v: %s", err, out)
+	}
+	out, err := exec.Command("sh", "-c", fmt.Sprintf("cd %s && %s 61 >/dev/null 2>&1 & echo $!", dir, host)).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := proc.New().Kill([]int{session}); err != nil {
+			t.Logf("cannot kill the test host: %v", err)
+		}
+	})
+	sys := proc.New()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		all, err := sys.Under(context.Background(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(all, session) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	tools, err := sys.Tools(context.Background(), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if len(tools) != 0 {
+		t.Fatalf("tools = %v, want none: the tree of a terminal host is a session", tools)
 	}
 }

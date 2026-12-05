@@ -25,6 +25,13 @@ const (
 	// FixBugsAction and CancelBugsAction act on the bug issue of a test thread.
 	FixBugsAction    = "fix-bugs"
 	CancelBugsAction = "cancel-bugs"
+	// BoardMergeAction, BoardStopTestAction and BoardStopMainTestAction are the buttons of a status board. They do
+	// what the card buttons do, but a click closes its row of the board, never redraws the board as a card.
+	BoardMergeAction        = "board-merge-pr"
+	BoardStopTestAction     = "board-stop-test"
+	BoardStopMainTestAction = "board-stop-main-test"
+	// maxBlocks is the count of blocks Slack takes in one message.
+	maxBlocks = 50
 
 	ReactionWorking = "hourglass_flowing_sand"
 	ReactionDone    = "white_check_mark"
@@ -82,6 +89,16 @@ func (p *Poster) Thread(ctx context.Context, channelID, threadTS, text string) e
 		return fmt.Errorf("cannot post text to slack channel %s: %w", channelID, err)
 	}
 	return nil
+}
+
+// Post posts one line of text to the channel itself and returns its ts, so it can start a thread.
+func (p *Poster) Post(ctx context.Context, channelID, text string) (string, error) {
+	_, ts, err := p.api.PostMessageContext(ctx, channelID, slack.MsgOptionText(Escape(text), false),
+		slack.MsgOptionDisableLinkUnfurl(), slack.MsgOptionDisableMediaUnfurl())
+	if err != nil {
+		return "", fmt.Errorf("cannot post text to slack channel %s: %w", channelID, err)
+	}
+	return ts, nil
 }
 
 // Mention posts one line of text in a thread that starts with an @mention of the user.
@@ -462,4 +479,181 @@ func ErrorCode(err error) string {
 		return apiErr.Err
 	}
 	return ""
+}
+
+// Board is the status of one project channel: the test that runs on the device, the open PRs and the work in progress.
+type Board struct {
+	Channel string
+	// Test is the running test of the channel; its Repo is empty when none runs.
+	Test BoardTest
+	PRs  []BoardPR
+	Work []BoardWork
+}
+
+// BoardTest is a running test: the PR test of a run when IssueKey is set, else the default branch test of the test
+// command in ThreadTS.
+type BoardTest struct {
+	IssueKey string
+	ThreadTS string
+	Repo     string
+	Label    string
+	Detail   string
+	AppURL   string
+}
+
+// BoardPR is one open PR of a run, with a Merge button. State, when set, replaces the button.
+type BoardPR struct {
+	IssueKey  string
+	Title     string
+	PRURL     string
+	Repo      string
+	ThreadURL string
+	Note      string
+	State     string
+}
+
+// BoardWork is one run that has no open PR.
+type BoardWork struct {
+	IssueKey  string
+	Title     string
+	ThreadURL string
+	Detail    string
+}
+
+// BoardRow is the clicked row of a posted board: the board message and the block id of the row.
+type BoardRow struct {
+	ChannelID string
+	TS        string
+	// ThreadTS is the thread of the board, where a line about the click goes.
+	ThreadTS string
+	Text     string
+	Blocks   []slack.Block
+	BlockID  string
+}
+
+// Board posts the status board in a thread.
+func (p *Poster) Board(ctx context.Context, channelID, threadTS string, b Board) error {
+	if _, _, err := p.api.PostMessageContext(ctx, channelID,
+		slack.MsgOptionText(Escape(boardText(b)), false),
+		slack.MsgOptionBlocks(boardBlocks(b)...),
+		slack.MsgOptionDisableLinkUnfurl(),
+		slack.MsgOptionDisableMediaUnfurl(),
+		slack.MsgOptionTS(threadTS),
+	); err != nil {
+		return fmt.Errorf("cannot post the status board of #%s: %w", b.Channel, err)
+	}
+	return nil
+}
+
+// CloseBoardRow redraws a posted board with state in place of the button of one row; every other row stays as it is.
+func (p *Poster) CloseBoardRow(ctx context.Context, r BoardRow, state string) error {
+	blocks := make([]slack.Block, 0, len(r.Blocks))
+	for _, b := range r.Blocks {
+		section, ok := b.(*slack.SectionBlock)
+		if !ok || section.BlockID != r.BlockID || section.Text == nil {
+			blocks = append(blocks, b)
+			continue
+		}
+		text := fmt.Sprintf("%s\n_%s_", section.Text.Text, Escape(state))
+		blocks = append(blocks, slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, text, false, false), nil, nil,
+			slack.SectionBlockOptionBlockID(r.BlockID)))
+	}
+	if _, _, _, err := p.api.UpdateMessageContext(ctx, r.ChannelID, r.TS,
+		slack.MsgOptionText(Escape(unescaper.Replace(r.Text)), false),
+		slack.MsgOptionBlocks(blocks...),
+	); err != nil {
+		return fmt.Errorf("cannot close row %s of the status board %s: %w", r.BlockID, r.TS, err)
+	}
+	return nil
+}
+
+func boardText(b Board) string {
+	test := "no test runs"
+	if b.Test.Repo != "" {
+		test = "a test runs"
+	}
+	return fmt.Sprintf("Autopilot status of #%s: %s, %d PRs to merge, %d in progress.", b.Channel, test, len(b.PRs), len(b.Work))
+}
+
+func boardBlocks(b Board) []slack.Block {
+	blocks := []slack.Block{boardSection("", fmt.Sprintf("📋 *Autopilot status of #%s*", Escape(b.Channel)), nil)}
+	if b.Test.Repo == "" && len(b.PRs) == 0 && len(b.Work) == 0 {
+		return append(blocks, boardSection("", "Nothing runs: no test, no PR to merge, no work in progress.", nil))
+	}
+	if b.Test.Repo != "" {
+		parts := []string{fmt.Sprintf("🧪 *Test running:* %s", Escape(b.Test.Label)), Escape(b.Test.Detail)}
+		if isWebURL(b.Test.AppURL) {
+			parts = append(parts, webLink(b.Test.AppURL, openAppText))
+		}
+		action, value := BoardStopTestAction, fmt.Sprintf("%s %s", b.Test.IssueKey, b.Test.Repo)
+		if b.Test.IssueKey == "" {
+			action, value = BoardStopMainTestAction, fmt.Sprintf("%s %s", b.Test.ThreadTS, b.Test.Repo)
+		}
+		stop := slack.NewButtonBlockElement(action, value, slack.NewTextBlockObject(slack.PlainTextType, stopTestText, false, false)).
+			WithStyle(slack.StyleDanger)
+		blocks = append(blocks, boardSection("board-test", strings.Join(parts, " · "), stop))
+	}
+	if len(b.PRs) > 0 {
+		blocks = append(blocks, boardSection("", "✅ *Ready to merge*", nil))
+	}
+	for i, pr := range b.PRs {
+		parts := []string{fmt.Sprintf("*%s*", webLink(pr.PRURL, pr.IssueKey))}
+		parts = appendSet(parts, Escape(pr.Title), Escape(pr.Repo), Escape(pr.Note))
+		if isWebURL(pr.ThreadURL) {
+			parts = append(parts, webLink(pr.ThreadURL, "thread"))
+		}
+		text := strings.Join(parts, " · ")
+		if pr.State != "" {
+			blocks = append(blocks, boardSection("", fmt.Sprintf("%s\n_%s_", text, Escape(pr.State)), nil))
+			continue
+		}
+		merge := slack.NewButtonBlockElement(BoardMergeAction, fmt.Sprintf("%s %s", pr.IssueKey, pr.PRURL),
+			slack.NewTextBlockObject(slack.PlainTextType, mergeButtonText, false, false)).WithStyle(slack.StylePrimary)
+		blocks = append(blocks, boardSection(fmt.Sprintf("board-pr-%d", i), text, merge))
+	}
+	if len(b.Work) > 0 {
+		blocks = append(blocks, boardSection("", "⏳ *In progress*", nil))
+	}
+	for _, w := range b.Work {
+		parts := appendSet([]string{fmt.Sprintf("*%s*", webLink(w.ThreadURL, w.IssueKey))}, Escape(w.Title), Escape(w.Detail))
+		blocks = append(blocks, boardSection("", strings.Join(parts, " · "), nil))
+	}
+	if len(blocks) > maxBlocks {
+		hidden := len(blocks) - maxBlocks + 1
+		blocks = append(blocks[:maxBlocks-1], slack.NewContextBlock("board-more",
+			slack.NewTextBlockObject(slack.PlainTextType, fmt.Sprintf("%d more rows do not fit in one message.", hidden), false, false)))
+	}
+	return blocks
+}
+
+// boardSection is a mrkdwn section; a button, when set, sits at its right.
+func boardSection(blockID, text string, button *slack.ButtonBlockElement) *slack.SectionBlock {
+	var accessory *slack.Accessory
+	if button != nil {
+		accessory = slack.NewAccessory(button)
+	}
+	return slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, text, false, false), nil, accessory,
+		slack.SectionBlockOptionBlockID(blockID))
+}
+
+// appendSet appends the parts that are not empty.
+func appendSet(parts []string, more ...string) []string {
+	for _, p := range more {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return parts
+}
+
+func isWebURL(u string) bool {
+	return strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")
+}
+
+// webLink is a link with the label, or the label alone when the url is not http(s): Slack would run any other scheme.
+func webLink(u, label string) string {
+	if !isWebURL(u) {
+		return Escape(label)
+	}
+	return fmt.Sprintf("<%s|%s>", urlEscaper.Replace(u), Escape(label))
 }

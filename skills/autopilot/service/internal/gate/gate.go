@@ -120,8 +120,9 @@ type Result struct {
 }
 
 // Run runs the six checks on SHA. A refused start is ErrRefused; a cancelled ctx is an error with no result. A check
-// that cannot run is recorded as could-not-run; a time box hit fails every check that had not finished. Mutation
-// runs last, in its own time box after the gate time box.
+// that cannot run is recorded as could-not-run; a time box hit fails every check that had not finished. Test-count
+// and then mutation run after the gate time box, each in its own time box; a test-count time box hit is
+// could-not-run.
 func (g *Gate) Run(ctx context.Context, d RunData) (Result, error) {
 	sha, err := refuseUnlessAt(ctx, d.Checkout, d.SHA)
 	if err != nil {
@@ -141,17 +142,33 @@ func (g *Gate) Run(ctx context.Context, d RunData) (Result, error) {
 
 	r := &gateRun{gate: g, d: d, sha: sha, out: out, trees: trees, checks: newChecks()}
 	r.run(boxCtx)
+	boxHit := boxCtx.Err() != nil
 	if ctx.Err() != nil {
 		return Result{}, fmt.Errorf("gate of %s stopped: %w", sha, ctx.Err())
 	}
+	// test-count runs the whole suite a third time, at the merge base, so it gets a time box of its own
+	if !boxHit && r.testCount != nil {
+		countCtx, cancelCount := context.WithTimeout(ctx, g.d.Timeout)
+		count := r.testCount(countCtx)
+		timedOut := countCtx.Err() != nil
+		cancelCount()
+		if ctx.Err() != nil {
+			return Result{}, fmt.Errorf("gate of %s stopped: %w", sha, ctx.Err())
+		}
+		if timedOut {
+			count = domain.CheckResult{Name: CheckTestCount, Status: domain.CheckCouldNotRun,
+				Detail: fmt.Sprintf("time box of %s hit while the tests ran at the merge base", g.d.Timeout)}
+		}
+		r.checks.set(count)
+	}
 	// mutation runs last, in its own time box (the profile's mutation timeout), after the gate time box
-	if boxCtx.Err() == nil && r.mutation != nil {
+	if !boxHit && r.mutation != nil {
 		r.checks.set(r.mutation(ctx))
 		if ctx.Err() != nil {
 			return Result{}, fmt.Errorf("gate of %s stopped: %w", sha, ctx.Err())
 		}
 	}
-	if boxCtx.Err() != nil {
+	if boxHit {
 		r.checks.fillRest(domain.CheckFail, fmt.Sprintf("gate time box of %s hit", g.d.Timeout))
 	}
 	return Result{SHA: sha, Checks: r.checks.list(), Manual: r.manual}, nil
@@ -165,8 +182,9 @@ type gateRun struct {
 	trees  *scratch
 	checks *checks
 	manual []string
-	// mutation is the mutation check, ready once every other check ran inside the gate time box.
-	mutation func(ctx context.Context) domain.CheckResult
+	// testCount and mutation are the checks that run after the gate time box, each in a time box of its own.
+	testCount func(ctx context.Context) domain.CheckResult
+	mutation  func(ctx context.Context) domain.CheckResult
 }
 
 // run fills the checks; it stops early when the time box ends or nothing more can run.
@@ -210,9 +228,8 @@ func (r *gateRun) run(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
-	r.checks.set(r.testCountCheck(ctx, det, compare, results))
-	if ctx.Err() != nil {
-		return
+	r.testCount = func(ctx context.Context) domain.CheckResult {
+		return r.testCountCheck(ctx, det, compare, results)
 	}
 	if r.d.ManualQA {
 		return

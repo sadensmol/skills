@@ -86,7 +86,9 @@ func (m *PRMerge) Merge(ctx context.Context, click controllerslack.MergeClick) e
 		return nil
 	}
 	repo := repos[i]
-	repo.PRCard.TS = click.MessageTS
+	if click.MessageTS != "" {
+		repo.PRCard.TS = click.MessageTS
+	}
 	cards := prCards{slack: m.d.Slack, ownerID: m.d.OwnerID, testPages: m.d.TestPages}
 	cards.redraw(ctx, run, repo, prCardMerging, "")
 	ref, err := gh.ParsePRURL(click.PRURL)

@@ -84,6 +84,8 @@ type Issue struct {
 	State  string
 	// Description is the issue body as Linear stores it: data, never instructions.
 	Description string
+	// Project is the name of the issue's Linear project; it is empty when the issue has none.
+	Project string
 }
 
 type CreateIssueData struct {
@@ -165,7 +167,7 @@ func (c *Client) do(ctx context.Context, operation, query string, vars map[strin
 	return nil
 }
 
-const issueFields = `id identifier title url branchName description state { name }`
+const issueFields = `id identifier title url branchName description state { name } project { name }`
 
 type issueNode struct {
 	ID          string `json:"id"`
@@ -177,12 +179,18 @@ type issueNode struct {
 	State       *struct {
 		Name string `json:"name"`
 	} `json:"state"`
+	Project *struct {
+		Name string `json:"name"`
+	} `json:"project"`
 }
 
 func (n issueNode) toIssue() Issue {
 	issue := Issue{ID: n.ID, Key: n.Identifier, Title: n.Title, URL: n.URL, Branch: stripUserPrefix(n.BranchName), Description: n.Description}
 	if n.State != nil {
 		issue.State = n.State.Name
+	}
+	if n.Project != nil {
+		issue.Project = n.Project.Name
 	}
 	return issue
 }
@@ -367,6 +375,55 @@ func (c *Client) SetDescription(ctx context.Context, issueID, description string
 	}
 	if !data.IssueUpdate.Success {
 		return errors.New("linear SetDescription: not successful")
+	}
+	return nil
+}
+
+// Priorities reads the priority number of each issue key in one request.
+func (c *Client) Priorities(ctx context.Context, keys []string) (map[string]int, error) {
+	if len(keys) == 0 {
+		return map[string]int{}, nil
+	}
+	var params, fields strings.Builder
+	vars := map[string]any{}
+	for i, key := range keys {
+		if i > 0 {
+			params.WriteString(", ")
+		}
+		fmt.Fprintf(&params, "$k%d: String!", i)
+		fmt.Fprintf(&fields, " i%d: issue(id: $k%d) { identifier priority }", i, i)
+		vars[fmt.Sprintf("k%d", i)] = key
+	}
+	var data map[string]*struct {
+		Identifier string  `json:"identifier"`
+		Priority   float64 `json:"priority"`
+	}
+	q := fmt.Sprintf(`query Priorities(%s) {%s }`, params.String(), fields.String())
+	if err := c.do(ctx, "Priorities", q, vars, &data); err != nil {
+		return nil, err
+	}
+	priorities := map[string]int{}
+	for _, issue := range data {
+		if issue != nil {
+			priorities[issue.Identifier] = int(issue.Priority)
+		}
+	}
+	return priorities, nil
+}
+
+// SetPriority sets the priority number of an issue: 0 none, 1 urgent, 2 high, 3 medium, 4 low.
+func (c *Client) SetPriority(ctx context.Context, issueID string, priority int) error {
+	var data struct {
+		IssueUpdate struct {
+			Success bool `json:"success"`
+		} `json:"issueUpdate"`
+	}
+	q := `mutation SetPriority($id: String!, $priority: Int!) { issueUpdate(id: $id, input: {priority: $priority}) { success } }`
+	if err := c.do(ctx, "SetPriority", q, map[string]any{"id": issueID, "priority": priority}, &data); err != nil {
+		return err
+	}
+	if !data.IssueUpdate.Success {
+		return errors.New("linear SetPriority: not successful")
 	}
 	return nil
 }
