@@ -508,7 +508,6 @@ type BoardPR struct {
 	PRURL     string
 	Repo      string
 	ThreadURL string
-	Note      string
 	State     string
 }
 
@@ -598,7 +597,7 @@ func boardBlocks(b Board) []slack.Block {
 	}
 	for i, pr := range b.PRs {
 		parts := []string{fmt.Sprintf("*%s*", webLink(pr.PRURL, pr.IssueKey))}
-		parts = appendSet(parts, Escape(pr.Title), Escape(pr.Repo), Escape(pr.Note))
+		parts = appendSet(parts, Escape(pr.Title), Escape(pr.Repo))
 		if isWebURL(pr.ThreadURL) {
 			parts = append(parts, webLink(pr.ThreadURL, "thread"))
 		}

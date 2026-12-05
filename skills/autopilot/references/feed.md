@@ -112,7 +112,8 @@ status board of that project. It goes to no control room and changes no run. The
   the default branch test of one of its repos. It shows how long the test runs, an **Open app** link and a
   **Stop test** button.
 - **Ready to merge**: each open PR of an active run, with the issue title, the repo, the run's thread and a **Merge**
-  button. A PR whose run reworks it says `rework: <phase>`. A PR whose merge waits for a conflict fix has no button.
+  button, while the run is in phase `pr`. A PR whose run reworks it shows under **In progress**. A PR whose merge waits
+  for a conflict fix stays here, with no button.
 - **In progress**: each other active run, with the issue title, its phase, a link to its thread, and what it waits
   for: an open ask, a resume of a blocked run, a resource pause or the QA lane. Gate, review and PR loops above zero
   and an urgent or high priority are shown too.

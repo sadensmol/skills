@@ -179,7 +179,7 @@ func (s *PRWatchTestSuite) TestReviewCommentTypesOnePointerLineWhenSessionIsNotA
 	s.Require().NoError(watch.Tick(s.Ctx))
 
 	s.Equal(1, strings.Count(s.agtermLog(), pointer), "the same feedback is pointed at once")
-	s.Contains(s.agtermLog(), "--target\tsess-1\t"+pointer+"\n")
+	s.Contains(s.agtermLog(), "--target\tsess-1\t"+pointer+"; new reviews or comments: 1\n")
 	s.NotContains(s.agtermLog(), closeVerb)
 	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
 	s.Require().NoError(err)
@@ -248,7 +248,7 @@ func (s *PRWatchTestSuite) TestFeedbackForASessionThatIsGoneIsDeliveredOnce() {
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.Require().NoError(watch.Tick(s.Ctx))
 
-	s.Equal([]string{"ACM-9: " + pointer}, waker.lines)
+	s.Equal([]string{"ACM-9: " + pointer + "; new reviews or comments: 1"}, waker.lines)
 }
 
 func (s *PRWatchTestSuite) TestInlineReviewCommentFromTheApiTypesPointer() {
@@ -279,9 +279,10 @@ func (s *PRWatchTestSuite) TestFailedCheckTypesPointerButPassingAndOldOnesDoNot(
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.NotContains(s.agtermLog(), typeVerb)
 
-	s.view("OPEN", `"reviews":[],"comments":[],"statusCheckRollup":[{"conclusion":"FAILURE","completedAt":"`+laterThanOpen+`"}]`)
+	s.view("OPEN", `"reviews":[],"comments":[],"statusCheckRollup":[{"name":"lint","conclusion":"FAILURE","completedAt":"`+laterThanOpen+`"}]`)
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.Equal(1, strings.Count(s.agtermLog(), pointer))
+	s.Contains(s.agtermLog(), pointer+"; failed checks: lint\n")
 }
 
 func (s *PRWatchTestSuite) TestMergedMovesIssueToDoneNotesThreadClosesSessionsAndEndsRun() {
@@ -493,7 +494,7 @@ func (s *PRWatchTestSuite) TestOnlyTheCanonicalUrlIsStoredTypedAndPosted() {
 	s.Contains(s.lastPost(), prURL)
 	s.view("OPEN", `"reviews":[],"comments":[{"createdAt":"`+laterThanOpen+`"}],"statusCheckRollup":[]`)
 	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
-	s.Contains(s.agtermLog(), "--target\tsess-1\t"+pointer+"\n")
+	s.Contains(s.agtermLog(), "--target\tsess-1\t"+pointer+"; new reviews or comments: 1\n")
 	s.Contains(s.ghLog(), "pr\tview\t"+prURL+"\t")
 }
 
@@ -814,11 +815,12 @@ func (s *PRWatchTestSuite) TestPRWatch_ConflictPointsOncePerHeadCommit() {
 	ask := s.newAsk()
 	s.openPR(ask)
 	watch := s.newWatch(ask)
-	s.view("OPEN", `"mergeable":"CONFLICTING","reviews":[],"comments":[],"statusCheckRollup":[]`)
+	s.view("OPEN", `"baseRefName":"main","mergeable":"CONFLICTING","reviews":[],"comments":[],"statusCheckRollup":[]`)
 
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.Equal(1, strings.Count(s.agtermLog(), pointer), "the same conflict is pointed at once")
+	s.Contains(s.agtermLog(), pointer+"; conflict: the PR conflicts with main, merge origin/main and resolve\n")
 
 	s.view("OPEN", `"headRefOid":"def","mergeable":"CONFLICTING","reviews":[],"comments":[],"statusCheckRollup":[]`)
 	s.Require().NoError(watch.Tick(s.Ctx))

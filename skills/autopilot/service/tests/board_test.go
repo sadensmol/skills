@@ -144,13 +144,14 @@ func (s *BoardTestSuite) TestShow_OpenPRIsReadyToMergeWithAMergeButton() {
 	s.NotContains(board.Blocks, "In progress")
 }
 
-func (s *BoardTestSuite) TestShow_OpenPRInReworkSaysSo() {
+func (s *BoardTestSuite) TestShow_OpenPRInReworkIsInProgressNotReadyToMerge() {
 	s.openPR()
 
 	board := s.show(s.newBoard())
 
-	s.Contains(board.Blocks, "rework: implementing")
-	s.Contains(board.Blocks, slackpost.BoardMergeAction)
+	s.Contains(board.Blocks, "In progress")
+	s.NotContains(board.Blocks, "Ready to merge")
+	s.NotContains(board.Blocks, slackpost.BoardMergeAction)
 }
 
 func (s *BoardTestSuite) TestShow_MergedPRIsNotReadyToMerge() {
@@ -271,6 +272,7 @@ func (s *BoardTestSuite) TestStopTestClick_StopsTheTestFreesTheSlotAndClosesTheR
 
 func (s *BoardTestSuite) TestMergeClick_MergesThePRAndClosesTheRowAndThePRCard() {
 	s.openPR()
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "pr", s.Clock.Now()))
 	b := s.newBoard()
 	board := s.show(b)
 

@@ -121,6 +121,9 @@ func (c *Client) SetInfo(ctx context.Context, sessionID, text string, hideAfter 
 	if err != nil && strings.Contains(err.Error(), "session.info is not available") {
 		return nil
 	}
+	if err != nil && strings.Contains(err.Error(), "no such session") {
+		return fmt.Errorf("session %s: %w", sessionID, ErrNoSession)
+	}
 	return err
 }
 

@@ -982,6 +982,31 @@ func (s *StartRunTestSuite) TestReviveStuck_SkipsAParkedRun() {
 	s.Len(s.callsOf("session", "new"), 1)
 }
 
+func (s *StartRunTestSuite) TestReviveStuck_PausedRunAtItsPrompt_GetsNoContinueLine() {
+	s.writeFake("text.txt", readyScreen)
+	s.Require().NoError(s.start())
+	typed := len(s.callsOf("session", "type"))
+	for _, pause := range []domain.Pause{domain.PauseStep, domain.PauseLane, domain.PauseFrozen} {
+		s.Require().NoError(s.runs.SetPause(s.Ctx, "ACM-7", pause, nil, s.Clock.Now()))
+
+		s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+		s.starter.Wait()
+
+		s.Len(s.callsOf("session", "type"), typed, pause)
+	}
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_PausedRunWithoutALiveSession_GetsNoNewSession() {
+	s.Require().NoError(s.start())
+	s.writeFake("tree.json", treeRevived)
+	s.Require().NoError(s.runs.SetPause(s.Ctx, "ACM-7", domain.PauseStep, nil, s.Clock.Now()))
+
+	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+	s.starter.Wait()
+
+	s.Len(s.callsOf("session", "new"), 1)
+}
+
 func (s *StartRunTestSuite) TestReviveStuck_SkipsARunOfAChannelNoLongerServed() {
 	s.Require().NoError(s.start())
 	s.writeFake("tree.json", treeRevived)

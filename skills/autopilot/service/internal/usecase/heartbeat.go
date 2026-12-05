@@ -8,6 +8,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/sadensmol/autopilot/internal/agterm"
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/domain"
 )
@@ -54,10 +55,12 @@ type HeartbeatData struct {
 // It posts nothing to the thread.
 type Heartbeat struct {
 	d HeartbeatData
+	// gone is the dead session of each run that was already logged, so a dead session is logged once, not each tick
+	gone map[domain.IssueKey]string
 }
 
 func NewHeartbeat(d HeartbeatData) *Heartbeat {
-	return &Heartbeat{d: d}
+	return &Heartbeat{d: d, gone: map[domain.IssueKey]string{}}
 }
 
 // Run checks the runs every tick until the context ends; it returns the context's error then.
@@ -140,8 +143,17 @@ func (h *Heartbeat) showPhase(ctx context.Context, run domain.Run) {
 	if run.Pause != domain.PauseNone {
 		line = fmt.Sprintf("phase: %s, paused (%s)", run.Phase, run.Pause)
 	}
-	if err := h.d.Sessions.SetInfo(ctx, run.SessionID, line, phaseLineTicks*h.d.Tick); err != nil {
+	err := h.d.Sessions.SetInfo(ctx, run.SessionID, line, phaseLineTicks*h.d.Tick)
+	switch {
+	case errors.Is(err, agterm.ErrNoSession):
+		if h.gone[run.IssueKey] != run.SessionID {
+			h.gone[run.IssueKey] = run.SessionID
+			log.Warn().Ctx(ctx).Err(err).Msgf("run %s has no live session: it starts again with its next line", run.IssueKey)
+		}
+	case err != nil:
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot show the phase of run %s", run.IssueKey)
+	default:
+		delete(h.gone, run.IssueKey)
 	}
 }
 

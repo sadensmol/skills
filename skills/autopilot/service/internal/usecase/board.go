@@ -111,8 +111,9 @@ func (b *Board) read(ctx context.Context, channelID string, product config.Proje
 			return slackpost.Board{}, fmt.Errorf("cannot read the repos of run %s: %w", run.IssueKey, err)
 		}
 		title, thread := b.title(ctx, run.IssueKey), b.threadURL(ctx, run)
+		// a PR in rework is not ready to merge, unless the owner already asked to merge it and the run resolves a conflict
 		open := slices.DeleteFunc(repos, func(r domain.RunRepo) bool {
-			return r.PRURL == "" || (r.Watch.State != "" && r.Watch.State != prOpen)
+			return r.PRURL == "" || (r.Watch.State != "" && r.Watch.State != prOpen) || (run.Phase != prPhase && !r.MergeWanted)
 		})
 		if len(open) == 0 {
 			detail, err := b.workDetail(ctx, run)
@@ -124,9 +125,6 @@ func (b *Board) read(ctx context.Context, channelID string, product config.Proje
 		}
 		for _, repo := range open {
 			pr := slackpost.BoardPR{IssueKey: string(run.IssueKey), Title: title, PRURL: repo.PRURL, Repo: repo.Repo, ThreadURL: thread}
-			if run.Phase != prPhase {
-				pr.Note = fmt.Sprintf("rework: %s", run.Phase)
-			}
 			if repo.MergeWanted {
 				pr.State = prCardConflict
 			}
