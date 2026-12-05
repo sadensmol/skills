@@ -48,7 +48,7 @@ worktree." Then stop and do nothing else.
 | `remote migrate [--force]` | remote box: move `.workspace/` in again | `references/remote.md` → *Migrate* |
 | `remote sync-skills [--to-box]`, or "update / sync the remote skills" | remote box: sync the git skill repos both ways (box -> Mac uncommitted, then Mac -> box) | `references/remote.md` → *Sync skills* |
 | `run <KEY>` | run engine | `references/run.md`, then `testing.md`, `feed.md`, `linear-protocol.md` |
-| `PR feedback on <url>: run the follow-up loop` | run engine | `references/run.md` → *PR follow-up* |
+| `PR feedback on <url>: run the follow-up loop; <causes>` | run engine | `references/run.md` → *PR follow-up* |
 | `autopilot resumed <KEY>: continue the run` (the owner's resume, or the end of a resource pause) | run engine | `references/run.md` → *Continue after a pause* |
 | `autopilot restarted <KEY>: continue the run` | run engine | `references/run.md` → *Inputs and setup*, step 8 |
 | `autopilot owner message on <KEY>: …` | run engine | `references/run.md` → *Owner message* |

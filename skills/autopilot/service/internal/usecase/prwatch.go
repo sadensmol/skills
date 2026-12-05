@@ -259,7 +259,8 @@ func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunR
 		if merge {
 			return w.mergeWanted(ctx, run, repo, ref)
 		}
-		if err := w.d.Waker.Deliver(ctx, run.IssueKey, fmt.Sprintf("PR feedback on %s: run the follow-up loop", repo.PRURL)); err != nil {
+		line := fmt.Sprintf("PR feedback on %s: run the follow-up loop; %s", repo.PRURL, strings.Join(feedbackCauses(pr, inline, seen, conflict), "; "))
+		if err := w.d.Waker.Deliver(ctx, run.IssueKey, line); err != nil {
 			return fmt.Errorf("cannot send the PR feedback pointer to run %s: %w", run.IssueKey, err)
 		}
 		if !newest.IsZero() {
@@ -301,6 +302,44 @@ func (w *PRWatch) mergeWanted(ctx context.Context, run domain.Run, repo domain.R
 }
 
 // newestFeedback is the time of the newest review, comment or failed check after since; zero when there is none.
+// feedbackCauses names what the pointer line is about, so the run knows where to look: a conflict with the base
+// branch, the failed checks and the count of new reviews and comments since the last pointer.
+func feedbackCauses(pr gh.PullRequest, inline []gh.ReviewComment, since time.Time, conflict bool) []string {
+	var causes []string
+	if conflict {
+		causes = append(causes, fmt.Sprintf("conflict: the PR conflicts with %[1]s, merge origin/%[1]s and resolve", pr.BaseRefName))
+	}
+	var failed []string
+	for _, c := range pr.Checks {
+		if c.Failed() && c.At().After(since) {
+			failed = append(failed, c.Label())
+		}
+	}
+	if len(failed) > 0 {
+		causes = append(causes, fmt.Sprintf("failed checks: %s", strings.Join(failed, ", ")))
+	}
+	feedback := 0
+	for _, r := range pr.Reviews {
+		if (r.State == reviewChangesRequested || r.State == reviewCommented) && r.SubmittedAt.After(since) {
+			feedback++
+		}
+	}
+	for _, c := range pr.Comments {
+		if c.CreatedAt.After(since) {
+			feedback++
+		}
+	}
+	for _, c := range inline {
+		if c.CreatedAt.After(since) {
+			feedback++
+		}
+	}
+	if feedback > 0 {
+		causes = append(causes, fmt.Sprintf("new reviews or comments: %d", feedback))
+	}
+	return causes
+}
+
 func newestFeedback(pr gh.PullRequest, inline []gh.ReviewComment, since time.Time) time.Time {
 	var newest time.Time
 	note := func(t time.Time) {
