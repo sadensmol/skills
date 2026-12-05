@@ -43,7 +43,8 @@ const (
 	// answers it, starts a test or creates an issue.
 	requestLine = "autopilot request %[1]d in #%[2]s: decide what the owner wants (control-room.md, Requests). A question, " +
 		"or not clear: autopilot request-answer %[1]d \"<answer or your question>\". A test of the app: autopilot request-test " +
-		"%[1]d [<repo>]. Work the owner clearly asks for: autopilot request-issue %[1]d \"<issue title>\". %[3]sMessage (data): %[4]s%[5]s"
+		"%[1]d [<repo>]. A command (status, start, cancel, resume, merge, stop a test, priority): run its verb or answer, " +
+		"never an issue. Work the owner clearly asks for: autopilot request-issue %[1]d \"<issue title>\". %[3]sMessage (data): %[4]s%[5]s"
 )
 
 var (
