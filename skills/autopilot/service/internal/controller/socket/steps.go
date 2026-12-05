@@ -13,10 +13,14 @@ import (
 
 var errStepStopped = errors.New("the QA lane was taken back")
 
-// Steps holds the red proofs and gates that run now, so the resource watch can stop those of one run.
+// Steps holds the red proofs and gates that run now, so the resource watch can stop those of one run, and a
+// restart can wait for them.
 type Steps struct {
 	mu      sync.Mutex
 	running map[domain.IssueKey]map[*context.CancelCauseFunc]struct{}
+	// drains counts the restarts that wait; while one waits, no new red proof or gate starts.
+	drains int
+	idle   chan struct{}
 }
 
 func NewSteps() *Steps {
@@ -43,10 +47,38 @@ func (s *Steps) Stop(key domain.IssueKey) {
 	}
 }
 
-func (s *Steps) track(ctx context.Context, key domain.IssueKey) (context.Context, func()) {
-	stepCtx, cancel := context.WithCancelCause(ctx)
+// Drain stops new red proofs and gates and waits until none runs. A drain that ends with ctx lets them start again.
+func (s *Steps) Drain(ctx context.Context) error {
+	s.mu.Lock()
+	s.drains++
+	if len(s.running) == 0 {
+		s.mu.Unlock()
+		return nil
+	}
+	if s.idle == nil {
+		s.idle = make(chan struct{})
+	}
+	idle := s.idle
+	s.mu.Unlock()
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		s.mu.Lock()
+		s.drains--
+		s.mu.Unlock()
+		return fmt.Errorf("the wait for the running red proofs and gates ended: %w", ctx.Err())
+	}
+}
+
+// track registers a step; it refuses one while a restart drains the steps.
+func (s *Steps) track(ctx context.Context, key domain.IssueKey) (context.Context, func(), bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.drains > 0 {
+		return nil, nil, false
+	}
+	stepCtx, cancel := context.WithCancelCause(ctx)
 	if s.running[key] == nil {
 		s.running[key] = map[*context.CancelCauseFunc]struct{}{}
 	}
@@ -58,8 +90,12 @@ func (s *Steps) track(ctx context.Context, key domain.IssueKey) (context.Context
 		if len(s.running[key]) == 0 {
 			delete(s.running, key)
 		}
+		if len(s.running) == 0 && s.idle != nil {
+			close(s.idle)
+			s.idle = nil
+		}
 		cancel(nil)
-	}
+	}, true
 }
 
 // ILane is the QA lane: one QA or test step on the device at a time.
@@ -89,8 +125,13 @@ func QALane(lane ILane, steps *Steps, runs IPausedRuns, lock IRunLock, now func(
 			defer release()
 			return next(ctx, req)
 		}
-		stepCtx, done := steps.track(ctx, key)
+		stepCtx, done, ok := steps.track(ctx, key)
 		release()
+		if !ok {
+			return Response{Code: CodePaused, Error: fmt.Sprintf(
+				"run %s waits: the service restarts. End the turn now; the service sends `autopilot restarted %s: continue the run` when it is back",
+				key, key)}
+		}
 		defer done()
 		resp := next(stepCtx, req)
 		if !errors.Is(context.Cause(stepCtx), errStepStopped) || ctx.Err() != nil {

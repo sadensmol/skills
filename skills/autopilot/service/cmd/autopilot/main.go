@@ -27,6 +27,8 @@ const (
 	exitUsage = 2
 	// exitAlreadyRunning is the exit code of a serve that found another serve on its folder.
 	exitAlreadyRunning = 4
+	// exitRestart is the exit code of a serve that the restart verb stopped; the supervisor starts it again at once.
+	exitRestart = 5
 )
 
 func main() {

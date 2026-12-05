@@ -67,6 +67,10 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 	}
 	scrubAgtermEnv()
 	if err := runServe(ctx, *settingsDir, agtermSocket); err != nil {
+		if errors.Is(err, errRestartRequested) {
+			fmt.Fprintln(stderr, "autopilot serve: restarting on request")
+			return exitRestart
+		}
 		fmt.Fprintf(stderr, "autopilot serve: %v\n", err)
 		if errors.Is(err, socket.ErrAlreadyRunning) {
 			return exitAlreadyRunning
@@ -79,6 +83,8 @@ func serve(ctx context.Context, args []string, stderr io.Writer) int {
 func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	// log.Ctx returns a disabled logger for a context without one, so every log.Ctx line would be dropped
 	ctx = log.Logger.WithContext(ctx)
+	ctx, stopServe := context.WithCancelCause(ctx)
+	defer stopServe(nil)
 	settings, registry, err := loadConfig(settingsDir)
 	if err != nil {
 		return err
@@ -196,6 +202,10 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbStatus, socket.PauseGuard(repository.NewRun(db), asks, timeNow,
 		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewStatusHandler(status))))
+	mux.Register(socket.VerbRestart, socket.NewRestartHandler(steps, func() {
+		// the answer reaches the caller before serve stops and closes its connections
+		time.AfterFunc(restartAnswerGrace, func() { stopServe(errRestartRequested) })
+	}))
 	mux.Register(socket.VerbResume, socket.NewResumeHandler(status))
 	mux.Register(socket.VerbPost, socket.NewPostHandler(status))
 	gates := usecase.NewGate(usecase.GateData{
@@ -484,6 +494,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	log.Info().Msgf("serving %d channel(s)", len(channelIDs))
 	err = controllerslack.Listen(ctx, socket, socket.Events, handler)
 	handler.Wait()
+	if errors.Is(context.Cause(ctx), errRestartRequested) {
+		return errRestartRequested
+	}
 	return err
 }
 
@@ -507,6 +520,8 @@ type startingIntake struct {
 }
 
 var errIntakeStarting = errors.New("the service is still starting: try again in a minute")
+
+var errRestartRequested = errors.New("restart requested")
 
 func (s *startingIntake) AnswerTestReply(ctx context.Context, id int64, answer string) error {
 	intake := s.intake.Load()
@@ -569,6 +584,7 @@ const (
 	testTimeout       = time.Hour
 	testPollInterval  = 5 * time.Second
 	testProbeTimeout  = 5 * time.Second
+	restartAnswerGrace = time.Second
 	// testSlotFolder is under the home folder, so every service of the device shares the one test slot.
 	testSlotFolder = ".local/state/autopilot"
 )

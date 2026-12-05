@@ -1419,6 +1419,30 @@ func (s *IntakeTestSuite) TestIntake_StartWithAnIssueKey_RunsThatIssueAndCreates
 	s.Equal(domain.IssueKey("ACM-5"), started[0].Run.IssueKey)
 }
 
+func (s *IntakeTestSuite) TestIntake_StartPhrasingsOfTheOwner_NameTheIssueAndCreateNone() {
+	s.onLinkedIssue()
+	phrasings := []string{
+		"start ACM-5",
+		"  start   ACM-5  ",
+		"start ACM-5.",
+		"start ACM-5?",
+		"start ACM-5!",
+		"start <https://linear.app/acme/issue/ACM-5/group-photos>",
+		"start <http://linear.app/acme/issue/ACM-5|linear.app/acme/issue/ACM-5>",
+		"start https://linear.app/acme/issue/ACM-5/group-photos",
+	}
+	for i, text := range phrasings {
+		s.Run(text, func() {
+			ts := "1700000310." + strconv.Itoa(100000+i)
+
+			s.send(ownerMessage(ts, text))
+
+			s.Empty(s.created)
+			s.Equal("ACM-5", s.requestRow(ts).Issue.Key)
+		})
+	}
+}
+
 func (s *IntakeTestSuite) TestIntake_StartWithAnIssueOfAnotherTeam_IsANewRequest() {
 	s.onLinkedIssue()
 

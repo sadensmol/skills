@@ -174,6 +174,12 @@ var specs = map[string]verbSpec{
 			return socket.Request{Verb: socket.VerbPriority, Key: pos[0], Text: pos[1]}, nil
 		},
 	},
+	socket.VerbRestart: {
+		usage: "autopilot restart",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			return socket.Request{Verb: socket.VerbRestart}, exactly(0)(pos)
+		},
+	},
 	socket.VerbFinish: {
 		usage: "autopilot finish <KEY>",
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {

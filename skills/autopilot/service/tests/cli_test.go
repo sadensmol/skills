@@ -292,6 +292,7 @@ func (s *CLISuite) TestEveryVerbRoundTripsItsArguments() {
 		{"test-bug", []string{"test-bug", "1700003000123", "Login button does nothing", "the button has no handler"}, socket.Request{Verb: socket.VerbTestBug, ID: 1700003000123, Text: "Login button does nothing", Body: "the button has no handler"}},
 		{"start", []string{"start", "ABC-80"}, socket.Request{Verb: socket.VerbStart, Key: "ABC-80"}},
 		{"priority", []string{"priority", "ABC-80", "high"}, socket.Request{Verb: socket.VerbPriority, Key: "ABC-80", Text: "high"}},
+		{"restart", []string{"restart"}, socket.Request{Verb: socket.VerbRestart}},
 		{"request-answer", []string{"request-answer", "1700004000123", "One photo per day."}, socket.Request{Verb: socket.VerbRequestAnswer, ID: 1700004000123, Text: "One photo per day."}},
 		{"request-issue", []string{"request-issue", "1700004000123", "Show every photo"}, socket.Request{Verb: socket.VerbRequestIssue, ID: 1700004000123, Text: "Show every photo"}},
 		{"request-test", []string{"request-test", "1700004000123"}, socket.Request{Verb: socket.VerbRequestTest, ID: 1700004000123}},

@@ -631,7 +631,7 @@ func flatText(text string) string {
 // linkedIssueKey reads a request that is only `start` and one issue of the product's team, as a key or a Linear
 // issue link. It returns the key in upper case.
 func linkedIssueKey(text, team string) (string, bool) {
-	line := strings.TrimSpace(spacePattern.ReplaceAllString(plainText(text), " "))
+	line := strings.TrimRight(strings.TrimSpace(spacePattern.ReplaceAllString(plainText(text), " ")), "?!. ")
 	found := startPattern.FindStringSubmatch(line)
 	if found == nil {
 		return "", false

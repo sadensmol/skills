@@ -11,6 +11,13 @@ The full user-facing version of the diagnostics below is the repo's `docs/troubl
 
 You are inside agterm (`AGTERM_ENABLED=1`). Use:
 
+- **"It changes by itself" (a fold opens, a selection jumps) — reproduce where the user
+  sees it (MUST FOLLOW).** Watch `agtermctl events` in the workspace or session the user
+  names, and list our own `agtermctl` callers (scripts, hooks) before you suspect agterm.
+  Never use the user's real workspaces as a test fixture: test in a throwaway one, and do
+  not change their fold or selection. The `tree --json` fold flag can stay set while the
+  sidebar draws the row open, so it does not prove what the user sees. Never report
+  "cannot reproduce" from a stand-in setup.
 - **Live state** — `agtermctl tree --json`, `agtermctl window list --json`.
 - **Keymap problems** — `agtermctl keymap reload` prints the parse-diagnostic count (`0` = clean). A
   non-zero count means `keymap.conf` has problems; `agtermctl keymap list` prints each one with its line

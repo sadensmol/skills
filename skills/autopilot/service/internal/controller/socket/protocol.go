@@ -36,13 +36,15 @@ const (
 	VerbStart = "start"
 	// VerbPriority sets the Linear priority of a run's issue; the QA lane goes to the highest priority first.
 	VerbPriority = "priority"
+	// VerbRestart waits until no red proof or gate runs, then makes serve exit, so the supervisor starts it again.
+	VerbRestart = "restart"
 )
 
 // Verbs lists every verb the service knows; a verb without a handler answers "not implemented yet".
 var Verbs = []string{
 	VerbPing, VerbPost, VerbStatus, VerbAsk, VerbAskWait, VerbRed, VerbGate,
 	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFinish, VerbFix,
-	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbStart, VerbPriority,
+	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbStart, VerbPriority, VerbRestart,
 }
 
 // response codes; the CLI uses them as exit codes.

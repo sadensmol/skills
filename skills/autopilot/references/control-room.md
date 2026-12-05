@@ -238,7 +238,7 @@ Run each verb from this session only. Never run a control-room verb from a run w
 | `cancel <KEY>` | `autopilot cancel <KEY>`. The service cancels the issue, closes the run's sessions and keeps the worktree. Report its answer. |
 | `resume <KEY>` | See *Resume a blocked run*. |
 | `stop` | See *Stop*. |
-| `restart` | *Stop*, then *Start* from step 5 (the binary is rebuilt when it is old). |
+| `restart` | Rebuild the binary when it is old (`make build`), then `autopilot restart`. It waits until no red proof or gate runs and starts none meanwhile, then `serve` exits and the supervisor starts the new binary at once. Wait for `autopilot ping`, then report. A `serve` that answers `unknown verb "restart"` predates the verb: use *Stop*, then *Start* from step 5. |
 
 ### Resume a blocked run
 
@@ -256,6 +256,11 @@ only from this session.
 
 ### Stop
 
+0. **No gate or red proof may run (MUST FOLLOW).** A stop kills them: the gate fails with
+   `cannot read the answer to gate: EOF` and the run must gate again. Check with
+   `autopilot runs` and `ps -eo pid,args | grep -E 'autopilot (gate|red) ' | grep -v grep`.
+   One runs: wait and check again. Never chain the check and the stop with `;`. A wait loop
+   that times out exits 1, never 0, and you read its output before you act on its end.
 1. Send `SIGTERM` to the supervisor: `kill -TERM "$(cat <settings>/supervise.pid)"`. It
    forwards the signal to `serve` and waits for it.
 2. Wait for the subagent's exit report. Then `autopilot ping` must exit 3.
@@ -263,3 +268,13 @@ only from this session.
    this session starts the service again.
 
 Never stop a run by stopping the service. Use `cancel <KEY>` for a run.
+
+### Restart from another session
+
+A session that is not `auto main` (a Mac session that changed the service) restarts `serve`
+with `autopilot restart`, run where the service runs (on the box over ssh, from the workspace
+folder). It needs no `kill` and waits for running gates by itself. A `serve` without the verb:
+type `/autopilot restart` into the `auto main` session, with `sadensmol-agterm` →
+`session type`. Never hand the restart to the owner. Then wait until `autopilot ping`
+answers from a new `serve` process before you report the state. One early check is not a
+result.

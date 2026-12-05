@@ -22,6 +22,13 @@ without that marker keeps the existing Claude Code default. An unsupported progr
 Autopilot uses the same shared skills (planning, programming, review, git, GitHub), and
 nothing else of the task flow.
 
+**A service change is done only when it runs where the owner uses it (MUST FOLLOW).** Any
+session that changes the service or this skill deploys it itself: sync the skills to the
+box (`references/remote.md`), rebuild, restart `serve` (`references/control-room.md` →
+*Restart from another session*), then send the owner's real input once to the live service
+and read the answer. The final report says `live (<commit>)`, or `not live: <blocker>`.
+Never end with deploy steps for the owner, and never ask whether to deploy.
+
 **Keep the workflow explicit.** Autopilot starts from `/autopilot` or a service-issued
 run mission. It never starts merely because a task works autonomously or uses permission
 bypass flags. A run is one session per Slack thread. Its work runs in three subagents of that

@@ -69,13 +69,18 @@ This is the default. It stores a full copy in the stash **and leaves the working
 tree exactly as it was**, so work continues normally:
 
 ```bash
-git stash push -u -m "pre-<short-op-label>"   # -u includes untracked files
-git stash apply                               # tree restored; the snapshot stays in the list
+if [ -n "$(git status --porcelain)" ]; then     # clean tree: nothing to snapshot
+  git stash push -u -m "pre-<short-op-label>"   # -u includes untracked files
+  git stash apply                               # tree restored; the snapshot stays in the list
+fi
 ```
 
-Two commands, no behaviour change, and a labelled restore point in `git stash
-list`. Use `apply`, never `pop` — `pop` deletes the snapshot, which is the whole
-point of having it.
+No behaviour change, and a labelled restore point in `git stash list`. Use `apply`, never
+`pop` — `pop` deletes the snapshot, which is the whole point of having it.
+
+**Never run the pair without the guard (MUST FOLLOW).** On a clean tree `git stash push`
+saves nothing and still exits 0, so `push && apply` applies an OLDER stash and leaves
+conflicts in many files.
 
 - `-u` includes untracked files. Use it — untracked new files are the most common
   casualty of `git clean` and of codemods.

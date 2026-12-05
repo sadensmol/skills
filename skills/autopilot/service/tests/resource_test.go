@@ -588,3 +588,36 @@ func (s *ResourceTestSuite) TestTheEndOfATestRestoresEveryRunParkedForItButNotTh
 	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: domain.PauseParked, newRunKey: ""}, s.pauses())
 	s.Equal([]string{"ACM-1: autopilot resumed ACM-1: continue the run"}, s.waker.lines)
 }
+
+func (s *ResourceTestSuite) TestARestartAnswersOnlyAfterTheRunningGateEnds() {
+	gate := s.runningGate(oldRunKey)
+	restarted := make(chan struct{})
+	answer := make(chan socket.Response, 1)
+	restart := socket.NewRestartHandler(s.steps, func() { close(restarted) })
+	go func() { answer <- restart(s.Ctx, socket.Request{Verb: socket.VerbRestart}) }()
+
+	select {
+	case resp := <-answer:
+		s.FailNow("the restart answered while a gate ran", resp.Output)
+	case <-time.After(50 * time.Millisecond):
+	}
+	s.steps.Stop(oldRunKey)
+	<-gate
+
+	resp := <-answer
+	s.Equal(socket.CodeOK, resp.Code, resp.Error)
+	<-restarted
+}
+
+func (s *ResourceTestSuite) TestAGateDuringARestartIsRefusedAndDoesNotRun() {
+	restart := socket.NewRestartHandler(s.steps, func() {})
+	s.Require().Equal(socket.CodeOK, restart(s.Ctx, socket.Request{Verb: socket.VerbRestart}).Code)
+
+	resp := s.lane(func(context.Context, socket.Request) socket.Response {
+		s.Fail("the gate ran during a restart")
+		return socket.Response{}
+	})(s.Ctx, socket.Request{Verb: socket.VerbGate, Key: string(oldRunKey)})
+
+	s.Equal(socket.CodePaused, resp.Code)
+	s.Contains(resp.Error, "the service restarts")
+}
