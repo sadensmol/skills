@@ -127,6 +127,8 @@ type PRTestData struct {
 	RepoPath        func(repo string) string
 	Git             ITestGit
 	Shell           ITestShell
+	// Cleanup runs before each test start to free the disk that old builds hold; empty runs nothing.
+	Cleanup         string
 	Slots           ITestSlots
 	Priority        ITestPriority
 	Slack           ITestSlack
@@ -508,6 +510,11 @@ func (t *PRTest) start(ctx context.Context, k string, repo config.Repo, d startD
 	}
 	if err := t.waitMemory(ctx); err != nil {
 		return "", err
+	}
+	if t.d.Cleanup != "" {
+		if err := t.d.Shell.RunIn(ctx, d.slot.Dir, logPath, t.d.Cleanup); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot clean up old builds before the test of %s", repo.Name)
+		}
 	}
 	t.setState(k, TestState{Phase: TestStarting, Detail: "building and starting the app"})
 	if err := t.d.Shell.RunIn(ctx, d.slot.Dir, logPath, repo.Test.Start); err != nil {

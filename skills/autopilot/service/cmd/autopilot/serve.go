@@ -213,6 +213,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	pageURL, appURLs := openTunnels(ctx, settings, registry)
 	testPages := usecase.NewTestPages(pageURL, registry)
 	prTest := usecase.NewPRTest(usecase.PRTestData{
+		Cleanup:         testCleanup,
 		Workspace:       registry.AgtermWorkspace,
 		WorkspaceFolder: settings.WorkspaceFolder,
 		Registry:        registry,
@@ -485,6 +486,10 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	handler.Wait()
 	return err
 }
+
+// testCleanup removes the untagged images and the build cache that no image uses, so old test builds never fill the
+// disk; a machine without docker skips it.
+const testCleanup = "command -v docker >/dev/null 2>&1 || exit 0; docker image prune -f && docker builder prune -f"
 
 // claudeProjects is the folder of the Claude Code transcripts of this user.
 func claudeProjects() string {

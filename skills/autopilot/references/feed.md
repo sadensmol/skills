@@ -73,7 +73,7 @@ button on its PR card. The click opens the test page (`test_page` of `config.yam
 the service checks out the PR head in `<workspace folder>/.autopilot-tests/<repo>-test`, runs `test.start`
 there and waits until `test.check_url` answers, or `test.url` when it has no `check_url`. The page shows each step and opens the app when it answers.
 With `test_page.tunnel: cloudflared` the button and the page use public quick-tunnel addresses in place of
-`test_page.url` and `test.url`. The output of `start` and `stop` goes to `<workspace folder>/.autopilot-tests/<repo>-test.log`.
+`test_page.url` and `test.url`. Before each `start`, the service removes the untagged Docker images and the build cache that no image uses, so old test builds never fill the disk. The output of `start` and `stop` goes to `<workspace folder>/.autopilot-tests/<repo>-test.log`.
 
 A device runs one test at a time. Every autopilot service of the device shares one slot in
 `~/.local/state/autopilot/test-slot.json`. A **Test** click or a `test` message while the slot is taken starts nothing and
