@@ -198,6 +198,23 @@ func (s *PRTestTestSuite) TestTest_StartsThePRHeadAndIsReadyWhenTheAppAnswers() 
 	s.FileExists(filepath.Join(s.checkout(), "started"))
 }
 
+func (s *PRTestTestSuite) TestTest_CleansUpOldBuildsBeforeTheStart() {
+	data := s.testerData("acme", s.registry(config.RepoTest{
+		Start: fmt.Sprintf("echo start >> %s", filepath.Join(s.workspace, "steps.log")),
+		Stop:  "true",
+		URL:   s.app.URL,
+	}))
+	data.Cleanup = fmt.Sprintf("echo cleanup >> %s", filepath.Join(s.workspace, "steps.log"))
+	tester := usecase.NewPRTest(data)
+
+	s.click(tester)
+
+	s.Equal(usecase.TestReady, s.settled(tester).Phase)
+	steps, err := os.ReadFile(filepath.Join(s.workspace, "steps.log"))
+	s.Require().NoError(err)
+	s.Equal("cleanup\nstart\n", string(steps))
+}
+
 func (s *PRTestTestSuite) TestTest_WaitsOnTheCheckURLAndShowsTheBrowserURL() {
 	const browserURL = "http://127.0.0.1:1"
 	test := s.appTest()
