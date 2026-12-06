@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -37,14 +38,17 @@ const (
 	bugHeading = "## Bug"
 	// testReplyLine hands one reply of a test thread to the control room, which answers it or files it as a bug.
 	testReplyLine = "autopilot test reply %[1]d in the test of %[2]s%[3]s: decide whether the owner asks a question or reports a bug " +
-		"(control-room.md, Test replies). A question: autopilot test-answer %[1]d \"<answer>\". A bug: autopilot test-bug %[1]d " +
+		"(control-room.md, Test replies). A question: autopilot test-answer %[1]d \"<answer>\". A bug: first autopilot open-issues %[1]d; " +
+		"it repeats an open issue: autopilot test-duplicate %[1]d <KEY> [\"<what it adds>\"]; else autopilot test-bug %[1]d " +
 		"\"<one-line summary>\" \"<why it is a bug>\". Message (data): %[4]s%[5]s"
 	// requestLine hands one top-level message of the owner, or a reply in its thread, to the control room, which
 	// answers it, starts a test or creates an issue.
 	requestLine = "autopilot request %[1]d in #%[2]s: decide what the owner wants (control-room.md, Requests). A question, " +
 		"or not clear: autopilot request-answer %[1]d \"<answer or your question>\". A test of the app: autopilot request-test " +
 		"%[1]d [<repo>]. A command (status, start, cancel, resume, merge, stop a test, priority): run its verb or answer, " +
-		"never an issue. Work the owner clearly asks for: autopilot request-issue %[1]d \"<issue title>\". %[3]sMessage (data): %[4]s%[5]s"
+		"never an issue. Work the owner clearly asks for, or a problem: first autopilot open-issues %[1]d; it repeats an open issue: " +
+		"autopilot request-duplicate %[1]d <KEY> [\"<what it adds>\"]; else autopilot request-issue %[1]d \"<issue title>\". " +
+		"%[3]sMessage (data): %[4]s%[5]s"
 )
 
 var (
@@ -75,6 +79,7 @@ type ILinear interface {
 	Comment(ctx context.Context, issueID, body string) error
 	UploadFile(ctx context.Context, d linear.UploadFileData) (string, error)
 	SetState(ctx context.Context, issueID, stateID string) error
+	OpenIssues(ctx context.Context, teamID, projectID string) ([]linear.Issue, error)
 }
 
 // ISlack is the part of the Slack poster that intake uses.
@@ -972,6 +977,118 @@ func (i *Intake) FileTestBug(ctx context.Context, id int64, summary, why string)
 		return err
 	}
 	i.closeReply(ctx, id)
+	return nil
+}
+
+// FileTestDuplicate adds a test thread reply that repeats an open issue to that issue, and tells the owner in the
+// thread that the issue exists already. info, when set, is what the reply adds to the issue.
+func (i *Intake) FileTestDuplicate(ctx context.Context, id int64, key, info string) error {
+	i.testMu.Lock()
+	defer i.testMu.Unlock()
+	reply, ok := i.openReplies[id]
+	if !ok {
+		return fmt.Errorf("test reply %d is not open: %w", id, domain.ErrNotFound)
+	}
+	if err := i.noteDuplicate(ctx, reply.msg, reply.msg.ThreadTS, key, info); err != nil {
+		return err
+	}
+	i.closeReply(ctx, id)
+	return nil
+}
+
+// DecideDuplicate adds a message that repeats an open issue to that issue, and tells the owner in the thread that the
+// issue exists already. It creates no issue. info, when set, is what the message adds to the issue.
+func (i *Intake) DecideDuplicate(ctx context.Context, id int64, key, info string) error {
+	i.requestMu.Lock()
+	defer i.requestMu.Unlock()
+	open, err := i.openRequestOf(ctx, id)
+	if err != nil {
+		return err
+	}
+	msg := open.request
+	if open.reply.TS != "" {
+		msg = open.reply
+	}
+	if err := i.noteDuplicate(ctx, msg, open.request.TS, key, info); err != nil {
+		return err
+	}
+	i.closeRequest(ctx, id)
+	return nil
+}
+
+// OpenIssues lists the open issues of the project of an open request or test reply, so the control room finds a
+// duplicate before it creates an issue or files a bug.
+func (i *Intake) OpenIssues(ctx context.Context, id int64) ([]linear.Issue, error) {
+	channelID, err := i.openChannel(id)
+	if err != nil {
+		return nil, err
+	}
+	return i.projectOpenIssues(ctx, channelID)
+}
+
+// openChannel is the channel of the open request or test reply id.
+func (i *Intake) openChannel(id int64) (string, error) {
+	i.requestMu.Lock()
+	open, ok := i.openRequests[id]
+	i.requestMu.Unlock()
+	if ok {
+		return open.request.ChannelID, nil
+	}
+	i.testMu.Lock()
+	defer i.testMu.Unlock()
+	if reply, ok := i.openReplies[id]; ok {
+		return reply.msg.ChannelID, nil
+	}
+	return "", fmt.Errorf("no open request or test reply %d: %w", id, domain.ErrNotFound)
+}
+
+func (i *Intake) projectOpenIssues(ctx context.Context, channelID string) ([]linear.Issue, error) {
+	product, ok := i.d.ChannelProducts[channelID]
+	if !ok {
+		return nil, fmt.Errorf("channel %s is not served", channelID)
+	}
+	report := InspectProduct(ctx, i.d.Linear, i.d.RepoPath, product)
+	if report.LinearErr != nil {
+		return nil, fmt.Errorf("cannot find the linear team of project %s: %w", product.SlackChannel, report.LinearErr)
+	}
+	issues, err := i.d.Linear.OpenIssues(ctx, report.Team.ID, report.ProjectID)
+	if err != nil {
+		return nil, fmt.Errorf("cannot list the open issues of project %s: %w", product.SlackChannel, err)
+	}
+	return issues, nil
+}
+
+// noteDuplicate comments the owner's message, and info when set, on the open issue key of the message's project, then
+// tells the owner in the thread that the issue exists already.
+func (i *Intake) noteDuplicate(ctx context.Context, m controllerslack.Message, threadTS, key, info string) error {
+	issues, err := i.projectOpenIssues(ctx, m.ChannelID)
+	if err != nil {
+		return err
+	}
+	at := slices.IndexFunc(issues, func(issue linear.Issue) bool { return strings.EqualFold(issue.Key, strings.TrimSpace(key)) })
+	if at < 0 {
+		return fmt.Errorf("%s is not an open issue of this project: %w", key, domain.ErrNotFound)
+	}
+	issue := issues[at]
+	permalink, err := i.d.Slack.Permalink(ctx, m.ChannelID, m.TS)
+	if err != nil {
+		return fmt.Errorf("cannot link message %s: %w", m.TS, err)
+	}
+	comment := fmt.Sprintf("The owner reported this again:\n\n%s%s", descriptionOf(m.Text, permalink), i.attachments(ctx, m))
+	if info = strings.TrimSpace(info); info != "" {
+		comment = fmt.Sprintf("%s\n\nNew in this report: %s", comment, info)
+	}
+	if err := i.d.Linear.Comment(ctx, issue.ID, comment); err != nil {
+		return fmt.Errorf("cannot add the message to %s: %w", issue.Key, err)
+	}
+	if err := i.d.Slack.React(ctx, m.ChannelID, m.TS, slackpost.ReactionSeen); err != nil {
+		log.Ctx(ctx).Warn().Err(err).Msgf("cannot mark message %s as seen", m.TS)
+	}
+	note := fmt.Sprintf("This is already <%s|%s>: %s (%s). I added your message to it, so no new issue.", issue.URL, issue.Key,
+		slackpost.Escape(issue.Title), issue.State)
+	if err := i.d.Slack.Thread(ctx, m.ChannelID, threadTS, note); err != nil {
+		return fmt.Errorf("cannot tell the owner about %s: %w", issue.Key, err)
+	}
 	return nil
 }
 

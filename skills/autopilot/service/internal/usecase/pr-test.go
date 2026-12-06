@@ -108,6 +108,7 @@ type ITestSlack interface {
 	IStatusSlack
 	IPRCardSlack
 	BusyCard(ctx context.Context, channelID string, c slackpost.BusyCard) error
+	Permalink(ctx context.Context, channelID, ts string) (string, error)
 	TestCard(ctx context.Context, channelID string, c slackpost.TestCard) (string, error)
 	UpdateTestCard(ctx context.Context, channelID, ts string, c slackpost.TestCard) error
 	CloseTestCard(ctx context.Context, channelID, ts, text, state string) error
@@ -386,14 +387,16 @@ func (t *PRTest) Test(ctx context.Context, click controllerslack.TestClick) erro
 // busy tells in the thread that the device runs another test, with a button that stops it and starts this one. A
 // click on the test that already runs keeps its state, so its page still opens the app.
 func (t *PRTest) busy(ctx context.Context, run domain.Run, repo, prURL string, holder domain.TestSlot) error {
+	link := t.runningTestLink(ctx, holder, run.ChannelID)
 	if holder.Of(t.d.Workspace, run.IssueKey, repo) {
-		line := fmt.Sprintf("The test of %s already runs since %s. Stop it before you start it again.", repo, holder.At.UTC().Format(time.RFC3339))
+		line := fmt.Sprintf("The test of %s already runs since %s.%s Stop it before you start it again.", repo,
+			holder.At.UTC().Format(time.RFC3339), link)
 		if err := t.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, line); err != nil {
 			return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 		}
 		return nil
 	}
-	line := busyLine(repo, holder)
+	line := busyLine(repo, holder, link)
 	t.setState(testKey(run.IssueKey, repo), TestState{Phase: TestBusy, Detail: line})
 	card := slackpost.BusyCard{ThreadTS: run.ThreadTS, Text: line, Action: slackpost.ReplaceTestAction,
 		Value: fmt.Sprintf("%s %s", run.IssueKey, prURL)}
@@ -403,9 +406,42 @@ func (t *PRTest) busy(ctx context.Context, run domain.Run, repo, prURL string, h
 	return nil
 }
 
-func busyLine(repo string, holder domain.TestSlot) string {
-	return fmt.Sprintf("Did not start the test of %s: %s is under test on this device since %s.",
-		repo, holder.Label(), holder.At.UTC().Format(time.RFC3339))
+func busyLine(repo string, holder domain.TestSlot, link string) string {
+	return fmt.Sprintf("Did not start the test of %s: %s is under test on this device since %s.%s",
+		repo, holder.Label(), holder.At.UTC().Format(time.RFC3339), link)
+}
+
+// runningTestLink is " <link|Open the running test>." to the message of the test that holds the device: the card or
+// thread of a default branch test, or the thread of a PR test's run. It is empty for a test of another service, or
+// when the link cannot be read.
+func (t *PRTest) runningTestLink(ctx context.Context, holder domain.TestSlot, channelID string) string {
+	if holder.Workspace != t.d.Workspace {
+		return ""
+	}
+	ts := holder.CardTS
+	if ts == "" {
+		ts = holder.ThreadTS
+	}
+	if holder.CardChannel != "" {
+		channelID = holder.CardChannel
+	}
+	if holder.IssueKey != "" {
+		run, err := t.d.Runs.FindByKey(ctx, holder.IssueKey)
+		if err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot find run %s of the running test", holder.IssueKey)
+			return ""
+		}
+		channelID, ts = run.ChannelID, run.ThreadTS
+	}
+	if ts == "" {
+		return ""
+	}
+	link, err := t.d.Slack.Permalink(ctx, channelID, ts)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot link the running test of %s", holder.Repo)
+		return ""
+	}
+	return fmt.Sprintf(" <%s|Open the running test>.", link)
 }
 
 // ReplaceClick takes a click on the button of a PR test that found the device busy: it stops the test that holds
@@ -571,8 +607,17 @@ func (t *PRTest) TestMain(ctx context.Context, m MainTest) (bool, error) {
 		// a redelivered command whose test already holds the slot
 		return true, nil
 	}
+	if !claimed && holder.Workspace == t.d.Workspace && holder.IssueKey == "" && holder.Repo == m.Repo.Name {
+		line := fmt.Sprintf("The test of %s on %s already runs on this device since %s, so I did not start it again.%s "+
+			"Reply with bugs in its thread.", m.Repo.Name, m.Repo.DefaultBranch, holder.At.UTC().Format(time.RFC3339),
+			t.runningTestLink(ctx, holder, m.ChannelID))
+		if err := t.d.Slack.Thread(ctx, m.ChannelID, m.ThreadTS, line); err != nil {
+			return false, fmt.Errorf("cannot post to the thread of the test of %s: %w", m.Repo.Name, err)
+		}
+		return false, nil
+	}
 	if !claimed {
-		card := slackpost.BusyCard{ThreadTS: m.ThreadTS, Text: busyLine(m.Repo.Name, holder), Action: slackpost.ReplaceMainTestAction,
+		card := slackpost.BusyCard{ThreadTS: m.ThreadTS, Text: busyLine(m.Repo.Name, holder, t.runningTestLink(ctx, holder, m.ChannelID)), Action: slackpost.ReplaceMainTestAction,
 			Value: fmt.Sprintf("%s %s", m.ThreadTS, m.Repo.Name)}
 		if err := t.d.Slack.BusyCard(ctx, m.ChannelID, card); err != nil {
 			return false, fmt.Errorf("cannot post to the thread of the test of %s: %w", m.Repo.Name, err)

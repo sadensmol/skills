@@ -36,6 +36,11 @@ const (
 	VerbStart = "start"
 	// VerbPriority sets the Linear priority of a run's issue; the QA lane goes to the highest priority first.
 	VerbPriority = "priority"
+	// VerbOpenIssues lists the open issues of the project of a request or test reply; VerbRequestDuplicate and
+	// VerbTestDuplicate add the message to the open issue it repeats.
+	VerbOpenIssues       = "open-issues"
+	VerbRequestDuplicate = "request-duplicate"
+	VerbTestDuplicate    = "test-duplicate"
 	// VerbRestart waits until no red proof or gate runs, then makes serve exit, so the supervisor starts it again.
 	VerbRestart = "restart"
 )
@@ -45,6 +50,7 @@ var Verbs = []string{
 	VerbPing, VerbPost, VerbStatus, VerbAsk, VerbAskWait, VerbRed, VerbGate,
 	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFinish, VerbFix,
 	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbStart, VerbPriority, VerbRestart,
+	VerbOpenIssues, VerbRequestDuplicate, VerbTestDuplicate,
 }
 
 // response codes; the CLI uses them as exit codes.

@@ -303,6 +303,34 @@ func (c *Client) CreateIssue(ctx context.Context, d CreateIssueData) (Issue, err
 	return data.IssueCreate.Issue.toIssue(), nil
 }
 
+// OpenIssues lists the issues of a team that are neither done nor canceled, newest first; with projectID set, only
+// those of that project. It reads at most openIssuesPage issues.
+func (c *Client) OpenIssues(ctx context.Context, teamID, projectID string) ([]Issue, error) {
+	filter := map[string]any{
+		"team":  map[string]any{"id": map[string]any{"eq": teamID}},
+		"state": map[string]any{"type": map[string]any{"nin": []string{"completed", "canceled"}}},
+	}
+	if projectID != "" {
+		filter["project"] = map[string]any{"id": map[string]any{"eq": projectID}}
+	}
+	var data struct {
+		Issues struct {
+			Nodes []issueNode `json:"nodes"`
+		} `json:"issues"`
+	}
+	q := fmt.Sprintf(`query OpenIssues($filter: IssueFilter) { issues(first: %d, filter: $filter, orderBy: createdAt) { nodes { id identifier title url state { name } } } }`, openIssuesPage)
+	if err := c.do(ctx, "OpenIssues", q, map[string]any{"filter": filter}, &data); err != nil {
+		return nil, err
+	}
+	issues := make([]Issue, 0, len(data.Issues.Nodes))
+	for _, n := range data.Issues.Nodes {
+		issues = append(issues, n.toIssue())
+	}
+	return issues, nil
+}
+
+const openIssuesPage = 250
+
 // IssuePlacement reads the id, the team and the project of the issue with this key.
 func (c *Client) IssuePlacement(ctx context.Context, key string) (Placement, error) {
 	var data struct {
