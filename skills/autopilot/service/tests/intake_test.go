@@ -1168,6 +1168,28 @@ func (s *IntakeTestSuite) TestIntake_AnsweredTestReply_PostsTheAnswerInTheThread
 	s.ErrorIs(s.intake.FileTestBug(s.Ctx, ids[0], "a bug", "a reason"), domain.ErrNotFound)
 }
 
+func (s *IntakeTestSuite) TestIntake_ANewBugCardTakesTheButtonsOffTheEarlierOne() {
+	s.testable("web")
+	s.onBugIssue()
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
+	s.send(threadReply("1700003000.000300", testThreadTS, "The footer overlaps the form"))
+	ids := s.handedReplies()
+	s.Require().Len(ids, 2)
+
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[0], "Login button does nothing", "the button has no click handler"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[1], "Footer covers the form", "the footer is fixed over the form"))
+
+	cards := s.bugCards()
+	s.Require().Len(cards, 2)
+	updates := s.slack.Updates()
+	s.Require().Len(updates, 1)
+	s.Equal(cards[0].TS, updates[0].TS)
+	s.NotContains(updates[0].Blocks, slackpost.FixBugsAction)
+	s.Contains(updates[0].Blocks, "Fix and Cancel moved to bug 2 below.")
+	s.Contains(updates[0].Text, "Login button does nothing")
+}
+
 func (s *IntakeTestSuite) TestIntake_BugReplies_MakeOneIssueThatHoldsEveryBugAndSayWhy() {
 	s.testable("web")
 	descriptions := s.onBugIssue()
@@ -1239,7 +1261,7 @@ func (s *IntakeTestSuite) TestIntake_TestReplyWithAFile_GivesTheControlRoomTheFi
 	s.NoFileExists(path)
 }
 
-func (s *IntakeTestSuite) TestIntake_FixReply_KeepsTheTestAndStartsARunOnTheBugIssueInTheThread() {
+func (s *IntakeTestSuite) TestIntake_FixReply_StopsTheTestAndStartsARunOnTheBugIssueInTheThread() {
 	s.testable("web")
 	s.onBugIssue()
 	s.send(ownerMessage(testThreadTS, "test"))
@@ -1248,7 +1270,7 @@ func (s *IntakeTestSuite) TestIntake_FixReply_KeepsTheTestAndStartsARunOnTheBugI
 
 	s.send(threadReply("1700003000.000300", testThreadTS, " Fix "))
 
-	s.Empty(s.tests.Stopped(), "the owner's test keeps running")
+	s.Equal([]string{testThreadTS + " web"}, s.tests.Stopped())
 	started := s.starter.Started()
 	s.Require().Len(started, 1)
 	s.Equal(domain.IssueKey("ACM-7"), started[0].Run.IssueKey)
@@ -1303,12 +1325,12 @@ func (s *IntakeTestSuite) fileOneBug() controllerslack.BugClick {
 	return controllerslack.BugClick{ThreadTS: testThreadTS, IssueKey: "ACM-7", ChannelID: channelID, MessageTS: card.TS, CardText: card.Text}
 }
 
-func (s *IntakeTestSuite) TestIntake_FixButton_KeepsTheTestStartsTheRunAndClosesTheCard() {
+func (s *IntakeTestSuite) TestIntake_FixButton_StopsTheTestStartsTheRunAndClosesTheCard() {
 	click := s.fileOneBug()
 
 	s.Require().NoError(s.intake.FixBugs(s.Ctx, click))
 
-	s.Empty(s.tests.Stopped(), "the owner's test keeps running")
+	s.Equal([]string{testThreadTS + " web"}, s.tests.Stopped())
 	started := s.starter.Started()
 	s.Require().Len(started, 1)
 	s.Equal(domain.IssueKey("ACM-7"), started[0].Run.IssueKey)

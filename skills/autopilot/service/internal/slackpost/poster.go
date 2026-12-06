@@ -444,6 +444,11 @@ func (p *Poster) CloseBugCard(ctx context.Context, channelID, ts, text, state st
 	return nil
 }
 
+// BugCardText is the plain text of a bug card, which CloseBugCard keeps when it takes the buttons off.
+func BugCardText(c BugCard) string {
+	return bugCardText(c)
+}
+
 func bugCardText(c BugCard) string {
 	return fmt.Sprintf("Bug %d added to %s: %s. Why it is a bug: %s.", c.Number, c.IssueKey, c.Summary, c.Why)
 }

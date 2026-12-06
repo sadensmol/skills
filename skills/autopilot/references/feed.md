@@ -99,7 +99,7 @@ cannot tell a question from a bug, so it types each thread reply other than `fix
 why it is one. The first bug creates one Linear issue, `Bugs found testing <repo> on <default branch>`, in the
 project's Todo status. Each later bug is appended to its description as the next `## Bug <n>` section, so the run
 reads every bug. Each bug gets a card with its summary, the reason it is a bug, and two buttons. **Fix** (or the
-thread reply `fix`) starts a normal run on that issue, in the same thread. The test keeps running until the owner stops it from its card, so a film or upload in progress is never cut; the run's QA steps wait for the lane until then. **Cancel** cancels the
+thread reply `fix`) means the owner is done testing: it stops the test and starts a normal run on that issue, in the same thread. Only the newest bug card of a thread has the buttons: a new card takes them off the earlier one, which says `Fix and Cancel moved to bug <n> below.` **Cancel** cancels the
 issue in Linear and keeps the test running; the next bug starts a new issue. A click on the card of an issue that is
 canceled, or whose fix runs already, does nothing and says so on the card. From then on the thread is the run's feed. A `test` message that finds the device busy ends there.
 
