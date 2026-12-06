@@ -1239,7 +1239,7 @@ func (s *IntakeTestSuite) TestIntake_TestReplyWithAFile_GivesTheControlRoomTheFi
 	s.NoFileExists(path)
 }
 
-func (s *IntakeTestSuite) TestIntake_FixReply_StopsTheTestAndStartsARunOnTheBugIssueInTheThread() {
+func (s *IntakeTestSuite) TestIntake_FixReply_KeepsTheTestAndStartsARunOnTheBugIssueInTheThread() {
 	s.testable("web")
 	s.onBugIssue()
 	s.send(ownerMessage(testThreadTS, "test"))
@@ -1248,7 +1248,7 @@ func (s *IntakeTestSuite) TestIntake_FixReply_StopsTheTestAndStartsARunOnTheBugI
 
 	s.send(threadReply("1700003000.000300", testThreadTS, " Fix "))
 
-	s.Equal([]string{testThreadTS + " web"}, s.tests.Stopped())
+	s.Empty(s.tests.Stopped(), "the owner's test keeps running")
 	started := s.starter.Started()
 	s.Require().Len(started, 1)
 	s.Equal(domain.IssueKey("ACM-7"), started[0].Run.IssueKey)
@@ -1303,12 +1303,12 @@ func (s *IntakeTestSuite) fileOneBug() controllerslack.BugClick {
 	return controllerslack.BugClick{ThreadTS: testThreadTS, IssueKey: "ACM-7", ChannelID: channelID, MessageTS: card.TS, CardText: card.Text}
 }
 
-func (s *IntakeTestSuite) TestIntake_FixButton_StopsTheTestStartsTheRunAndClosesTheCard() {
+func (s *IntakeTestSuite) TestIntake_FixButton_KeepsTheTestStartsTheRunAndClosesTheCard() {
 	click := s.fileOneBug()
 
 	s.Require().NoError(s.intake.FixBugs(s.Ctx, click))
 
-	s.Equal([]string{testThreadTS + " web"}, s.tests.Stopped())
+	s.Empty(s.tests.Stopped(), "the owner's test keeps running")
 	started := s.starter.Started()
 	s.Require().Len(started, 1)
 	s.Equal(domain.IssueKey("ACM-7"), started[0].Run.IssueKey)
