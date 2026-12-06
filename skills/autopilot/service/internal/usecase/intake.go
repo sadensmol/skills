@@ -1092,22 +1092,19 @@ func (i *Intake) noteDuplicate(ctx context.Context, m controllerslack.Message, t
 	return nil
 }
 
-// fix stops the test of the thread and starts a run on its bug issue, in the same thread.
+// fix starts a run on the bug issue of the thread, in the same thread. The owner's test keeps running: only the owner
+// stops it, so a film or an upload in progress is never cut. The run's QA steps wait for the lane until the test ends.
 func (i *Intake) fix(ctx context.Context, m controllerslack.Message, product config.Project, req domain.IntakeRequest) error {
 	thread := controllerslack.Message{ChannelID: m.ChannelID, TS: m.ThreadTS}
 	if req.Issue.Key == "" {
 		i.tell(ctx, thread, "No bug yet. Reply with a bug first, then reply fix.")
 		return nil
 	}
-	if _, err := i.d.Tests.StopMain(ctx, m.ChannelID, m.ThreadTS, req.TestRepo); err != nil {
-		if errors.Is(err, ErrTestStarting) {
-			i.tell(ctx, thread, "The test is still starting. Press Fix when it is up or has failed.")
-			return nil
-		}
-		i.tell(ctx, thread, fmt.Sprintf("Could not stop the test of %s, so no run started: %s", req.TestRepo, err))
-		return fmt.Errorf("cannot stop the test of thread %s: %w", m.ThreadTS, err)
+	if err := i.openRun(ctx, thread, product, req.Issue); err != nil {
+		return err
 	}
-	return i.openRun(ctx, thread, product, req.Issue)
+	i.tell(ctx, thread, fmt.Sprintf("The test of %s keeps running. Stop it from its card when you are done; the run's tests wait until then.", req.TestRepo))
+	return nil
 }
 
 // addBug adds one bug of the owner to the bug issue of the thread: the first bug creates the issue, each later one
