@@ -113,6 +113,31 @@ func TestSupervise_GivesUpAfterFiveRestartsInTenMinutesAndSaysWhy(t *testing.T) 
 	}
 }
 
+func TestSupervise_ARestartExitStartsServeAtOnceAndNeverCountsAsADeath(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 11, 14, 5, 0, 0, 0, time.UTC)}
+	starts := 0
+	signals := make(chan os.Signal, 1)
+	next := func() *fakeProcess {
+		if starts <= maxRestarts+1 {
+			p := &fakeProcess{done: make(chan error, 1)}
+			p.done <- fakeExit(exitRestart)
+			return p
+		}
+		signals <- syscall.SIGTERM
+		return newFakeProcess(false)
+	}
+	var errOut bytes.Buffer
+
+	got := runSupervisor(newSupervisor(clock, &starts, next, signals), &errOut)
+
+	if got != exitOK || starts != maxRestarts+2 {
+		t.Fatalf("code %d, starts %d, stderr %q", got, starts, errOut.String())
+	}
+	if !slices.Equal(clock.delays, []time.Duration{childStopGrace}) {
+		t.Fatalf("delays %v, want only the stop grace of the last serve: a restart on request has no backoff", clock.delays)
+	}
+}
+
 func TestSupervise_RestartsOlderThanTheWindowDoNotCount(t *testing.T) {
 	clock := &fakeClock{now: time.Date(2026, 11, 14, 5, 0, 0, 0, time.UTC)}
 	starts := 0

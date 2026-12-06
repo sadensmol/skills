@@ -1,11 +1,30 @@
 ---
 name: sadensmol-retro
-description: "Run a weekly Scrum retrospective over the current calendar week. Use when the user asks for a retro, retrospective, weekly review, or analysis of agent mistakes, rework, repeated corrections, or user frustration in Claude Code and OpenCode sessions."
+description: "Run a weekly Scrum retrospective of the current workspace over the current calendar week. Use when the user asks for a retro, retrospective, weekly review, or analysis of agent mistakes, rework, repeated corrections, or user frustration in Claude Code and OpenCode sessions."
 ---
 
 # Retro
 
 ## Scope
+
+### One workspace per run (MUST FOLLOW)
+
+A retro covers one workspace: the workspace of the session that runs it. Run `/retro` once in
+each workspace. The workspace hook (step 4) needs that workspace's own tools and settings,
+and a session outside the workspace does not load them.
+
+1. Resolve `<workspace>` the same way `sadensmol-task` does (Step 1 and Step 2: the agterm
+   workspace, then the routes file). It cannot be resolved: ask the user which workspace.
+   Never guess.
+2. Find its base directory: `python3 -I <sadensmol-workspace dir>/scripts/workspace.py base`
+   (add `--name <workspace>` when the agterm workspace is unknown).
+3. The cwd of this session is outside that base directory: say so in one line, name the
+   workspace, and stop. Do not collect sessions.
+4. Review only the sessions whose working directory is inside the base directory. Claude Code:
+   the `cwd` of the session's records. OpenCode: the session's `directory`. A session of
+   another workspace is out of scope, also in the same week.
+
+### Time window
 
 Review only sessions from the current local calendar week through the present moment:
 
@@ -20,7 +39,7 @@ State the exact start and end timestamps before analysis. Do not include older s
 
 ### 1. Collect sessions
 
-Inspect both Claude Code and OpenCode session histories.
+Inspect both Claude Code and OpenCode session histories of the workspace (*Scope*).
 Use each runtime's session-history capability or its documented local session store.
 Enumerate sessions by timestamp, then load every session from each runtime in the time window.
 Keep the session identifier, project context, timestamps, and complete message order.
@@ -34,6 +53,9 @@ as a substitute for missing history.
 Before delegation, create a sanitized review set:
 
 - Preserve user requests, agent responses, tool calls, errors, retries, and rework messages.
+  User requests include the messages the user sent while a turn ran. Claude Code keeps them
+  as queued-command attachments, not as user text. A set without them hides requests and
+  makes requested work look unrequested.
 - Remove tokens, passwords, cookies, private keys, authorization headers, and unrelated personal data.
   Key-name patterns are not enough: also mask bare opaque tokens (24+ characters mixing upper case,
   lower case and digits, outside paths), quoted shell assignments such as `T='…'`, and UUIDs
@@ -84,13 +106,19 @@ Do not treat reviewer agreement as proof. A finding still needs direct evidence.
 
 ### 4. Workspace retro steps (hook)
 
-For each workspace with sessions in the window, resolve its plugin namespace `<workspace>` the
-same way `sadensmol-task` does (Step 2: agterm workspace, then the routes file). When a
-`<workspace>-retro` skill exists, load it and run its steps here. Its findings join the
-incidents of step 3, and its tables go into the report. A workspace with no `<workspace>-retro`
-skill adds no step.
+When a `<workspace>-retro` skill exists for the workspace of *Scope*, load it and run its
+steps here. Its findings join the incidents of step 3, and its tables go into the report. A
+workspace with no `<workspace>-retro` skill adds no step.
 
 ### 5. Apply learning
+
+**Who fixes what (MUST FOLLOW).** The cause decides the target, not the workspace of the run:
+
+- A cause in a workspace's own workflow or data: fix that workspace's skills or registry.
+- A cause in a base workflow or a `sadensmol-` skill: fix the base skill, also from the retro of
+  a project workspace. Every workspace retro may check and fix the base layer.
+- The sessions that edit the base skills belong to the workspace whose base directory holds
+  the base skills' source. That workspace's retro reviews them.
 
 For `clear` findings, update only the smallest relevant target and preserve unrelated user changes.
 Load `sadensmol-learn` when a lesson belongs to a shared `sadensmol-*` skill. Use the owning
@@ -124,5 +152,6 @@ runtime's local timezone for the date.
 Below it, add every table that a workspace retro skill asks for in step 4.
 
 Link each changed file or configuration path. Mark unresolved incidents as `needs user decision`.
-Include the reviewed time window and separate Claude Code and OpenCode session counts above the table.
+Include the workspace, the reviewed time window and separate Claude Code and OpenCode session
+counts above the table.
 The workflow is incomplete until this table appears in the same final response as the retro result.

@@ -129,6 +129,10 @@ func runSupervisor(d superviseData, stderr io.Writer) int {
 					fmt.Fprintln(stderr, "autopilot supervise: serve is already running on this folder: stop the other serve first")
 					return exitError
 				}
+				if errors.As(died, &exit) && exit.ExitCode() == exitRestart {
+					fmt.Fprintln(stderr, "autopilot supervise: serve restarts on request")
+					continue
+				}
 			}
 		}
 		now := d.Now()

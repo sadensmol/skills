@@ -235,8 +235,11 @@ List what you created, with links, and any step that failed or that the user mus
 
 ## Browser notes
 
-- A click that times out while "waiting for element to be stable": the tab is in the
-  background. Bring the tab to the front, then retry.
+- A click that times out while "waiting for element to be stable", and
+  `document.visibilityState` is `hidden`: the browser window is hidden, and the page stops
+  its animation frames. Add an init script that makes `visibilityState` return `visible`
+  and runs `requestAnimationFrame` callbacks on a timer, reload the page, then click from a
+  page script with pointer events. Never ask the user to show the window.
 - Linear settings toggles are hidden checkboxes. When a click on the toggle fails, click the
   input from a page script. Reload the page and read the state again to check it was saved.
 - Never take a token, cookie or session value from a page.
