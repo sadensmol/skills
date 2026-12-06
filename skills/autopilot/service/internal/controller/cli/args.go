@@ -130,6 +130,21 @@ var specs = map[string]verbSpec{
 	socket.VerbTestBug:    testReplySpec(socket.VerbTestBug, "one-line summary", "why it is a bug"),
 	socket.VerbRequestAnswer: testReplySpec(socket.VerbRequestAnswer, "answer or question"),
 	socket.VerbRequestIssue:  testReplySpec(socket.VerbRequestIssue, "issue title"),
+	socket.VerbRequestDuplicate: duplicateSpec(socket.VerbRequestDuplicate),
+	socket.VerbTestDuplicate:    duplicateSpec(socket.VerbTestDuplicate),
+	socket.VerbOpenIssues: {
+		usage: "autopilot open-issues <reply id>",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if err := exactly(1)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			id, err := strconv.ParseInt(pos[0], 10, 64)
+			if err != nil || id <= 0 {
+				return socket.Request{}, fmt.Errorf("the reply id must be a positive number: %w", errArgs)
+			}
+			return socket.Request{Verb: socket.VerbOpenIssues, ID: id}, nil
+		},
+	},
 	socket.VerbRequestTest: {
 		usage: "autopilot request-test <reply id> [<repo>]",
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
@@ -206,6 +221,28 @@ func repoSHASpec(verb string) verbSpec {
 				return socket.Request{}, err
 			}
 			return socket.Request{Verb: verb, Key: pos[0], Repo: flags["repo"][0], SHA: flags["sha"][0]}, nil
+		},
+	}
+}
+
+// duplicateSpec takes a reply id, the key of the open issue the message repeats, and, when the message adds something,
+// that information.
+func duplicateSpec(verb string) verbSpec {
+	return verbSpec{
+		usage: fmt.Sprintf(`autopilot %s <reply id> <KEY> ["<what the message adds>"]`, verb),
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if len(pos) < 2 || len(pos) > 3 {
+				return socket.Request{}, errArgs
+			}
+			id, err := strconv.ParseInt(pos[0], 10, 64)
+			if err != nil || id <= 0 {
+				return socket.Request{}, fmt.Errorf("the reply id must be a positive number: %w", errArgs)
+			}
+			req := socket.Request{Verb: verb, ID: id, Key: strings.ToUpper(strings.TrimSpace(pos[1]))}
+			if len(pos) == 3 {
+				req.Text = pos[2]
+			}
+			return req, nil
 		},
 	}
 }

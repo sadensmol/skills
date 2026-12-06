@@ -1419,6 +1419,30 @@ func (s *IntakeTestSuite) TestIntake_StartWithAnIssueKey_RunsThatIssueAndCreates
 	s.Equal(domain.IssueKey("ACM-5"), started[0].Run.IssueKey)
 }
 
+func (s *IntakeTestSuite) TestIntake_StartPhrasingsOfTheOwner_NameTheIssueAndCreateNone() {
+	s.onLinkedIssue()
+	phrasings := []string{
+		"start ACM-5",
+		"  start   ACM-5  ",
+		"start ACM-5.",
+		"start ACM-5?",
+		"start ACM-5!",
+		"start <https://linear.app/acme/issue/ACM-5/group-photos>",
+		"start <http://linear.app/acme/issue/ACM-5|linear.app/acme/issue/ACM-5>",
+		"start https://linear.app/acme/issue/ACM-5/group-photos",
+	}
+	for i, text := range phrasings {
+		s.Run(text, func() {
+			ts := "1700000310." + strconv.Itoa(100000+i)
+
+			s.send(ownerMessage(ts, text))
+
+			s.Empty(s.created)
+			s.Equal("ACM-5", s.requestRow(ts).Issue.Key)
+		})
+	}
+}
+
 func (s *IntakeTestSuite) TestIntake_StartWithAnIssueOfAnotherTeam_IsANewRequest() {
 	s.onLinkedIssue()
 
@@ -1625,4 +1649,96 @@ func (s *IntakeTestSuite) TestIntake_StartVerbWithABadKey_StartsNothing() {
 
 	s.Equal(0, s.countOps("IssueByKey"))
 	s.Empty(s.slack.Posts())
+}
+
+// onOpenIssues makes Linear list one open issue, ACM-9, for the duplicate check.
+func (s *IntakeTestSuite) onOpenIssues() {
+	s.linear.On("OpenIssues", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"issues": map[string]any{"nodes": []any{map[string]any{
+			"id": "iss-9", "identifier": "ACM-9", "title": "Login fails", "url": "https://linear.example/ACM-9",
+			"state": map[string]any{"name": "Todo"},
+		}}}}}
+	})
+}
+
+// comments are the bodies of the comments added in Linear, by issue id.
+func (s *IntakeTestSuite) comments() map[string][]string {
+	out := map[string][]string{}
+	for _, r := range s.linear.Requests() {
+		if r.Operation == "Comment" {
+			id := r.Variables["issueId"].(string)
+			out[id] = append(out[id], r.Variables["body"].(string))
+		}
+	}
+	return out
+}
+
+func (s *IntakeTestSuite) TestIntake_OpenIssues_ListsTheProjectsOpenIssuesForARequest() {
+	s.onOpenIssues()
+	s.send(ownerMessage("1700000400.000400", "The login fails"))
+	ids := s.handedRequests()
+	s.Require().Len(ids, 1)
+
+	issues, err := s.intake.OpenIssues(s.Ctx, ids[0])
+
+	s.Require().NoError(err)
+	s.Require().Len(issues, 1)
+	s.Equal("ACM-9", issues[0].Key)
+	s.Equal("Todo", issues[0].State)
+}
+
+func (s *IntakeTestSuite) TestIntake_DuplicateRequest_AddsTheMessageToTheOpenIssueAndCreatesNone() {
+	s.onOpenIssues()
+	s.send(ownerMessage("1700000410.000410", "The login fails again"))
+	ids := s.handedRequests()
+	s.Require().Len(ids, 1)
+
+	s.Require().NoError(s.intake.DecideDuplicate(s.Ctx, ids[0], "acm-9", "it fails on the phone too"))
+
+	s.Empty(s.created)
+	comments := s.comments()["iss-9"]
+	s.Require().Len(comments, 1)
+	s.Contains(comments[0], "The login fails again")
+	s.Contains(comments[0], "New in this report: it fails on the phone too")
+	posts := s.plainPosts()
+	s.Require().Len(posts, 1)
+	s.Equal("1700000410.000410", posts[0].ThreadTS)
+	s.Contains(posts[0].Text, "This is already")
+	s.Contains(posts[0].Text, "ACM-9")
+	s.ErrorIs(s.intake.DecideIssue(s.Ctx, ids[0], "again"), domain.ErrNotFound)
+}
+
+func (s *IntakeTestSuite) TestIntake_DuplicateOfAKeyThatIsNotOpen_IsRefusedAndKeepsTheRequestOpen() {
+	s.onOpenIssues()
+	s.send(ownerMessage("1700000420.000420", "The login fails again"))
+	ids := s.handedRequests()
+	s.Require().Len(ids, 1)
+
+	s.ErrorIs(s.intake.DecideDuplicate(s.Ctx, ids[0], "ACM-404", ""), domain.ErrNotFound)
+
+	s.Empty(s.comments())
+	s.Empty(s.plainPosts())
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, ids[0], "still open"))
+}
+
+func (s *IntakeTestSuite) TestIntake_DuplicateTestReply_AddsTheReplyToTheOpenIssueAndFilesNoBug() {
+	s.onOpenIssues()
+	s.testable("web")
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.send(threadReply("1700003000.000300", testThreadTS, "Login fails"))
+	ids := s.handedReplies()
+	s.Require().Len(ids, 1)
+
+	s.Require().NoError(s.intake.FileTestDuplicate(s.Ctx, ids[0], "ACM-9", ""))
+
+	s.Empty(s.created)
+	comments := s.comments()["iss-9"]
+	s.Require().Len(comments, 1)
+	s.Contains(comments[0], "Login fails")
+	s.NotContains(comments[0], "New in this report")
+	posts := s.plainPosts()
+	s.Require().NotEmpty(posts)
+	s.Equal(testThreadTS, posts[len(posts)-1].ThreadTS)
+	s.Contains(posts[len(posts)-1].Text, "This is already")
+	s.ErrorIs(s.intake.FileTestBug(s.Ctx, ids[0], "a bug", "a reason"), domain.ErrNotFound)
 }

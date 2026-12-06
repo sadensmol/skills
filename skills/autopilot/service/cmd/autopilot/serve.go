@@ -352,6 +352,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbRequestAnswer, socket.NewRequestAnswerHandler(testReplies))
 	mux.Register(socket.VerbRequestTest, socket.NewRequestTestHandler(testReplies))
 	mux.Register(socket.VerbRequestIssue, socket.NewRequestIssueHandler(testReplies))
+	mux.Register(socket.VerbRequestDuplicate, socket.NewRequestDuplicateHandler(testReplies))
+	mux.Register(socket.VerbTestDuplicate, socket.NewTestDuplicateHandler(testReplies))
+	mux.Register(socket.VerbOpenIssues, socket.NewOpenIssuesHandler(testReplies))
 	mux.Register(socket.VerbStart, socket.NewStartHandler(testReplies))
 	mux.Register(socket.VerbPriority, socket.NewPriorityHandler(usecase.NewRunPriority(usecase.RunPriorityData{
 		Linear: linearClient,
@@ -554,6 +557,30 @@ func (s *startingIntake) DecideIssue(ctx context.Context, id int64, title string
 		return errIntakeStarting
 	}
 	return intake.DecideIssue(ctx, id, title)
+}
+
+func (s *startingIntake) FileTestDuplicate(ctx context.Context, id int64, key, info string) error {
+	intake := s.intake.Load()
+	if intake == nil {
+		return errIntakeStarting
+	}
+	return intake.FileTestDuplicate(ctx, id, key, info)
+}
+
+func (s *startingIntake) DecideDuplicate(ctx context.Context, id int64, key, info string) error {
+	intake := s.intake.Load()
+	if intake == nil {
+		return errIntakeStarting
+	}
+	return intake.DecideDuplicate(ctx, id, key, info)
+}
+
+func (s *startingIntake) OpenIssues(ctx context.Context, id int64) ([]linear.Issue, error) {
+	intake := s.intake.Load()
+	if intake == nil {
+		return nil, errIntakeStarting
+	}
+	return intake.OpenIssues(ctx, id)
 }
 
 const (
