@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/sadensmol/autopilot/internal/domain"
 )
 
 const (
@@ -64,7 +66,7 @@ func (v *Voice) Transcribe(ctx context.Context, audio []byte, name string) (stri
 	}
 	ctx, cancel := context.WithTimeout(ctx, transcribeTimeout)
 	defer cancel()
-	out, err := run(ctx, withPath(v.c.Transcribe, InPlaceholder, in), "")
+	out, err := run(ctx, withPath(v.c.Transcribe, InPlaceholder, in), "", nil)
 	if err != nil {
 		return "", fmt.Errorf("cannot transcribe: %w", err)
 	}
@@ -75,7 +77,8 @@ func (v *Voice) Transcribe(ctx context.Context, audio []byte, name string) (stri
 	return text, nil
 }
 
-// Speak returns the speech of a text as a WAV file; the text goes to the command on stdin.
+// Speak returns the speech of a text as a WAV file; the text goes to the command on stdin, and its language in
+// LanguageEnv.
 func (v *Voice) Speak(ctx context.Context, text string) ([]byte, error) {
 	dir, err := os.MkdirTemp("", "autopilot-voice-")
 	if err != nil {
@@ -85,7 +88,8 @@ func (v *Voice) Speak(ctx context.Context, text string) ([]byte, error) {
 	out := filepath.Join(dir, answerFile)
 	ctx, cancel := context.WithTimeout(ctx, speakTimeout)
 	defer cancel()
-	if _, err := run(ctx, withPath(v.c.Speak, OutPlaceholder, out), text); err != nil {
+	env := append(os.Environ(), fmt.Sprintf("%s=%s", LanguageEnv, domain.DetectLanguage(text)))
+	if _, err := run(ctx, withPath(v.c.Speak, OutPlaceholder, out), text, env); err != nil {
 		return nil, fmt.Errorf("cannot speak: %w", err)
 	}
 	audio, err := os.ReadFile(out)
@@ -105,11 +109,12 @@ func withPath(command []string, placeholder, path string) []string {
 }
 
 // run runs the command in its own process group, so the end of ctx stops it and every child it started, and
-// returns its stdout. A failure carries the last lines of its stderr.
-func run(ctx context.Context, args []string, stdin string) (string, error) {
+// returns its stdout. A nil env is the environment of the service. A failure carries the last lines of its stderr.
+func run(ctx context.Context, args []string, stdin string, env []string) (string, error) {
 	var stdout, stderr bytes.Buffer
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	cmd.Stdin = strings.NewReader(stdin)
+	cmd.Env = env
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}

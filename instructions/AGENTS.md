@@ -61,6 +61,7 @@
 - This applies when the user writes in Russian, or in any other language. Read the other language. Answer in English.
 - This applies to every output: chat replies, commit messages, PR text, comments, docs, and plans.
 - Keep code identifiers, file paths, and quoted tool output unchanged.
+- One exception: an autopilot answer to the owner's Slack message uses the language of that message, as the autopilot skill says. Everything else stays English.
 
 ## Communication Style
 

@@ -133,4 +133,6 @@ installed, go on with this skill alone.
 - **Exit codes of the CLI:** `0` ok, `1` error (the message says why), `2` wrong
   arguments, `3` the service is down, `75` an ask is still open, `76` the run is paused
   for resources (`references/run.md` → *Resource pause*).
-- Plain English in every note, comment and PR text: short sentences, active voice.
+- Plain English in every note, comment and PR text: short sentences, active voice. Only an answer to the
+  owner's Slack message uses the language of that message (`references/control-room.md` → *Requests*,
+  `references/run.md` → *Owner message*).

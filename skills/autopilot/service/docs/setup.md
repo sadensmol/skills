@@ -59,7 +59,8 @@ The service refuses to start when the folder `.workspace/autopilot` has a mode o
 The owner can send Slack voice messages. The service downloads the audio, turns it into text with a local
 speech-to-text command, and handles the text like a typed message. An answer to a voice message comes as text
 first, then as an audio file of the same text, made by a local text-to-speech command. Nothing leaves the device:
-Claude Code cannot read audio, so local models do the work.
+Claude Code cannot read audio, so local models do the work. The owner can write and speak English or Russian, and
+each answer, text and voice, comes in the language of the message.
 
 1. The bot needs the scope `files:write` to upload the audio answers. Add it under **OAuth & Permissions → Bot Token
    Scopes** when your app is older than this manifest, then reinstall the app. Without it each voice answer fails
@@ -75,14 +76,19 @@ Claude Code cannot read audio, so local models do the work.
    ```
 
    The service runs the commands without a shell. `{in}` is the audio file, and the command prints its text.
-   `{out}` is the WAV file to write, and the command reads the text on stdin. Any other tool that keeps this
-   contract works too, such as a whisper.cpp build. Both commands or none; the service refuses to start when a
+   `{out}` is the WAV file to write, and the command reads the text on stdin. The service sets
+   `AUTOPILOT_VOICE_LANGUAGE` for the speak command to the language of the text: `en` or `ru`. Any other tool that
+   keeps this contract works too, such as a whisper.cpp build. Both commands or none; the service refuses to start when a
    command lacks its placeholder or its program is not found.
 4. The first voice message downloads the models into the user cache: the `small` Whisper model and the
-   `en_US-lessac-medium` Piper voice, about 600 MB. Change them with `--model <name>` (transcribe) and
-   `--voice <name>` (speak) after the placeholder. The first message is slow; the next ones are not.
-5. Check on the device: `uv run --script deploy/voice/transcribe.py <clip.webm>` prints the words of a clip, and
-   `echo "The run is done" | uv run --script deploy/voice/speak.py /tmp/answer.wav` writes a WAV file.
+   `en_US-lessac-medium` Piper voice, about 600 MB. The first Russian answer downloads the Russian Piper voice
+   `ru_RU-irina-medium` too. Whisper detects the language of each clip itself. Change the models with
+   `--model <name>` (transcribe), `--voice <name>` (the English voice) and `--voice-ru <name>` (the Russian voice)
+   after the placeholder. The first message in each language is slow; the next ones are not.
+5. Check on the device: `uv run --script deploy/voice/transcribe.py <clip.webm>` prints the words of a clip,
+   `echo "The run is done" | uv run --script deploy/voice/speak.py /tmp/answer.wav` writes an English WAV file, and
+   `echo "Запуск завершён" | AUTOPILOT_VOICE_LANGUAGE=ru uv run --script deploy/voice/speak.py /tmp/answer-ru.wav`
+   writes a Russian one. Listen to both.
 
 A spoken `fix` in a test thread and `retry` in a run thread work like the typed words.
 

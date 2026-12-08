@@ -475,7 +475,7 @@ func (i *Intake) handOverRequest(ctx context.Context, request, reply controllers
 	if len(files) > 0 {
 		attached = fmt.Sprintf("; attached files: %s", strings.Join(files, ", "))
 	}
-	line := fmt.Sprintf(requestLine, id, product.SlackChannel, earlier+spokenNote(handed), flatText(handed.Text), attached)
+	line := fmt.Sprintf(requestLine, id, product.SlackChannel, earlier+spokenNote(handed)+languageNote(handed), flatText(handed.Text), attached)
 	control, err := i.d.Sessions.SessionByName(ctx, i.d.AgtermWorkspace, controlSession)
 	if err == nil {
 		err = i.d.Sessions.Type(ctx, control, line)
@@ -914,7 +914,7 @@ func (i *Intake) handOver(ctx context.Context, m controllerslack.Message, req do
 		attached = fmt.Sprintf("; attached files: %s", strings.Join(files, ", "))
 	}
 	text := strings.TrimSpace(spacePattern.ReplaceAllString(plainText(m.Text), " "))
-	line := fmt.Sprintf(testReplyLine, id, req.TestRepo, issue, text, attached, spokenNote(m))
+	line := fmt.Sprintf(testReplyLine, id, req.TestRepo, issue, text, attached, spokenNote(m)+languageNote(m))
 	control, err := i.d.Sessions.SessionByName(ctx, i.d.AgtermWorkspace, controlSession)
 	if err == nil {
 		err = i.d.Sessions.Type(ctx, control, line)

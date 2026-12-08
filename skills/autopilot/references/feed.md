@@ -59,7 +59,7 @@ test, each owner reply in the thread goes to `auto main` too.
 | `Could not pass this reply to the control room, so nothing was filed: <error>. …` | the service | a `test` thread reply while `auto main` is not there |
 | `🔧 <KEY>: merged a fix for the default branch: <url>`, when the checks of the control room's fix PR passed and the service merged it | the service | `autopilot merge-fix <KEY> <url>` (`control-room.md` → *Faults*) |
 | A stop note | the run session | `autopilot post <KEY> "<reason>"` (*Notes*) |
-| An `answer.wav` audio file after the text answer to an owner voice message: the control room's answer, or the run session's next post after a voice reply in the run thread | the service | `voice` in the settings (`service/docs/setup.md` → *Voice messages*) |
+| An `answer.wav` audio file after the text answer to an owner voice message, spoken in the language of the answer: the control room's answer, or the run session's next post after a voice reply in the run thread | the service | `voice` in the settings (`service/docs/setup.md` → *Voice messages*) |
 | `Voice messages are off, …`, `No speech found in the voice message, …`, `Could not transcribe the voice message, …: <error>` | the service | an owner voice message it cannot turn into text |
 | `Voice answer failed: <error>` | the service | a voice answer it could not speak or upload; the text answer is posted |
 
