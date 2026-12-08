@@ -696,6 +696,11 @@ func (s *PRTestTestSuite) TestResume_RedrawsTheDefaultBranchTestCardWithTheNewAp
 	registry := s.registry(s.appTest())
 	s.testMain(s.newTester(registry), registry)
 	card := s.eventuallyTestCard()
+	// the slot stores the card after it is posted; a resume before that posts a new card
+	s.Require().Eventually(func() bool {
+		slot, _, err := testslot.New(s.slots).Current()
+		return err == nil && slot.CardTS == card.TS
+	}, 5*time.Second, 10*time.Millisecond)
 	tester := s.restartedTester(registry, newURL)
 
 	tester.Resume(s.Ctx, s.channels(registry))
@@ -753,6 +758,8 @@ func (s *PRTestTestSuite) TestResume_LeavesTheTestOfAnotherServiceAlone() {
 	other := s.newTesterIn("other", registry)
 	s.click(other)
 	s.settled(other)
+	// the ready card of the other service is drawn after its state settles
+	s.eventuallyCard(func(blocks string) bool { return strings.Contains(blocks, `"action_id":"open-test-app"`) })
 	updates := len(s.slack.Updates())
 
 	s.restartedTester(registry, "https://new-address.trycloudflare.com").Resume(s.Ctx, s.channels(registry))
