@@ -18,6 +18,8 @@ import (
 const (
 	InPlaceholder  = "{in}"
 	OutPlaceholder = "{out}"
+	// LanguageEnv tells the speak command the language of the text: en or ru.
+	LanguageEnv = "AUTOPILOT_VOICE_LANGUAGE"
 
 	transcribeTimeout = 5 * time.Minute
 	speakTimeout      = 2 * time.Minute
