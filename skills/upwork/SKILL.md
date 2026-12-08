@@ -14,6 +14,7 @@ that the browser gate of `sadensmol-router` selects.
 | When | Read |
 |---|---|
 | You collect or count job posts | `references/market-scan.md` |
+| You list jobs for the user to apply to | `references/job-pick.md` |
 | A click, field, upload or dropdown on Upwork does not react | `references/ui-automation.md` |
 
 ## Hard rules (MUST FOLLOW)
@@ -119,7 +120,8 @@ Approved, Under review or Drafts.
 ## Best practices to get more clients
 
 - **Apply regularly**, and only with the user's OK (each proposal costs Connects). Pick
-  posts under 24 hours old with fewer than 10–15 proposals. Open the proposal with the
+  posts under 24 hours old with fewer than 10–15 proposals, from a client that passes
+  `references/job-pick.md`. Open the proposal with the
   client's problem and one matching proof item.
 - **Answer invites fast.** Response time shows on the profile.
 - **Give proof for every area of work:** a portfolio item, a catalog project, and a
@@ -142,3 +144,4 @@ Approved, Under review or Drafts.
 | Using the profile-page screenshots as catalog gallery | the rules reject text-heavy images: make a diagram cover |
 | Reporting "saved" after the dialog closed | reload and read the value back |
 | A one-search market view | run several queries and read the titles: a query also matches unrelated jobs |
+| Recommending posts by their rate alone | a $90/hr post from a weeks-old account with $0 spent is bait: check the client box (`references/job-pick.md`) |

@@ -1,6 +1,6 @@
 ---
 name: sadensmol-project
-description: "Use when the user wants to start, add, create or set up a new project in a workspace: 'project new <name>', 'new project', 'start a project', 'add a project', '/sadensmol project new <name>'. Covers the checks of the workspace settings, the Slack channel of the project, the Linear project or team (whatever the workspace structure maps a project to) and the explanation of how Linear and Slack work for the new project. Not for a new feature, task or Linear issue inside an existing project."
+description: "Use when the user wants to start, add, create or set up a new project in a workspace: 'project new <name>', 'new project', 'start a project', 'add a project', '/sadensmol project new <name>'. Covers the checks of the workspace settings, the Slack channel of the project, the Linear project or team (whatever the workspace structure maps a project to), the repository with a runnable skeleton, CI and a deployed service, the registry with an automatic deploy, the autopilot hand-over, and the explanation of how Linear and Slack work for the new project. Also use when the user says a project setup was left unfinished. Not for a new feature, task or Linear issue inside an existing project."
 ---
 
 # Project
@@ -12,11 +12,29 @@ project or team, a Slack channel and usually a repo. The workspace structure say
 
 | Subcommand | What it does |
 |---|---|
-| `new <name>` | Start a new project: Steps 1–7 below |
+| `new <name>` | Start a new project: Steps 1–8 below |
 
 No subcommand, or an unknown one: show this table and stop.
 
 `new` takes the project name. No name: ask the user for it. Do not invent one.
+
+## Finish the whole setup (MUST FOLLOW)
+
+`new` is done only when the project works end to end, not when its names exist:
+
+- the Slack channel and the Linear project or team, set up as Steps 4–5 say;
+- a repository with a runnable skeleton: it builds, its tests pass, CI is green on the
+  default branch, and it has the marker file of its language (Step 6);
+- the running service on its target host, when the user asked for one (Step 6);
+- the registry entry with an automatic deploy (`job` and `check`), and the Linear Agent
+  guidance pasted (Step 7);
+- when the workspace runs autopilot: the service, where it runs, accepts the project and
+  its repo, so an issue of the project starts a run (Step 7).
+
+Do every step yourself with the servers, `gh`, ssh and the browser you have. Never end with
+a "left for you" list. Only these stay with the user, each with the reason: a secret value
+that only the user can paste, a product decision, and a step that needs the user's payment
+or legal consent. A step that failed is not done: fix it, or stop and name the blocker.
 
 ## Registry
 
@@ -86,7 +104,7 @@ its *Workspace structure* and *Add a new project* sections. Else the structure i
 defaults: the registry (`.workspace/settings.json` and `.workspace/projects/<project>.json`), read with `scripts/registry.py`,
 `sadensmol-linear` → *Defaults* and `sadensmol-slack` → *Defaults*. These are the source for
 every name, key and channel below. When a `<workspace>-project` skill exists and it is not this
-skill, load it too: its steps replace Steps 4–7 of this skill.
+skill, load it too: its steps replace Steps 4–8 of this skill.
 
 ## Step 2 — check the workspace settings
 
@@ -176,35 +194,6 @@ Linear MCP cannot create a team. Use the browser server from Step 2.
 4. Check with the Linear MCP: the team exists with the key. Its statuses (list issue statuses)
    match the reference team. A gap: fix it in the browser, or name it to the user.
 
-Then find out how each repo deploys (MUST FOLLOW). Read the repo: its CI workflows (for
-example `.github/workflows/`), its `Makefile`, its compose files and deploy scripts, and its
-`README`. Use the local clone, or read the files on GitHub when there is no clone yet. Find
-the job that publishes the merge commit, and a command that proves the commit is live (a
-version endpoint, an image tag, a file on the host). Write them as `job` and `check`
-(*Deploy of a repo*). Write `manual` only when nothing automatic exists, for example a new,
-empty repo; its text says how a person deploys. You cannot tell: ask the user. Never guess.
-
-Then register the project. A workspace skill's *Add a new project* names its own places. The
-default is one registry entry, `registry.py add-product`, with one `--deploy
-<repo>=<deploy JSON>` for each `--repo`. The task scripts and the autopilot
-service read the registry, so no skill or script changes. Add a line to the router's local
-routes file only when the new repo needs its own route.
-
-Then render the Linear Agent guidance (`registry.py render-guidance`) and tell the user which
-Linear field to paste each block into.
-
-Then, when the workspace runs autopilot (`.workspace/autopilot/` exists), check that the
-service accepts the new project. `<settings>` is `<workspace folder>/.workspace/autopilot`:
-
-1. `autopilot check-config --settings "<settings>"` → `OK`.
-2. `autopilot check-linear --settings "<settings>"` → the team, the Linear project and the
-   statuses exist.
-3. `autopilot check-products --settings "<settings>"` → each channel exists and has the bot.
-
-A check fails: fix the cause it names, or list it as an open item in Step 7. The service
-reads the registry only at start. When it runs (`autopilot ping` → `pong`), tell the user
-to type `/autopilot restart` in the `auto main` session. Control-room verbs run only there.
-
 ## Step 6 — GitHub: the project repository
 
 Do what the user chose in Step 3:
@@ -212,12 +201,97 @@ Do what the user chose in Step 3:
 - Existing repository: when the local clone is missing, clone it to
   `<workspace folder>/<project>`.
 - Create: `gh repo create <workspace>/<project>` with the visibility the user chose. Then clone
-  it to `<workspace folder>/<project>`.
-- No repository: skip. List it as an open item in Step 7.
+  it to `<workspace folder>/<project>`. When the name or the visibility is in doubt, ask the
+  user before you create it. A repo under the user's own account follows
+  `sadensmol-github` → *Repository names and visibility*.
+- No repository: skip it, and say so in Step 8.
 
 Check: `gh repo view` finds the repository, and the `origin` of the local clone points to it.
 
-## Step 7 — explain how the new project works
+### Make the repository runnable (MUST FOLLOW)
+
+A new or empty repository (no commit on its default branch, or no build, tests or CI) gets
+a runnable skeleton now. Autopilot refuses every run on a repo without the marker file of its
+language (`go.mod`, `package.json`, `pyproject.toml`, `setup.py` or `requirements*.txt`).
+
+1. **Pick the template.** The user names a project to copy ("like <other project>"): use
+   its language, layout, `Makefile`, container build, CI workflow and deploy files. Else take
+   the closest project of the workspace. None: ask the user for the language and the target
+   host.
+2. **Write the skeleton.** The entry point with a `version` command and a version endpoint
+   when it is a service, the config, tests, the `Makefile` targets of the template, the
+   container build, CI (test, secret scan, the artifact on the default branch), the deploy
+   files of the target host, the ignore files and a short `README` (run, test, deploy,
+   where the secrets live). Keep only the parts the skeleton uses: the features come as
+   issues.
+3. **Check it locally.** Build, test, build the container image and call its version
+   endpoint, run the secret scan.
+4. **Commit and push** the skeleton as the first commit of the default branch. The user's
+   setup request is the consent for this one commit. Wait until CI is green.
+5. **Deploy it** to the target host the way the template does, with the secrets folder
+   (mode 700) and an empty env file (mode 600) that the deploy needs. Check that the
+   running service answers with the pushed commit.
+
+## Step 7 — register the project and hand it to autopilot
+
+Find out how each repo deploys (MUST FOLLOW). A repo from Step 6's skeleton uses its CI
+artifact job and its version check. For an existing repo, read its CI workflows (for example
+`.github/workflows/`), its `Makefile`, its compose files and deploy scripts, and its `README`.
+Find the job that publishes the merge commit, and a command that proves the commit is live (a
+version endpoint, an image tag, a file on the host). Write them as `job` and `check`
+(*Deploy of a repo*). Run the `check` once from the place where it runs (the host of the
+autopilot service, which can be a remote box), with the current commit: it must exit 0.
+Write `manual` only for an existing repo that has no automatic deploy and that the user does
+not want one for. Never write `manual` for a new repo. You cannot tell: ask the user.
+
+Then register the project. A workspace skill's *Add a new project* names its own places. The
+default is one registry entry, `registry.py add-product`, with one `--deploy
+<repo>=<deploy JSON>` for each `--repo`. The task scripts and the autopilot
+service read the registry, so no skill or script changes. Add a line to the router's local
+routes file only when the new repo needs its own route.
+
+Then render the Linear Agent guidance (`registry.py render-guidance`) and paste each block
+into its Linear field yourself, with the browser server from Step 2. Reload the page and
+check that it saved.
+
+Then, when the workspace runs autopilot (`.workspace/autopilot/` exists), make the service
+accept the new project where it runs. When it runs on a remote box (`sadensmol-autopilot` →
+`references/remote.md`), the box holds its own registry copy and its own clones, and run
+every command below on the box:
+
+- **Copy the project file to the box yourself (MUST FOLLOW).** `/autopilot remote` moves
+  `.workspace/` into the box only when the box has none. A project file added later never
+  reaches the box by itself, and the service then ignores every message in the channel. Copy
+  `projects/<project>.json` into the box's `.workspace/projects/` (mode 600), and copy it again
+  after every later change to it.
+- Clone the repo into the box's workspace folder.
+- Any text in the project file that a run reads (a `manual` deploy, a `check`) names no path
+  of one machine only. A `check` runs on the box.
+
+`<settings>` is `<workspace folder>/.workspace/autopilot`:
+
+1. `autopilot check-config --settings "<settings>"` → `OK`.
+2. `autopilot check-linear --settings "<settings>"` → the team, the Linear project and the
+   statuses exist.
+3. `autopilot check-products --settings "<settings>"` → a `#<project>` line, with every part
+   `ok`: the channel exists and has the bot, and each repo is a checkout with a usable
+   profile. No `#<project>` line: the registry where the service runs lacks the project file.
+   `no usable profile`: intake refuses every request of the project, because the gate cannot
+   test the repo. Add the marker file and test setup the repo lacks (Step 6). A repo whose
+   code and marker file are in one subfolder: set `"profile_overrides": {"dir":
+   "<subfolder>"}` on the repo (`sadensmol-autopilot` → `references/testing.md`). A repo with
+   no code at all: ask the user how its runs are tested.
+
+A check fails: fix the cause it names, then run it again. The service reads the registry only
+at start: when it runs (`autopilot ping` → `pong`), restart it yourself with `autopilot
+restart` where it runs (`sadensmol-autopilot` → `references/control-room.md` → *Restart from
+another session*). Wait for `pong` from the new process. Its log line `serving <n>
+channel(s)` must count every project file of that registry.
+
+Last, when the user's request names work for the project, or the setup created issues for
+it, start the first one with `autopilot start <KEY>` and check that the run starts.
+
+## Step 8 — explain how the new project works
 
 End with a short answer in chat. Build it from the workspace structure, with the real names:
 
@@ -231,7 +305,8 @@ End with a short answer in chat. Build it from the workspace structure, with the
   share a team, the key does not name the project: the issue's Linear project does).
 - Every user links their personal Slack account in Linear, or `@Linear` refuses them.
 
-List what you created, with links, and any step that failed or that the user must do.
+List what you created, with links. Name only the items that *Finish the whole setup* leaves
+with the user, each with its reason.
 
 ## Browser notes
 
@@ -253,3 +328,8 @@ List what you created, with links, and any step that failed or that the user mus
 | A team without the copied statuses | Compare the statuses with the reference team in Step 5. |
 | The guidance edited in Linear only | Change the registry or `references/agent-guidance.md`, render, then paste. |
 | The claude.ai Linear connector used | Use only `linear.server` from `.workspace/workspace.json`. |
+| An empty repo left with `deploy: manual` | Write the skeleton (Step 6), then register its CI job and version check |
+| Autopilot checks pass on the Mac only | Run them where the service runs; a remote box has its own registry and clones |
+| The project file written on the Mac only | Copy it to the box registry; `check-products` there must print the `#<project>` line |
+| `check-products` with no line for the new project counted as a pass | A missing line is a failure: the service does not serve that channel |
+| A "left for you" list of steps you can do | Do them: paste the guidance, restart the service, deploy, start the first issue |

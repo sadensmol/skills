@@ -50,6 +50,7 @@ const ManualQADiffCoverageMin = 50
 type IProfile interface {
 	Probe(ctx context.Context, d profile.Dirs) error
 	Tests(ctx context.Context, d profile.Dirs) (profile.TestRun, error)
+	CountTests(ctx context.Context, d profile.Dirs) (profile.TestRun, error)
 	DiffCoverage(ctx context.Context, d profile.Dirs, coverage, compareRef string) (profile.DiffCoverage, error)
 	Mutation(ctx context.Context, d profile.Dirs, files []string) (profile.Mutation, error)
 	TestID(repoDir string, c profile.JUnitCase) string
@@ -185,6 +186,23 @@ type gateRun struct {
 	// testCount and mutation are the checks that run after the gate time box, each in a time box of its own.
 	testCount func(ctx context.Context) domain.CheckResult
 	mutation  func(ctx context.Context) domain.CheckResult
+	// testRel is the test folder of the run, relative to the repo; the base run tests the same folder.
+	testRel string
+}
+
+// qaFiles are QA's test files of the run that this repo holds at the head, with their real spelling. Without the
+// run's test lists it has none: the tests run in the default folder, and the criteria checks report the lists.
+func (r *gateRun) qaFiles(ctx context.Context) ([]string, error) {
+	criteria, qaFiles, err := loadRunTests(r.d.RunBase)
+	if err != nil {
+		return nil, nil
+	}
+	tracked, err := trackedFiles(ctx, r.d.Checkout, r.sha)
+	if err != nil {
+		return nil, fmt.Errorf("cannot list the files of %s: %w", r.sha, err)
+	}
+	files, _ := redTests(criteria, qaFiles, tracked)
+	return files, nil
 }
 
 // run fills the checks; it stops early when the time box ends or nothing more can run.
@@ -203,7 +221,20 @@ func (r *gateRun) run(ctx context.Context) {
 		r.abort(ctx, err)
 		return
 	}
-	headDirs := profile.Dirs{Repo: head, Out: filepath.Join(r.out, "head")}
+	qaFiles, err := r.qaFiles(ctx)
+	if err != nil {
+		r.abort(ctx, err)
+		return
+	}
+	headDirs, err := testDirs(head, filepath.Join(r.out, "head"), r.d.Overrides, qaFiles)
+	if err != nil {
+		r.abort(ctx, err)
+		return
+	}
+	if r.testRel, err = filepath.Rel(head, headDirs.Repo); err != nil {
+		r.abort(ctx, err)
+		return
+	}
 	det, run, results, err := r.gate.testRun(ctx, headDirs, r.d.Overrides)
 	if err != nil {
 		r.abort(ctx, err)
@@ -214,7 +245,7 @@ func (r *gateRun) run(ctx context.Context) {
 	}
 	tests := testsPassCheck(run.ExitCode, results)
 	if tests.Status == domain.CheckPass {
-		tests = r.againCheck(ctx, det, head, tests)
+		tests = r.againCheck(ctx, det, headDirs.Repo, tests)
 	}
 	r.checks.set(tests)
 	r.checks.set(r.redGreenCheck(ctx, results))
@@ -267,8 +298,27 @@ func (r *gateRun) abort(ctx context.Context, err error) {
 	}
 }
 
+// testDirs are the folders of one test run in the worktree tree: the tests run in the test folder of the QA test
+// files (profile.TestDirFor).
+func testDirs(tree, out string, overrides map[string]string, qaFiles []string) (profile.Dirs, error) {
+	dir, err := profile.TestDirFor(tree, overrides, qaFiles)
+	if err != nil {
+		return profile.Dirs{}, fmt.Errorf("cannot find the test folder: %w", err)
+	}
+	return profile.Dirs{Repo: dir, Out: out}, nil
+}
+
 // testRun detects the profile in dirs.Repo, probes its tools and runs the tests.
 func (g *Gate) testRun(ctx context.Context, dirs profile.Dirs, overrides map[string]string) (Detected, profile.TestRun, junitResults, error) {
+	return g.runTests(ctx, dirs, overrides, false)
+}
+
+// countRun is testRun for a run that only counts the tests: it skips coverage, which the base may not support.
+func (g *Gate) countRun(ctx context.Context, dirs profile.Dirs, overrides map[string]string) (Detected, profile.TestRun, junitResults, error) {
+	return g.runTests(ctx, dirs, overrides, true)
+}
+
+func (g *Gate) runTests(ctx context.Context, dirs profile.Dirs, overrides map[string]string, count bool) (Detected, profile.TestRun, junitResults, error) {
 	if err := os.MkdirAll(dirs.Out, 0o755); err != nil {
 		return Detected{}, profile.TestRun{}, junitResults{}, fmt.Errorf("cannot create report folder: %w", err)
 	}
@@ -279,7 +329,11 @@ func (g *Gate) testRun(ctx context.Context, dirs profile.Dirs, overrides map[str
 	if err := det.Profile.Probe(ctx, dirs); err != nil {
 		return Detected{}, profile.TestRun{}, junitResults{}, err
 	}
-	run, err := det.Profile.Tests(ctx, dirs)
+	tests := det.Profile.Tests
+	if count {
+		tests = det.Profile.CountTests
+	}
+	run, err := tests(ctx, dirs)
 	if err != nil {
 		return Detected{}, profile.TestRun{}, junitResults{}, err
 	}

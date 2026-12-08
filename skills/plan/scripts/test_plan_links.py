@@ -83,6 +83,19 @@ class DefinitionsTest(unittest.TestCase):
         self.assertEqual(plan.target("U1"), "u1-partition-by-default-2026-11-11")
 
 
+class AcceptanceIdTest(unittest.TestCase):
+    def test_ac_row_is_a_definition_and_a_link_target(self):
+        text = ("# Plan\n\n## Done when\n\n| Id | Outcome | Proven by |\n|---|---|---|\n"
+                "| AC1 | a bet is saved once | [V1] |\n\n## Testing\n\n"
+                "| Id | Scenario |\n|---|---|\n| V1 | proves [AC1] |\n")
+        path = write(text)
+        self.assertEqual(run(path, "fix").returncode, 0)
+        linked = path.read_text(encoding="utf-8")
+        self.assertIn("[AC1](#done-when)", linked)
+        self.assertIn("[V1](#testing)", linked)
+        self.assertEqual(run(path, "check").returncode, 0)
+
+
 class FixTest(unittest.TestCase):
     def test_hidden_decisions_link_to_the_visible_history_heading(self):
         text = ("# Plan\n\n## Proposed solution and decisions\n\nCurrent choice: [D1].\n\n"

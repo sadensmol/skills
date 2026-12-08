@@ -38,7 +38,7 @@
   - Restating my analysis, my plan, my reasoning, the code I just read, or what the user already knows
   - Recaps/summaries of work already visible in the diff or tool output
   - Design write-ups, tradeoff essays, "net effect" sections, alternatives I'm not taking
-- Uncertain about a decision? Ask ONE short question (or use AskUserQuestion). Don't publish an essay around it.
+- Uncertain about a decision? Ask ONE short question through the harness `ask-user` capability. Don't publish an essay around it. Inside agterm, a question longer than 3 lines goes to the agterm ask dialog (`agtermctl ask`), never to the question tool or chat text: the harness file says how.
 - Skills that tell me to "present a design / write a spec / explain approaches" MUST be compressed to a few lines here. This rule wins.
 - When in doubt: say less. The user reads code, not my prose.
 - The cap limits prose, not analysis. On a design request ("think hard", "come up with an idea"), explore the options fully first, then give one worked proposal.

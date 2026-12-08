@@ -22,6 +22,7 @@ var stryker = fmt.Sprintf("npx --yes @stryker-mutator/core@%s", strykerVersion)
 // on it, else the runner built into Node.
 type nodeRunner struct {
 	test   string
+	count  string
 	plain  string
 	probes []probe
 }
@@ -47,6 +48,7 @@ func nodeProfile(dir string) (Profile, error) {
 		probes:        append(runner.probes, probe{tool: fmt.Sprintf("stryker %s", strykerVersion), command: fmt.Sprintf("%s --version", stryker)}),
 		setup:         setup,
 		test:          runner.test,
+		count:         runner.count,
 		rawCoverage:   filepath.Join("coverage", "lcov.info"),
 		mutateCommand: strykerCommand(runner.plain),
 		mutable:       nodeMutable,
@@ -84,6 +86,7 @@ func detectNodeRunner(dir string) (nodeRunner, error) {
 	c8 := fmt.Sprintf("npx --yes c8@%s", c8Version)
 	return nodeRunner{
 		test:   fmt.Sprintf("%s --all --reporter=lcov --report-dir={coverage_dir} node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination={junit}", c8),
+		count:  "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination={junit}",
 		plain:  "node --test",
 		probes: []probe{{tool: fmt.Sprintf("c8 %s", c8Version), command: fmt.Sprintf("%s --version", c8)}},
 	}, nil
@@ -93,6 +96,7 @@ func detectNodeRunner(dir string) (nodeRunner, error) {
 func vitestRunner() nodeRunner {
 	return nodeRunner{
 		test:  "npx --no-install vitest run --reporter=default --reporter=junit --outputFile.junit={junit} --coverage.enabled=true --coverage.provider=v8 --coverage.reporter=lcov --coverage.reportsDirectory={coverage_dir}",
+		count: "npx --no-install vitest run --reporter=default --reporter=junit --outputFile.junit={junit}",
 		plain: "npx --no-install vitest run",
 	}
 }

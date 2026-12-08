@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -32,6 +33,9 @@ const (
 )
 
 const diffCoverVersion = "11.0.2"
+
+// overrideDir names the subfolder of the repo where the tests run.
+const overrideDir = "dir"
 
 var (
 	// ErrNoProfile marks a repo the gate cannot serve: no marker file or no base runtime.
@@ -164,6 +168,9 @@ type Profile struct {
 	probes  []probe
 	setup   string
 	test    string
+	// count runs the tests with the JUnit report but no coverage, for a run that only counts them, such as the
+	// merge base of test-count, which may not have the coverage tool yet. Empty means test.
+	count string
 	// rawCoverage is the file the test command writes, relative to Dirs.Out.
 	rawCoverage string
 	// convert turns {coverage} into {coverage_report} when the raw format is not one diff-cover reads.
@@ -218,9 +225,84 @@ func Detect(dir string, overrides map[string]string) (Profile, error) {
 	return p, nil
 }
 
-// Usable is the intake check: a marker file and the base runtime on PATH. It
+// TestDir is the folder of repo where the tests run: the repo itself, or the subfolder that the dir override names,
+// for a repo whose code is in one subfolder.
+func TestDir(repo string, overrides map[string]string) (string, error) {
+	sub, ok := overrides[overrideDir]
+	if !ok {
+		return repo, nil
+	}
+	if err := checkTestDir(sub); err != nil {
+		return "", err
+	}
+	return filepath.Join(repo, sub), nil
+}
+
+// TestDirFor is the test folder of a change whose QA test files are files, relative to repo. The dir override wins.
+// Without it, each file belongs to the nearest folder above it that holds a profile marker, so a repo with Go
+// tests at its root and a web app with its own package.json in a subfolder tests a change in the folder of its QA
+// tests. Files in two such folders are an error: one run tests one folder of a repo. No file, or no marker above
+// one, keeps the repo itself.
+func TestDirFor(repo string, overrides map[string]string, files []string) (string, error) {
+	if _, ok := overrides[overrideDir]; ok || len(files) == 0 {
+		return TestDir(repo, overrides)
+	}
+	found := map[string]bool{}
+	var dirs []string
+	for _, f := range files {
+		rel, ok := repoPath(repo, f)
+		if !ok {
+			continue
+		}
+		dir := markerDir(repo, path.Dir(rel))
+		if !found[dir] {
+			found[dir] = true
+			dirs = append(dirs, dir)
+		}
+	}
+	switch len(dirs) {
+	case 0:
+		return repo, nil
+	case 1:
+		return dirs[0], nil
+	}
+	sort.Strings(dirs)
+	for i, d := range dirs {
+		if r, err := filepath.Rel(repo, d); err == nil {
+			dirs[i] = filepath.ToSlash(r)
+		}
+	}
+	return "", fmt.Errorf("the QA test files sit in %d test folders (%s): one run tests one folder of a repo, so split the work", len(dirs), strings.Join(dirs, ", "))
+}
+
+// markerDir walks up from rel, a slash folder of repo, to the first folder that holds a profile marker; the repo
+// itself when none does. A folder that does not exist in this tree is skipped.
+func markerDir(repo, rel string) string {
+	for rel != "." && rel != "/" && rel != "" {
+		dir := filepath.Join(repo, filepath.FromSlash(rel))
+		if _, err := Detect(dir, nil); err == nil {
+			return dir
+		}
+		rel = path.Dir(rel)
+	}
+	return repo
+}
+
+func checkTestDir(sub string) error {
+	clean := filepath.ToSlash(filepath.Clean(sub))
+	if strings.TrimSpace(sub) == "" || filepath.IsAbs(sub) || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return fmt.Errorf("profile override %s is %q, want a subfolder of the repo", overrideDir, sub)
+	}
+	return nil
+}
+
+// Usable is the intake check: a marker file in the test folder and the base runtime on PATH. It
 // runs no tool, so a tool that cannot be fetched shows later at the gate.
-func Usable(dir string, overrides map[string]string) (Profile, error) {
+func Usable(repo string, overrides map[string]string) (Profile, error) {
+	dir, err := TestDir(repo, overrides)
+	if err != nil {
+		return Profile{}, err
+	}
 	p, err := Detect(dir, overrides)
 	if err != nil {
 		return Profile{}, err
@@ -242,12 +324,18 @@ func (p *Profile) applyOverrides(overrides map[string]string) error {
 	for _, key := range keys {
 		value := overrides[key]
 		switch key {
+		case overrideDir:
+			// the caller runs the profile in that folder: TestDir
+			if err := checkTestDir(value); err != nil {
+				return err
+			}
 		case "test", "mutation":
 			if strings.TrimSpace(value) == "" {
 				return fmt.Errorf("profile override %s is empty", key)
 			}
 			if key == "test" {
 				p.test = value
+				p.count = ""
 			} else {
 				p.mutate = value
 			}
@@ -294,6 +382,18 @@ func (p Profile) Probe(ctx context.Context, d Dirs) error {
 // Tests installs the dependencies the profile needs, then runs the test command.
 // A failing test is a non-zero ExitCode, not an error; a missing JUnit report is ErrCouldNotRun.
 func (p Profile) Tests(ctx context.Context, d Dirs) (TestRun, error) {
+	return p.tests(ctx, d, p.test)
+}
+
+// CountTests runs the tests only to count them: without coverage, where the profile has such a command.
+func (p Profile) CountTests(ctx context.Context, d Dirs) (TestRun, error) {
+	if p.count == "" {
+		return p.tests(ctx, d, p.test)
+	}
+	return p.tests(ctx, d, p.count)
+}
+
+func (p Profile) tests(ctx context.Context, d Dirs, test string) (TestRun, error) {
 	if p.setup != "" {
 		if err := p.runStep(ctx, d, "dependency install", "setup", p.setup); err != nil {
 			return TestRun{}, err
@@ -309,7 +409,7 @@ func (p Profile) Tests(ctx context.Context, d Dirs) (TestRun, error) {
 	if err := os.MkdirAll(filepath.Dir(raw), 0o755); err != nil {
 		return TestRun{}, fmt.Errorf("cannot create coverage folder: %w", err)
 	}
-	command := expand(p.test, map[string]string{"junit": junit, "coverage": raw, "coverage_dir": filepath.Dir(raw)})
+	command := expand(test, map[string]string{"junit": junit, "coverage": raw, "coverage_dir": filepath.Dir(raw)})
 	logPath := filepath.Join(d.Out, "test.log")
 	start := time.Now()
 	code, err := execute(ctx, d.Repo, logPath, command)

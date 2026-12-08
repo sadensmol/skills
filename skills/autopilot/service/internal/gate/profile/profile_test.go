@@ -136,6 +136,51 @@ func TestUsable_DoesNotRunTools(t *testing.T) {
 	assert.NoFileExists(t, marker)
 }
 
+func TestTestDir(t *testing.T) {
+	tests := map[string]struct {
+		overrides map[string]string
+		want      string
+		wantErr   string
+	}{
+		"no override is the repo":   {want: "/r"},
+		"a subfolder":               {overrides: map[string]string{"dir": "svc/api"}, want: "/r/svc/api"},
+		"a subfolder in other form": {overrides: map[string]string{"dir": "./svc/../api/"}, want: "/r/api"},
+		"outside the repo":          {overrides: map[string]string{"dir": "svc/../../x"}, wantErr: `profile override dir is "svc/../../x", want a subfolder of the repo`},
+		"absolute":                  {overrides: map[string]string{"dir": "/r/svc"}, wantErr: "want a subfolder of the repo"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			got, err := profile.TestDir("/r", tc.overrides)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestUsable_FindsTheMarkerInTheTestDir(t *testing.T) {
+	fakePath(t, map[string]string{"go": "exit 0", "uvx": "exit 0"})
+	repo := repoWith(t, "README.md", "svc/go.mod")
+
+	p, err := profile.Usable(repo, map[string]string{"dir": "svc"})
+
+	require.NoError(t, err)
+	assert.Equal(t, profile.LanguageGo, p.Language)
+}
+
+func TestUsable_NoMarkerInTheTestDir(t *testing.T) {
+	fakePath(t, map[string]string{"go": "exit 0", "uvx": "exit 0"})
+	repo := repoWith(t, "go.mod", "docs/README.md")
+
+	_, err := profile.Usable(repo, map[string]string{"dir": "docs"})
+
+	require.ErrorIs(t, err, profile.ErrNoProfile)
+	assert.Contains(t, err.Error(), filepath.Join(repo, "docs"))
+}
+
 func TestDetect_Overrides(t *testing.T) {
 	p, err := profile.Detect(repoWith(t, "go.mod"), map[string]string{
 		"diff_coverage_min":        "90",
@@ -158,6 +203,10 @@ func TestDetect_BadOverride(t *testing.T) {
 		"timeout not integer":    {"mutation_timeout_minutes": "1.5"},
 		"empty test command":     {"test": " "},
 		"empty mutation command": {"mutation": ""},
+		"dir outside the repo":   {"dir": "../other"},
+		"dir absolute":           {"dir": "/srv/app"},
+		"dir empty":              {"dir": " "},
+		"dir is the repo":        {"dir": "./"},
 	}
 	for name, overrides := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -245,6 +294,44 @@ func TestTests_NodeRunnerFromPackage(t *testing.T) {
 			assert.Contains(t, string(got), tc.want)
 		})
 	}
+}
+
+func TestCountTests_VitestRunsWithoutCoverage(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, filepath.Join(repo, "package.json"), `{"devDependencies":{"vitest":"5.1.0"}}`)
+	args := filepath.Join(t.TempDir(), "args")
+	fakePath(t, map[string]string{
+		"npx": fmt.Sprintf(`echo "$@" >> %s; for a in "$@"; do case "$a" in --outputFile.junit=*) printf x > "${a#*=}";; esac; done`, args),
+		"npm": "exit 0",
+	})
+	p, err := profile.Detect(repo, nil)
+	require.NoError(t, err)
+
+	run, err := p.CountTests(context.Background(), dirs(t, repo))
+
+	require.NoError(t, err)
+	got, err := os.ReadFile(args)
+	require.NoError(t, err)
+	assert.Contains(t, string(got), "--outputFile.junit=")
+	// the merge base may not have the coverage provider yet
+	assert.NotContains(t, string(got), "coverage")
+	assert.Empty(t, run.Coverage)
+}
+
+func TestCountTests_ATestOverrideCountsWithTheOwnersCommand(t *testing.T) {
+	repo := t.TempDir()
+	writeFile(t, filepath.Join(repo, "package.json"), `{"devDependencies":{"vitest":"5.1.0"}}`)
+	junitArgs := filepath.Join(t.TempDir(), "args")
+	fakePath(t, map[string]string{"npm": "exit 0", "sh": "exit 0"})
+	p, err := profile.Detect(repo, map[string]string{"test": fmt.Sprintf("echo own > %s; printf x > {junit}", junitArgs)})
+	require.NoError(t, err)
+
+	_, err = p.CountTests(context.Background(), dirs(t, repo))
+
+	require.NoError(t, err)
+	got, err := os.ReadFile(junitArgs)
+	require.NoError(t, err)
+	assert.Equal(t, "own\n", string(got))
 }
 
 func TestProbe(t *testing.T) {
@@ -387,6 +474,26 @@ func TestMutation_GetsOnlyChangedFiles(t *testing.T) {
 	assert.Contains(t, string(call), `other\.go`)
 	assert.Contains(t, string(call), `sub/deep\.go`)
 	assert.NotContains(t, string(call), `calc\.go`)
+}
+
+func TestMutation_GoMutatesOnlyTheChangedLinesSinceTheBase(t *testing.T) {
+	repo := repoWith(t, "go.mod")
+	writeFile(t, filepath.Join(repo, "calc.go"), "package calc\n")
+	args := filepath.Join(t.TempDir(), "args")
+	fakePath(t, map[string]string{"go": fmt.Sprintf(`echo "$@ git:$GIT_CONFIG_KEY_0=$GIT_CONFIG_VALUE_0" > %s`, args)})
+	p, err := profile.Detect(repo, nil)
+	require.NoError(t, err)
+	d := dirs(t, repo)
+	d.Base = "abc123"
+
+	_, err = p.Mutation(context.Background(), d, []string{"calc.go"})
+
+	require.NoError(t, err)
+	call, err := os.ReadFile(args)
+	require.NoError(t, err)
+	assert.Contains(t, string(call), "--diff abc123")
+	// gremlins reads `git diff` paths against the module folder, which can be a subfolder of the repo
+	assert.Contains(t, string(call), "git:diff.relative=true")
 }
 
 func TestMutation_KeepsChangedFilesGivenInAnyPathForm(t *testing.T) {
@@ -918,4 +1025,43 @@ func TestMutation_PythonTimeBoxCoversMutmutsTwoTestRunsBeforeTheMutants(t *testi
 	require.NoError(t, err)
 	assert.Equal(t, profile.StatusMeasured, got.Status)
 	assert.Equal(t, 3, got.Killed)
+}
+
+const vitestPackage = `{"scripts":{"test":"vitest run"},"devDependencies":{"vitest":"^5.1.2"}}`
+
+func TestTestDirFor_QAFilesInASubfolderWithItsOwnMarkerUseThatFolder(t *testing.T) {
+	repo := repoWith(t, "go.mod", "internal/x/x_test.go")
+	writeFile(t, filepath.Join(repo, "web", "package.json"), vitestPackage)
+	writeFile(t, filepath.Join(repo, "web", "src", "a.test.ts"), "")
+
+	web, err := profile.TestDirFor(repo, nil, []string{"web/src/a.test.ts"})
+	require.NoError(t, err)
+	root, err := profile.TestDirFor(repo, nil, []string{"internal/x/x_test.go"})
+	require.NoError(t, err)
+	none, err := profile.TestDirFor(repo, nil, nil)
+	require.NoError(t, err)
+
+	assert.Equal(t, filepath.Join(repo, "web"), web)
+	assert.Equal(t, repo, root)
+	assert.Equal(t, repo, none)
+}
+
+func TestTestDirFor_QAFilesInTwoTestFoldersAreRefused(t *testing.T) {
+	repo := repoWith(t, "go.mod", "internal/x/x_test.go")
+	writeFile(t, filepath.Join(repo, "web", "package.json"), vitestPackage)
+
+	_, err := profile.TestDirFor(repo, nil, []string{"internal/x/x_test.go", "web/src/a.test.ts"})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "2 test folders (., web)")
+}
+
+func TestTestDirFor_TheDirOverrideWins(t *testing.T) {
+	repo := repoWith(t, "service/go.mod")
+	writeFile(t, filepath.Join(repo, "web", "package.json"), vitestPackage)
+
+	dir, err := profile.TestDirFor(repo, map[string]string{"dir": "service"}, []string{"web/src/a.test.ts"})
+
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(repo, "service"), dir)
 }

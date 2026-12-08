@@ -73,7 +73,16 @@ func goMutateCommand(_ context.Context, d Dirs, files []string) (string, error) 
 	// --integration runs the whole suite per mutant, so tests in another package can kill it. GOFLAGS=-count=1
 	// keeps the baseline run out of the test cache: gremlins sets each mutant's time limit from it, and a cached
 	// baseline makes every mutant time out
-	cmd.WriteString(fmt.Sprintf("GOFLAGS=-count=1 %s unleash --silent --integration --coverpkg ./... --output %s", gremlins, quote(filepath.Join(d.Out, "gremlins.json"))))
+	cmd.WriteString("GOFLAGS=-count=1 ")
+	diff := ""
+	if d.Base != "" {
+		// --diff mutates only the changed lines: a whole file of mutants, each running the whole suite, outlasts any
+		// time box. gremlins matches the paths of `git diff` against the module folder, so diff.relative makes git
+		// print them from there when the module is a subfolder of the repo.
+		cmd.WriteString("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.relative GIT_CONFIG_VALUE_0=true ")
+		diff = " --diff " + quote(d.Base)
+	}
+	cmd.WriteString(fmt.Sprintf("%s unleash --silent --integration --coverpkg ./...%s --output %s", gremlins, diff, quote(filepath.Join(d.Out, "gremlins.json"))))
 	err := filepath.WalkDir(d.Repo, func(path string, e fs.DirEntry, err error) error {
 		if err != nil {
 			return err

@@ -562,17 +562,14 @@ func (s *StartRunTestSuite) TestStart_ScrubsAgtermEnvironment() {
 	s.Empty(strings.TrimSpace(string(data)))
 }
 
-func (s *StartRunTestSuite) TestStart_UnrealizedSessionPostsWaitNoteOnce() {
+func (s *StartRunTestSuite) TestStart_UnrealizedSessionPostsNothing() {
 	s.writeFake("tree-2.json", treeUnrealized)
 	s.writeFake("tree-3.json", treeUnrealized)
 	s.writeFake("tree-4.json", treeRealized)
 
 	s.Require().NoError(s.start())
 
-	posts := s.slack.Posts()
-	s.Require().Len(posts, 1)
-	s.Contains(posts[0].Text, "waiting for the Mac to wake")
-	s.Equal("1700001000.001000", posts[0].ThreadTS)
+	s.Empty(s.slack.Posts())
 }
 
 func (s *StartRunTestSuite) TestStart_TrustDialogAnsweredOnlyOnExactText() {
@@ -747,10 +744,9 @@ func (s *StartRunTestSuite) TestStart_NeverRealizedPostsAFinalLine() {
 	s.Require().NoError(s.start())
 
 	posts := s.slack.Posts()
-	s.Require().Len(posts, 2)
-	s.Contains(posts[0].Text, "waiting for the Mac to wake")
-	s.Contains(posts[1].Text, "the run session never got a terminal")
-	s.Contains(posts[1].Text, "retry")
+	s.Require().Len(posts, 1)
+	s.Contains(posts[0].Text, "the run session never got a terminal")
+	s.Contains(posts[0].Text, "retry")
 	s.Empty(s.callsOf("session", "type"))
 }
 
@@ -816,9 +812,7 @@ func (s *StartRunTestSuite) TestRevive_DeadSession_StartsANewSessionAndKeepsTheW
 	s.Equal("sess-2", s.stored().SessionID)
 	s.Equal(domain.Phase("todo"), s.stored().Phase)
 	s.FileExists(kept)
-	posts := s.slack.Posts()
-	s.Require().Len(posts, 1)
-	s.Contains(posts[0].Text, "starting the run session of ACM-7 again")
+	s.Empty(s.slack.Posts())
 }
 
 // writeTranscript writes the Claude Code transcript of a session the way Claude Code stores it: under the folder of

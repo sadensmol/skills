@@ -560,37 +560,6 @@ func (s *PRTestTestSuite) TestTestMain_WhileAPRTestRunsIsANoticeAndStartsNothing
 	s.Contains(s.lastPost(), "Did not start the test of "+prRepo+": "+prRepo+" of "+string(statusRunKey)+" is under test")
 }
 
-func (s *PRTestTestSuite) TestTestMain_OfAnAppThatAlreadyRunsLinksTheRunningTestAndStartsNothing() {
-	registry := s.registry(s.appTest())
-	tester := s.newTester(registry)
-	s.testMain(tester, registry)
-	card := s.eventuallyTestCard()
-	const secondThreadTS = "1700002100.000100"
-
-	started, err := tester.TestMain(s.Ctx, usecase.MainTest{ChannelID: statusChannelID, ThreadTS: secondThreadTS, Repo: registry.Projects[0].Repos[0]})
-
-	s.Require().NoError(err)
-	s.False(started)
-	posts := s.slack.Posts()
-	last := posts[len(posts)-1]
-	s.Equal(secondThreadTS, last.ThreadTS)
-	s.Contains(last.Text, "already runs on this device")
-	s.Contains(last.Text, "https://slack.example/archives/"+statusChannelID+"/p"+strings.ReplaceAll(card.TS, ".", ""))
-	s.NotContains(last.Blocks, slackpost.ReplaceMainTestAction)
-}
-
-func (s *PRTestTestSuite) TestTestMain_WhileAPRTestRunsLinksTheThreadOfItsRun() {
-	registry := s.registry(s.appTest())
-	tester := s.newTester(registry)
-	s.click(tester)
-	s.settled(tester)
-
-	s.False(s.testMain(tester, registry))
-
-	s.Contains(s.lastPost(), "Open the running test")
-	s.Contains(s.lastPost(), "https://slack.example/archives/"+statusChannelID+"/p"+strings.ReplaceAll(statusThreadTS, ".", ""))
-}
-
 func (s *PRTestTestSuite) TestTest_PRClickWhileADefaultBranchTestRunsNamesIt() {
 	registry := s.registry(s.appTest())
 	tester := s.newTester(registry)

@@ -52,7 +52,12 @@ work (`pair.md` → *Idle*).
   command line) and start it again in the right pane with the catch-up brief. An
   OpenCode reviewer gets a fresh port and session, and its old threads are closed; a
   lock and `reviewer_generation` in `config.json` make a second caller a no-op.
-  `PAIR_FREE_PORT` is a test seam for the new port.
+  `PAIR_FREE_PORT` is a test seam for the new port. A resumed OpenCode reviewer
+  (`reviewer_resume`, kept by `fresh --then finish`) starts with `--session` and no
+  `--prompt` (OpenCode drops `--prompt` there): `pair.py` binds that session by id and
+  sends the brief over HTTP. `send` to a dead or unbound OpenCode reviewer runs the
+  same restart itself; a failed restart exits 1 with `REVIEWER DOWN`, marks the pane
+  blocked and sends an agterm notification.
 - `stage plan|impl`: the stage change (`../SKILL.md` → *Stages*). It respawns the writer
   with the command the workspace launcher prints (`new-task.sh <branch> --print-command`),
   then runs `launch --reopen`. On IMPL `stage plan` refuses (`stages.md`). `claude-args` /

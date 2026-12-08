@@ -324,13 +324,15 @@ class MailboxTests(PairTestCase):
         base = make_base(self.base_dir, writer="claude", port=free_port())
         r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin", stdin="first")
         self.assertEqual(r.returncode, 1)
+        self.assertIn("REVIEWER DOWN", r.stderr)
         self.assertEqual(len(unread(base, "reviewer")), 1)
-        self.assertIn({"argv": ["session", "status", "blocked", "--target", "SID", "--pane", "right"],
-                       "stdin": None}, self.agterm_calls())
+        calls = [c["argv"] for c in self.agterm_calls()]
+        self.assertIn(["session", "status", "blocked", "--target", "SID", "--pane", "right"], calls)
+        self.assertTrue(any(argv[0] == "notify" for argv in calls))
         stub = StubOpencode()
         self.addCleanup(stub.close)
         cfg = json.loads((base / ".pair/config.json").read_text())
-        cfg["opencode"]["port"] = stub.port
+        cfg["opencode"] = {"port": stub.port, "session": "ses_test"}
         (base / ".pair/config.json").write_text(json.dumps(cfg))
         r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin", stdin="second")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1212,7 +1214,7 @@ class ReviewFixTests(PairTestCase):
         stub = StubOpencode()
         self.addCleanup(stub.close)
         cfg = json.loads((base / ".pair/config.json").read_text())
-        cfg["opencode"]["port"] = stub.port
+        cfg["opencode"] = {"port": stub.port, "session": "ses_test"}
         (base / ".pair/config.json").write_text(json.dumps(cfg))
         r = self.run_pair("flush", "--base", str(base), "--to", "reviewer")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1800,6 +1802,35 @@ class RestartReviewerTests(PairTestCase):
 
     def opencode_argv(self, port):
         return ["opencode", "--auto", "--agent", "review", "--port", str(port)]
+
+    def test_send_to_a_dead_reviewer_restarts_it_and_delivers(self):
+        base = self.setup_opencode_reviewer()
+        r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin",
+                          stdin="QUESTION: ready?")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertTrue(out["restarted_reviewer"])
+        self.assertEqual(self.cfg(base)["opencode"],
+                         {"port": self.stub.port, "session": "ses_restarted"})
+        self.assertEqual([p["parts"][0]["text"] for p in self.stub.prompts()],
+                         ["[pair#1 writer] QUESTION: ready?"])
+        self.assertEqual(bus_state(base)["pending"]["id"], 1)
+
+    def test_restart_resumes_the_kept_session_and_sends_it_the_brief(self):
+        base = self.setup_opencode_reviewer()
+        cfg = self.cfg(base)
+        cfg.update(reviewer_resume="ses_old", fresh="finish")
+        (base / ".pair/config.json").write_text(json.dumps(cfg))
+        r = self.restart(base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.cfg(base)["opencode"], {"port": self.stub.port, "session": "ses_old"})
+        start = (base / ".pair/reviewer-start.sh").read_text()
+        self.assertIn("--session ses_old", start)
+        self.assertNotIn("--prompt", start)
+        brief = (base / ".pair/reviewer-brief.txt").read_text()
+        self.assertIn(("POST", "/session/ses_old/prompt_async",
+                       {"parts": [{"type": "text", "text": brief}], "agent": "review"}),
+                      self.stub.requests)
 
     def test_check_reports_a_dead_opencode_reviewer(self):
         base = self.setup_opencode_reviewer()
@@ -2435,11 +2466,14 @@ class StageTests(PairTestCase):
                 brief = (base / ".pair/reviewer-brief.txt").read_text()
                 self.assertIn(pair.FRESH_CATCH_UPS[purpose], brief)
                 self.assertNotIn("This task was re-opened", brief)
+                # finish restarts the writer only: the reviewer resumes its conversation,
+                # and gets its brief over HTTP because opencode drops --prompt on --session
+                resumed = then == "finish"
                 self.assertEqual((cfg["agterm_session"], cfg["opencode"]["session"]),
-                                 (NEW_SID, "ses_reviewer"))
-                # finish restarts the writer only: the reviewer resumes its conversation
+                                 (NEW_SID, "ses_test" if resumed else "ses_reviewer"))
                 start = (base / ".pair/reviewer-start.sh").read_text()
-                self.assertEqual("--session ses_test" in start, then == "finish")
+                self.assertEqual("--session ses_test" in start, resumed)
+                self.assertEqual("--prompt" in start, not resumed)
                 self.assertNotIn("reviewer_resume", cfg)
 
     def test_fresh_prompts_name_the_purpose_and_the_decisions_log_of_the_mode(self):

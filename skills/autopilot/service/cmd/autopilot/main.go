@@ -14,6 +14,7 @@ import (
 
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/controller/cli"
+	"github.com/sadensmol/autopilot/internal/gate/profile"
 	"github.com/sadensmol/autopilot/internal/linear"
 	"github.com/sadensmol/autopilot/internal/slackpost"
 	"github.com/sadensmol/autopilot/internal/usecase"
@@ -117,6 +118,10 @@ func checkLinear(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
+// usableProfile is the profile check of check-products; tests replace it, because the real one needs the
+// language runtimes on PATH.
+var usableProfile usecase.UsableFunc = profile.Usable
+
 // checkProducts prints one line per project of the registry: its Slack channel, its Linear project and each repo
 // folder, each ok or not. It fails when a line fails.
 func checkProducts(args []string, stdout, stderr io.Writer) int {
@@ -146,6 +151,7 @@ func checkProducts(args []string, stdout, stderr io.Writer) int {
 		RepoPath: settings.RepoPath,
 		Slack:    slackpost.NewPoster(slack.New(settings.SlackBotToken, opts...)),
 		Linear:   linear.NewClient(*endpoint, settings.LinearAPIKey, nil),
+		Usable:   usableProfile,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "slack: %v\n", err)

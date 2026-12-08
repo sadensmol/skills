@@ -62,11 +62,15 @@ Always send with `pair.py`:
   answer only when you have a `VIEW:`, a `STOP:`, a `DECISION:` or a `QUESTION:` to send.
 - Exit 3 means the peer (a Claude Code agent) is not listening. The message is queued
   and its pane is marked blocked for the user. See *Peer not reachable*.
+- **A dead reviewer is never pinged.** When the OpenCode reviewer's server is down or
+  its session is not bound, `send` restarts it at once (`restart-reviewer`), delivers
+  the queued messages to the new session and prints `"restarted_reviewer": true`. Tell
+  the user in one line that the reviewer was restarted, and go on.
 - Exit 1 means an OpenCode peer did not get the message; it stays queued. `pair.py`
   checks that OpenCode stored each prompt, so this also covers a server that answers
-  but drops the prompt ("did not take the prompt": an unknown agent or model). Report
-  the error to the user, and later deliver the backlog once with
-  `python3 <pair.py> flush --base <base> --to <role>`. Do not retry in a loop.
+  but drops the prompt ("did not take the prompt": an unknown agent or model).
+  `REVIEWER DOWN` means the automatic restart failed too (*Reviewer health*, step 4).
+  Any other exit 1: run `restart-reviewer` once (step 3). Do not retry in a loop.
 - Exit 7 means the writer sent `DECISION:`, `VIEW:` or `MERGE:` on the main channel to
   an OpenCode reviewer. Nothing was sent: that decision runs in a liaison thread (see
   *Liaison*).
@@ -445,7 +449,7 @@ and the unread counts. When the peer is not reachable (`send` exit 1 or 3, or `s
 says so), restart the reviewer first (*Reviewer health* → step 3).
 When the restart fails, or the health check below gives up:
 
-- tell the user in one line that the reviewer is not answering;
+- tell the user at once, as in *Reviewer health*, step 4;
 - go on only with work the user already approved, and send each decision as
   `FYI: decided without the reviewer: …`, so the reviewer can check it when it is back.
 
@@ -482,7 +486,11 @@ reply (`session.idle`), it failed (`session.error`), or its server is gone.
    reply after one nudge:
    - in a liaison thread, the liaison closes it (`--status closed`), so the reviewer's
      late replies are dropped;
-   - tell the user in one line that the reviewer is not answering, with the topic;
+   - **tell the user at once, never only in a log (MUST FOLLOW).** Put it in its own chat
+     line that starts with `⚠️ Reviewer down:`. Give the exact error, what you tried
+     (the restart and its result), the topic, and how you go on without the reviewer.
+     A note in `.pair/decisions.md` or in an `FYI:` alone hides the problem.
+     `pair.py` also marks the reviewer pane blocked and sends an agterm notification;
    - decide alone, and mark the decision or the answer to the user
      **"writer-only decision — the reviewer did not answer"**;
    - send `FYI: decided without the reviewer: …` (see above).

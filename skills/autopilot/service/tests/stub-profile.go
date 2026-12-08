@@ -133,6 +133,11 @@ type stubSuites struct {
 	Suites  []stubSuite `xml:"testsuite"`
 }
 
+// CountTests is Tests: the stub has no coverage to skip.
+func (p *StubProfile) CountTests(ctx context.Context, d profile.Dirs) (profile.TestRun, error) {
+	return p.Tests(ctx, d)
+}
+
 func (p *StubProfile) Tests(ctx context.Context, d profile.Dirs) (profile.TestRun, error) {
 	if stubExists(d.Repo, ".stub/sleep") {
 		<-ctx.Done()

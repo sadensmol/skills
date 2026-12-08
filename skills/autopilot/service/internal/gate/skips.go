@@ -52,7 +52,9 @@ func (r *gateRun) baseTestCount(ctx context.Context, compare string) (int, error
 	if err != nil {
 		return 0, err
 	}
-	_, _, results, err := r.gate.testRun(ctx, profile.Dirs{Repo: dir, Out: filepath.Join(r.out, "base")}, r.d.Overrides)
+	// the base tests the folder of the head; a folder with no profile there yet has no tests
+	dirs := profile.Dirs{Repo: filepath.Join(dir, r.testRel), Out: filepath.Join(r.out, "base")}
+	_, _, results, err := r.gate.countRun(ctx, dirs, r.d.Overrides)
 	if errors.Is(err, profile.ErrNoProfile) {
 		return 0, nil
 	}

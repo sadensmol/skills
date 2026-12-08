@@ -32,15 +32,16 @@ const (
 	VerbRequestAnswer = "request-answer"
 	VerbRequestTest   = "request-test"
 	VerbRequestIssue  = "request-issue"
+	// VerbRequestIssues lists the issues of an open request's project, so the control room finds work it repeats.
+	VerbRequestIssues = "request-issues"
+	// VerbRequestReopen hands a message that still waits for a decision to the control room again.
+	VerbRequestReopen = "request-reopen"
+	// VerbIssue shows one issue and its blockers.
+	VerbIssue = "issue"
 	// VerbStart starts a run on an existing issue from the control room, with no owner message.
 	VerbStart = "start"
 	// VerbPriority sets the Linear priority of a run's issue; the QA lane goes to the highest priority first.
 	VerbPriority = "priority"
-	// VerbOpenIssues lists the open issues of the project of a request or test reply; VerbRequestDuplicate and
-	// VerbTestDuplicate add the message to the open issue it repeats.
-	VerbOpenIssues       = "open-issues"
-	VerbRequestDuplicate = "request-duplicate"
-	VerbTestDuplicate    = "test-duplicate"
 	// VerbRestart waits until no red proof or gate runs, then makes serve exit, so the supervisor starts it again.
 	VerbRestart = "restart"
 )
@@ -49,8 +50,7 @@ const (
 var Verbs = []string{
 	VerbPing, VerbPost, VerbStatus, VerbAsk, VerbAskWait, VerbRed, VerbGate,
 	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFinish, VerbFix,
-	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbStart, VerbPriority, VerbRestart,
-	VerbOpenIssues, VerbRequestDuplicate, VerbTestDuplicate,
+	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbRequestIssues, VerbRequestReopen, VerbIssue, VerbStart, VerbPriority, VerbRestart,
 }
 
 // response codes; the CLI uses them as exit codes.
@@ -79,6 +79,9 @@ type Request struct {
 	URL     string   `json:"url,omitempty"`
 	Body    string   `json:"body,omitempty"`
 	Options []Option `json:"options,omitempty"`
+	// After are the issue keys that block a new issue; More keeps its request open for another issue.
+	After []string `json:"after,omitempty"`
+	More  bool     `json:"more,omitempty"`
 }
 
 type Response struct {
