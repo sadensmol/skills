@@ -4,9 +4,11 @@ Each run has one Slack thread: the thread of the owner's request. The thread is 
 not a chat. The service writes every line in it. The run session only asks the service to.
 
 The thread is quiet. The owner gets a line only when the run needs a person, when the PR
-is ready, when a rework of it is done, and when the run ends. A merged run ends only when its merge is live where the
+is ready, when a rework of it is done, and when the run ends. A new run session for the same run (a `retry`, a
+service start, a dead session) and a session that waits for the Mac to wake post nothing: they go to the log. A merged run ends only when its merge is live where the
 project is deployed (each repo's `deploy` in the registry, `sadensmol-project` → *Registry*). Everything else is silent: phase moves, the red proof,
-the gate, the missions and the PR watch post nothing. The Linear status still follows the
+the gate, the missions, the PR watch, the owner's resume of a blocked run, and the resource pauses and QA lane
+waits of the resource watch post nothing. The owner asks for `status` to see them. The Linear status still follows the
 phase (`linear-protocol.md`).
 
 A message never creates an issue by itself. Three messages need no decision. A message that is only `start` and
@@ -18,9 +20,11 @@ mention, gets the status board of the project (*Status board*). The control room
 
 The service types every other top-level message into `auto main`, and the control room decides what the owner
 wants (`control-room.md` → *Requests*). A question gets an answer in the thread and no issue. A wish to try the
-app starts a test and no issue. Only work that the owner clearly asks for creates an issue and starts a run. When
-the wish is not clear, the control room asks in the thread. Until the control room creates an issue or starts a
-test, each owner reply in the thread goes to `auto main` too.
+app starts a test and no issue. Only work that the owner clearly asks for creates issues. Each one starts a run
+at once, or waits until the issues it depends on are done. When the wish is not clear, the control room asks in the
+thread. Until a run starts in the thread or a test starts, each owner reply in the thread goes to `auto main` too.
+Each owner reply in the thread of a run that has ended goes to `auto main` as well: a question gets an answer there,
+and a bug or missed work becomes a new follow-up issue that runs in its own thread.
 
 ## Who writes what
 
@@ -28,19 +32,20 @@ test, each owner reply in the thread goes to `auto main` too.
 |---|---|---|
 | The answer to the owner's question, or the control room's question when the wish is not clear | the control room | `autopilot request-answer <id> "<text>"` (`control-room.md` → *Requests*) |
 | Request card with the issue link and **Cancel** | the service, when the control room creates the issue | `autopilot request-issue <id> "<title>"` |
+| `▶️ <KEY> <title>: started from <message link>.`, a new channel line with its card, for a second issue of one message that starts at once | the service | `autopilot request-issue <id> "<title>"` after an earlier `--more` call (`control-room.md` → *Work requests*) |
+| `⏸ <KEY> <title>: waits for <KEYS>. It starts when they are done.` in the message's thread | the service | `autopilot request-issue <id> "<title>" --after <KEY>` |
+| `▶️ <KEY> <title>: started, because <KEYS> is done.`, a new channel line with its card | the service | every blocker of a waiting issue is done in Linear |
+| `<KEY> does not start: its blocker <KEY> was canceled. …` in the waiting issue's thread | the service | a blocker of a waiting issue is canceled in Linear |
 | `Could not pass this message to the control room, so nothing was done: <error>. …` | the service | a top-level message, or a reply in its thread, while `auto main` is not there |
 | `⛔ <KEY> is stuck: <reason>. Resume it from the control room when it is fixed.` | the service | a loop passes its cap, or `autopilot status <KEY> blocked` (no reason then) |
 | `<KEY> is stuck: <cause>. Fix it, then reply `+"`retry`"+` in this thread; a restart of the service retries it too.`, with an @mention and the same cause as an issue comment, when the run session cannot start, never gets a terminal or exits before it starts work. The run stays active | the service | — |
-| `starting the run session of <KEY> again`, then a new run session in the same run base | the service | the owner's `retry` reply in the thread, a service start that finds a working run without a live session, or a line for a run that waits for a person (phase `pr` or `blocked`) whose session is gone |
+| `▶️ Follow-up <KEY> <url> started in its own thread.` in the thread of an ended run | the service | `autopilot request-issue <id> "<title>"` for a reply in that thread |
 | `❓ <KEY> needs you: <question>`, one `• <label>` line per option, then `Reply in this thread.`, with an @mention | the service | `autopilot ask` |
 | `✅ PR ready: <url>`, with an @mention, a **Review** link, a **Merge** button (owner only) and, when the repo has a `test` key, a **Test** button (*Test a PR*). When the gate verdict has manual checks: `Check by hand before you merge:` and one `• <check>` line each | the service | `autopilot pr <KEY> <url>` |
 | `🔁 Rework done (<short SHA>): <what changed>`, the PR link, with an @mention, the manual checks and a new card: **Review**, **Merge** and, when the repo has a `test` key, **Test**. The old card shows `Replaced by a newer version below.`, and its test is closed | the service | `autopilot rework <KEY> <url> "<what changed>"`, after each pushed PR round |
 | `Could not close the test of <repo>: <error>` | the service | a merged or closed PR whose test did not stop |
 | A changed manual checklist, with an @mention | the service | `autopilot manual <KEY> --file <md>` |
 | The answer to the owner's thread message, at most 3 short lines | the run session | `autopilot post <KEY> "<answer>"` (`run.md` → *Owner message*) |
-| `▶️ <KEY> resumed: back to <phase>.` | the service | the owner's `autopilot resume <KEY>` |
-| `⏸️ <KEY> pauses after its current step: the device is busy (<memory and load>). …`, or `⏸️ <KEY> is frozen: the device is short of memory (…). …` | the service | the resource watch (`run.md` → *Resource pause*) |
-| `▶️ <KEY> goes on: <why>.` | the service | the resource watch, when the device has room again or the run became the oldest working run |
 | `🚫 <KEY> canceled.` | the service | the owner's **Cancel** click |
 | `🚫 PR closed without a merge: <url>` | the service | — |
 | `✅ <KEY> done. Deploy it by hand: <manual text>.`, after the merge, when every merged repo has a `manual` deploy | the service | — |
@@ -48,7 +53,7 @@ test, each owner reply in the thread goes to `auto main` too.
 | `⛔ <KEY> is stuck: deploy of <repo> failed: <job url>.` (or `failed: job was skipped.`) when the deploy job fails again after its rerun (*Deploy recovery*), or `… not live after <n> minutes.` when the deploy is not live within its `timeout_minutes` | the service | — |
 | A failed **Merge** click: `could not merge <url>: <error>`. A conflict with the base branch is no failure: the card shows `Merging once the run resolves the conflict with the base branch…`, and the service merges the PR when it is clean and green | the service | — |
 | `🧪 Test of <repo> is up: <url>`, with a **Stop test** button | the service | the owner's **Test** click |
-| `Did not start the test of <repo>: <repo> of <KEY> is under test on this device since <time>. Open the running test.`, with a **Stop it and start this test** button; `The test of <repo> already runs since <time>. Open the running test. …` for the same PR; `The test of <repo> on <branch> already runs on this device since <time>, so I did not start it again. Open the running test. …` for a `test` message of the app whose default branch test runs | the service | a **Test** click or a `test` message while the device runs a test. **Open the running test** links the card or thread of that test |
+| `Did not start the test of <repo>: <repo> of <KEY> is under test on this device since <time>.`, with a **Stop it and start this test** button, or `The test of <repo> already runs since <time>. …` | the service | a **Test** click or a `test` message while the device runs a test |
 | `Test of <repo> failed: <error>. Log: <path>` | the service | a **Test** click |
 | `Stopped the test of <repo>.` on the card in place of its buttons, or `The test of <repo> is stopped.` when it no longer ran; a PR card gets its **Test** button back | the service | the owner's **Stop test** click |
 | `🧪 Starting the test of <repo> on <default branch>. …` in the thread of the owner's `test` message, then `🧪 Test of <repo> on <default branch> (<short SHA>) is up: <url>` with **Open app** and **Stop test** | the service | the owner's `test` or `test <repo>` message (*Test the default branch*) |
@@ -99,7 +104,7 @@ cannot tell a question from a bug, so it types each thread reply other than `fix
 why it is one. The first bug creates one Linear issue, `Bugs found testing <repo> on <default branch>`, in the
 project's Todo status. Each later bug is appended to its description as the next `## Bug <n>` section, so the run
 reads every bug. Each bug gets a card with its summary, the reason it is a bug, and two buttons. **Fix** (or the
-thread reply `fix`) means the owner is done testing: it stops the test and starts a normal run on that issue, in the same thread. Only the newest bug card of a thread has the buttons: a new card takes them off the earlier one, which says `Fix and Cancel moved to bug <n> below.` **Cancel** cancels the
+thread reply `fix`) stops the test and starts a normal run on that issue, in the same thread. **Cancel** cancels the
 issue in Linear and keeps the test running; the next bug starts a new issue. A click on the card of an issue that is
 canceled, or whose fix runs already, does nothing and says so on the card. From then on the thread is the run's feed. A `test` message that finds the device busy ends there.
 

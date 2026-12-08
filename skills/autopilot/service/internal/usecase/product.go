@@ -97,6 +97,14 @@ func repoCheckout(product, repo, dir string) error {
 	return nil
 }
 
+// repoProfile runs the intake's profile check on a repo checkout. The reason names the repo, not its folder.
+func repoProfile(usable UsableFunc, product string, repo config.Repo, dir string) error {
+	if _, err := usable(dir, repo.ProfileOverrides); err != nil {
+		return &ProductError{Product: product, Reason: fmt.Sprintf("no usable profile for `%s`: %s", repo.Name, strings.ReplaceAll(err.Error(), dir, repo.Name))}
+	}
+	return nil
+}
+
 // Err returns the first failed check, else one *ProductError that lists every missing part, else nil.
 func (r ProductReport) Err() error {
 	var reasons []string
@@ -152,10 +160,13 @@ type CheckProductsData struct {
 	RepoPath func(repo string) string
 	Slack    IChannels
 	Linear   IProductLinear
+	// Usable is the intake's profile check; a repo that fails it gets every run refused.
+	Usable UsableFunc
 }
 
 // CheckProducts checks every project of the registry: its Slack channel exists and has the bot as a member, its
-// Linear team exists and so does its Linear project when it names one, and each repo folder is a git checkout.
+// Linear team exists and so does its Linear project when it names one, and each repo folder is a git checkout
+// with a usable profile, so a run on it is not refused.
 func CheckProducts(ctx context.Context, d CheckProductsData) ([]ProductReport, error) {
 	channels, err := projectChannels(ctx, d.Slack, d.Registry.Projects)
 	if err != nil {
@@ -165,6 +176,11 @@ func CheckProducts(ctx context.Context, d CheckProductsData) ([]ProductReport, e
 	for n, p := range d.Registry.Projects {
 		report := InspectProduct(ctx, d.Linear, d.RepoPath, p)
 		report.ChannelErr = channels[n].Err
+		for k, r := range p.Repos {
+			if report.RepoErrs[k] == nil {
+				report.RepoErrs[k] = repoProfile(d.Usable, p.SlackChannel, r, d.RepoPath(r.Name))
+			}
+		}
 		reports = append(reports, report)
 	}
 	return reports, nil

@@ -32,6 +32,23 @@ only; the owner's test is the final QA. So the run keeps its tests few and fast:
   `diff-coverage` floor is 50% unless the repo sets `diff_coverage_min` in `profile_overrides`.
   Every other check stays the same.
 
+## A repo with its code in a subfolder
+
+A repo whose marker file (`go.mod`, `pyproject.toml`, `package.json`, …) is in one subfolder,
+not at the root, sets `"dir": "<subfolder>"` in `profile_overrides`. Intake looks for the marker
+there, and the gate runs every test run in that folder. `diff-coverage` and `mutation` count only
+the changed files in that folder; a change outside it, such as a Markdown file, has no code to
+cover. QA's tests of that repo go in that folder.
+
+## A repo with a second test folder
+
+A repo with no `dir` override can hold a second project with its own marker file in a subfolder,
+such as Go tests at the root and a web app with its own `package.json` in `web/`. The red proof,
+the gate and `criteria check` test the folder of QA's test files: the nearest folder above them
+that holds a marker file. A change whose QA tests sit in `web/` runs the `web/` profile, with
+its JUnit names and its coverage. QA's tests of one run go in one test folder of a repo; test
+files in two folders are refused. Split such work into one issue per folder.
+
 ## Commands from QA reports
 
 QA's reports list the exact `autopilot red` and `autopilot gate` lines to run
@@ -104,8 +121,8 @@ line per red re-proof. The checks:
 | `red-green` | every test proven red now passes, and no QA test file changed against the stored proof |
 | `criteria` | the criteria table is valid and QA-owned, and every criterion test passed |
 | `diff-coverage` | the changed code lines are covered at least to the floor |
-| `mutation` | the mutation score of the changed files reaches the floor; `n/a` in a manual-QA repo |
-| `test-count` | the test count is not below the merge base with the default branch, and no new skip marker exists |
+| `mutation` | the mutation score of the changed lines (Go, Python) or the changed files reaches the floor; `n/a` in a manual-QA repo |
+| `test-count` | the test count is not below the merge base with the default branch, and no new skip marker exists. The merge base runs without coverage, so a coverage tool that the change adds is not needed there |
 
 A check is `pass`, `fail`, `n/a` (nothing to measure) or `could-not-run`.
 

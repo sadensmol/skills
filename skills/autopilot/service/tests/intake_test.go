@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -337,6 +338,7 @@ func (s *IntakeTestSuite) newHandler() *controllerslack.Handler {
 		Slack:           slackpost.NewPoster(s.slack.API()),
 		Runs:            s.runStore(),
 		Requests:        repository.NewIntakeRequest(s.DB),
+		Waits:           repository.NewWait(s.DB),
 		Starter:         s.starter,
 		Replies:         s.replies,
 		Tests:           s.tests,
@@ -361,7 +363,12 @@ func (s *IntakeTestSuite) request(e slackevents.MessageEvent) {
 	s.send(e)
 	ids := s.handedRequests()
 	s.Require().NotEmpty(ids, "the message did not reach the control room")
-	s.decideErr = s.intake.DecideIssue(s.Ctx, ids[len(ids)-1], strings.Split(e.Text, "\n")[0])
+	s.decideErr = s.decideIssue(ids[len(ids)-1], usecase.IssueDecision{Title: strings.Split(e.Text, "\n")[0]})
+}
+
+func (s *IntakeTestSuite) decideIssue(id int64, d usecase.IssueDecision) error {
+	_, err := s.intake.DecideIssue(s.Ctx, id, d)
+	return err
 }
 
 func ownerMessage(ts, text string) slackevents.MessageEvent {
@@ -519,7 +526,7 @@ func (s *IntakeTestSuite) TestIntake_MissingPart_IsAHandledRefusalNotAnError() {
 	s.Require().NoError(err)
 	ids := s.handedRequests()
 	s.Require().Len(ids, 1)
-	s.Require().NoError(s.intake.DecideIssue(s.Ctx, ids[0], "Add a health endpoint"))
+	s.Require().NoError(s.decideIssue(ids[0], usecase.IssueDecision{Title: "Add a health endpoint"}))
 	s.Len(s.plainPosts(), 1)
 	s.Equal(domain.IntakeRefused, s.requestRow("1700000165.000165").State)
 }
@@ -685,7 +692,7 @@ func (s *IntakeTestSuite) TestIntake_SameMessageConcurrently() {
 	s.handler.Wait()
 	ids := s.handedRequests()
 	s.Require().Len(ids, 1, "a redelivery waits for the same decision")
-	s.Require().NoError(s.intake.DecideIssue(s.Ctx, ids[0], "Add a health endpoint"))
+	s.Require().NoError(s.decideIssue(ids[0], usecase.IssueDecision{Title: "Add a health endpoint"}))
 
 	s.Len(s.created, 1)
 	s.Len(s.starter.Started(), 1)
@@ -988,7 +995,8 @@ func (s *IntakeTestSuite) TestIntake_RetryReplyOnAnEndedRun_RevivesNothing() {
 	s.send(threadReply("1700001000.002000", "1700001000.001000", "retry"))
 
 	s.Empty(s.starter.Revived())
-	s.Equal(1, s.replies.Count())
+	s.Zero(s.replies.Count())
+	s.Len(s.handedRequests(), 2)
 }
 
 const testThreadTS = "1700003000.000100"
@@ -1166,28 +1174,6 @@ func (s *IntakeTestSuite) TestIntake_AnsweredTestReply_PostsTheAnswerInTheThread
 	s.Empty(s.created)
 	s.ErrorIs(s.intake.AnswerTestReply(s.Ctx, ids[0], "again"), domain.ErrNotFound)
 	s.ErrorIs(s.intake.FileTestBug(s.Ctx, ids[0], "a bug", "a reason"), domain.ErrNotFound)
-}
-
-func (s *IntakeTestSuite) TestIntake_ANewBugCardTakesTheButtonsOffTheEarlierOne() {
-	s.testable("web")
-	s.onBugIssue()
-	s.send(ownerMessage(testThreadTS, "test"))
-	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
-	s.send(threadReply("1700003000.000300", testThreadTS, "The footer overlaps the form"))
-	ids := s.handedReplies()
-	s.Require().Len(ids, 2)
-
-	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[0], "Login button does nothing", "the button has no click handler"))
-	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[1], "Footer covers the form", "the footer is fixed over the form"))
-
-	cards := s.bugCards()
-	s.Require().Len(cards, 2)
-	updates := s.slack.Updates()
-	s.Require().Len(updates, 1)
-	s.Equal(cards[0].TS, updates[0].TS)
-	s.NotContains(updates[0].Blocks, slackpost.FixBugsAction)
-	s.Contains(updates[0].Blocks, "Fix and Cancel moved to bug 2 below.")
-	s.Contains(updates[0].Text, "Login button does nothing")
 }
 
 func (s *IntakeTestSuite) TestIntake_BugReplies_MakeOneIssueThatHoldsEveryBugAndSayWhy() {
@@ -1542,7 +1528,7 @@ func (s *IntakeTestSuite) TestIntake_AnsweredQuestion_PostsTheAnswerInTheThreadA
 	s.Empty(s.created)
 	s.Empty(s.starter.Started())
 	s.ErrorIs(s.intake.DecideAnswer(s.Ctx, ids[0], "again"), domain.ErrNotFound)
-	s.ErrorIs(s.intake.DecideIssue(s.Ctx, ids[0], "a title"), domain.ErrNotFound)
+	s.ErrorIs(s.decideIssue(ids[0], usecase.IssueDecision{Title: "a title"}), domain.ErrNotFound)
 }
 
 func (s *IntakeTestSuite) TestIntake_ReplyAfterAnAnswer_GoesToTheControlRoomWithTheQuestion() {
@@ -1558,7 +1544,7 @@ func (s *IntakeTestSuite) TestIntake_ReplyAfterAnAnswer_GoesToTheControlRoomWith
 	s.True(strings.HasSuffix(last, "Message (data): ok, show all of them then"), last)
 	s.Zero(s.replies.Count())
 
-	s.Require().NoError(s.intake.DecideIssue(s.Ctx, ids[1], "Show every photo in the tribute"))
+	s.Require().NoError(s.decideIssue(ids[1], usecase.IssueDecision{Title: "Show every photo in the tribute"}))
 
 	s.Require().Len(s.created, 1)
 	s.Equal("Show every photo in the tribute", s.created[0]["title"])
@@ -1568,6 +1554,40 @@ func (s *IntakeTestSuite) TestIntake_ReplyAfterAnAnswer_GoesToTheControlRoomWith
 	started := s.starter.Started()
 	s.Require().Len(started, 1)
 	s.Equal(questionTS, started[0].Run.ThreadTS)
+}
+
+func (s *IntakeTestSuite) TestIntake_ReopenAfterAWrongAnswer_HandsTheMessageOverAgainAndItsIssueStartsInItsThread() {
+	s.send(ownerMessage(questionTS, "add russian to autopilot"))
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, s.handedRequests()[0], "Reply go when the voice task is merged."))
+	link := "https://acme.slack.com/archives/" + channelID + "/p" + strings.Replace(questionTS, ".", "", 1)
+
+	s.Require().NoError(s.intake.ReopenRequest(s.Ctx, link))
+
+	ids := s.handedRequests()
+	s.Require().Len(ids, 2)
+	s.True(strings.HasSuffix(s.control.Typed()[2], "Message (data): add russian to autopilot"), s.control.Typed()[2])
+	s.Require().NoError(s.decideIssue(ids[1], usecase.IssueDecision{Title: "Add Russian to autopilot"}))
+	started := s.starter.Started()
+	s.Require().Len(started, 1)
+	s.Equal(questionTS, started[0].Run.ThreadTS)
+	s.Error(s.intake.ReopenRequest(s.Ctx, link), "a decided request does not reopen")
+}
+
+func (s *IntakeTestSuite) TestIntake_ReopenAfterARestart_ReadsTheMessageFromSlack() {
+	s.send(ownerMessage(questionTS, "add russian to autopilot"))
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, s.handedRequests()[0], "Reply go later."))
+	s.slack.Messages = map[string]string{channelID + "|" + questionTS: "add russian to autopilot"}
+	s.handler = s.newHandler()
+
+	s.Require().NoError(s.intake.ReopenRequest(s.Ctx, "https://acme.slack.com/archives/"+channelID+"/p"+strings.Replace(questionTS, ".", "", 1)))
+
+	typed := s.control.Typed()
+	s.True(strings.HasSuffix(typed[len(typed)-2], "Message (data): add russian to autopilot"), typed[len(typed)-2])
+}
+
+func (s *IntakeTestSuite) TestIntake_ReopenWithoutAMessageLink_IsRefused() {
+	s.ErrorContains(s.intake.ReopenRequest(s.Ctx, "1796724659969"), "is not a Slack message link")
+	s.Empty(s.handedRequests())
 }
 
 func (s *IntakeTestSuite) TestIntake_RequestForATest_StartsTheTestAndCreatesNoIssue() {
@@ -1673,94 +1693,332 @@ func (s *IntakeTestSuite) TestIntake_StartVerbWithABadKey_StartsNothing() {
 	s.Empty(s.slack.Posts())
 }
 
-// onOpenIssues makes Linear list one open issue, ACM-9, for the duplicate check.
-func (s *IntakeTestSuite) onOpenIssues() {
-	s.linear.On("OpenIssues", func(map[string]any) LinearReply {
-		return LinearReply{Data: map[string]any{"issues": map[string]any{"nodes": []any{map[string]any{
-			"id": "iss-9", "identifier": "ACM-9", "title": "Login fails", "url": "https://linear.example/ACM-9",
-			"state": map[string]any{"name": "Todo"},
-		}}}}}
+const (
+	waitTS       = "1700005000.000100"
+	blockerKey   = "ACM-3"
+	blockerID    = "iss-3"
+	firstKey     = "ACM-7"
+	secondKey    = "ACM-8"
+	waitingTitle = "Russian language"
+)
+
+// onIssues serves blockerKey in the status type that *blockerState holds, and numbers the created issues ACM-7,
+// ACM-8 and on. Blockers answers with the relations that Block made.
+func (s *IntakeTestSuite) onIssues(blockerState *string) *[]map[string]any {
+	var blocks []map[string]any
+	var mu sync.Mutex
+	created := map[string]string{}
+	issue := func(id, key, title, stateType string) map[string]any {
+		return map[string]any{
+			"id": id, "identifier": key, "title": title, "url": "https://linear.example/acme/issue/" + key,
+			"branchName": "me/" + strings.ToLower(key), "state": map[string]any{"name": stateType, "type": stateType},
+			"project": map[string]any{"name": "widgets"},
+		}
+	}
+	s.onLinear(map[string]func(map[string]any) LinearReply{
+		"CreateIssue": func(vars map[string]any) LinearReply {
+			mu.Lock()
+			defer mu.Unlock()
+			input := vars["input"].(map[string]any)
+			s.created = append(s.created, input)
+			key := fmt.Sprintf("ACM-%d", 6+len(s.created))
+			created[key] = input["title"].(string)
+			return LinearReply{Data: map[string]any{"issueCreate": map[string]any{"success": true,
+				"issue": issue(fmt.Sprintf("iss-%d", 6+len(s.created)), key, created[key], "unstarted")}}}
+		},
+		"IssueByKey": func(vars map[string]any) LinearReply {
+			mu.Lock()
+			defer mu.Unlock()
+			key := vars["id"].(string)
+			if key == blockerKey {
+				return LinearReply{Data: map[string]any{"issue": issue(blockerID, blockerKey, "Voice messages", *blockerState)}}
+			}
+			if title, ok := created[key]; ok {
+				return LinearReply{Data: map[string]any{"issue": issue("iss-"+strings.TrimPrefix(key, "ACM-"), key, title, "unstarted")}}
+			}
+			return LinearReply{Data: map[string]any{"issue": nil}}
+		},
+		"Block": func(vars map[string]any) LinearReply {
+			mu.Lock()
+			defer mu.Unlock()
+			blocks = append(blocks, vars["input"].(map[string]any))
+			return LinearReply{Data: map[string]any{"issueRelationCreate": map[string]any{"success": true}}}
+		},
+		"Blockers": func(vars map[string]any) LinearReply {
+			mu.Lock()
+			defer mu.Unlock()
+			nodes := []map[string]any{}
+			for _, b := range blocks {
+				if b["relatedIssueId"] == "iss-"+strings.TrimPrefix(vars["id"].(string), "ACM-") {
+					nodes = append(nodes, map[string]any{"type": "blocks", "issue": map[string]any{
+						"identifier": blockerKey, "title": "Voice messages", "state": map[string]any{"name": *blockerState, "type": *blockerState},
+					}})
+				}
+			}
+			return LinearReply{Data: map[string]any{"issue": map[string]any{"inverseRelations": map[string]any{"nodes": nodes}}}}
+		},
+	})
+	return &blocks
+}
+
+func (s *IntakeTestSuite) waits() *usecase.Waits {
+	return usecase.NewWaits(usecase.WaitsData{
+		Linear:  linear.NewClient(s.linear.URL(), "fake-key", nil),
+		Waits:   repository.NewWait(s.DB),
+		Starter: s.intake,
+		Slack:   slackpost.NewPoster(s.slack.API()),
+		Tick:    time.Minute,
+		Now:     s.Clock.Now,
+		Sleep:   func(context.Context, time.Duration) error { return nil },
 	})
 }
 
-// comments are the bodies of the comments added in Linear, by issue id.
-func (s *IntakeTestSuite) comments() map[string][]string {
-	out := map[string][]string{}
-	for _, r := range s.linear.Requests() {
-		if r.Operation == "Comment" {
-			id := r.Variables["issueId"].(string)
-			out[id] = append(out[id], r.Variables["body"].(string))
-		}
-	}
-	return out
-}
-
-func (s *IntakeTestSuite) TestIntake_OpenIssues_ListsTheProjectsOpenIssuesForARequest() {
-	s.onOpenIssues()
-	s.send(ownerMessage("1700000400.000400", "The login fails"))
+// waitForBlocker sends a request and lets the control room make one issue that waits for blockerKey.
+func (s *IntakeTestSuite) waitForBlocker() int64 {
+	s.send(ownerMessage(waitTS, "add russian, but only once the voice task is done"))
 	ids := s.handedRequests()
 	s.Require().Len(ids, 1)
-
-	issues, err := s.intake.OpenIssues(s.Ctx, ids[0])
-
+	issue, err := s.intake.DecideIssue(s.Ctx, ids[0], usecase.IssueDecision{Title: waitingTitle, After: []domain.IssueKey{"acm-3"}})
 	s.Require().NoError(err)
-	s.Require().Len(issues, 1)
-	s.Equal("ACM-9", issues[0].Key)
-	s.Equal("Todo", issues[0].State)
+	s.Require().Equal(firstKey, issue.Key)
+	return ids[0]
 }
 
-func (s *IntakeTestSuite) TestIntake_DuplicateRequest_AddsTheMessageToTheOpenIssueAndCreatesNone() {
-	s.onOpenIssues()
-	s.send(ownerMessage("1700000410.000410", "The login fails again"))
-	ids := s.handedRequests()
-	s.Require().Len(ids, 1)
+func (s *IntakeTestSuite) TestIntake_IssueAfterABlocker_IsBlockedInLinearWaitsAndStartsNoRun() {
+	state := "started"
+	blocks := s.onIssues(&state)
 
-	s.Require().NoError(s.intake.DecideDuplicate(s.Ctx, ids[0], "acm-9", "it fails on the phone too"))
+	s.waitForBlocker()
 
-	s.Empty(s.created)
-	comments := s.comments()["iss-9"]
-	s.Require().Len(comments, 1)
-	s.Contains(comments[0], "The login fails again")
-	s.Contains(comments[0], "New in this report: it fails on the phone too")
+	s.Empty(s.starter.Started())
+	s.Equal(0, s.CountRows("run"))
+	s.Require().Len(*blocks, 1)
+	s.Equal(map[string]any{"issueId": blockerID, "relatedIssueId": "iss-7", "type": "blocks"}, (*blocks)[0])
 	posts := s.plainPosts()
 	s.Require().Len(posts, 1)
-	s.Equal("1700000410.000410", posts[0].ThreadTS)
-	s.Contains(posts[0].Text, "This is already")
-	s.Contains(posts[0].Text, "ACM-9")
-	s.ErrorIs(s.intake.DecideIssue(s.Ctx, ids[0], "again"), domain.ErrNotFound)
+	s.Equal(waitTS, posts[0].ThreadTS)
+	s.Contains(posts[0].Text, "ACM-7 Russian language: waits for ACM-3")
 }
 
-func (s *IntakeTestSuite) TestIntake_DuplicateOfAKeyThatIsNotOpen_IsRefusedAndKeepsTheRequestOpen() {
-	s.onOpenIssues()
-	s.send(ownerMessage("1700000420.000420", "The login fails again"))
+func (s *IntakeTestSuite) TestIntake_IssueAfterAnUnknownIssue_CreatesNothing() {
+	state := "started"
+	s.onIssues(&state)
+	s.send(ownerMessage(waitTS, "add russian after the voice task"))
 	ids := s.handedRequests()
 	s.Require().Len(ids, 1)
 
-	s.ErrorIs(s.intake.DecideDuplicate(s.Ctx, ids[0], "ACM-404", ""), domain.ErrNotFound)
+	_, err := s.intake.DecideIssue(s.Ctx, ids[0], usecase.IssueDecision{Title: waitingTitle, After: []domain.IssueKey{"ACM-99"}})
 
-	s.Empty(s.comments())
-	s.Empty(s.plainPosts())
-	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, ids[0], "still open"))
+	s.ErrorIs(err, domain.ErrNotFound)
+	s.Empty(s.created)
+	s.Equal(0, s.CountRows("issue_wait"))
 }
 
-func (s *IntakeTestSuite) TestIntake_DuplicateTestReply_AddsTheReplyToTheOpenIssueAndFilesNoBug() {
-	s.onOpenIssues()
-	s.testable("web")
-	s.send(ownerMessage(testThreadTS, "test"))
-	s.send(threadReply("1700003000.000300", testThreadTS, "Login fails"))
-	ids := s.handedReplies()
+func (s *IntakeTestSuite) TestWaits_BlockerNotDone_TheIssueKeepsWaiting() {
+	state := "started"
+	s.onIssues(&state)
+	s.waitForBlocker()
+
+	s.Require().NoError(s.waits().Tick(s.Ctx))
+
+	s.Empty(s.starter.Started())
+	s.Len(s.slack.Posts(), 1)
+}
+
+func (s *IntakeTestSuite) TestWaits_BlockerDone_StartsTheIssueOnceInANewChannelLine() {
+	state := "started"
+	s.onIssues(&state)
+	s.waitForBlocker()
+	state = "completed"
+
+	s.Require().NoError(s.waits().Tick(s.Ctx))
+	s.Require().NoError(s.waits().Tick(s.Ctx))
+
+	started := s.starter.Started()
+	s.Require().Len(started, 1)
+	s.Equal(domain.IssueKey(firstKey), started[0].Run.IssueKey)
+	posts := s.slack.Posts()
+	s.Require().Len(posts, 3)
+	s.Empty(posts[1].ThreadTS)
+	s.Contains(posts[1].Text, "ACM-7 Russian language: started, because ACM-3 is done.")
+	s.Equal(posts[1].TS, started[0].Run.ThreadTS)
+	s.Contains(posts[2].Blocks, `"value":"ACM-7"`)
+}
+
+func (s *IntakeTestSuite) TestWaits_BlockerCanceled_EndsTheWaitAndTellsTheThread() {
+	state := "started"
+	s.onIssues(&state)
+	s.waitForBlocker()
+	state = "canceled"
+
+	s.Require().NoError(s.waits().Tick(s.Ctx))
+	state = "completed"
+	s.Require().NoError(s.waits().Tick(s.Ctx))
+
+	s.Empty(s.starter.Started())
+	posts := s.plainPosts()
+	s.Require().Len(posts, 2)
+	s.Equal(waitTS, posts[1].ThreadTS)
+	s.Contains(posts[1].Text, "ACM-7 does not start: its blocker ACM-3 was canceled")
+}
+
+func (s *IntakeTestSuite) TestWaits_StartVerbOfAWaitingIssue_EndsItsWait() {
+	state := "started"
+	s.onIssues(&state)
+	s.waitForBlocker()
+	s.Require().NoError(s.intake.StartIssue(s.Ctx, firstKey))
+	state = "completed"
+
+	s.Require().NoError(s.waits().Tick(s.Ctx))
+
+	s.Len(s.starter.Started(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_TwoIssuesOfOneMessage_FirstRunsInTheThreadSecondWaitsForIt() {
+	state := "started"
+	blocks := s.onIssues(&state)
+	s.send(ownerMessage(waitTS, "add russian text now, and russian voice after it"))
+	ids := s.handedRequests()
 	s.Require().Len(ids, 1)
 
-	s.Require().NoError(s.intake.FileTestDuplicate(s.Ctx, ids[0], "ACM-9", ""))
+	first, err := s.intake.DecideIssue(s.Ctx, ids[0], usecase.IssueDecision{Title: "Russian text", More: true})
+	s.Require().NoError(err)
+	second, err := s.intake.DecideIssue(s.Ctx, ids[0], usecase.IssueDecision{Title: "Russian voice", After: []domain.IssueKey{domain.IssueKey(first.Key)}})
+	s.Require().NoError(err)
+	_, err = s.intake.DecideIssue(s.Ctx, ids[0], usecase.IssueDecision{Title: "a third"})
 
-	s.Empty(s.created)
-	comments := s.comments()["iss-9"]
-	s.Require().Len(comments, 1)
-	s.Contains(comments[0], "Login fails")
-	s.NotContains(comments[0], "New in this report")
+	s.ErrorIs(err, domain.ErrNotFound)
+	s.Equal(firstKey, first.Key)
+	s.Equal(secondKey, second.Key)
+	started := s.starter.Started()
+	s.Require().Len(started, 1)
+	s.Equal(domain.IssueKey(firstKey), started[0].Run.IssueKey)
+	s.Equal(waitTS, started[0].Run.ThreadTS)
+	s.Require().Len(*blocks, 1)
+	s.Equal(map[string]any{"issueId": "iss-7", "relatedIssueId": "iss-8", "type": "blocks"}, (*blocks)[0])
+	s.Equal(1, s.CountRows("issue_wait"))
+}
+
+func (s *IntakeTestSuite) TestIntake_SecondIssueWithNoBlocker_StartsInANewChannelLine() {
+	state := "started"
+	s.onIssues(&state)
+	s.send(ownerMessage(waitTS, "add russian text and a language switch"))
+	ids := s.handedRequests()
+	s.Require().Len(ids, 1)
+
+	_, err := s.intake.DecideIssue(s.Ctx, ids[0], usecase.IssueDecision{Title: "Russian text", More: true})
+	s.Require().NoError(err)
+	_, err = s.intake.DecideIssue(s.Ctx, ids[0], usecase.IssueDecision{Title: "Language switch"})
+	s.Require().NoError(err)
+
+	started := s.starter.Started()
+	s.Require().Len(started, 2)
+	s.Equal(waitTS, started[0].Run.ThreadTS)
+	s.Equal(domain.IssueKey(secondKey), started[1].Run.IssueKey)
+	s.NotEqual(waitTS, started[1].Run.ThreadTS)
+	var line SlackPost
+	for _, p := range s.slack.Posts() {
+		if p.TS == started[1].Run.ThreadTS {
+			line = p
+		}
+	}
+	s.Empty(line.ThreadTS)
+	s.Contains(line.Text, "ACM-8 Language switch: started from")
+}
+
+// endedRunReply starts firstKey from a top-level message, ends its run and sends the owner's reply in its thread.
+func (s *IntakeTestSuite) endedRunReply(text string) int64 {
+	state := "started"
+	s.onIssues(&state)
+	s.request(ownerMessage(waitTS, "Add a health endpoint"))
+	s.Require().NoError(s.decideErr)
+	s.Require().NoError(s.runs.End(s.Ctx, firstKey, s.Clock.Now()))
+
+	s.send(threadReply("1700005000.000200", waitTS, text))
+
+	ids := s.handedRequests()
+	s.Require().Len(ids, 2)
+	return ids[1]
+}
+
+func (s *IntakeTestSuite) TestIntake_ReplyOnAnEndedRun_GoesToTheControlRoomWithItsIssue() {
+	s.endedRunReply("how do i log in?")
+
+	typed := s.control.Typed()
+	line := typed[len(typed)-2]
+	s.Contains(line, "This thread belongs to ACM-7, whose run has ended")
+	s.Contains(line, "Earlier in the thread (data): Add a health endpoint")
+	s.True(strings.HasSuffix(line, "Message (data): how do i log in?"), line)
+	s.Zero(s.replies.Count())
+}
+
+func (s *IntakeTestSuite) TestIntake_AnsweredReplyOnAnEndedRun_PostsTheAnswerInTheThreadAndCreatesNoIssue() {
+	id := s.endedRunReply("how do i log in?")
+
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, id, "Open the login page."))
+
 	posts := s.plainPosts()
 	s.Require().NotEmpty(posts)
-	s.Equal(testThreadTS, posts[len(posts)-1].ThreadTS)
-	s.Contains(posts[len(posts)-1].Text, "This is already")
-	s.ErrorIs(s.intake.FileTestBug(s.Ctx, ids[0], "a bug", "a reason"), domain.ErrNotFound)
+	last := posts[len(posts)-1]
+	s.Equal(waitTS, last.ThreadTS)
+	s.Equal("Open the login page.", last.Text)
+	s.Len(s.created, 1)
+	s.Len(s.starter.Started(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_BugReplyOnAnEndedRun_StartsALinkedFollowUpInANewChannelLine() {
+	id := s.endedRunReply("the login button does nothing")
+
+	_, err := s.intake.DecideIssue(s.Ctx, id, usecase.IssueDecision{Title: "Fix the login button"})
+
+	s.Require().NoError(err)
+	started := s.starter.Started()
+	s.Require().Len(started, 2)
+	s.Equal(domain.IssueKey(secondKey), started[1].Run.IssueKey)
+	s.NotEqual(waitTS, started[1].Run.ThreadTS)
+	s.Require().Len(s.created, 2)
+	desc := s.created[1]["description"].(string)
+	s.True(strings.HasPrefix(desc, "Follow-up of ACM-7: https://linear.example/acme/issue/ACM-7"), desc)
+	s.Contains(desc, "> the login button does nothing")
+	var comments []map[string]any
+	for _, r := range s.linear.Requests() {
+		if r.Operation == "Comment" {
+			comments = append(comments, r.Variables)
+		}
+	}
+	s.Equal([]map[string]any{{"issueId": "iss-7", "body": "Follow-up: ACM-8 https://linear.example/acme/issue/ACM-8"}}, comments)
+	posts := s.plainPosts()
+	s.Require().NotEmpty(posts)
+	last := posts[len(posts)-1]
+	s.Equal(waitTS, last.ThreadTS)
+	s.Equal("▶️ Follow-up ACM-8 https://linear.example/acme/issue/ACM-8 started in its own thread.", last.Text)
+}
+
+func (s *IntakeTestSuite) TestIntake_RequestIssues_SearchesTheProjectIssuesWithTheWord() {
+	var filter map[string]any
+	s.onLinear(map[string]func(map[string]any) LinearReply{
+		"SearchIssues": func(vars map[string]any) LinearReply {
+			filter = vars["filter"].(map[string]any)
+			return LinearReply{Data: map[string]any{"issues": map[string]any{"nodes": []map[string]any{
+				{"identifier": blockerKey, "title": "Voice messages", "state": map[string]any{"name": "In QA", "type": "started"}},
+			}}}}
+		},
+	})
+	s.send(ownerMessage(waitTS, "add russian voice"))
+	ids := s.handedRequests()
+	s.Require().Len(ids, 1)
+
+	issues, err := s.intake.RequestIssues(s.Ctx, ids[0], " voice ")
+
+	s.Require().NoError(err)
+	s.Equal([]linear.IssueRef{{Key: blockerKey, Title: "Voice messages", State: "In QA", StateType: "started"}}, issues)
+	s.Equal(map[string]any{
+		"team":    map[string]any{"key": map[string]any{"eq": "ACM"}},
+		"project": map[string]any{"id": map[string]any{"eq": "pr-widgets"}},
+		"state":   map[string]any{"type": map[string]any{"neq": "canceled"}},
+		"or": []any{
+			map[string]any{"title": map[string]any{"containsIgnoreCase": "voice"}},
+			map[string]any{"description": map[string]any{"containsIgnoreCase": "voice"}},
+		},
+	}, filter)
 }

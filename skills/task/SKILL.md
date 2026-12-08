@@ -381,7 +381,13 @@ its own answer.
   `DECISION:`) or a Q&A log entry never replaces it. A reply of only `Logged.` or "I sent
   this answer to the reviewer" is no answer: the user cannot see the peer or the log.
 - **Plain words in chat.** Never use a plan item id (`S3`, `M4`, `U18`, `Q8`) alone. Say
-  what the item is in plain words; the id may follow in parentheses.
+  what the item is in plain words; the id may follow in parentheses. Never use a term that
+  the plan, the pair or you coined: use the user's or the code's word, or define it inline.
+  Every question opens with one plain line of context.
+- **A flow question gets steps.** "What is the flow", "how does it work", "when does X
+  happen" → numbered steps only, one actor and action per step, at most 10 lines, no
+  `file:line` refs unless asked. A when/what/why question: the first sentence holds the
+  time, the item or the reason.
 
 ## Never move the user's focus unless asked (MUST FOLLOW)
 
@@ -528,8 +534,8 @@ APPROVE ONLY CRITICAL DECISIONS." Nothing else stops the task.
    - destroys data or cannot be undone: drop data, force-push over another person's
      work, delete a branch or an env, rewrite shared history;
    - touches production: a deploy, a prod config or data change, a run against prod;
-   - changes the scope beyond the ticket and the user's words, or adds a `Not requested`
-     item;
+   - changes the scope beyond the ticket and the user's words, or adds an unrequested
+     addition (an `Add …?` plan question);
    - reverses an explicit user decision (*User decisions log*);
    - breaks a released contract, or drops a backward-compatibility path, even inside a
      change the user asked for;

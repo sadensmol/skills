@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sadensmol/autopilot/internal/gate/profile"
 	"github.com/sadensmol/autopilot/tests"
 )
 
@@ -196,6 +197,10 @@ func TestCheckProducts(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(root, "wiki"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(root, "blog", "go.mod"), []byte("module blog\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	withProfile(t)
 	fakeLinear := tests.NewFakeLinear(t)
 	fakeLinear.On("TeamByKey", func(map[string]any) tests.LinearReply {
 		return tests.LinearReply{Data: map[string]any{"teams": map[string]any{"nodes": []map[string]any{{"id": "t1", "key": "ABC", "name": "Abc"}}}}}
@@ -220,7 +225,7 @@ func TestCheckProducts(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	want := []string{
 		"#blog: channel ok; project blog ok; repo blog ok",
-		"#news: channel ok; project: none; repo news ok",
+		"#news: channel ok; project: none; repo news missing (no usable profile for `news`: no go.mod in news: no usable test profile)",
 		"#shop: channel missing (the bot is not a member of `#shop`); project shop missing (no Linear project `shop` in team ABC); repo shop missing (no repo folder for `shop`)",
 		"#wiki: channel missing (no Slack channel `#wiki`); project wiki ok; repo wiki missing (repo folder for `wiki` is not a git checkout)",
 	}
@@ -239,8 +244,12 @@ func TestCheckProducts(t *testing.T) {
 	}
 
 	_, okDir := newWorkspace(t, map[string]string{"blog": project("blog", "ABC", "")})
-	if out, err := exec.Command("git", "init", "-q", filepath.Join(filepath.Dir(filepath.Dir(okDir)), "blog")).CombinedOutput(); err != nil {
+	okRepo := filepath.Join(filepath.Dir(filepath.Dir(okDir)), "blog")
+	if out, err := exec.Command("git", "init", "-q", okRepo).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v: %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(okRepo, "go.mod"), []byte("module blog\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	out.Reset()
 	if got := checkProducts([]string{"--settings", okDir, "--endpoint", fakeLinear.URL(), "--slack-api", fakeSlack.Server.URL + "/api/"}, &out, &errOut); got != exitOK {
@@ -249,6 +258,20 @@ func TestCheckProducts(t *testing.T) {
 	if got := checkProducts([]string{}, &out, &errOut); got != exitUsage {
 		t.Fatalf("missing flag: code %d", got)
 	}
+}
+
+// withProfile replaces the profile check of check-products with one that needs only a go.mod, so the test does not
+// depend on the runtimes on PATH.
+func withProfile(t *testing.T) {
+	t.Helper()
+	prev := usableProfile
+	usableProfile = func(dir string, _ map[string]string) (profile.Profile, error) {
+		if _, err := os.Stat(filepath.Join(dir, "go.mod")); err != nil {
+			return profile.Profile{}, fmt.Errorf("no go.mod in %s: %w", dir, profile.ErrNoProfile)
+		}
+		return profile.Profile{}, nil
+	}
+	t.Cleanup(func() { usableProfile = prev })
 }
 
 func TestServe_RefusesMissingSettingsFolder(t *testing.T) {

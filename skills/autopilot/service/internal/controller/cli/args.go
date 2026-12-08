@@ -129,20 +129,58 @@ var specs = map[string]verbSpec{
 	socket.VerbTestAnswer: testReplySpec(socket.VerbTestAnswer, "answer"),
 	socket.VerbTestBug:    testReplySpec(socket.VerbTestBug, "one-line summary", "why it is a bug"),
 	socket.VerbRequestAnswer: testReplySpec(socket.VerbRequestAnswer, "answer or question"),
-	socket.VerbRequestIssue:  testReplySpec(socket.VerbRequestIssue, "issue title"),
-	socket.VerbRequestDuplicate: duplicateSpec(socket.VerbRequestDuplicate),
-	socket.VerbTestDuplicate:    duplicateSpec(socket.VerbTestDuplicate),
-	socket.VerbOpenIssues: {
-		usage: "autopilot open-issues <reply id>",
+	socket.VerbRequestIssue: {
+		usage:      `autopilot request-issue <reply id> "<issue title>" [--after <KEY> ...] [--more]`,
+		valueFlags: []string{"after"},
+		boolFlags:  []string{"more"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			req, err := testReplySpec(socket.VerbRequestIssue, "issue title").build(pos, nil)
+			if err != nil {
+				return socket.Request{}, err
+			}
+			for _, key := range flags["after"] {
+				if strings.TrimSpace(key) == "" {
+					return socket.Request{}, fmt.Errorf("--after needs an issue key: %w", errArgs)
+				}
+				req.After = append(req.After, strings.TrimSpace(key))
+			}
+			req.More = len(flags["more"]) > 0
+			return req, nil
+		},
+	},
+	socket.VerbRequestReopen: {
+		usage: "autopilot request-reopen <slack message link>",
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
 			if err := exactly(1)(pos); err != nil {
 				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbRequestReopen, URL: pos[0]}, nil
+		},
+	},
+	socket.VerbRequestIssues: {
+		usage: `autopilot request-issues <reply id> ["<word>"]`,
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if len(pos) < 1 || len(pos) > 2 {
+				return socket.Request{}, errArgs
 			}
 			id, err := strconv.ParseInt(pos[0], 10, 64)
 			if err != nil || id <= 0 {
 				return socket.Request{}, fmt.Errorf("the reply id must be a positive number: %w", errArgs)
 			}
-			return socket.Request{Verb: socket.VerbOpenIssues, ID: id}, nil
+			req := socket.Request{Verb: socket.VerbRequestIssues, ID: id}
+			if len(pos) == 2 {
+				req.Text = strings.TrimSpace(pos[1])
+			}
+			return req, nil
+		},
+	},
+	socket.VerbIssue: {
+		usage: "autopilot issue <KEY>",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if err := exactly(1)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbIssue, Key: pos[0]}, nil
 		},
 	},
 	socket.VerbRequestTest: {
@@ -231,28 +269,6 @@ func repoSHASpec(verb string) verbSpec {
 	}
 }
 
-// duplicateSpec takes a reply id, the key of the open issue the message repeats, and, when the message adds something,
-// that information.
-func duplicateSpec(verb string) verbSpec {
-	return verbSpec{
-		usage: fmt.Sprintf(`autopilot %s <reply id> <KEY> ["<what the message adds>"]`, verb),
-		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
-			if len(pos) < 2 || len(pos) > 3 {
-				return socket.Request{}, errArgs
-			}
-			id, err := strconv.ParseInt(pos[0], 10, 64)
-			if err != nil || id <= 0 {
-				return socket.Request{}, fmt.Errorf("the reply id must be a positive number: %w", errArgs)
-			}
-			req := socket.Request{Verb: verb, ID: id, Key: strings.ToUpper(strings.TrimSpace(pos[1]))}
-			if len(pos) == 3 {
-				req.Text = pos[2]
-			}
-			return req, nil
-		},
-	}
-}
-
 // testReplySpec takes a reply id and one or two texts; the second text goes to Body.
 func testReplySpec(verb string, texts ...string) verbSpec {
 	var usage strings.Builder
@@ -333,6 +349,7 @@ func buildAsk(pos []string, flags map[string][]string) (socket.Request, error) {
 // parse splits args into positionals and flags: `--name value` or `--name=value`, in any position.
 func parse(spec verbSpec, args []string) ([]string, map[string][]string, error) {
 	isValue := func(n string) bool { return contains(spec.valueFlags, n) }
+	isBool := func(n string) bool { return contains(spec.boolFlags, n) }
 	var pos []string
 	flags := map[string][]string{}
 	for i := 0; i < len(args); i++ {
@@ -342,6 +359,10 @@ func parse(spec verbSpec, args []string) ([]string, map[string][]string, error) 
 			continue
 		}
 		name, value, hasValue := strings.Cut(arg[2:], "=")
+		if isBool(name) && !hasValue {
+			flags[name] = append(flags[name], "true")
+			continue
+		}
 		if !isValue(name) {
 			return nil, nil, fmt.Errorf("unknown flag --%s: %w", name, errArgs)
 		}

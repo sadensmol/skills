@@ -71,6 +71,8 @@ To update, pass `id` plus only the fields you're changing. Common fields:
 - `title`, `description` (markdown), `priority` (0–4).
 - `labels` — array of label names or ids. Replaces the set; fetch existing first if you need to add.
 - `project`, `cycle`, `parent` (parent issue id/identifier).
+- A duplicate: save `duplicateOf` first, then set the `duplicate`-type state in a second
+  call. Linear refuses that state in the same call as the relation.
 
 Always confirm with the user before changing `state`/`assignee` on an issue you didn't just create — these are visible to the team.
 

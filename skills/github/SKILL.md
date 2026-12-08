@@ -1,7 +1,7 @@
 ---
 name: sadensmol-github
 description: |
-  GitHub integration and repository management. Use when working with GitHub repositories, reading documentation from GitHub, fetching file contents, managing pull requests, issues, or any GitHub-related tasks. Also covers stacked pull requests — creating a PR chain with explicit `--base`, restacking with `git rebase --update-refs`, and merging the stack bottom-up.
+  GitHub integration and repository management. Use when working with GitHub repositories, reading documentation from GitHub, fetching file contents, managing pull requests, issues, or any GitHub-related tasks. Also use before creating or renaming a repository (`gh repo create`, `gh repo rename`), to pick its name and its public/private visibility. Also covers stacked pull requests — creating a PR chain with explicit `--base`, restacking with `git rebase --update-refs`, and merging the stack bottom-up.
 ---
 
 # GitHub Integration
@@ -34,6 +34,40 @@ changelog for partners) is a short public summary. It is not an engineering diff
   doc-site changes, "documentation only" notes, and any internal reasoning.
 - **Deliver** only the description text, ready to paste. No analysis, range notes or
   follow-up remarks around it.
+
+## Repository names and visibility (MUST FOLLOW)
+
+These rules apply to every repository you create or rename under the user's own GitHub
+account. A workspace organisation names its project repos by its own rules
+(`sadensmol-project`).
+
+**Shape:** `<category>_<name>`. An underscore separates the category from the name. Inside
+the name, join words with hyphens, in lower case: `learning_system-design`, `test_git-backup`.
+Never `article-go-gems` (hyphen after the category) or `test_url_shortener` (underscores
+inside the name).
+
+| Category | Holds | Visibility |
+|---|---|---|
+| `work_` | the private repo of one workspace: `work_<workspace>` | always private |
+| `test_` | a take-home or interview task, named after the company (`test_acme`); a sandbox to try a tool (`test_git`) | always public |
+| `learning_` | notes and code from study of one subject (`learning_go`) | always public |
+| `practice_` | exercises (`practice_algorithms`) | always public |
+| `article_` | the code of one article (`article_go-gems-1`) | always public |
+| `plan_` | a study or work plan (`plan_deep-learning`) | always public |
+| `game_` | a game | ask the user |
+| no prefix | a standalone product, tool or site (`blogger`, `example.com`) | ask the user |
+
+A fork keeps the upstream name.
+
+**Before you create a repository, ask the user when any of these is true:**
+
+- The category is not clear, or the repo fits two categories.
+- The name has no clear short form.
+- The visibility is not fixed by the table above.
+- The user asked for a visibility that is different from the table.
+
+Ask one short question that shows the proposed name and visibility. When the table fixes both
+and the name is clear, create the repo and do not ask.
 
 ## Reading Files from GitHub
 

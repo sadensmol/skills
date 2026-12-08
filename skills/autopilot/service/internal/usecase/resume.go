@@ -11,7 +11,7 @@ import (
 const maxResumes = 2
 
 // Resume takes a run out of the blocked phase on the owner's word: it restores the phase before the block,
-// resets the gate and review loop counters, posts one thread line and wakes the run session. While an ask is
+// resets the gate and review loop counters and wakes the run session. It posts nothing to the thread. While an ask is
 // open Linear stays with the ask, which restores the status of the phase when it closes.
 func (s *Status) Resume(ctx context.Context, key domain.IssueKey) error {
 	defer s.d.Guard.LockRun(key)()
@@ -37,10 +37,6 @@ func (s *Status) Resume(ctx context.Context, key domain.IssueKey) error {
 	}
 	askOpen, err := s.askOpen(ctx, key)
 	if err != nil {
-		return err
-	}
-	// the thread line goes first: a failed post leaves the run blocked, so a retry works
-	if err := s.postLine(ctx, run, fmt.Sprintf("▶️ %s resumed: back to %s.", key, run.PreviousPhase)); err != nil {
 		return err
 	}
 	if err := s.d.Runs.ResetLoops(ctx, key, domain.LoopGate, domain.LoopReview); err != nil {

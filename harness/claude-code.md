@@ -16,6 +16,13 @@ as in a fresh subagent or after compaction.
 `AskUserQuestion`. Up to 4 questions per call, 2-4 options each, `multiSelect` when the
 choices are not exclusive. Options carry an optional `preview` for side-by-side comparison.
 
+**Inside agterm, a big question goes to the agterm ask dialog (MUST FOLLOW).** When
+`AGTERM_ENABLED=1` and the question with its context is longer than 3 lines, never use
+`AskUserQuestion` or chat text. Read `harness/README.md` → *ask-user inside agterm* first
+(`<router dir>/../../harness/README.md`; the router dir is printed above the router rules).
+Run the blocking `agtermctl ask` with `Bash` `run_in_background: true`: you are re-invoked
+when the user answers, with no 600000 ms limit. Then read the answer from its output.
+
 ## track-todos
 
 Not available in this build. Keep the plan in your reply text instead, and do not claim a

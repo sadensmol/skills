@@ -212,6 +212,21 @@ func (s *WorkTestSuite) TestCLI_CriteriaCheckUsesTheRepoLanguage() {
 	s.Contains(errOut, "c1: test t1 JUnit name")
 }
 
+func (s *WorkTestSuite) TestCLI_CriteriaCheckUsesTheProfileOfTheTestFilesFolder() {
+	s.write(filepath.Join(s.repo, "go.mod"), "module example.com/x\n")
+	s.write(filepath.Join(s.repo, "web", "package.json"), `{"scripts":{"test":"vitest run"},"devDependencies":{"vitest":"^5.1.2"}}`)
+	s.write(filepath.Join(s.repo, "web", "src", "assets.qa.test.ts"), "")
+	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["web/src/assets.qa.test.ts"]}`)
+	file := s.writeCriteria(`{"criteria":[{"id":"c1","text":"x","has_inputs":true,"tests":[` +
+		`{"id":"t1","level":"unit","kind":"happy","file":"web/src/assets.qa.test.ts","junit_name":"src/assets.qa.test.ts > logo > is saved"},` +
+		`{"id":"t2","level":"unit","kind":"negative","file":"web/src/assets.qa.test.ts","junit_name":"src/assets.qa.test.ts > logo > keeps the name"}]}]}`)
+
+	code, out, errOut := s.cli("criteria", "check", file, "--repo", s.repo, "--base", s.base)
+
+	s.Equal(0, code, errOut)
+	s.Contains(out, "criteria ok")
+}
+
 func (s *WorkTestSuite) TestCLI_CriteriaCheckUsageAndMissingRepoProfile() {
 	file := s.writeCriteria(`{"criteria":[]}`)
 

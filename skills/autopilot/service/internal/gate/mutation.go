@@ -41,9 +41,10 @@ func mutationCheck(ctx context.Context, det Detected, dirs profile.Dirs, compare
 	return result
 }
 
-// changedFiles lists the files that the change since its merge base with compare adds or modifies.
+// changedFiles lists the files in dir that the change since its merge base with compare adds or modifies, relative
+// to dir: the test folder of a repo can be one of its subfolders.
 func changedFiles(ctx context.Context, dir, compare, sha string) ([]string, error) {
-	raw, err := gitRaw(ctx, dir, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=d", "--end-of-options", fmt.Sprintf("%s...%s", compare, sha))
+	raw, err := gitRaw(ctx, dir, "diff", "--name-only", "-z", "--relative", "--no-renames", "--diff-filter=d", "--end-of-options", fmt.Sprintf("%s...%s", compare, sha))
 	if err != nil {
 		return nil, fmt.Errorf("cannot list the changed files: %w", err)
 	}

@@ -45,8 +45,7 @@ func (s *ResumeTestSuite) TestResumeRestoresThePreviousPhaseResetsLoopsAndPostsA
 	s.Zero(loops[domain.LoopGate])
 	s.Zero(loops[domain.LoopReview])
 	s.Equal("st-In Progress", s.stateChanges()[len(s.stateChanges())-1])
-	s.Require().Len(s.slack.Posts(), posts+1)
-	s.Equal("▶️ ACM-9 resumed: back to implementing.", s.lastText())
+	s.Len(s.slack.Posts(), posts, "a resume posts nothing to the thread")
 	s.NoError(uc.Move(s.Ctx, statusRunKey, "qa"), "a resumed run moves again")
 }
 
@@ -108,11 +107,6 @@ func (s *ResumeTestSuite) TestResumeWhileAnAskIsOpenLeavesLinearToTheAsk() {
 	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
 	s.Require().NoError(err)
 	s.Equal(domain.Phase("implementing"), run.Phase)
-}
-
-func (s *ResumeTestSuite) lastText() string {
-	posts := s.slack.Posts()
-	return posts[len(posts)-1].Text
 }
 
 func (s *ResumeTestSuite) TestThirdResumeOfTheSameRunIsRefusedAndTheOwnerIsTold() {

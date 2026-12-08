@@ -13,7 +13,6 @@ import (
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/repository"
-	"github.com/sadensmol/autopilot/internal/slackpost"
 	"github.com/sadensmol/autopilot/internal/usecase"
 )
 
@@ -163,7 +162,6 @@ func (s *ResourceTestSuite) SetupTest() {
 		Sampler:     s.device,
 		Processes:   s.device,
 		Runs:        s.runs,
-		Slack:       slackpost.NewPoster(s.slack.API()),
 		Waker:       s.waker,
 		Tests:       s.tests,
 		Steps:       s.steps,
@@ -201,8 +199,7 @@ func (s *ResourceTestSuite) TestABusyDevicePausesTheNewestRunsOneATickAndNeverTh
 
 	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: domain.PauseStep, newRunKey: domain.PauseStep}, s.pauses())
 	s.Empty(s.device.stopped)
-	s.Len(s.texts(), 2)
-	s.Contains(s.texts()[0], "ACM-3 pauses after its current step")
+	s.Empty(s.texts(), "a pause posts nothing to the thread")
 }
 
 func (s *ResourceTestSuite) TestCriticalMemoryFreezesTheProcessesOfTheNewestRun() {
@@ -489,7 +486,7 @@ func (s *ResourceTestSuite) TestAnOwnersTestFreezesTheQARunAndStopsItsGate() {
 	s.ElementsMatch([]int{101, 102}, s.device.killed)
 	resp := <-gate
 	s.Equal(socket.CodePaused, resp.Code, resp.Error)
-	s.Contains(s.texts(), "⏸️ ACM-1 waits for the QA lane: the owner tests widgets-app on the device. Its session is closed to free the memory, and it starts again when the test ends.")
+	s.Empty(s.texts(), "a QA lane wait posts nothing to the thread")
 }
 
 func (s *ResourceTestSuite) TestAnOwnersTestStopsARedProofOutsideQA() {
