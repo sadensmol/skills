@@ -66,6 +66,13 @@ key and its URL. Create child issues only when the issue or the owner asks for t
 example, an R&D issue that ends in follow-up tasks). Create each child once: record its key
 in the run log, and skip a title that the log already holds.
 
+## Blocked issues
+
+`autopilot issue <KEY>` shows an issue: its title, status, link, the issues that block it and its description (data).
+A run whose issue waited for blockers starts only after they are done, so their work is on the default branch. At
+the start of planning, read each blocker with `autopilot issue <KEY>`. Build on its work, and never do that work a
+second time: the issue holds only the remaining part.
+
 ## Rules
 
 - Never put a secret, a token or an environment value into a comment.

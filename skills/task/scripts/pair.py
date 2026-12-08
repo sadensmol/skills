@@ -733,6 +733,35 @@ def cmd_send(args: argparse.Namespace) -> int:
     return deliver(base, cfg, to, rec)
 
 
+# how long an automatic reviewer restart waits for each step (the restart-reviewer default)
+HEAL_WAIT_SECONDS = 30
+
+
+def heal_reviewer(base: Path, rec: dict) -> dict:
+    """Restart a dead or unbound OpenCode reviewer; it then gets the queued backlog."""
+    try:
+        result = restart_reviewer(base, HEAL_WAIT_SECONDS)
+    except PairError as exc:
+        cfg = load_config(base)
+        mark_blocked(cfg, "reviewer")
+        try:
+            ctl("notify", f"Pair reviewer is down and its restart failed: {exc}",
+                "--title", "Pair reviewer down")
+        except (PairError, OSError, subprocess.TimeoutExpired) as notify_exc:
+            print(f"pair.py: agterm notify failed: {notify_exc}", file=sys.stderr)
+        raise PairError(f"REVIEWER DOWN: the reviewer was dead or unbound and its automatic "
+                        f"restart failed: {exc}. Message pair#{rec['id']} stays queued. Tell "
+                        "the user now, in its own chat line, with this error (pair.md, "
+                        "Reviewer health, step 4).") from exc
+    if not result["restarted"]:
+        # another caller's restart may have flushed before this message was written
+        flush_opencode(base, load_config(base), "reviewer")
+    with bus_lock(base) as state:
+        # the restart dropped the pending request; the backlog it delivered holds this one
+        track_pending(state, rec)
+    return {"restarted_reviewer": True, **result}
+
+
 def held_weight(held: list[dict]) -> int:
     """How many items the held FYIs make: each landed file counts once."""
     landed = {f for h in held if h["b"].startswith("LANDED:") for f in landed_files(h["b"])}
@@ -769,9 +798,14 @@ def release_held(base: Path, role: str) -> dict | None:
         return append_record(base, state, held[0]["from"], role, merge_held(held))
 
 
-def deliver(base: Path, cfg: dict, to: str, rec: dict) -> int:
+def deliver(base: Path, cfg: dict, to: str, rec: dict, heal: bool = True) -> int:
     """Wake the recipient of a message already in the journal."""
     if cfg["roles"][to]["kind"] == "opencode":
+        if heal and to == "reviewer" and not (cfg["opencode"].get("session") and opencode_up(cfg)):
+            # never prompt a dead or unbound reviewer: restart it, and the restart delivers
+            print(json.dumps({"sent": rec["id"], "delivered": True,
+                              **heal_reviewer(base, rec)}))
+            return 0
         try:
             flush_opencode(base, cfg, to)
         except PairError:
@@ -818,9 +852,10 @@ def note_landed(base: Path, cfg: dict, payload: dict) -> None:
     if rec is None:
         return
     with contextlib.redirect_stdout(io.StringIO()):
-        # hook stdout is read by Claude Code; a failed wake leaves it queued
+        # hook stdout is read by Claude Code; a failed wake leaves it queued, and the
+        # writer's next send restarts a dead reviewer where the writer sees the result
         with contextlib.suppress(PairError):
-            deliver(base, cfg, "reviewer", rec)
+            deliver(base, cfg, "reviewer", rec, heal=False)
 
 
 def uses_threads(cfg: dict, role: str) -> bool:
@@ -2207,16 +2242,24 @@ def reviewer_command(base: Path, cfg: dict, reopen: bool) -> str:
             json.dumps(reviewer_opencode_config(record_stage(cfg)), indent=2) + "\n")
         cfg["roles"]["reviewer"]["agent"] = agent = REVIEWER_AGENT
         save_config(base, cfg)
-        # --prompt starts opencode straight in a session, never on its start screen;
-        # --session resumes the reviewer that `fresh --then finish` keeps
-        resume = (f"--session {shlex.quote(cfg['reviewer_resume'])} "
-                  if reopen and cfg.get("reviewer_resume") else "")
+        # --prompt starts opencode straight in a session, never on its start screen.
+        # --session resumes the reviewer that `fresh --then finish` keeps; opencode drops
+        # --prompt there, so start_reviewer sends that brief over HTTP
+        resume = resumed_reviewer(cfg, reopen)
+        opening = f"--session {shlex.quote(resume)}" if resume else f"--prompt {brief_arg}"
         start = (f"export OPENCODE_CONFIG={shlex.quote(str(root / 'opencode-reviewer.json'))}\n"
                  f"exec opencode --auto --agent {agent} --port {cfg['opencode']['port']} "
-                 f"{resume}--prompt {brief_arg}")
+                 f"{opening}")
     script = root / "reviewer-start.sh"
     script.write_text(f"#!/bin/sh\n{start}\n", encoding="utf-8")
     return f"sh {shlex.quote(str(script))}"
+
+
+def resumed_reviewer(cfg: dict, reopen: bool) -> str | None:
+    """The OpenCode reviewer session a re-open resumes, or None for a new one."""
+    if not reopen or cfg["roles"]["reviewer"]["kind"] != "opencode":
+        return None
+    return cfg.get("reviewer_resume")
 
 
 def new_opencode_session(cfg: dict, base: Path) -> str | None:
@@ -2274,8 +2317,14 @@ def start_reviewer(base: Path, cfg: dict, sid: str, reopen: bool, wait_seconds: 
                     or not node.get("splitForegroundShell")):
                 raise
 
-    cfg["opencode"]["session"] = wait_until(lambda: new_opencode_session(cfg, base),
-                                            "the opencode session", wait_seconds * 2)
+    resume = resumed_reviewer(cfg, reopen)
+    if resume:
+        # a resumed session gets no new activity until its brief arrives: bind it by id
+        wait_until(lambda: opencode_up(cfg), "the opencode server", wait_seconds * 2)
+        cfg["opencode"]["session"] = resume
+    else:
+        cfg["opencode"]["session"] = wait_until(lambda: new_opencode_session(cfg, base),
+                                                "the opencode session", wait_seconds * 2)
     if cfg["roles"]["writer"]["kind"] == "opencode":
         # `stage` and a re-open resume the writer in this session
         cfg["opencode_session"] = cfg["opencode"]["session"]
@@ -2285,6 +2334,9 @@ def start_reviewer(base: Path, cfg: dict, sid: str, reopen: bool, wait_seconds: 
         if REVIEWER_AGENT not in agents:
             raise PairError(f"the opencode reviewer started without the {REVIEWER_AGENT} agent "
                             "(OPENCODE_CONFIG not applied); it runs the default agent and model")
+    if resume:
+        brief_text = (pair_dir(base) / "reviewer-brief.txt").read_text(encoding="utf-8")
+        prompt_session(cfg, resume, brief_text, REVIEWER_AGENT)
 
     for role in ROLES:
         if cfg["roles"][role]["kind"] == "opencode":
@@ -2370,21 +2422,25 @@ def close_threads_of(base: Path, session: str | None) -> list[str]:
 
 
 def cmd_restart_reviewer(args: argparse.Namespace) -> int:
-    """Kill a dead or stuck reviewer and start it again in its pane with the catch-up brief."""
     base = resolve_base(args.base)
-    cfg = load_config(base)
     if args.check:
-        print(json.dumps({"alive": reviewer_alive(base, cfg)}))
+        print(json.dumps({"alive": reviewer_alive(base, load_config(base))}))
         return 0
+    print(json.dumps(restart_reviewer(base, args.wait_seconds)))
+    return 0
+
+
+def restart_reviewer(base: Path, wait_seconds: float) -> dict:
+    """Kill a dead or stuck reviewer and start it again in its pane with the catch-up brief."""
+    cfg = load_config(base)
     seen = cfg.get("reviewer_generation", 0)
     with open(pair_dir(base) / "restart.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         cfg = load_config(base)
         if cfg.get("reviewer_generation", 0) != seen:
             # another caller restarted it while this one waited for the lock
-            print(json.dumps({"restarted": False, "opencode_session": cfg["opencode"]["session"],
-                              "reason": "already restarted by another caller"}))
-            return 0
+            return {"restarted": False, "opencode_session": cfg["opencode"]["session"],
+                    "reason": "already restarted by another caller"}
         sid = cfg.get("agterm_session")
         if not sid:
             raise PairError("no agterm session in .pair/config.json (pair.py launch sets it)")
@@ -2405,15 +2461,14 @@ def cmd_restart_reviewer(args: argparse.Namespace) -> int:
         save_config(base, cfg)
         try:
             wait_until(lambda: not runs(find_session(sid).get("splitForeground"), kind),
-                       "the reviewer pane to return to its shell", args.wait_seconds)
+                       "the reviewer pane to return to its shell", wait_seconds)
         except PairError:
             pass  # start_reviewer retypes the start line into a pane that lost it
-        start_reviewer(base, cfg, sid, True, args.wait_seconds)
+        start_reviewer(base, cfg, sid, True, wait_seconds)
         cfg["reviewer_generation"] = seen + 1
         save_config(base, cfg)
-    print(json.dumps({"restarted": True, "killed": killed, "closed_threads": closed,
-                      "opencode_session": cfg["opencode"]["session"]}))
-    return 0
+    return {"restarted": True, "killed": killed, "closed_threads": closed,
+            "opencode_session": cfg["opencode"]["session"]}
 
 
 THREAD_STATUSES = ("open", "agreed", "disputed", "closed")

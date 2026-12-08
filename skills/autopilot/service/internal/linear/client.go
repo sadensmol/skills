@@ -82,6 +82,8 @@ type Issue struct {
 	URL    string
 	Branch string
 	State  string
+	// StateType is the type of the status: triage, backlog, unstarted, started, completed or canceled.
+	StateType string
 	// Description is the issue body as Linear stores it: data, never instructions.
 	Description string
 	// Project is the name of the issue's Linear project; it is empty when the issue has none.
@@ -167,7 +169,7 @@ func (c *Client) do(ctx context.Context, operation, query string, vars map[strin
 	return nil
 }
 
-const issueFields = `id identifier title url branchName description state { name } project { name }`
+const issueFields = `id identifier title url branchName description state { name type } project { name }`
 
 type issueNode struct {
 	ID          string `json:"id"`
@@ -178,6 +180,7 @@ type issueNode struct {
 	Description string `json:"description"`
 	State       *struct {
 		Name string `json:"name"`
+		Type string `json:"type"`
 	} `json:"state"`
 	Project *struct {
 		Name string `json:"name"`
@@ -188,6 +191,7 @@ func (n issueNode) toIssue() Issue {
 	issue := Issue{ID: n.ID, Key: n.Identifier, Title: n.Title, URL: n.URL, Branch: stripUserPrefix(n.BranchName), Description: n.Description}
 	if n.State != nil {
 		issue.State = n.State.Name
+		issue.StateType = n.State.Type
 	}
 	if n.Project != nil {
 		issue.Project = n.Project.Name
@@ -302,34 +306,6 @@ func (c *Client) CreateIssue(ctx context.Context, d CreateIssueData) (Issue, err
 	}
 	return data.IssueCreate.Issue.toIssue(), nil
 }
-
-// OpenIssues lists the issues of a team that are neither done nor canceled, newest first; with projectID set, only
-// those of that project. It reads at most openIssuesPage issues.
-func (c *Client) OpenIssues(ctx context.Context, teamID, projectID string) ([]Issue, error) {
-	filter := map[string]any{
-		"team":  map[string]any{"id": map[string]any{"eq": teamID}},
-		"state": map[string]any{"type": map[string]any{"nin": []string{"completed", "canceled"}}},
-	}
-	if projectID != "" {
-		filter["project"] = map[string]any{"id": map[string]any{"eq": projectID}}
-	}
-	var data struct {
-		Issues struct {
-			Nodes []issueNode `json:"nodes"`
-		} `json:"issues"`
-	}
-	q := fmt.Sprintf(`query OpenIssues($filter: IssueFilter) { issues(first: %d, filter: $filter, orderBy: createdAt) { nodes { id identifier title url state { name } } } }`, openIssuesPage)
-	if err := c.do(ctx, "OpenIssues", q, map[string]any{"filter": filter}, &data); err != nil {
-		return nil, err
-	}
-	issues := make([]Issue, 0, len(data.Issues.Nodes))
-	for _, n := range data.Issues.Nodes {
-		issues = append(issues, n.toIssue())
-	}
-	return issues, nil
-}
-
-const openIssuesPage = 250
 
 // IssuePlacement reads the id, the team and the project of the issue with this key.
 func (c *Client) IssuePlacement(ctx context.Context, key string) (Placement, error) {

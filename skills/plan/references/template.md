@@ -1,9 +1,14 @@
 # Plan template
 
-Copy the block below. Keep the eight `##` headings in order. Omit optional sub-sections
-and detail blocks that do not apply. Replace placeholders with task facts.
-Use `<details>` with `<summary>` for closed detail blocks inside the Markdown file.
-Leave blank lines around their Markdown content. Do not add `open` or write an HTML page.
+Copy the block below. Keep the `##` headings in this order. Omit `## Open disagreements`
+and `## Subtasks` when they do not apply, and omit every optional block that does not apply. Replace
+placeholders with task facts. Use `<details>` with `<summary>` for closed blocks, with
+blank lines around their Markdown content. Do not add `open` or write an HTML page.
+
+The reviewer reads only the visible text. It must hold everything they need to approve
+or change the plan: the problem, what "done" means, what can go wrong, what they must
+decide and the approach. Everything else is reference for the implementer and goes into a
+closed block.
 
 ````markdown
 # <ISSUE-ID> — <title>
@@ -17,30 +22,29 @@ Status: draft · Stage: PLAN · Mode: single | pair · Updated: <YYYY-MM-DD>
 **Evidence:** <the strongest observation, with a source link or reference.>
 **Proof:** PROVED | NOT REPRODUCED | NOT A PROBLEM
 
-## Scope and acceptance
+## Done when
 
-**Included**
-- <behaviour or capability this task changes>
+| Id | Observable outcome | Proven by |
+|---|---|---|
+| AC1 | <what a user, caller or operator sees, with input and result when useful> | [V1] |
+| AC2 | <outcome> | manual — <how> |
 
-**Excluded**
-- <nearby behaviour or capability this task leaves out>
+## Risks and gaps
 
-**Acceptance**
-1. [ ] <observable outcome, with input and expected result when useful>
-2. [ ] <observable outcome>
+- **<short name>** — <what can go wrong or what is missing, and its impact>. <What the
+  plan does about it, or "accepted">. <Link: [S2], [Q1] or [U1].>
 
 ## Open questions
 
 ### Q1 — <topic> (<YYYY-MM-DD>, PLAN)
 
-<One concrete question, why it matters, and the effect on scope or acceptance.>
-
-- recommendation: <answer and short reason>
+- question: <one concrete question the user can answer in one line>
+- recommendation: <answer> — <short reason>
 - assumed: <the answer this plan uses>
-- affects: <step ids or section names that change if the answer differs>
+- affects: <item ids that change if the answer differs>
 
 <details>
-<summary>Question details</summary>
+<summary>Q1 details</summary>
 
 - options: <alternatives and their effects>
 - checked: <sources read and any access blocker>
@@ -48,57 +52,85 @@ Status: draft · Stage: PLAN · Mode: single | pair · Updated: <YYYY-MM-DD>
 
 </details>
 
-## Proposed solution and decisions
+<details>
+<summary>Answered questions</summary>
 
-<The proposed changes in plain words. Explain the before/after difference.>
+~~Q<n> — <topic>~~ answered: see <Q&A entry>, <U entry>
 
-**Current decisions**
-- [D1] — Model: <the current choice and why it fits>.
-- [U1] — User: <the agreed scope or behaviour and why>.
+</details>
 
-<Name unresolved assumptions with their question links. Show critical risks and mitigations
-here. Add one before/after diagram only when it explains more clearly than words.>
+## Open disagreements
+
+### <topic> (<YYYY-MM-DD>, <pair thread>)
+
+- writer: <position and reason>
+- reviewer: <position and reason>
+- assumed: <the position this plan uses>
+
+## Solution
+
+<The change in plain words: how the system behaves after it, compared with now.>
+
+<Optional: one diagram of the business flow after the change, with plain-word labels.>
+
+**Key decisions**
+- <decision in one line> — <why>. [U1]
+- <decision in one line> — <why>. [D1]
+
+## Subtasks
+
+| Id | Subtask | What it delivers | Steps | Needs |
+|---|---|---|---|---|
+| T1 | <ticket title> | <one plain sentence: the outcome when this subtask is done> | [S1] | none |
+| T2 | <ticket title> | <outcome> | [S2] | [T1] |
+
+<details>
+<summary>Tracker fields</summary>
+
+- [T1]: assignee <name>; estimate <points>; <other tracker fields>
+- [T2]: assignee <name>; estimate <points>; <other tracker fields>
+
+</details>
 
 ## Implementation
 
-### S1 — <short action and outcome>
+### S1 — <outcome of the step, in business words>
 
-<What changes and how. Use plain words.>
+<One or two plain sentences: what changes for the system. No code names.>
 
 <details>
 <summary>S1 details</summary>
 
 - where: `repo/path:symbol`
+- how: <technical notes the implementer needs: names, queries, edge handling>
 - needs: <step ids, or none>
-- check: [V1] — <concrete test or observation>
+- check: [V1]
 
 </details>
 
-### S2 — <short action and outcome>
+### S2 — <outcome of the step>
 
 <Same shape.>
 
 ## Testing
 
-### Tests to add or extend
+### New coverage
 
-| Id | Test | Add / extend | Type | Scenario → expected result | File / suite | Covers |
-|---|---|---|---|---|---|---|
-| V1 | <behaviour> | <add / extend> | <unit / integration / e2e / manual> | <input or action → observable result> | `repo/path` → `TestName` | Acceptance 1; [S1] |
+| Id | What it proves | Type |
+|---|---|---|
+| V1 | <scenario → expected result, in plain words> | unit / integration / e2e / manual |
 
-### Existing regression tests to run
+### Regression risk
 
-| Id | Behaviour to preserve | Existing test / suite | Why run it |
-|---|---|---|---|
-| V2 | <existing behaviour> | `repo/path` → `TestName` | <connection to the change> |
+- <an existing test that this task changes, removes or weakens, and what it protected>
+- <new behaviour that no automated test covers, and how it is checked instead>
 
 <details>
-<summary>Test commands and setup</summary>
+<summary>Test details</summary>
 
-- [V1]: `<exact command>` — <environment and required setup>
-- [V2]: `<exact command>` — <environment and required setup>
-- Required project checks: <suites and environments from the workspace rules>
-- During implementation: <targeted runs>; at finish: <full CI suite>
+- [V1]: add | extend — `repo/path` → `TestName`; setup: <data, environment>
+- Existing suites to run: <suite> — <why it can catch a regression here>
+- Commands: <exact commands>; during implementation: <targeted runs>; at finish: <full CI suite>
 
 </details>
 
@@ -109,7 +141,7 @@ here. Add one before/after diagram only when it explains more clearly than words
 ## Appendix
 
 <details>
-<summary>Sources and measurements</summary>
+<summary>Sources, measurements and options</summary>
 
 ### Sources
 
@@ -119,24 +151,16 @@ here. Add one before/after diagram only when it explains more clearly than words
 
 ### Measurements
 
-| What | Tool / source | Environment and time window | Command / query | Result | Meaning |
+| Id | What | Tool, environment, time | Command / query | Result | Meaning |
 |---|---|---|---|---|---|
-| <measure> | <tool or panel> | <environment, time> | `<repeatable command or query>` | <value and unit, or specific blocker> | <what it proves> |
-
-</details>
-
-<details>
-<summary>Alternatives and supporting analysis</summary>
+| M1 | <measure> | <tool, env, window> | `<repeatable command>` | <value and unit, or blocker> | <what it proves> |
 
 ### Options
 
 | Option | Advantages | Drawbacks | Verdict |
 |---|---|---|---|
-| <chosen approach> | <benefit> | <cost> | chosen — <reason or decision link> |
+| <chosen approach> | <benefit> | <cost> | chosen — <decision link> |
 | <alternative> | <benefit> | <cost> | rejected — <reason> |
-
-<Relevant project conventions, supporting diagrams, lower-impact risks and mitigations,
-or related ideas outside this task. Include only what helps explain a real choice.>
 
 </details>
 
@@ -174,102 +198,150 @@ none yet
 
 ## Section rules
 
+### Visible text budget (MUST FOLLOW)
+
+| Part | Limit |
+|---|---|
+| Problem | 10 lines, plus the evidence and proof lines |
+| Done when | one row per outcome; one line per cell |
+| Risks and gaps | critical items only; one bullet each, at most 3 lines |
+| Solution text | 15 lines, plus one optional diagram |
+| Key decisions | at most 5 bullets, one line each |
+| Subtasks | one row per subtask; one line per cell |
+| A step body | 2 sentences |
+| New coverage | one row per new behaviour; one line per cell |
+| Regression risk | one bullet per real risk |
+
+Over a limit → cut words, or move the detail into the closed block of that item. In the
+visible text, use no file paths, symbols, SQL, row ids, commands or numbers that the
+reader does not need to judge the plan. Link an item at most once per sentence.
+
 ### Problem
 
-- Aim for less than half a page. Explain the current and expected behaviour, affected
-  users, impact and strongest evidence. Do not repeat these facts in scope or solution.
+- Explain the current and expected behaviour, affected users, impact and strongest
+  evidence. Do not repeat these facts later.
 - A bug gets a proof status and its evidence: `PROVED`, `NOT REPRODUCED` or `NOT A PROBLEM`.
-  A feature names the missing capability instead; omit the bug-status line.
+  A feature names the missing capability instead; omit the proof line.
 - `NOT REPRODUCED`: start implementation with a step to obtain the missing evidence.
   `NOT A PROBLEM`: propose a reply or documentation change, not a code change.
-- Put supporting source lists and measurements in the appendix. Keep a short evidence
-  reference here. Unknown facts become open questions, never assertions.
+- Supporting sources and measurements go to the appendix. Unknown facts become open
+  questions, never assertions.
 
-### Scope and acceptance
+### Done when
 
-- List changed behaviour under Included, not file inventories. Name important boundaries
-  under Excluded. Use `none` when there is no meaningful exclusion.
-- Number acceptance conditions so tests can reference them. State observable results,
-  not implementation tasks. Give every condition a test or explicit verification method.
-- Unrequested additions remain excluded until the user explicitly accepts each one.
-  When any await approval, add `### Not requested` here. General plan approval does not
-  approve them. Do not invent additions to fill the section.
+- This table is the scope. Write no separate list of included or excluded work, and no
+  file inventory.
+- Each `AC<n>` is one observable result: what a user, caller, operator or the data shows,
+  not an implementation task. Ids are stable; never renumber them.
+- `Proven by` names the `V<n>` tests, or `manual — <how>`. Every outcome has one.
+- An outcome that rests on an open question says `(assumes [Q1])`.
+
+### Risks and gaps
+
+The reviewer must see here what the plan cannot show elsewhere. List only items that are
+critical for this task: data loss or corruption, production impact or downtime, money,
+security, compatibility with old data, clients or mixed versions, or a missed requirement.
+
+- **Gap:** work or a check the ticket does not name, but without which the task is unsafe
+  or incomplete. It needs the user's yes → it is also an open question; link it.
+- **Re-evaluate:** a user decision ([U<n>]) or an excluded item that leaves a critical
+  risk. Say the risk in one line and recommend what to do.
+- **Risk:** a critical risk that stays after the change, with its mitigation or
+  `accepted — <why>`.
+- Never list work that is simply not part of the task. Low-impact risks go to the
+  appendix or nowhere. Nothing critical → the single line `none`.
 
 ### Open questions
 
 - Write only unresolved facts or critical choices that need user input. Decide routine
   choices yourself and log them as model decisions.
-- Keep each question, recommendation, assumption and scope effect visible. Put source
-  searches and option detail in its closed block. No open questions: write `none`.
-- Finish the plan using an explicit assumed answer. Tag affected items `(assumes [Q1])`.
-  Order questions by impact. Use the full question and resolution rules in `SKILL.md`.
+- Every addition that the ticket and the user did not ask for is a question here:
+  `Add <what>?`, with the existing mechanism checked first and why it cannot be reused.
+  Its `assumed:` is `not added` until the user says yes; a general plan approval and a
+  `D<n>` never approve it.
+- Keep each question, recommendation, assumption and effect visible. Put options and
+  source searches in its closed block. Order questions by impact. No questions: `none`.
+- An answered question leaves the visible list: one struck line in the closed
+  `Answered questions` block at the end of the section (`SKILL.md` → *Open questions*).
+  Its answer is in the Q&A log, its effect in a `U<n>` decision.
+- Use the full question rules in `SKILL.md`.
 
-### Proposed solution and decisions
+### Open disagreements
 
-- Explain the change without requiring code knowledge. Show critical risks, mitigations
-  and assumptions here, not only in the appendix.
-- Summarize only current decisions that explain scope or solution. Each summary names
-  User, Model or Pair, gives the reason, and links to the full history entry.
-- A summary references an existing decision id; it never defines the id again. Keep full
-  wording and superseded decisions in history. Mark replacements there and link them.
-- Cite project rules before general practices. Put detailed comparisons in the appendix.
-  Keep diagrams optional and use plain words for their labels.
+- Pair mode only: a point the writer and reviewer did not settle. Both positions, the
+  one this plan assumes, one line each. Omit the section when there is none. A settled
+  disagreement leaves the section; its decision is in the log.
+
+### Solution
+
+- Explain the change at the level of business behaviour: what the system does after it,
+  and how that differs from now. No code knowledge needed.
+- Use one diagram when the flow has more than three steps or more than two actors.
+  `flowchart` for business logic, `sequenceDiagram` for calls between services,
+  `stateDiagram-v2` for a status lifecycle. Labels in plain words.
+- `Key decisions` lists only the decisions the reviewer may want to change: the approach,
+  scope trade-offs, user decisions. One line each, with the reason and the id link.
+  Routine model choices stay in the decision log only.
 - For each new table, column, flag, constraint or endpoint, name the existing mechanism
-  that holds the nearest fact (a sibling feature's table or flow), and say in one line why
-  reuse fails. Without that line, reuse the existing mechanism.
+  that holds the nearest fact, and say in one line why reuse fails. Without that line,
+  reuse the existing mechanism. This line goes in the step's closed block.
+
+### Subtasks
+
+- Add the section only when the work splits into separate tickets or pull requests (a
+  story, or a task too big for one review). Omit it otherwise.
+- One visible row per subtask: `T<n>`, the ticket title, one plain sentence on what it
+  delivers, its steps and the subtasks it needs. Order the rows in delivery order.
+- Assignee, estimate and other tracker fields go into the closed block, from the workspace
+  tracker rules. Unknown → ask. Create no tickets before approval.
 
 ### Implementation
 
-- Keep steps in execution order. Each step is small enough to review in one sitting.
-- Keep the action and outcome visible. Put files, symbols, dependencies and concrete
-  checks in its closed block. Every code step references its proving tests by `V<n>`.
-- Add rollout only when deployment order, configuration, migration, flags or rollback
-  require work. State meaningful release constraints visibly; expand command details.
-- For story planning only, add a closed story-split table with `T<n>`, ticket title,
-  steps, assignee, estimate, dependencies and tracker fields. Use the workspace tracker
-  rules. Do not create tickets before approval.
+- Steps in execution order, each small enough to review in one sitting.
+- The heading says the outcome in business words (`Save each bet once`), not the code
+  change (`Add unique index on bet_id`). The body is at most two plain sentences.
+- Everything technical goes into the step's closed block: files and symbols (`where`),
+  technical notes (`how`), dependencies (`needs`) and the `V<n>` tests (`check`).
+- A step that is done keeps its heading with `(done)` and a one-line result; its record
+  goes into the closed block.
+- Add a `### Rollout` step only when deployment order, configuration, migration, flags or
+  rollback need work. Keep release constraints visible in one line each.
 
 ### Testing
 
-- Keep this section visible. Show what tests will be added or extended, not just commands.
-  Each row needs a type, concrete scenario, expected result, exact file/suite and test
-  name, and the acceptance condition and step it proves.
-- Read existing tests before naming locations. Extend the existing suite or parameterized
-  list before adding a new one. A bug fix gets a test that fails before and passes after.
-- Cover each code step and acceptance condition. Include relevant error, edge, retry,
-  concurrency and compatibility scenarios in the same table; avoid duplicate matrices.
-- Check compatibility with old data, clients, callers, configuration and mixed-version
-  deployment when the change affects them. Explain a relevant coverage gap visibly.
-- List existing regression runs separately. Put exact commands, setup and environments
-  in a closed block. Take mandatory checks from the workspace rules, not guesswork.
-- Follow the task test scope: targeted local runs while working, full CI suite at finish.
-- A documentation- or configuration-only task names appropriate verification, or says
-  `No automated tests — <reason>`. Do not create empty tables or unnecessary tests.
+- `New coverage` lists one `V<n>` row per new or changed behaviour: the scenario and its
+  expected result in plain words, and the test type. A bug fix gets a test that fails
+  before and passes after. Include error, edge, retry, concurrency and compatibility
+  scenarios when the change touches them.
+- `Regression risk` is visible and says where a regression can slip through: an existing
+  test that the task rewrites, removes or weakens (what it protected, and what replaces
+  it), and new behaviour that no automated test covers. Nothing → `none`.
+- `Test details` (closed) holds the rest: add or extend, file and test name, setup, the
+  existing suites to run and why, the commands. Read existing tests before naming a
+  location; extend an existing suite before adding a new one. Take mandatory checks from
+  the workspace rules.
+- A documentation- or configuration-only task writes `No automated tests — <reason>`
+  and how it is checked.
 
 ### Documentation
 
-- Write a few hints, or `none — <reason>`. Use no ids or table. Find affected docs with a
-  quick search; update them once from the final diff after the last code change and
-  before merge (`sadensmol-task` → `references/finish.md` → §6a).
+- A few hints, or `none — <reason>`. No ids, no table. Find affected docs with a quick
+  search; update them once from the final diff (`sadensmol-task` → `references/finish.md`
+  → §6a).
 
 ### Appendix
 
-- Keep each `<details>` block closed by default. Retain only supporting detail that
-  applies. Keep Sources, Q&A and Decisions; omit empty optional analysis blocks.
+- Every block is closed. Keep only supporting detail that applies; omit empty blocks.
 - Sources list every input actually read: the whole issue, comments, attachments and
   images, linked issues, messages, docs, code, logs and queries. Never list unread inputs.
 - Measurements hold real values, units, environment, time window and repeatable commands.
-  Use every applicable platform and test source allowed by the workspace rules.
   Record a specific blocker when a relevant measurement cannot run. Never call an
-  estimate a measurement. Read-only test runs use task session branches unchanged.
-  For a performance or volume change, give the after-change target in the step's check.
-- Compare at least two options when a real choice exists. Do not invent alternatives
-  for an obvious change. Link the chosen option to its decision entry.
-- Keep `### Q&A` and `### Decisions` outside their detail blocks for navigation.
-  Put answered questions and every user/model/pair decision inside their respective blocks.
-  Use `####` entries. Copy standalone logs on every plan write, changing
-  heading depth only. Preserve bodies and titles, except the log rules in `SKILL.md`.
-  Keep `none yet` for an empty log. Open questions never belong in Q&A history.
-- Keep stable ids for steps, tests, questions and decisions. Ordinary facts need no ids.
-  Preserve existing ids on rework. Define each id once; reference it with `[ID]`.
-  After each write, run `plan-links.py <plan> fix`, then `check`.
+  estimate a measurement. For a performance or volume change, give the target in the
+  step's check.
+- Compare at least two options when a real choice exists. Do not invent alternatives for
+  an obvious change. Link the chosen option to its decision entry.
+- `### Q&A` and `### Decisions` stay at the very end, each heading visible with its
+  entries in one closed block. Copy the standalone logs on every plan write, changing
+  heading depth only (`SKILL.md` → *The logs*). Keep `none yet` for an empty log.
+- Ids are stable. Define each id once; reference it with `[ID]`. After each write, run
+  `plan-links.py <plan> fix`, then `check`.

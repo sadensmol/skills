@@ -34,7 +34,6 @@ type IResourceRuns interface {
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
 	SetPause(ctx context.Context, key domain.IssueKey, pause domain.Pause, pids []int, now time.Time) error
 	SetPauseHit(ctx context.Context, key domain.IssueKey, now time.Time) error
-	SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error
 }
 
 // ITestHolder tells whether an owner's test holds the device.
@@ -46,11 +45,6 @@ type ITestHolder interface {
 type IRunSteps interface {
 	Running() []domain.IssueKey
 	Stop(key domain.IssueKey)
-}
-
-// IResourceSlack posts the pause and resume lines to the thread of a run.
-type IResourceSlack interface {
-	Thread(ctx context.Context, channelID, threadTS, text string) error
 }
 
 // resumedLine is the line a run session gets when its pause ends after one of its steps was refused.
@@ -67,7 +61,6 @@ type ResourceWatchData struct {
 	Sampler     IResourceSampler
 	Processes   IRunProcesses
 	Runs        IResourceRuns
-	Slack       IResourceSlack
 	Waker       IRunWaker
 	Tests       ITestHolder
 	Steps       IRunSteps
@@ -339,15 +332,9 @@ func (w *ResourceWatch) under(ctx context.Context, run domain.Run) ([]int, error
 	return pids, nil
 }
 
-// say posts one line to the run's thread. It is best effort: the pause works without it.
+// say logs a pause or resume line. It never goes to the thread: the owner reads pauses with `autopilot runs`.
 func (w *ResourceWatch) say(ctx context.Context, run domain.Run, text string) {
-	if err := w.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, text); err != nil {
-		log.Warn().Ctx(ctx).Err(err).Msgf("cannot post the pause line of run %s", run.IssueKey)
-		return
-	}
-	if err := w.d.Runs.SetLastPostAt(ctx, run.IssueKey, w.d.Now()); err != nil {
-		log.Warn().Ctx(ctx).Err(err).Msgf("cannot store the post time of run %s", run.IssueKey)
-	}
+	log.Info().Ctx(ctx).Msgf("run %s: %s", run.IssueKey, text)
 }
 
 func boolRank(b bool) int {

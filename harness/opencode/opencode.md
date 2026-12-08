@@ -39,6 +39,11 @@ If `question` is absent from the live tool registry, use the same flat numbered 
 chat and wait for the user's selection. Never claim that the capability is unavailable
 when the chat fallback can perform the same gate.
 
+Inside agterm (`AGTERM_ENABLED=1`), a question longer than 3 lines goes to the agterm ask
+dialog, not to `question` (MUST FOLLOW). Read `harness/README.md` → *ask-user inside agterm*
+first. Run the blocking `agtermctl ask` in the foreground `bash` with a timeout long enough
+for the answer.
+
 ## track-todos
 
 `todowrite`, and it is expected: keep the visible list synchronized with the real state of

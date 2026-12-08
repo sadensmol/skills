@@ -37,6 +37,8 @@ type FakeSlack struct {
 
 	// Channels is what conversations.list returns, two per page.
 	Channels []SlackChannel
+	// Messages are what conversations.history returns, by channel|ts.
+	Messages map[string]string
 	// RejectWith makes every chat call answer ok:false with this error code.
 	RejectWith string
 	// RejectCards makes chat.postMessage answer ok:false when the message carries blocks, as a card does.
@@ -130,6 +132,14 @@ func (f *FakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 		ts := r.Form.Get("message_ts")
 		fmt.Fprintf(w, `{"ok":true,"channel":%q,"permalink":%q}`, r.Form.Get("channel"),
 			"https://slack.example/archives/"+r.Form.Get("channel")+"/p"+strings.ReplaceAll(ts, ".", ""))
+	case "conversations.history":
+		key := r.Form.Get("channel") + "|" + r.Form.Get("latest")
+		text, found := f.Messages[key]
+		if !found {
+			fmt.Fprint(w, `{"ok":true,"messages":[]}`)
+			return
+		}
+		fmt.Fprintf(w, `{"ok":true,"messages":[{"type":"message","user":"UOWNER","text":%q,"ts":%q}]}`, text, r.Form.Get("latest"))
 	case "conversations.list":
 		f.writeChannels(w, r.PostForm.Get("cursor"))
 	case "reactions.add", "reactions.remove":

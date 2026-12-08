@@ -377,6 +377,43 @@ func (s *GateTestSuite) TestGate_ManualQARepoWithADiffCoverageOverrideKeepsThePr
 	s.requireOnlyFailing(s.runGate(head), gate.CheckDiffCoverage, "below the floor of 80%")
 }
 
+// a repo whose code is in one subfolder: every test run and the changed files are in that folder
+func (s *GateTestSuite) TestGate_RunsInTheTestDirOfTheRepo() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"dir": "svc"}
+	s.uc = s.newGate(gateTimeout)
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	s.mainSHA = s.commit("move the code to svc", map[string]string{
+		oldTestFile: "", "src/core.txt": "",
+		"svc/" + oldTestFile: "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n",
+		"svc/src/core.txt":   "core\n",
+		"docs/notes.md":      "notes\n",
+	})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "-B", "kim/acm-11", "main")
+	qaFile := "svc/" + addTestFile
+	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
+		{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
+			{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: qaFile, JUnitName: testAdd},
+			{ID: "T2", Level: engine.LevelUnit, Kind: engine.KindNegative, File: qaFile, JUnitName: testAddNeg},
+		}},
+	}})
+	s.writeQATests(qaFile)
+	s.qaSHA = s.commit("qa tests", map[string]string{qaFile: qaTestsAdded})
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	impl := map[string]string{"docs/notes.md": "more notes\n"}
+	for rel, content := range implFiles() {
+		impl["svc/"+rel] = content
+	}
+	head := s.commit("implementation", impl)
+
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	s.Equal([][]string{{".stub/coverage.xml", ".stub/diff-cover.json", ".stub/mutation.json", "src/add.txt", addTestFile}}, s.stub.MutationFiles())
+	s.Contains(checkOf(verdict, gate.CheckTestCount).Detail, "5 tests on the head, 3 on main")
+}
+
 func (s *GateTestSuite) TestGate_NothingMutableIsNotApplicable() {
 	files := implFiles()
 	delete(files, ".stub/mutation.json")
