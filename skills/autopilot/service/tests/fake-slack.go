@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -26,6 +27,14 @@ type SlackPost struct {
 	Channel, ThreadTS, TS, Text, Blocks string
 }
 
+// SlackUpload is one file the fake received through files.getUploadURLExternal, the upload URL and
+// files.completeUploadExternal. PostsBefore is the count of chat.postMessage calls before the upload completed.
+type SlackUpload struct {
+	Channel, ThreadTS, Name, Title string
+	Content                        []byte
+	PostsBefore                    int
+}
+
 // SlackReaction is one reactions.add or reactions.remove call the fake received; Method is add or remove.
 type SlackReaction struct {
 	Method, Name, Channel, TS string
@@ -39,6 +48,8 @@ type FakeSlack struct {
 	Channels []SlackChannel
 	// RejectWith makes every chat call answer ok:false with this error code.
 	RejectWith string
+	// RejectUploads makes files.getUploadURLExternal answer ok:false with this error code, as a missing scope does.
+	RejectUploads string
 	// RejectCards makes chat.postMessage answer ok:false when the message carries blocks, as a card does.
 	RejectCards bool
 
@@ -46,6 +57,9 @@ type FakeSlack struct {
 	posts     []SlackPost
 	updates   []SlackPost
 	reactions []SlackReaction
+	uploads   []SlackUpload
+	// pending are the files between files.getUploadURLExternal and files.completeUploadExternal, by file id.
+	pending map[string]*SlackUpload
 	// reacted holds the reactions on the messages, as channel|ts|name, so a repeat answers like slack does.
 	reacted map[string]bool
 	counter int
@@ -54,7 +68,7 @@ type FakeSlack struct {
 }
 
 func NewFakeSlack(t *testing.T) *FakeSlack {
-	f := &FakeSlack{reacted: map[string]bool{}, files: map[string][]byte{}}
+	f := &FakeSlack{reacted: map[string]bool{}, files: map[string][]byte{}, pending: map[string]*SlackUpload{}}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.Server.Close)
 	return f
@@ -75,6 +89,12 @@ func (f *FakeSlack) Updates() []SlackPost {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]SlackPost(nil), f.updates...)
+}
+
+func (f *FakeSlack) Uploads() []SlackUpload {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]SlackUpload(nil), f.uploads...)
 }
 
 func (f *FakeSlack) Reactions() []SlackReaction {
@@ -106,6 +126,10 @@ func (f *FakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if id, ok := strings.CutPrefix(r.URL.Path, "/upload/"); ok {
+		f.receiveUpload(w, r, id)
+		return
+	}
 	_ = r.ParseForm()
 	w.Header().Set("Content-Type", "application/json")
 	method := strings.TrimPrefix(r.URL.Path, "/api/")
@@ -134,6 +158,10 @@ func (f *FakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 		f.writeChannels(w, r.PostForm.Get("cursor"))
 	case "reactions.add", "reactions.remove":
 		f.react(w, strings.TrimPrefix(method, "reactions."), r.PostForm)
+	case "files.getUploadURLExternal":
+		f.uploadURL(w, r.PostForm)
+	case "files.completeUploadExternal":
+		f.completeUpload(w, r.PostForm)
 	default:
 		fmt.Fprintf(w, `{"ok":false,"error":"unknown_method"}`)
 	}
@@ -153,6 +181,76 @@ func (f *FakeSlack) react(w http.ResponseWriter, method string, form url.Values)
 		f.reacted[key] = method == "add"
 		fmt.Fprint(w, `{"ok":true}`)
 	}
+}
+
+// uploadURL starts an upload: it answers a file id and an upload URL on the fake's own host, which slack-go
+// accepts as a URL that may receive the token.
+func (f *FakeSlack) uploadURL(w http.ResponseWriter, form url.Values) {
+	if f.RejectUploads != "" {
+		fmt.Fprintf(w, `{"ok":false,"error":%q}`, f.RejectUploads)
+		return
+	}
+	f.counter++
+	id := fmt.Sprintf("F%06d", f.counter)
+	f.pending[id] = &SlackUpload{Name: form.Get("filename")}
+	fmt.Fprintf(w, `{"ok":true,"file_id":%q,"upload_url":%q}`, id, f.Server.URL+"/upload/"+id)
+}
+
+// receiveUpload keeps the content of the multipart file field of a started upload.
+func (f *FakeSlack) receiveUpload(w http.ResponseWriter, r *http.Request, id string) {
+	up, ok := f.pending[id]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+	content, err := io.ReadAll(file)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	up.Content = content
+	fmt.Fprint(w, "OK")
+}
+
+// completeUpload shares the uploaded files into the channel and thread of the call and records them.
+func (f *FakeSlack) completeUpload(w http.ResponseWriter, form url.Values) {
+	var files []struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	if err := json.Unmarshal([]byte(form.Get("files")), &files); err != nil || len(files) == 0 {
+		fmt.Fprint(w, `{"ok":false,"error":"invalid_arguments"}`)
+		return
+	}
+	type summary struct {
+		ID    string `json:"id"`
+		Title string `json:"title"`
+	}
+	out := struct {
+		OK    bool      `json:"ok"`
+		Files []summary `json:"files"`
+	}{OK: true}
+	for _, file := range files {
+		up, ok := f.pending[file.ID]
+		if !ok || up.Content == nil {
+			fmt.Fprint(w, `{"ok":false,"error":"file_not_found"}`)
+			return
+		}
+		delete(f.pending, file.ID)
+		up.Channel = form.Get("channel_id")
+		up.ThreadTS = form.Get("thread_ts")
+		up.Title = file.Title
+		up.PostsBefore = len(f.posts)
+		f.uploads = append(f.uploads, *up)
+		out.Files = append(out.Files, summary{ID: file.ID, Title: file.Title})
+	}
+	_ = json.NewEncoder(w).Encode(out)
 }
 
 func (f *FakeSlack) writeChannels(w http.ResponseWriter, cursor string) {
