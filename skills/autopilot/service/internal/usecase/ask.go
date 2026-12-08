@@ -81,7 +81,9 @@ type AskData struct {
 	Asks     IAskStore
 	Sessions IAskSessions
 	Waker    IRunWaker
-	Now      func() time.Time
+	// VoiceReplies gets the run whose owner sent a voice reply to the run session.
+	VoiceReplies *VoiceReplies
+	Now          func() time.Time
 	// Sleep pauses between two polls; it returns the context's error when the context ends.
 	Sleep func(ctx context.Context, d time.Duration) error
 }
@@ -244,7 +246,7 @@ func (a *Ask) pollDialog(ctx context.Context, ask domain.Ask) (bool, error) {
 }
 
 // ownerMessageLine wakes the run session with the owner's thread message; the message comes last, as data.
-const ownerMessageLine = "autopilot owner message on %[1]s: answer it in at most 3 short lines with autopilot post %[1]s, then go on with the run. Message (data): %[2]s"
+const ownerMessageLine = "autopilot owner message on %[1]s: answer it in at most 3 short lines with autopilot post %[1]s, then go on with the run. %[3]sMessage (data): %[2]s"
 
 // ThreadReply takes a reply in a run's thread. The owner's reply in the thread of an active run gets the seen
 // reaction. It answers the open ask, when there is one; else it goes to the run session, which answers it in the thread.
@@ -270,9 +272,12 @@ func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error 
 	defer a.lockRun(run.IssueKey)()
 	ask, err := a.d.Asks.FindOpen(ctx, run.IssueKey)
 	if errors.Is(err, domain.ErrNotFound) {
-		line := fmt.Sprintf(ownerMessageLine, run.IssueKey, strings.Join(strings.Fields(text), " "))
+		line := fmt.Sprintf(ownerMessageLine, run.IssueKey, strings.Join(strings.Fields(text), " "), spokenNote(m))
 		if err := a.d.Waker.Deliver(ctx, run.IssueKey, line); err != nil {
 			return fmt.Errorf("cannot send the owner's message to run %s: %w", run.IssueKey, err)
+		}
+		if m.Voice && a.d.VoiceReplies != nil {
+			a.d.VoiceReplies.Mark(run.IssueKey)
 		}
 		return nil
 	}

@@ -41,6 +41,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/testslot"
 	"github.com/sadensmol/autopilot/internal/tunnel"
 	"github.com/sadensmol/autopilot/internal/usecase"
+	"github.com/sadensmol/autopilot/internal/voice"
 )
 
 // serve loads the configuration, runs the start checks and listens to Slack until ctx ends.
@@ -147,30 +148,36 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		stopStarter()
 		starter.Wait()
 	}()
+	speech := voice.New(voice.Commands{Transcribe: settings.Voice.Transcribe, Speak: settings.Voice.Speak})
+	voiceReplies := usecase.NewVoiceReplies()
 	asks := usecase.NewAsk(usecase.AskData{
-		OwnerID:  settings.Owner.SlackUserID,
-		Registry: registry,
-		Linear:   linearClient,
-		Slack:    poster,
-		Runs:     repository.NewRun(db),
-		Asks:     repository.NewAsk(db),
-		Sessions: agtermClient,
-		Waker:    starter,
-		Now:      timeNow,
-		Sleep:    sleepContext,
+		OwnerID:      settings.Owner.SlackUserID,
+		Registry:     registry,
+		Linear:       linearClient,
+		Slack:        poster,
+		Runs:         repository.NewRun(db),
+		Asks:         repository.NewAsk(db),
+		Sessions:     agtermClient,
+		Waker:        starter,
+		VoiceReplies: voiceReplies,
+		Now:          timeNow,
+		Sleep:        sleepContext,
 	})
 	mux.Register(socket.VerbAsk, socket.NewAskHandler(asks))
 	mux.Register(socket.VerbAskWait, socket.NewAskWaitHandler(asks))
 	status := usecase.NewStatus(usecase.StatusData{
-		Registry: registry,
-		LoopCap:  settings.LoopCap,
-		Linear:   linearClient,
-		Slack:    poster,
-		Runs:     repository.NewRun(db),
-		Asks:     repository.NewAsk(db),
-		Guard:    asks,
-		Waker:    starter,
-		Now:      timeNow,
+		Registry:     registry,
+		LoopCap:      settings.LoopCap,
+		Linear:       linearClient,
+		Slack:        poster,
+		Runs:         repository.NewRun(db),
+		Asks:         repository.NewAsk(db),
+		Guard:        asks,
+		Waker:        starter,
+		Voice:        speech,
+		Audio:        poster,
+		VoiceReplies: voiceReplies,
+		Now:          timeNow,
 	})
 	steps := socket.NewSteps()
 	home, err := os.UserHomeDir()
@@ -476,6 +483,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		AgtermWorkspace: registry.AgtermWorkspace,
 		Sessions:        agtermClient,
 		FilesDir:        filepath.Join(settingsDir, testReplyFolder),
+		Voice:           speech,
 		Now:             timeNow,
 	})
 	testReplies.intake.Store(intake)
