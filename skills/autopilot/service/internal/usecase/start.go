@@ -78,11 +78,9 @@ const (
 	// inboxFile holds the lines that wait for a run session that starts again.
 	inboxFile = "inbox.md"
 	maxSessionTitle = 50
-	waitNote        = "the run session is not ready yet: waiting for the Mac to wake"
 	// controlSession is the name of the control room session; run sessions sit right after it, at the top.
 	controlSession = "auto main"
 	stuckNote      = "%s is stuck: %s. Fix it, then reply `retry` in this thread; a restart of the service retries it too."
-	retryNote      = "starting the run session of %s again"
 	// restartLine tells a resumed or still living run session to go on from its run log.
 	restartLine = "autopilot restarted %s: continue the run"
 )
@@ -350,7 +348,7 @@ func (s *RunStarter) revive(ctx context.Context, run domain.Run, product config.
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot close the stuck session %s of run %s", run.SessionID, run.IssueKey)
 		}
 	}
-	s.say(ctx, run, fmt.Sprintf(retryNote, run.IssueKey))
+	log.Info().Ctx(ctx).Msgf("starting the run session of %s again", run.IssueKey)
 	var made startState
 	if err := s.launch(ctx, run, product, &made); err != nil {
 		s.undo(ctx, made)
@@ -492,7 +490,7 @@ func (s *RunStarter) say(ctx context.Context, run domain.Run, text string) {
 	}
 }
 
-// waitRealized polls until the session has a terminal; it posts the wait note once when it has not.
+// waitRealized polls until the session has a terminal; it logs the wait once when it has not.
 func (s *RunStarter) waitRealized(ctx context.Context, w watch) (bool, error) {
 	noted := false
 	for range s.d.RealizedAttempts {
@@ -505,7 +503,7 @@ func (s *RunStarter) waitRealized(ctx context.Context, w watch) (bool, error) {
 		}
 		if !noted {
 			noted = true
-			s.say(ctx, w.run, waitNote)
+			log.Info().Ctx(ctx).Msgf("the run session of %s is not ready yet: waiting for the Mac to wake", w.run.IssueKey)
 		}
 		if err := sleep(ctx, s.d.PollInterval); err != nil {
 			return false, err

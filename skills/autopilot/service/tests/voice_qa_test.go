@@ -253,7 +253,7 @@ func (s *IntakeTestSuite) TestVoice_IssueFromAVoiceMessage_QuotesTheTranscriptAn
 	ids := s.handedRequests()
 	s.Require().Len(ids, 1)
 
-	s.Require().NoError(s.intake.DecideIssue(s.Ctx, ids[0], "Add a health endpoint"))
+	s.Require().NoError(s.decideIssue(ids[0], usecase.IssueDecision{Title: "Add a health endpoint"}))
 
 	s.Require().Len(s.created, 1)
 	desc := s.created[0]["description"].(string)
@@ -273,7 +273,7 @@ func (s *IntakeTestSuite) TestVoice_IssueFromAVoiceReplyInTheThread_QuotesTheRep
 	ids := s.handedRequests()
 	s.Require().Len(ids, 2)
 
-	s.Require().NoError(s.intake.DecideIssue(s.Ctx, ids[1], "Show every photo in the tribute"))
+	s.Require().NoError(s.decideIssue(ids[1], usecase.IssueDecision{Title: "Show every photo in the tribute"}))
 
 	s.Require().Len(s.created, 1)
 	desc := s.created[0]["description"].(string)

@@ -295,6 +295,9 @@ func (p *Poster) Unreact(ctx context.Context, channelID, ts, name string) error 
 	return nil
 }
 
+// errNoMessage is the answer of Message for a ts that the channel does not hold.
+var errNoMessage = errors.New("no such message")
+
 // Permalink returns the link of a message.
 func (p *Poster) Permalink(ctx context.Context, channelID, ts string) (string, error) {
 	link, err := p.api.GetPermalinkContext(ctx, &slack.PermalinkParameters{Channel: channelID, Ts: ts})
@@ -302,6 +305,22 @@ func (p *Poster) Permalink(ctx context.Context, channelID, ts string) (string, e
 		return "", fmt.Errorf("cannot get slack permalink of %s in %s: %w", ts, channelID, err)
 	}
 	return link, nil
+}
+
+// Message returns the text and the author of one top-level message.
+func (p *Poster) Message(ctx context.Context, channelID, ts string) (text, userID string, err error) {
+	resp, err := p.api.GetConversationHistoryContext(ctx, &slack.GetConversationHistoryParameters{
+		ChannelID: channelID, Latest: ts, Oldest: ts, Inclusive: true, Limit: 1,
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("cannot read slack message %s in %s: %w", ts, channelID, err)
+	}
+	for _, m := range resp.Messages {
+		if m.Timestamp == ts {
+			return m.Text, m.User, nil
+		}
+	}
+	return "", "", fmt.Errorf("cannot read slack message %s in %s: %w", ts, channelID, errNoMessage)
 }
 
 // Download reads a file attached to a message. Without the files:read scope Slack answers with its
@@ -458,11 +477,6 @@ func (p *Poster) CloseBugCard(ctx context.Context, channelID, ts, text, state st
 		return fmt.Errorf("cannot close bug card %s in slack: %w", ts, err)
 	}
 	return nil
-}
-
-// BugCardText is the plain text of a bug card, which CloseBugCard keeps when it takes the buttons off.
-func BugCardText(c BugCard) string {
-	return bugCardText(c)
 }
 
 func bugCardText(c BugCard) string {

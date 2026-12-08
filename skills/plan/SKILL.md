@@ -35,37 +35,41 @@ Copy `references/template.md` and fill it. Keep these `##` headings, in this ord
 
 1. `## Problem` — current behaviour, expected behaviour, affected users, impact, and
    the strongest evidence. For a feature, explain the missing capability.
-2. `## Scope and acceptance` — included work, excluded work, and observable conditions
-   for completion. Put unapproved additions under `### Not requested` only when needed.
-3. `## Open questions` — unresolved questions that need user input, with recommendations,
-   assumed answers, and effects on scope or acceptance.
-4. `## Proposed solution and decisions` — the changes in plain words and the key current
-   decisions. Say who decided, why, and which assumptions remain.
-5. `## Implementation` — ordered steps, each with expandable files, dependencies and
-   checks. Include rollout and story tickets only when applicable.
-6. `## Testing` — tests to add or extend: type, scenario, expected result, location, and
-   acceptance criterion. List existing regression runs separately.
-7. `## Documentation` — brief hints about documents the change likely affects.
-8. `## Appendix` — closed, expandable sources, measurements, rejected options, full Q&A
-   history, and full user/model/pair decision history.
+2. `## Done when` — the scope, as one table of observable outcomes `AC<n>`, each with the
+   tests or manual check that prove it. No included or excluded lists.
+3. `## Risks and gaps` — only what is critical: a risk that stays, a gap the ticket
+   missed, or a user decision that leaves a critical risk and needs a second look.
+4. `## Open questions` — everything the user must decide: unresolved questions and
+   unrequested additions, each with a recommendation and the assumed answer.
+5. `## Open disagreements` — pair mode only, omitted when there is none.
+6. `## Solution` — the business behaviour after the change, an optional flow diagram, and
+   at most five key decisions.
+7. `## Subtasks` — only when the work splits into separate tickets: one row per subtask
+   with a short description of what it delivers, its steps and dependencies.
+8. `## Implementation` — ordered steps: a business-level heading and two sentences each;
+   every technical detail in the step's closed block.
+9. `## Testing` — the new coverage (`V<n>`) and the regression risk; test locations and
+   commands in a closed block.
+10. `## Documentation` — brief hints about documents the change likely affects.
+11. `## Appendix` — closed sources, measurements and options, then `### Q&A` and
+    `### Decisions`, each collapsed.
 
-Keep the main reading path short: problem → scope → solution → execution → proof.
-Show scope changes, acceptance conditions, critical risks and unresolved assumptions there,
-never only in a collapsed block. Move supporting detail into the appendix or step details.
-Omit empty optional sub-sections. A required section with nothing to report gets one short
-line. Write no table of contents or repeated `In short` summaries.
+**The reviewer reads only the visible text.** It holds what they need to approve or change
+the plan: the problem, what "done" means, what can go wrong, what they must decide, and the
+approach. Everything else is reference for the implementer, in a closed block. Keep within
+the visible text budget of the template.
 
-Keep each fact in one place. A current-decision summary links to its history entry rather
-than repeating the log. Keep appendix headings `### Q&A` and `### Decisions` visible;
-put their `####` entries in closed `<details>` blocks. Readers also support legacy log sections.
+Keep each fact in one place. Write no table of contents, no `In short` summaries, no list of
+work that is out of scope, and no visible lines for answered questions. Key decisions link
+to their log entry and never repeat it. Readers also support legacy log sections.
 
 Read `references/template.md` before you write or rework a plan. It has every
 sub-section and the rules for each one.
 
 ## Item ids — the user comments on items (MUST FOLLOW)
 
-Use stable ids for steps (`S1`), tests (`V1`), questions (`Q1`), story tickets (`T1`),
-user decisions (`U1`) and model decisions (`D1`). Ordinary facts and bullets need no id.
+Use stable ids for acceptance outcomes (`AC1`), steps (`S1`), tests (`V1`), questions
+(`Q1`), story tickets (`T1`), user decisions (`U1`) and model decisions (`D1`). Ordinary facts and bullets need no id.
 Use `F`, `I`, `C`, `M`, `O` or `K` ids only when another item needs to reference that
 fact, source, change, measurement, option or risk. `pair.py` numbers `Q<n>` and `D<n>`; the planner numbers `U<n>` and
 its own `D<n>` (the next free number in the whole file). A pair decision keeps its
@@ -83,8 +87,8 @@ The user clicks a reference to jump to the item. Write it as the id in brackets:
 id: `[S3](#s3-schema-check-that-forces-the-rule)`.
 
 - An id is defined by a heading that starts with it, the first cell of a table row, or a
-  struck line `~~S4 — …~~`. A heading item links to its heading. A table item (`F`, `I`,
-  `C`, `M`, `O`, `K`, `T`, `V` rows) links to its section heading: only headings carry an
+  struck line `~~S4 — …~~`. A heading item links to its heading. A table item (`AC`, `F`,
+  `I`, `C`, `M`, `O`, `K`, `T`, `V` rows) links to its section heading: only headings carry an
   id. Never bracket the id in its own definition.
 - A bare id stays text and is never linked. `S3` can be AWS S3. Bracket only plan items:
   not code, paths, URLs, mermaid, `(e)`-style letters or pair threads (`t6`).
@@ -118,8 +122,8 @@ of the explanation.
   "`SaveBet` runs in `betTx` and `retryTx`". A technical term the reader needs → explain
   it in a few words where it first appears.
 - Keep paths, symbols, commands and queries out of explanation sentences. They go only in
-  reference places: the `Source` / `Where` / `Command` cells and a step's `where:` and
-  `check:` lines.
+  reference places: the closed blocks (a step's `where:` / `how:` / `check:` lines, the
+  test details) and the appendix tables.
 - Leave out detail the reader does not need to follow the plan or decide on it. The
   implementer finds the rest in the code.
 - Use a diagram only when it makes the problem or change easier to understand.
@@ -233,11 +237,13 @@ Which gaps become a question:
   `assumed:`.
 - Every plan item that rests on an assumption names it: `(assumes Q<n>)` in its line.
 - Order the questions by impact: the one that changes the most plan items first.
-- An answered question becomes one line, `~~Q<n> — <topic>~~ answered: see Q<m>, U<k>`.
-  The answer is logged in the Q&A log (`resolves: Q<n>`) and applied as a `U<n>` decision
+- An answered question leaves the visible list. It becomes one line,
+  `~~Q<n> — <topic>~~ answered: see Q<m>, U<k>`, inside one closed
+  `<details><summary>Answered questions</summary>` block at the end of the section, so
+  old links stay valid. Remove its `(assumes Q<n>)` tags from the plan. The answer is logged in the Q&A log (`resolves: Q<n>`) and applied as a `U<n>` decision
   (*Rework on comments*). An answer equal to `assumed:` changes no plan item; the `U<n>`
   says so (`done: none — the plan already assumed it`).
-- No questions → the section holds the single line `none`.
+- No open questions → the section holds the line `none`, and the answered block when it has entries.
 - Name every question in the reply to the main session.
 - The planner's recommendation is not the pair's view and not the user's answer.
 
@@ -292,9 +298,14 @@ Autopilot uses its own `autopilot-builder` instead.
 | Mistake | Fix |
 |---|---|
 | A long problem section | Keep the symptom, impact, expected result and strongest evidence; move supporting detail to the appendix |
-| An explanation full of function names, paths and jargon | Plain words; technical detail only in the `Source` / `Where` cells and `where:` / `check:` lines |
+| An explanation full of function names, paths and jargon | Plain words; technical detail only in closed blocks and appendix tables |
+| A step body that explains the code change | A business-level heading and two sentences; the rest in the step's closed block |
+| Included / excluded lists next to the acceptance list | `## Done when` is the scope; a critical omission goes to `## Risks and gaps` |
+| An unrequested addition approved by plan approval | It is an `Add …?` open question with `assumed: not added` until the user says yes |
+| Every model decision listed in the solution | At most five key decisions; the rest only in the log |
 | "The bug is X" with no evidence | Mark the problem `PROVED`, `NOT REPRODUCED` or `NOT A PROBLEM`, with the evidence |
 | A plan step without a file or a check | Every `S<n>` names `where` and `check` |
+| Subtasks hidden in a closed block or only in step text | A visible `## Subtasks` table: id, title, what it delivers, steps, needs |
 | Story tickets without assignee or estimate | Take both from the workspace tracker skill's rules; unknown → ask |
 | A user question turned into a plan step | It is a Q&A history entry until the user asks for the change |
 | Planning stopped to ask the user | Finish the plan; the gap is an `## Open questions` entry with `assumed:` |
@@ -302,7 +313,8 @@ Autopilot uses its own `autopilot-builder` instead.
 | A noncritical choice left as a question | Decide it, log a `D<n>` |
 | Full logs interrupt the reading path | Keep appendix log headings visible and put their `####` entries in closed detail blocks |
 | A log entry in `.task-qa.md`, `.task-decisions.md` or `.pair/decisions.md` missing from the plan | Copy every entry into the appendix on every write; change only heading depth |
-| Testing says only which commands to run | List each test to add or extend, its type, scenario, expected result, location and acceptance criterion |
+| A test table with files, commands and acceptance columns | `New coverage`: id, what it proves, type; locations and commands in the closed test details |
+| An existing test rewritten or removed without a word | Name it under `Regression risk` with what it protected |
 | A decision entry without `decided:` or `done:` | Add what was decided and what was done according to it (`not done yet: …` when nothing is) |
 | Renumbered items after a rework | Ids are stable; drop with strike-through |
 | A bare `(U14)` or a hand-written `(#u14-…)` anchor | Write `[U14]`, run `plan-links.py fix`, then `check` |

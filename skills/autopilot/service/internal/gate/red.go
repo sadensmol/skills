@@ -308,7 +308,11 @@ func (g *Gate) redRun(ctx context.Context, trees *scratch, d redRunData) (Detect
 	if _, err := git(ctx, dir, args...); err != nil {
 		return Detected{}, junitResults{}, &profile.CouldNotRunError{Step: "apply QA's test files", Err: err}
 	}
-	det, _, results, err := g.testRun(ctx, profile.Dirs{Repo: dir, Out: filepath.Join(d.out, "red")}, d.overrides)
+	dirs, err := testDirs(dir, filepath.Join(d.out, "red"), d.overrides, d.files)
+	if err != nil {
+		return Detected{}, junitResults{}, err
+	}
+	det, _, results, err := g.testRun(ctx, dirs, d.overrides)
 	return det, results, err
 }
 

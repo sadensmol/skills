@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -107,7 +108,21 @@ func criteriaCheck(_ context.Context, e engineRun) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	prof, err := profile.Detect(repo, nil)
+	var files []string
+	for _, cr := range c.Criteria {
+		for _, t := range cr.Tests {
+			// a criterion test can live in another repo of the product
+			if _, err := os.Stat(filepath.Join(repo, t.File)); err == nil {
+				files = append(files, t.File)
+			}
+		}
+	}
+	// the test files pick the folder, so a web app's tests in a subfolder are checked by its own profile
+	dir, err := profile.TestDirFor(repo, nil, files)
+	if err != nil {
+		return nil, err
+	}
+	prof, err := profile.Detect(dir, nil)
 	if err != nil {
 		return nil, err
 	}

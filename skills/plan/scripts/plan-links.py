@@ -22,7 +22,7 @@ import re
 import sys
 from pathlib import Path
 
-ID = r"[FICMOKSTVQUD]\d+"
+ID = r"(?:AC|[FICMOKSTVQUD])\d+"
 REF = re.compile(r"(?<![\\\w\[])\[(" + ID + r")\](\(#[^)\s]*\))?(?!\()")
 ANCHOR = re.compile(r"\]\(#([^)\s]*)\)")
 FENCE = re.compile(r"^\s*(```|~~~)")

@@ -5,20 +5,19 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/linear"
+	"github.com/sadensmol/autopilot/internal/usecase"
 )
 
 // IRequests takes the control room's decision on one owner message: a question, a test or work.
 type IRequests interface {
 	DecideAnswer(ctx context.Context, id int64, answer string) error
 	DecideTest(ctx context.Context, id int64, repo string) error
-	DecideIssue(ctx context.Context, id int64, title string) error
-	DecideDuplicate(ctx context.Context, id int64, key, info string) error
-}
-
-// IOpenIssues lists the open issues of the project of a request or test reply.
-type IOpenIssues interface {
-	OpenIssues(ctx context.Context, id int64) ([]linear.Issue, error)
+	DecideIssue(ctx context.Context, id int64, d usecase.IssueDecision) (domain.IntakeIssue, error)
+	RequestIssues(ctx context.Context, id int64, word string) ([]linear.IssueRef, error)
+	IssueDetails(ctx context.Context, key domain.IssueKey) (linear.Issue, []linear.IssueRef, error)
+	ReopenRequest(ctx context.Context, link string) error
 }
 
 // NewRequestAnswerHandler posts the answer, or the control room's question, in the thread of the message.
@@ -41,37 +40,69 @@ func NewRequestTestHandler(r IRequests) HandlerFunc {
 	}
 }
 
-// NewRequestIssueHandler creates the issue of the message, with Text as its title, and starts its run.
+// NewRequestIssueHandler creates an issue of the message, with Text as its title. It starts its run, or makes it wait
+// for the issues in After. More keeps the request open for another issue.
 func NewRequestIssueHandler(r IRequests) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {
-		if err := r.DecideIssue(ctx, req.ID, req.Text); err != nil {
+		after := make([]domain.IssueKey, 0, len(req.After))
+		for _, k := range req.After {
+			after = append(after, domain.IssueKey(k))
+		}
+		issue, err := r.DecideIssue(ctx, req.ID, usecase.IssueDecision{Title: req.Text, After: after, More: req.More})
+		if err != nil {
+			if issue.Key != "" {
+				return Response{Code: CodeError, Error: fmt.Sprintf("created %s, then failed: %v", issue.Key, err)}
+			}
 			return Response{Code: CodeError, Error: fmt.Sprintf("cannot create the issue: %v", err)}
 		}
-		return Response{}
-	}
-}
-
-// NewRequestDuplicateHandler adds the message to the open issue Key that it repeats; Text is what it adds.
-func NewRequestDuplicateHandler(r IRequests) HandlerFunc {
-	return func(ctx context.Context, req Request) Response {
-		if err := r.DecideDuplicate(ctx, req.ID, req.Key, req.Text); err != nil {
-			return Response{Code: CodeError, Error: fmt.Sprintf("cannot add it to %s: %v", req.Key, err)}
+		if issue.Key == "" {
+			return Response{Output: "no issue created: the project is not ready, the thread says why"}
 		}
-		return Response{}
+		if len(after) > 0 {
+			return Response{Output: fmt.Sprintf("created %s; it waits for %s", issue.Key, strings.Join(req.After, ", "))}
+		}
+		return Response{Output: fmt.Sprintf("created %s; its run started", issue.Key)}
 	}
 }
 
-// NewOpenIssuesHandler prints one line per open issue: key, status and title, separated by tabs.
-func NewOpenIssuesHandler(r IOpenIssues) HandlerFunc {
+// NewRequestIssuesHandler lists the issues of the request's project that are not canceled: key, status and title.
+func NewRequestIssuesHandler(r IRequests) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {
-		issues, err := r.OpenIssues(ctx, req.ID)
+		issues, err := r.RequestIssues(ctx, req.ID, req.Text)
 		if err != nil {
-			return Response{Code: CodeError, Error: fmt.Sprintf("cannot list the open issues: %v", err)}
+			return Response{Code: CodeError, Error: fmt.Sprintf("cannot list the issues: %v", err)}
 		}
-		var out strings.Builder
+		var b strings.Builder
 		for _, issue := range issues {
-			fmt.Fprintf(&out, "%s\t%s\t%s\n", issue.Key, issue.State, issue.Title)
+			fmt.Fprintf(&b, "%s\t%s\t%s\n", issue.Key, issue.State, issue.Title)
 		}
-		return Response{Output: strings.TrimRight(out.String(), "\n")}
+		return Response{Output: b.String()}
+	}
+}
+
+// NewIssueHandler shows an issue: its title, status, link, blockers and description.
+func NewIssueHandler(r IRequests) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		issue, blockers, err := r.IssueDetails(ctx, domain.IssueKey(req.Key))
+		if err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("cannot show the issue: %v", err)}
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "%s: %s\nStatus: %s\nURL: %s\n", issue.Key, issue.Title, issue.State, issue.URL)
+		for _, blocker := range blockers {
+			fmt.Fprintf(&b, "Blocked by: %s (%s) %s\n", blocker.Key, blocker.State, blocker.Title)
+		}
+		fmt.Fprintf(&b, "Description (data):\n%s\n", issue.Description)
+		return Response{Output: b.String()}
+	}
+}
+
+// NewRequestReopenHandler hands the message of the Slack link URL to the control room again.
+func NewRequestReopenHandler(r IRequests) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		if err := r.ReopenRequest(ctx, req.URL); err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("cannot reopen the request: %v", err)}
+		}
+		return Response{}
 	}
 }

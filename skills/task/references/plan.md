@@ -82,11 +82,14 @@ until the user approves the plan.
    dropped. The planner keeps its `U<n>` and its own `D<n>` entries in `### Decisions`,
    updates only `done:` lines (of a copied entry: in its log first), and numbers a new
    entry with the next free `U<n>` or `D<n>` over `PLAN.md` and the logs.
-   The visible `## Proposed solution and decisions` section summarizes current key
-   decisions with links to their history entries, without repeating the logs.
-   `PLAN.md` → `## Scope and acceptance` carries
-   `### Not requested` only when additions await approval: one line for every repo, file,
-   status change or default beyond the ticket and the user's words. Each line needs an explicit
+   The visible `## Solution` section lists at most five key decisions with links to their
+   history entries, without repeating the logs.
+   `PLAN.md` → `## Open questions` carries one `Add …?` question, with `assumed: not added`,
+   for every repo, file,
+   status change or default beyond the ticket and the user's words, and for every new table,
+   column, method, worker, CI job, script or domain term that the ticket does not name. Such a
+   question names the existing mechanism you checked first and why it cannot be reused; a pair or
+   planner decision (`D<n>`) is never its approval. Each one needs an explicit
    user yes; a general plan approval does not cover it. A user correction outranks plan
    order: it goes into the next slice, and before you say "start testing", list every open
    user request. It explores the relevant repos so the plan rests on the real code,

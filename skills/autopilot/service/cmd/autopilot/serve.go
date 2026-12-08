@@ -198,7 +198,6 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Sampler:     proc.New(),
 		Processes:   proc.New(),
 		Runs:        repository.NewRun(db),
-		Slack:       poster,
 		Waker:       starter,
 		Tests:       testSlots,
 		Steps:       steps,
@@ -369,9 +368,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbRequestAnswer, socket.NewRequestAnswerHandler(testReplies))
 	mux.Register(socket.VerbRequestTest, socket.NewRequestTestHandler(testReplies))
 	mux.Register(socket.VerbRequestIssue, socket.NewRequestIssueHandler(testReplies))
-	mux.Register(socket.VerbRequestDuplicate, socket.NewRequestDuplicateHandler(testReplies))
-	mux.Register(socket.VerbTestDuplicate, socket.NewTestDuplicateHandler(testReplies))
-	mux.Register(socket.VerbOpenIssues, socket.NewOpenIssuesHandler(testReplies))
+	mux.Register(socket.VerbRequestIssues, socket.NewRequestIssuesHandler(testReplies))
+	mux.Register(socket.VerbIssue, socket.NewIssueHandler(testReplies))
+	mux.Register(socket.VerbRequestReopen, socket.NewRequestReopenHandler(testReplies))
 	mux.Register(socket.VerbStart, socket.NewStartHandler(testReplies))
 	mux.Register(socket.VerbPriority, socket.NewPriorityHandler(usecase.NewRunPriority(usecase.RunPriorityData{
 		Linear: linearClient,
@@ -475,6 +474,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Slack:           poster,
 		Runs:            repository.NewRun(db),
 		Requests:        repository.NewIntakeRequest(db),
+		Waits:           repository.NewWait(db),
 		Starter:         starter,
 		Replies:         asks,
 		Tests:           prTest,
@@ -487,6 +487,24 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:             timeNow,
 	})
 	testReplies.intake.Store(intake)
+	waits := usecase.NewWaits(usecase.WaitsData{
+		Linear:  linearClient,
+		Waits:   repository.NewWait(db),
+		Starter: intake,
+		Slack:   poster,
+		Tick:    waitTick,
+		Now:     timeNow,
+		Sleep:   sleepContext,
+	})
+	waitsCtx, stopWaits := context.WithCancel(ctx)
+	waitsDone := make(chan error, 1)
+	go func() { waitsDone <- waits.Run(waitsCtx) }()
+	defer func() {
+		stopWaits()
+		if err := <-waitsDone; err != nil && !errors.Is(err, context.Canceled) {
+			log.Error().Err(err).Msg("the wait check stopped with an error")
+		}
+	}()
 	channelIDs := make([]string, 0, len(served))
 	for id := range served {
 		channelIDs = append(channelIDs, id)
@@ -574,36 +592,36 @@ func (s *startingIntake) DecideTest(ctx context.Context, id int64, repo string) 
 	return intake.DecideTest(ctx, id, repo)
 }
 
-func (s *startingIntake) DecideIssue(ctx context.Context, id int64, title string) error {
+func (s *startingIntake) DecideIssue(ctx context.Context, id int64, d usecase.IssueDecision) (domain.IntakeIssue, error) {
+	intake := s.intake.Load()
+	if intake == nil {
+		return domain.IntakeIssue{}, errIntakeStarting
+	}
+	return intake.DecideIssue(ctx, id, d)
+}
+
+func (s *startingIntake) ReopenRequest(ctx context.Context, link string) error {
 	intake := s.intake.Load()
 	if intake == nil {
 		return errIntakeStarting
 	}
-	return intake.DecideIssue(ctx, id, title)
+	return intake.ReopenRequest(ctx, link)
 }
 
-func (s *startingIntake) FileTestDuplicate(ctx context.Context, id int64, key, info string) error {
-	intake := s.intake.Load()
-	if intake == nil {
-		return errIntakeStarting
-	}
-	return intake.FileTestDuplicate(ctx, id, key, info)
-}
-
-func (s *startingIntake) DecideDuplicate(ctx context.Context, id int64, key, info string) error {
-	intake := s.intake.Load()
-	if intake == nil {
-		return errIntakeStarting
-	}
-	return intake.DecideDuplicate(ctx, id, key, info)
-}
-
-func (s *startingIntake) OpenIssues(ctx context.Context, id int64) ([]linear.Issue, error) {
+func (s *startingIntake) RequestIssues(ctx context.Context, id int64, word string) ([]linear.IssueRef, error) {
 	intake := s.intake.Load()
 	if intake == nil {
 		return nil, errIntakeStarting
 	}
-	return intake.OpenIssues(ctx, id)
+	return intake.RequestIssues(ctx, id, word)
+}
+
+func (s *startingIntake) IssueDetails(ctx context.Context, key domain.IssueKey) (linear.Issue, []linear.IssueRef, error) {
+	intake := s.intake.Load()
+	if intake == nil {
+		return linear.Issue{}, nil, errIntakeStarting
+	}
+	return intake.IssueDetails(ctx, key)
 }
 
 const (
@@ -611,6 +629,8 @@ const (
 	testReplyFolder   = "test-replies"
 	startPollInterval = 5 * time.Second
 	heartbeatTick     = time.Minute
+	// waitTick is the pause between two checks of the issues that wait for their blockers.
+	waitTick = time.Minute
 	// resourceTick is one minute, the window of the load average that the resource watch reads.
 	resourceTick = time.Minute
 	ghTimeout         = time.Minute
