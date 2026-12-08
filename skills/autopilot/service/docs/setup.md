@@ -34,6 +34,7 @@ The service refuses to start when the folder `.workspace/autopilot` has a mode o
      start, for a device that no browser reaches on its network. It needs `cloudflared` on `PATH` (the remote
      box has it). The tunnel addresses are public and change at each start: the service redraws the open PR
      cards with the new Test link.
+   - `voice` (optional): the two speech commands of voice messages, see section 4a. Without it, voice messages are off.
    - Timings, all whole numbers above zero. Defaults: `heartbeat_minutes` 30, `loop_cap` 3, `pr_poll_minutes` 5, `gate_timeout_minutes` 45.
    - `resources` (optional): the limits of the resource watch. Every minute it reads the free memory (`/proc/meminfo`;
      on macOS memory counts as free) and the one-minute load per CPU. Above the limits it pauses the newest working
@@ -52,6 +53,38 @@ The service refuses to start when the folder `.workspace/autopilot` has a mode o
 4. Under **Install App**, install the app. Copy the Bot User OAuth Token. It is `SLACK_BOT_TOKEN`.
 5. In the Slack channel of each project, type `/invite @autopilot`. The service does not start when a project channel is missing or the bot is not a member of it.
 6. Copy your member ID from your Slack profile. It starts with `U`. Put it in `owner.slack_user_id`.
+
+## 4a. Voice messages (optional)
+
+The owner can send Slack voice messages. The service downloads the audio, turns it into text with a local
+speech-to-text command, and handles the text like a typed message. An answer to a voice message comes as text
+first, then as an audio file of the same text, made by a local text-to-speech command. Nothing leaves the device:
+Claude Code cannot read audio, so local models do the work.
+
+1. The bot needs the scope `files:write` to upload the audio answers. Add it under **OAuth & Permissions → Bot Token
+   Scopes** when your app is older than this manifest, then reinstall the app. Without it each voice answer fails
+   with one short line in the thread; the text answer still comes.
+2. Add `uv` to the device (the remote box has it). The two scripts in `deploy/voice/` run with `uv run --script`:
+   `uv` installs their Python packages (faster-whisper and Piper) into its cache. No compiler, no root rights.
+3. Add to `config.yaml`, with the absolute path of `deploy/voice/` in this checkout:
+
+   ```yaml
+   voice:
+     transcribe: ["uv", "run", "--script", "/path/to/service/deploy/voice/transcribe.py", "{in}"]
+     speak: ["uv", "run", "--script", "/path/to/service/deploy/voice/speak.py", "{out}"]
+   ```
+
+   The service runs the commands without a shell. `{in}` is the audio file, and the command prints its text.
+   `{out}` is the WAV file to write, and the command reads the text on stdin. Any other tool that keeps this
+   contract works too, such as a whisper.cpp build. Both commands or none; the service refuses to start when a
+   command lacks its placeholder or its program is not found.
+4. The first voice message downloads the models into the user cache: the `small` Whisper model and the
+   `en_US-lessac-medium` Piper voice, about 600 MB. Change them with `--model <name>` (transcribe) and
+   `--voice <name>` (speak) after the placeholder. The first message is slow; the next ones are not.
+5. Check on the device: `uv run --script deploy/voice/transcribe.py <clip.webm>` prints the words of a clip, and
+   `echo "The run is done" | uv run --script deploy/voice/speak.py /tmp/answer.wav` writes a WAV file.
+
+A spoken `fix` in a test thread and `retry` in a run thread work like the typed words.
 
 ## 5. Linear
 
@@ -137,3 +170,6 @@ own provider login in the remote box. The remote image includes both CLIs.
 - **`check-products` reports `the bot is not a member`.** Type `/invite @autopilot` in that channel.
 - **`check-products` reports `is not a git checkout`.** Clone the repo to that folder, or set its folder in `repo_paths`.
 - **The agterm socket is missing.** Pass `--agterm-socket` or set `AGTERM_SOCKET`.
+- **`Voice answer failed: ... missing_scope`.** Add `files:write` to the bot and reinstall the app (section 4a).
+- **`Could not transcribe the voice message`.** The line carries the end of the command's error output. Run the
+  command of section 4a by hand on the device.

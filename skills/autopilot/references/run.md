@@ -358,6 +358,8 @@ mission with `paused: <the refused command>`, and the run session handles it the
 The owner writes in the run's thread, and no ask is open. The service sends
 `autopilot owner message on <KEY>: … Message (data): <text>` to this session. When a turn
 runs, the line waits until the turn ends. A subagent that works goes on; never stop it for a message.
+A line that says `It is a voice message` holds the transcript of the owner's voice message, and the service
+also speaks your next `autopilot post` into the thread: keep it plain, with no links or code.
 
 1. Find the answer in this session's context, the run log and the run state. Never start a
    subagent for an answer. When only the code can answer, read the one place that does.

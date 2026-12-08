@@ -336,6 +336,22 @@ func (p *Poster) Download(ctx context.Context, url string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// Audio uploads an audio file into a thread; it needs the files:write scope.
+func (p *Poster) Audio(ctx context.Context, channelID, threadTS, name string, content []byte) error {
+	_, err := p.api.UploadFileContext(ctx, slack.UploadFileParameters{
+		Reader:          bytes.NewReader(content),
+		FileSize:        len(content),
+		Filename:        name,
+		Title:           name,
+		Channel:         channelID,
+		ThreadTimestamp: threadTS,
+	})
+	if err != nil {
+		return fmt.Errorf("cannot upload %s to slack channel %s: %w", name, channelID, err)
+	}
+	return nil
+}
+
 // Card posts the run card and returns its ts; an empty threadTS posts to the channel itself.
 func (p *Poster) Card(ctx context.Context, channelID, threadTS string, c Card) (string, error) {
 	opts := []slack.MsgOption{
