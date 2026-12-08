@@ -272,7 +272,7 @@ func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error 
 	defer a.lockRun(run.IssueKey)()
 	ask, err := a.d.Asks.FindOpen(ctx, run.IssueKey)
 	if errors.Is(err, domain.ErrNotFound) {
-		line := fmt.Sprintf(ownerMessageLine, run.IssueKey, strings.Join(strings.Fields(text), " "), spokenNote(m))
+		line := fmt.Sprintf(ownerMessageLine, run.IssueKey, strings.Join(strings.Fields(text), " "), spokenNote(m)+languageNote(m))
 		if err := a.d.Waker.Deliver(ctx, run.IssueKey, line); err != nil {
 			return fmt.Errorf("cannot send the owner's message to run %s: %w", run.IssueKey, err)
 		}
