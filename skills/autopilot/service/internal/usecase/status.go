@@ -157,17 +157,30 @@ func closedLoop(from, to string) (loop domain.Loop, capped bool) {
 	return "", false
 }
 
-// Post sends a plain thread line of a worker and resets the heartbeat timer.
+// Post sends a plain thread line of a worker and resets the heartbeat timer. After a voice reply of the owner the
+// line is also spoken into the thread.
 func (s *Status) Post(ctx context.Context, key domain.IssueKey, note string) error {
+	run, err := s.postNote(ctx, key, note)
+	if err != nil {
+		return err
+	}
+	// the speech runs outside the run lock: it can take minutes
+	if s.d.VoiceReplies != nil && s.d.VoiceReplies.Take(key) {
+		voiceAnswer{voice: s.d.Voice, slack: s.d.Slack, audio: s.d.Audio}.post(ctx, run.ChannelID, run.ThreadTS, note)
+	}
+	return nil
+}
+
+func (s *Status) postNote(ctx context.Context, key domain.IssueKey, note string) (domain.Run, error) {
 	defer s.d.Guard.LockRun(key)()
 	run, err := s.d.Runs.FindByKey(ctx, key)
 	if err != nil {
-		return fmt.Errorf("cannot find run %s: %w", key, err)
+		return domain.Run{}, fmt.Errorf("cannot find run %s: %w", key, err)
 	}
 	if !run.EndedAt.IsZero() {
-		return fmt.Errorf("run %s has ended", key)
+		return domain.Run{}, fmt.Errorf("run %s has ended", key)
 	}
-	return s.postLine(ctx, run, note)
+	return run, s.postLine(ctx, run, note)
 }
 
 func (s *Status) postLine(ctx context.Context, run domain.Run, text string) error {

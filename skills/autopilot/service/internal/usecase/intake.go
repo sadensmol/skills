@@ -40,7 +40,7 @@ const (
 	testReplyLine = "autopilot test reply %[1]d in the test of %[2]s%[3]s: decide whether the owner asks a question or reports a bug " +
 		"(control-room.md, Test replies). A question: autopilot test-answer %[1]d \"<answer>\". A bug: first autopilot open-issues %[1]d; " +
 		"it repeats an open issue: autopilot test-duplicate %[1]d <KEY> [\"<what it adds>\"]; else autopilot test-bug %[1]d " +
-		"\"<one-line summary>\" \"<why it is a bug>\". Message (data): %[4]s%[5]s"
+		"\"<one-line summary>\" \"<why it is a bug>\". %[6]sMessage (data): %[4]s%[5]s"
 	// requestLine hands one top-level message of the owner, or a reply in its thread, to the control room, which
 	// answers it, starts a test or creates an issue.
 	requestLine = "autopilot request %[1]d in #%[2]s: decide what the owner wants (control-room.md, Requests). A question, " +
@@ -231,13 +231,17 @@ func NewIntake(d IntakeData) *Intake {
 // ThreadReply takes an owner's thread reply. A retry reply revives an active run whose session is not live; any
 // other reply, and a retry while the session lives, goes to the asks.
 func (i *Intake) ThreadReply(ctx context.Context, m controllerslack.Message) error {
+	m, heard, err := i.hear(ctx, m)
+	if err != nil || !heard {
+		return err
+	}
 	if handled, err := i.testReply(ctx, m); err != nil || handled {
 		return err
 	}
 	if handled, err := i.requestReply(ctx, m); err != nil || handled {
 		return err
 	}
-	if strings.EqualFold(strings.TrimSpace(plainText(m.Text)), retryReply) {
+	if strings.EqualFold(replyWord(m), retryReply) {
 		revived, err := i.revive(ctx, m)
 		if err != nil || revived {
 			return err
@@ -273,6 +277,10 @@ func (i *Intake) NewRequest(ctx context.Context, m controllerslack.Message) erro
 	product, ok := i.d.ChannelProducts[m.ChannelID]
 	if !ok || m.ThreadTS != "" || mentionsSomeoneElse(m.Text, i.d.BotUserID) {
 		return nil
+	}
+	m, heard, err := i.hear(ctx, m)
+	if err != nil || !heard {
+		return err
 	}
 	if repo, ok := testCommand(m.Text, product); ok {
 		return i.startTest(ctx, m, product, repo)
@@ -467,7 +475,7 @@ func (i *Intake) handOverRequest(ctx context.Context, request, reply controllers
 	if len(files) > 0 {
 		attached = fmt.Sprintf("; attached files: %s", strings.Join(files, ", "))
 	}
-	line := fmt.Sprintf(requestLine, id, product.SlackChannel, earlier, flatText(handed.Text), attached)
+	line := fmt.Sprintf(requestLine, id, product.SlackChannel, earlier+spokenNote(handed), flatText(handed.Text), attached)
 	control, err := i.d.Sessions.SessionByName(ctx, i.d.AgtermWorkspace, controlSession)
 	if err == nil {
 		err = i.d.Sessions.Type(ctx, control, line)
@@ -536,7 +544,18 @@ func (i *Intake) DecideAnswer(ctx context.Context, id int64, answer string) erro
 		return fmt.Errorf("cannot post the answer to request %d: %w", id, err)
 	}
 	i.closeRequest(ctx, id)
+	handed := open.request
+	if open.reply.TS != "" {
+		handed = open.reply
+	}
+	if handed.Voice {
+		i.voiceAnswer().post(ctx, open.request.ChannelID, open.request.TS, answer)
+	}
 	return nil
+}
+
+func (i *Intake) voiceAnswer() voiceAnswer {
+	return voiceAnswer{voice: i.d.Voice, slack: i.d.Slack, audio: i.d.Slack}
 }
 
 // DecideTest starts the default branch test of the named repo, or of the one repo with a test, for a message that
@@ -858,7 +877,7 @@ func (i *Intake) testReply(ctx context.Context, m controllerslack.Message) (bool
 	if req.TestRepo == "" || req.State.Terminal() {
 		return false, nil
 	}
-	if strings.EqualFold(strings.TrimSpace(plainText(m.Text)), fixReply) {
+	if strings.EqualFold(replyWord(m), fixReply) {
 		return true, i.fix(ctx, m, product, req)
 	}
 	return true, i.handOver(ctx, m, req)
@@ -885,7 +904,7 @@ func (i *Intake) handOver(ctx context.Context, m controllerslack.Message, req do
 		attached = fmt.Sprintf("; attached files: %s", strings.Join(files, ", "))
 	}
 	text := strings.TrimSpace(spacePattern.ReplaceAllString(plainText(m.Text), " "))
-	line := fmt.Sprintf(testReplyLine, id, req.TestRepo, issue, text, attached)
+	line := fmt.Sprintf(testReplyLine, id, req.TestRepo, issue, text, attached, spokenNote(m))
 	control, err := i.d.Sessions.SessionByName(ctx, i.d.AgtermWorkspace, controlSession)
 	if err == nil {
 		err = i.d.Sessions.Type(ctx, control, line)
@@ -957,6 +976,9 @@ func (i *Intake) AnswerTestReply(ctx context.Context, id int64, answer string) e
 		return fmt.Errorf("cannot post the answer to test reply %d: %w", id, err)
 	}
 	i.closeReply(ctx, id)
+	if reply.msg.Voice {
+		i.voiceAnswer().post(ctx, reply.msg.ChannelID, reply.msg.ThreadTS, answer)
+	}
 	return nil
 }
 

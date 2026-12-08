@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -195,6 +197,31 @@ func (s Settings) validate(path string) error {
 	for repo, p := range s.RepoPaths {
 		if p == "" {
 			return fmt.Errorf("key repo_paths.%s is empty in %s", repo, path)
+		}
+	}
+	return s.Voice.validate(path)
+}
+
+// validate accepts no voice settings, or both commands with their placeholder and a program that is found.
+func (v Voice) validate(path string) error {
+	if len(v.Transcribe) == 0 && len(v.Speak) == 0 {
+		return nil
+	}
+	if len(v.Transcribe) == 0 || len(v.Speak) == 0 {
+		return fmt.Errorf("key voice needs both transcribe and speak in %s", path)
+	}
+	for _, c := range []struct {
+		key, placeholder string
+		command          []string
+	}{
+		{"voice.transcribe", "{in}", v.Transcribe},
+		{"voice.speak", "{out}", v.Speak},
+	} {
+		if !slices.ContainsFunc(c.command, func(arg string) bool { return strings.Contains(arg, c.placeholder) }) {
+			return fmt.Errorf("key %s needs an argument with %s in %s", c.key, c.placeholder, path)
+		}
+		if _, err := exec.LookPath(c.command[0]); err != nil {
+			return fmt.Errorf("key %s: program %s is not found in %s", c.key, c.command[0], path)
 		}
 	}
 	return nil
