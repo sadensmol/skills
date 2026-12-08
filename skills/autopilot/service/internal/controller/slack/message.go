@@ -27,6 +27,8 @@ type Message struct {
 	// ThreadTS is empty for a top-level message.
 	ThreadTS string
 	Files    []File
+	// Voice is true when Text holds the transcript of an audio file of the message.
+	Voice bool
 }
 
 // File is a file attached to a message; URL needs the bot token and the files:read scope.

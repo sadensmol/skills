@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -52,6 +54,8 @@ type Settings struct {
 		// ResumeTicks is how many calm minutes in a row let one paused run go on.
 		ResumeTicks int `yaml:"resume_ticks"`
 	} `yaml:"resources"`
+	// Voice holds the speech commands; with both empty, voice messages are off.
+	Voice              Voice             `yaml:"voice"`
 	RepoPaths          map[string]string `yaml:"repo_paths"`
 	HeartbeatMinutes   int               `yaml:"heartbeat_minutes"`
 	LoopCap            int               `yaml:"loop_cap"`
@@ -63,6 +67,14 @@ type Settings struct {
 	SlackBotToken      string            `yaml:"-"`
 	LinearAPIKey       string            `yaml:"-"`
 	WorkspaceFolder    string            `yaml:"-"`
+}
+
+// Voice is the pair of speech commands, one argument per item and run without a shell.
+type Voice struct {
+	// Transcribe prints the text of the audio file that replaces {in}.
+	Transcribe []string `yaml:"transcribe"`
+	// Speak reads a text on stdin and writes its speech to the file that replaces {out}.
+	Speak []string `yaml:"speak"`
 }
 
 // TunnelCloudflared is the one test_page.tunnel kind.
@@ -185,6 +197,31 @@ func (s Settings) validate(path string) error {
 	for repo, p := range s.RepoPaths {
 		if p == "" {
 			return fmt.Errorf("key repo_paths.%s is empty in %s", repo, path)
+		}
+	}
+	return s.Voice.validate(path)
+}
+
+// validate accepts no voice settings, or both commands with their placeholder and a program that is found.
+func (v Voice) validate(path string) error {
+	if len(v.Transcribe) == 0 && len(v.Speak) == 0 {
+		return nil
+	}
+	if len(v.Transcribe) == 0 || len(v.Speak) == 0 {
+		return fmt.Errorf("key voice needs both transcribe and speak in %s", path)
+	}
+	for _, c := range []struct {
+		key, placeholder string
+		command          []string
+	}{
+		{"voice.transcribe", "{in}", v.Transcribe},
+		{"voice.speak", "{out}", v.Speak},
+	} {
+		if !slices.ContainsFunc(c.command, func(arg string) bool { return strings.Contains(arg, c.placeholder) }) {
+			return fmt.Errorf("key %s needs an argument with %s in %s", c.key, c.placeholder, path)
+		}
+		if _, err := exec.LookPath(c.command[0]); err != nil {
+			return fmt.Errorf("key %s: program %s is not found in %s", c.key, c.command[0], path)
 		}
 	}
 	return nil
