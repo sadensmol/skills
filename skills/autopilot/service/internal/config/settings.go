@@ -52,6 +52,8 @@ type Settings struct {
 		// ResumeTicks is how many calm minutes in a row let one paused run go on.
 		ResumeTicks int `yaml:"resume_ticks"`
 	} `yaml:"resources"`
+	// Voice holds the speech commands; with both empty, voice messages are off.
+	Voice              Voice             `yaml:"voice"`
 	RepoPaths          map[string]string `yaml:"repo_paths"`
 	HeartbeatMinutes   int               `yaml:"heartbeat_minutes"`
 	LoopCap            int               `yaml:"loop_cap"`
@@ -63,6 +65,14 @@ type Settings struct {
 	SlackBotToken      string            `yaml:"-"`
 	LinearAPIKey       string            `yaml:"-"`
 	WorkspaceFolder    string            `yaml:"-"`
+}
+
+// Voice is the pair of speech commands, one argument per item and run without a shell.
+type Voice struct {
+	// Transcribe prints the text of the audio file that replaces {in}.
+	Transcribe []string `yaml:"transcribe"`
+	// Speak reads a text on stdin and writes its speech to the file that replaces {out}.
+	Speak []string `yaml:"speak"`
 }
 
 // TunnelCloudflared is the one test_page.tunnel kind.

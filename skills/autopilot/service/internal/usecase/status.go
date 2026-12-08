@@ -56,7 +56,11 @@ type StatusData struct {
 	Guard   IRunGuard
 	// Waker wakes the run session on a resume.
 	Waker IRunWaker
-	Now   func() time.Time
+	// Voice, Audio and VoiceReplies speak the next post of a run that owes a voice answer.
+	Voice        IVoice
+	Audio        IAudioSlack
+	VoiceReplies *VoiceReplies
+	Now          func() time.Time
 }
 
 // Status mirrors the phase of a run to Linear; the thread hears only of a blocked run.

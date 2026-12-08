@@ -81,7 +81,9 @@ type AskData struct {
 	Asks     IAskStore
 	Sessions IAskSessions
 	Waker    IRunWaker
-	Now      func() time.Time
+	// VoiceReplies gets the run whose owner sent a voice reply to the run session.
+	VoiceReplies *VoiceReplies
+	Now          func() time.Time
 	// Sleep pauses between two polls; it returns the context's error when the context ends.
 	Sleep func(ctx context.Context, d time.Duration) error
 }

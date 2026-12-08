@@ -85,6 +85,7 @@ type ILinear interface {
 // ISlack is the part of the Slack poster that intake uses.
 type ISlack interface {
 	IReactSlack
+	IAudioSlack
 	Permalink(ctx context.Context, channelID, ts string) (string, error)
 	Download(ctx context.Context, url string) ([]byte, error)
 	Thread(ctx context.Context, channelID, threadTS, text string) error
@@ -166,7 +167,9 @@ type IntakeData struct {
 	Sessions        IControlSessions
 	// FilesDir keeps the files of a test thread reply while the control room reads it.
 	FilesDir string
-	Now      func() time.Time
+	// Voice transcribes the owner's voice messages and speaks the answers to them; it may be off.
+	Voice IVoice
+	Now   func() time.Time
 }
 
 // Intake hands an owner's top-level message to the control room, which answers a question, starts a test or creates
