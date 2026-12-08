@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rs/zerolog/log"
 
@@ -22,6 +23,8 @@ const (
 	// voiceNote goes before the owner's words in a hand-over line of a voice message.
 	voiceNote  = "It is a voice message: the message is its transcript, and the answer is also spoken, so keep it short. "
 	answerName = "answer.wav"
+	// voiceAnswerTimeout bounds the speech (at most 2 minutes in the voice package), the upload and the failure line.
+	voiceAnswerTimeout = 3 * time.Minute
 	// commandPunctuation is what a transcript adds around a spoken one-word command.
 	commandPunctuation = ".!?, "
 )
@@ -73,10 +76,14 @@ type voiceAnswer struct {
 }
 
 // post never returns an error: the text answer is in the thread, so a failure is one line there and a log line.
+// It runs on its own time limit, not the caller's: a CLI that closes its connection while the answer is spoken must
+// not lose the speech or the failure line.
 func (a voiceAnswer) post(ctx context.Context, channelID, threadTS, text string) {
 	if a.voice == nil || a.audio == nil || !a.voice.Enabled() {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), voiceAnswerTimeout)
+	defer cancel()
 	audio, err := a.voice.Speak(ctx, text)
 	if err == nil {
 		err = a.audio.Audio(ctx, channelID, threadTS, answerName, audio)

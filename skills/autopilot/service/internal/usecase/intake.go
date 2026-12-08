@@ -534,24 +534,34 @@ func (i *Intake) DecideAnswer(ctx context.Context, id int64, answer string) erro
 	if strings.TrimSpace(answer) == "" {
 		return errors.New("the answer is empty")
 	}
-	i.requestMu.Lock()
-	defer i.requestMu.Unlock()
-	open, err := i.openRequestOf(ctx, id)
+	open, err := i.answerRequest(ctx, id, answer)
 	if err != nil {
 		return err
 	}
-	if err := i.d.Slack.Thread(ctx, open.request.ChannelID, open.request.TS, answer); err != nil {
-		return fmt.Errorf("cannot post the answer to request %d: %w", id, err)
-	}
-	i.closeRequest(ctx, id)
 	handed := open.request
 	if open.reply.TS != "" {
 		handed = open.reply
 	}
+	// the speech runs outside requestMu: it can take minutes
 	if handed.Voice {
 		i.voiceAnswer().post(ctx, open.request.ChannelID, open.request.TS, answer)
 	}
 	return nil
+}
+
+// answerRequest posts the text answer of an open request and closes it.
+func (i *Intake) answerRequest(ctx context.Context, id int64, answer string) (openRequest, error) {
+	i.requestMu.Lock()
+	defer i.requestMu.Unlock()
+	open, err := i.openRequestOf(ctx, id)
+	if err != nil {
+		return openRequest{}, err
+	}
+	if err := i.d.Slack.Thread(ctx, open.request.ChannelID, open.request.TS, answer); err != nil {
+		return openRequest{}, fmt.Errorf("cannot post the answer to request %d: %w", id, err)
+	}
+	i.closeRequest(ctx, id)
+	return open, nil
 }
 
 func (i *Intake) voiceAnswer() voiceAnswer {
@@ -966,20 +976,30 @@ func (i *Intake) AnswerTestReply(ctx context.Context, id int64, answer string) e
 	if strings.TrimSpace(answer) == "" {
 		return errors.New("the answer is empty")
 	}
-	i.testMu.Lock()
-	defer i.testMu.Unlock()
-	reply, ok := i.openReplies[id]
-	if !ok {
-		return fmt.Errorf("test reply %d is not open: %w", id, domain.ErrNotFound)
+	reply, err := i.answerTestReply(ctx, id, answer)
+	if err != nil {
+		return err
 	}
-	if err := i.d.Slack.Thread(ctx, reply.msg.ChannelID, reply.msg.ThreadTS, answer); err != nil {
-		return fmt.Errorf("cannot post the answer to test reply %d: %w", id, err)
-	}
-	i.closeReply(ctx, id)
+	// the speech runs outside testMu: it can take minutes
 	if reply.msg.Voice {
 		i.voiceAnswer().post(ctx, reply.msg.ChannelID, reply.msg.ThreadTS, answer)
 	}
 	return nil
+}
+
+// answerTestReply posts the text answer of an open test reply and closes it.
+func (i *Intake) answerTestReply(ctx context.Context, id int64, answer string) (openReply, error) {
+	i.testMu.Lock()
+	defer i.testMu.Unlock()
+	reply, ok := i.openReplies[id]
+	if !ok {
+		return openReply{}, fmt.Errorf("test reply %d is not open: %w", id, domain.ErrNotFound)
+	}
+	if err := i.d.Slack.Thread(ctx, reply.msg.ChannelID, reply.msg.ThreadTS, answer); err != nil {
+		return openReply{}, fmt.Errorf("cannot post the answer to test reply %d: %w", id, err)
+	}
+	i.closeReply(ctx, id)
+	return reply, nil
 }
 
 // FileTestBug adds a test thread reply that the control room found to be a bug to the thread's bug issue, and says
