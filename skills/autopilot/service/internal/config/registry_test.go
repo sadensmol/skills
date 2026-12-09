@@ -92,8 +92,11 @@ func registryCases() map[string]registryCase {
 		"scalar overrides": {project: func(p map[string]any) {
 			repoOf(p)["profile_overrides"] = map[string]any{"diff_coverage_min": 70, "mutation_min": 55.5, "test": "make test", "x": true}
 		}},
-		"mixed-case products": {settings: func(s map[string]any) { s["Products"] = []any{} }},
-		"manual deploy":       {project: func(p map[string]any) { repoOf(p)["deploy"] = map[string]any{"manual": "run make release"} }},
+		"auto merge":                {settings: func(s map[string]any) { s["auto_merge"] = true }, project: func(p map[string]any) { p["auto_merge"] = false }},
+		"text auto merge":           {project: func(p map[string]any) { p["auto_merge"] = "yes" }, wantErr: "key auto_merge must be true or false", wantFile: "blog.json"},
+		"text workspace auto merge": {settings: func(s map[string]any) { s["auto_merge"] = "yes" }, wantErr: "key auto_merge must be true or false", wantFile: "settings.json"},
+		"mixed-case products":       {settings: func(s map[string]any) { s["Products"] = []any{} }},
+		"manual deploy":             {project: func(p map[string]any) { repoOf(p)["deploy"] = map[string]any{"manual": "run make release"} }},
 		"check deploy with timeout": {project: func(p map[string]any) {
 			repoOf(p)["deploy"] = map[string]any{"check": "true", "timeout_minutes": 15}
 		}},
@@ -235,6 +238,97 @@ func TestLoadRegistry_ProjectValues(t *testing.T) {
 	}
 	if _, ok := reg.Project("nope"); ok {
 		t.Fatal("unknown project found")
+	}
+}
+
+func TestLoadRegistry_AutoMergeOfAProjectFallsBackToTheWorkspace(t *testing.T) {
+	settings := validRegistrySettings()
+	settings["auto_merge"] = true
+	blog := validProject("blog")
+	blog["auto_merge"] = false
+	shop := validProject("shop")
+	shop["linear_team"] = "SHP"
+	folder := writeRegistry(t, settings, map[string]map[string]any{"blog": blog, "shop": shop})
+
+	reg, err := config.LoadRegistry(folder)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := reg.Project("blog"); got.AutoMerge {
+		t.Fatal("blog merges by itself, but its project file turns auto_merge off")
+	}
+	if got, _ := reg.Project("shop"); !got.AutoMerge {
+		t.Fatal("shop does not merge by itself, but the workspace turns auto_merge on")
+	}
+}
+
+func TestLoadRegistry_AutoMergeIsOffByDefault(t *testing.T) {
+	folder := writeRegistry(t, validRegistrySettings(), map[string]map[string]any{"blog": validProject("blog")})
+
+	reg, err := config.LoadRegistry(folder)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := reg.Project("blog"); got.AutoMerge {
+		t.Fatal("auto_merge is on with no key")
+	}
+}
+
+func TestLoadRegistry_AutoFixAndAutoTestOfAProjectFallBackToTheWorkspace(t *testing.T) {
+	settings := validRegistrySettings()
+	settings["auto_fix"] = true
+	settings["auto_test"] = true
+	blog := validProject("blog")
+	blog["auto_fix"] = false
+	blog["auto_test"] = false
+	shop := validProject("shop")
+	shop["linear_team"] = "SHP"
+	folder := writeRegistry(t, settings, map[string]map[string]any{"blog": blog, "shop": shop})
+
+	reg, err := config.LoadRegistry(folder)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := reg.Project("blog"); got.AutoFix || got.AutoTest {
+		t.Fatalf("blog auto_fix %t, auto_test %t, but its project file turns both off", got.AutoFix, got.AutoTest)
+	}
+	if got, _ := reg.Project("shop"); !got.AutoFix || !got.AutoTest {
+		t.Fatalf("shop auto_fix %t, auto_test %t, but the workspace turns both on", got.AutoFix, got.AutoTest)
+	}
+}
+
+func TestLoadRegistry_AutoFixAndAutoTestAreOffByDefaultAndOnByTheProjectFile(t *testing.T) {
+	shop := validProject("shop")
+	shop["linear_team"] = "SHP"
+	shop["auto_fix"] = true
+	shop["auto_test"] = true
+	folder := writeRegistry(t, validRegistrySettings(), map[string]map[string]any{"blog": validProject("blog"), "shop": shop})
+
+	reg, err := config.LoadRegistry(folder)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := reg.Project("blog"); got.AutoFix || got.AutoTest {
+		t.Fatalf("blog auto_fix %t, auto_test %t with no key", got.AutoFix, got.AutoTest)
+	}
+	if got, _ := reg.Project("shop"); !got.AutoFix || !got.AutoTest {
+		t.Fatalf("shop auto_fix %t, auto_test %t, but its project file turns both on", got.AutoFix, got.AutoTest)
+	}
+}
+
+func TestLoadRegistry_RefusesAnAutoKeyThatIsNoBoolean(t *testing.T) {
+	for _, key := range []string{"auto_fix", "auto_test"} {
+		blog := validProject("blog")
+		blog[key] = "yes"
+		folder := writeRegistry(t, validRegistrySettings(), map[string]map[string]any{"blog": blog})
+
+		if _, err := config.LoadRegistry(folder); err == nil {
+			t.Fatalf("LoadRegistry accepted %s yes", key)
+		}
 	}
 }
 

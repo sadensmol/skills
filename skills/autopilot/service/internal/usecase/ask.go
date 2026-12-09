@@ -252,7 +252,8 @@ const ownerMessageLine = "autopilot owner message on %[1]s: answer it in at most
 // reaction. It answers the open ask, when there is one; else it goes to the run session, which answers it in the thread.
 func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error {
 	text := strings.TrimSpace(m.Text)
-	if m.UserID != a.d.OwnerID || text == "" {
+	// any person in the channel may answer: only people with access to the channel can write there
+	if m.UserID == "" || text == "" {
 		return nil
 	}
 	run, err := a.d.Runs.FindByRequest(ctx, m.ChannelID, m.ThreadTS)

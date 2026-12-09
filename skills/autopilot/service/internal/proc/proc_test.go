@@ -3,7 +3,9 @@ package proc_test
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -188,5 +190,51 @@ func TestToolsLeavesASessionUnderADetachedTerminalHost(t *testing.T) {
 
 	if len(tools) != 0 {
 		t.Fatalf("tools = %v, want none: the tree of a terminal host is a session", tools)
+	}
+}
+
+func TestMemoryCountsTheProcessesAndSkipsAGoneOne(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("memory is read from /proc on Linux only")
+	}
+	sys := proc.New()
+
+	own, err := sys.Memory(context.Background(), []int{os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withGone, err := sys.Memory(context.Background(), []int{os.Getpid(), 1 << 30})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if own == 0 {
+		t.Fatal("the memory of this process is 0")
+	}
+	if withGone < own {
+		t.Fatalf("a gone process lowered the sum: %d < %d", withGone, own)
+	}
+}
+
+func TestCPUTimeGrowsWithWork(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("cpu time is read from /proc on Linux only")
+	}
+	sys := proc.New()
+	pid := []int{os.Getpid()}
+	before, err := sys.CPUTime(context.Background(), pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for start := time.Now(); time.Since(start) < 300*time.Millisecond; {
+	}
+	after, err := sys.CPUTime(context.Background(), append(pid, 1<<30))
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after <= before {
+		t.Fatalf("the cpu time did not grow with work: %s then %s", before, after)
 	}
 }

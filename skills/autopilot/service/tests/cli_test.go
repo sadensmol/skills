@@ -17,6 +17,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
+	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/controller/cli"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
@@ -73,7 +74,7 @@ func (s *CLISuite) stop() {
 func (s *CLISuite) store() *socket.Mux {
 	mux := socket.NewMux()
 	mux.Register(socket.VerbPing, socket.PingHandler)
-	mux.Register(socket.VerbRuns, socket.NewRunsHandler(repository.NewRun(s.DB)))
+	mux.Register(socket.VerbRuns, socket.NewRunsHandler(repository.NewRun(s.DB), config.NewProjectStore(config.Registry{})))
 	return mux
 }
 

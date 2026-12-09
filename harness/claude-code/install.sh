@@ -5,7 +5,8 @@
 # script sets three keys of the user settings:
 #
 #   statusLine          statusline.sh: the task mode (Planning, Main, Review),
-#                       the model and the effort
+#                       the model and the effort; on a remote device also its
+#                       cpu, gpu, memory and disk use, redrawn every 15 seconds
 #   subagentStatusLine  subagent-statusline.sh: each subagent row labelled by
 #                       its tier (Runner, Planner, Main) and model
 #   awaySummaryEnabled  false: no session recap when you come back
@@ -47,7 +48,7 @@ else
 fi
 
 MERGED="$(jq --arg status "$STATUS" --arg subagent "$SUBAGENT" \
-  '.statusLine = {type: "command", command: $status}
+  '.statusLine = {type: "command", command: $status, refreshInterval: 15}
    | .subagentStatusLine = {type: "command", command: $subagent}
    | .awaySummaryEnabled = false' "$CONFIG")"
 

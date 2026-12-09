@@ -117,11 +117,25 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	}()
 
 	mux.Register(socket.VerbPing, socket.PingHandler)
-	mux.Register(socket.VerbRuns, socket.NewRunsHandler(repository.NewRun(db)))
+	projects := config.NewProjectStore(registry)
+	mux.Register(socket.VerbRuns, socket.NewRunsHandler(repository.NewRun(db), projects))
+	mux.Register(socket.VerbProjectPriority, socket.NewProjectPriorityHandler(projects))
 	api := slack.New(settings.SlackBotToken, slack.OptionAppLevelToken(settings.SlackAppToken))
 	poster := slackpost.NewPoster(api)
 	linearClient := linear.NewClient(linear.DefaultEndpoint, settings.LinearAPIKey, nil)
 	agtermClient := agterm.New("agtermctl", agtermSocket)
+	// the control room takes the lines of a higher project first, one at a time while it is idle
+	controlQueue := usecase.NewControlQueue(usecase.ControlQueueData{
+		AgtermWorkspace: registry.AgtermWorkspace,
+		Sessions:        agtermClient,
+		Projects:        projects,
+		Tick:            controlQueueTick,
+		Now:             timeNow,
+	})
+	controlCtx, stopControl := context.WithCancel(ctx)
+	controlDone := make(chan struct{})
+	go func() { controlQueue.Run(controlCtx); close(controlDone) }()
+	defer func() { stopControl(); <-controlDone }()
 	starterCtx, stopStarter := context.WithCancel(ctx)
 	starter := usecase.NewRunStarter(usecase.RunStarterData{
 		WorkspaceFolder:  settings.WorkspaceFolder,
@@ -195,6 +209,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		},
 		ResumeTicks: settings.Resources.ResumeTicks,
 		Tick:        resourceTick,
+		MeterTick:   meterTick,
+		Projects:    projects,
 		Sampler:     proc.New(),
 		Processes:   proc.New(),
 		Runs:        repository.NewRun(db),
@@ -208,7 +224,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbStatus, socket.PauseGuard(repository.NewRun(db), asks, timeNow,
 		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewStatusHandler(status))))
-	mux.Register(socket.VerbRestart, socket.NewRestartHandler(steps, func() {
+	mux.Register(socket.VerbRestart, socket.NewRestartHandler(steps, testSlots, registry.AgtermWorkspace, func() {
 		// the answer reaches the caller before serve stops and closes its connections
 		time.AfterFunc(restartAnswerGrace, func() { stopServe(errRestartRequested) })
 	}))
@@ -252,6 +268,14 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:             timeNow,
 	})
 	defer prTest.Wait()
+	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
+		GH:        ghClient,
+		OwnerID:   settings.Owner.SlackUserID,
+		Slack:     poster,
+		Runs:      repository.NewRun(db),
+		TestPages: testPages,
+		Now:       timeNow,
+	})
 	prOpen := usecase.NewPROpen(usecase.PROpenData{
 		Registry:  registry,
 		GH:        ghClient,
@@ -262,6 +286,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Guard:     asks,
 		TestPages: testPages,
 		Tests:     prTest,
+		Merger:    prMerge,
 		Now:       timeNow,
 	})
 	mux.Register(socket.VerbRework, socket.NewReworkHandler(prOpen))
@@ -377,14 +402,6 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Runs:   repository.NewRun(db),
 		Now:    timeNow,
 	})))
-	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
-		GH:        ghClient,
-		OwnerID:   settings.Owner.SlackUserID,
-		Slack:     poster,
-		Runs:      repository.NewRun(db),
-		TestPages: testPages,
-		Now:       timeNow,
-	})
 	mux.Register(socket.VerbFix, socket.NewFixHandler(usecase.NewFixMerge(usecase.FixMergeData{
 		Registry: registry,
 		GH:       ghClient,
@@ -413,6 +430,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Checks:          shell.New(),
 		AgtermWorkspace: registry.AgtermWorkspace,
 		Sessions:        agtermClient,
+		Control:         controlQueue,
+		Tests:           testReplies,
 		Now:             timeNow,
 		Sleep:           sleepContext,
 	})
@@ -482,6 +501,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Usable:          profile.Usable,
 		AgtermWorkspace: registry.AgtermWorkspace,
 		Sessions:        agtermClient,
+		Control:         controlQueue,
 		FilesDir:        filepath.Join(settingsDir, testReplyFolder),
 		Voice:           speech,
 		Now:             timeNow,
@@ -519,6 +539,38 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Board:      board,
 	})
 	starter.ReviveStuck(ctx, served)
+	// a run session that makes no progress starts again from its transcript
+	stallWatch := usecase.NewStallWatch(usecase.StallWatchData{
+		Runs:           repository.NewRun(db),
+		Sessions:       agtermClient,
+		Processes:      proc.New(),
+		Steps:          steps,
+		Asks:           repository.NewAsk(db),
+		Starter:        starter,
+		ClaudeProjects: claudeProjects(),
+		Products:       served,
+		Tick:           stallTick,
+		Quiet:          stallQuiet,
+		CPUBudget:      stallCPUBudget,
+		MaxRestarts:    stallMaxRestarts,
+		Now:            timeNow,
+		Sleep:          sleepContext,
+	})
+	stallCtx, stopStall := context.WithCancel(ctx)
+	stallDone := make(chan error, 1)
+	go func() { stallDone <- stallWatch.Run(stallCtx) }()
+	defer func() {
+		stopStall()
+		if err := <-stallDone; err != nil && !errors.Is(err, context.Canceled) {
+			log.Error().Err(err).Msg("the stall watch stopped with an error")
+		}
+	}()
+	// the open requests live in memory: a restart hands the undecided ones to the control room again
+	go func() {
+		if err := intake.RecoverRequests(ctx); err != nil {
+			log.Error().Err(err).Msg("cannot hand the waiting messages to the control room again")
+		}
+	}()
 	socket := socketmode.New(api)
 	log.Info().Msgf("serving %d channel(s)", len(channelIDs))
 	err = controllerslack.Listen(ctx, socket, socket.Events, handler)
@@ -566,6 +618,14 @@ func (s *startingIntake) FileTestBug(ctx context.Context, id int64, summary, why
 		return errIntakeStarting
 	}
 	return intake.FileTestBug(ctx, id, summary, why)
+}
+
+func (s *startingIntake) StartMainTest(ctx context.Context, c controllerslack.ReplaceMainTestClick) error {
+	intake := s.intake.Load()
+	if intake == nil {
+		return errIntakeStarting
+	}
+	return intake.StartMainTest(ctx, c)
 }
 
 func (s *startingIntake) StartIssue(ctx context.Context, key domain.IssueKey) error {
@@ -631,8 +691,21 @@ const (
 	heartbeatTick     = time.Minute
 	// waitTick is the pause between two checks of the issues that wait for their blockers.
 	waitTick = time.Minute
+	// stallTick is the pause between two looks for run sessions that make no progress.
+	stallTick = time.Minute
+	// stallQuiet is how long a working run may show no change of its screen, its files and its cpu time before its
+	// session starts again.
+	stallQuiet = 30 * time.Minute
+	// stallCPUBudget is the cpu time the processes of a working run use in stallQuiet at least.
+	stallCPUBudget = 30 * time.Second
+	// stallMaxRestarts is how many restarts in a row with no progress come before the owner is asked.
+	stallMaxRestarts = 3
+	// controlQueueTick is the pause between two looks at the control room for the next queued line.
+	controlQueueTick = 3 * time.Second
 	// resourceTick is one minute, the window of the load average that the resource watch reads.
 	resourceTick = time.Minute
+	// meterTick is how often the memory is read while a QA step or a test is measured alone.
+	meterTick = 2 * time.Second
 	ghTimeout         = time.Minute
 	realizedAttempts  = 720 // one hour for a sleeping Mac
 	dialogAttempts    = 12  // one minute after the session is realized

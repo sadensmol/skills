@@ -134,7 +134,7 @@ var nodeSourceExt = map[string]bool{
 func nodeMutable(file string) bool {
 	base := path.Base(file)
 	if !nodeSourceExt[path.Ext(file)] || strings.HasSuffix(base, ".d.ts") ||
-		strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") {
+		strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") || strings.Contains(base, ".config.") {
 		return false
 	}
 	for _, dir := range strings.Split(path.Dir(file), "/") {

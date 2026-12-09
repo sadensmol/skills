@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
+	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/repository"
@@ -22,11 +23,22 @@ const (
 	newRunKey = domain.IssueKey("ACM-3")
 )
 
+// gib is one GiB in bytes; a device of 10 GiB keeps 12% (1.2 GiB) free, so 4.8 GiB is free for QA on a calm one.
+const gib = 1 << 30
+
+const (
+	widgetsRepo  = "widgets-app"
+	gadgetsRepo  = "gadgets-app"
+	lightQA      = 100
+	heavyQA      = 3000
+	measuredTest = 500
+)
+
 var (
-	calmDevice     = domain.Resources{MemTotal: 100, MemAvailable: 60, Load1: 1, CPUs: 4}
-	midDevice      = domain.Resources{MemTotal: 100, MemAvailable: 20, Load1: 1, CPUs: 4}
-	busyDevice     = domain.Resources{MemTotal: 100, MemAvailable: 60, Load1: 8, CPUs: 4}
-	criticalDevice = domain.Resources{MemTotal: 100, MemAvailable: 3, Load1: 1, CPUs: 4}
+	calmDevice     = domain.Resources{MemTotal: 10 * gib, MemAvailable: 6 * gib, Load1: 1, CPUs: 4}
+	midDevice      = domain.Resources{MemTotal: 10 * gib, MemAvailable: 2 * gib, Load1: 1, CPUs: 4}
+	busyDevice     = domain.Resources{MemTotal: 10 * gib, MemAvailable: 6 * gib, Load1: 8, CPUs: 4}
+	criticalDevice = domain.Resources{MemTotal: 10 * gib, MemAvailable: gib / 4, Load1: 1, CPUs: 4}
 	testLimits     = domain.ResourceLimits{
 		MemoryCriticalPercent: 5, MemoryHighPercent: 12, MemoryResumePercent: 25, LoadHigh: 1.5, LoadResume: 0.9,
 	}
@@ -35,6 +47,8 @@ var (
 // fakeDevice is the sampler and the process table of the device.
 type fakeDevice struct {
 	mu        sync.Mutex
+	// memory is the resident memory of each process in bytes
+	memory    map[int]uint64
 	sample    domain.Resources
 	pids      map[string][]int
 	tools     map[string][]int
@@ -73,6 +87,17 @@ func (d *fakeDevice) Tools(_ context.Context, dir string) ([]int, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return append([]int(nil), d.tools[dir]...), nil
+}
+
+// Memory gives each process memory MB, or 1 MB when memory is not set.
+func (d *fakeDevice) Memory(_ context.Context, pids []int) (uint64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	var total uint64
+	for _, pid := range pids {
+		total += max(d.memory[pid], 1<<20)
+	}
+	return total, nil
 }
 
 func (d *fakeDevice) Kill(pids []int) error {
@@ -122,14 +147,56 @@ func (t *fakeTestSlot) set(held bool) {
 	t.slot, t.held = domain.TestSlot{Workspace: "acme", Repo: "widgets-app"}, held
 }
 
+// fakeProjects are the project priorities and the memory figures; a stored figure counts at once.
+type fakeProjects struct {
+	mu       sync.Mutex
+	projects map[string]config.ProjectLoad
+	figures  map[string]map[domain.MemoryKind]int
+	stored   []string
+}
+
+func (p *fakeProjects) Project(channel string) (config.ProjectLoad, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	load, ok := p.projects[channel]
+	return load, ok
+}
+
+func (p *fakeProjects) Figure(repo string, kind domain.MemoryKind) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.figures[repo][kind]
+}
+
+func (p *fakeProjects) Store(repo string, kind domain.MemoryKind, mb int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.figures[repo] == nil {
+		p.figures[repo] = map[domain.MemoryKind]int{}
+	}
+	p.figures[repo][kind] = mb
+	p.stored = append(p.stored, fmt.Sprintf("%s %s %d", repo, kind, mb))
+	return nil
+}
+
+func (p *fakeProjects) set(repo string, kind domain.MemoryKind, mb int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.figures[repo] == nil {
+		p.figures[repo] = map[domain.MemoryKind]int{}
+	}
+	p.figures[repo][kind] = mb
+}
+
 type ResourceTestSuite struct {
 	statusBase
 	device *fakeDevice
 	waker  *fakeWaker
 	tests  *fakeTestSlot
 	steps  *socket.Steps
-	closer *fakeCloser
-	watch  *usecase.ResourceWatch
+	closer   *fakeCloser
+	projects *fakeProjects
+	watch    *usecase.ResourceWatch
 }
 
 func TestResourceTestSuite(t *testing.T) {
@@ -144,6 +211,13 @@ func (s *ResourceTestSuite) SetupTest() {
 	s.tests = &fakeTestSlot{}
 	s.steps = socket.NewSteps()
 	s.closer = &fakeCloser{}
+	s.projects = &fakeProjects{
+		projects: map[string]config.ProjectLoad{
+			"widgets": {Repos: []string{widgetsRepo}},
+			"gadgets": {Priority: domain.ProjectHighest, Repos: []string{gadgetsRepo}},
+		},
+		figures: map[string]map[domain.MemoryKind]int{},
+	}
 	for i, key := range []domain.IssueKey{oldRunKey, midRunKey, newRunKey} {
 		s.Clock.Advance(time.Minute)
 		_, err := s.runs.Create(s.Ctx, domain.Run{
@@ -159,6 +233,8 @@ func (s *ResourceTestSuite) SetupTest() {
 		Limits:      testLimits,
 		ResumeTicks: 2,
 		Tick:        time.Minute,
+		MeterTick:   time.Second,
+		Projects:    s.projects,
 		Sampler:     s.device,
 		Processes:   s.device,
 		Runs:        s.runs,
@@ -331,13 +407,13 @@ func (s *ResourceTestSuite) TestThePauseGuardLetsOtherVerbsAndPhasesThrough() {
 	s.True(run.PauseHit)
 }
 
-func (s *ResourceTestSuite) TestTheRunsListShowsThePause() {
+func (s *ResourceTestSuite) TestTheRunsListShowsTheProjectPriorityAndThePause() {
 	s.tick(busyDevice)
 
-	resp := socket.NewRunsHandler(repository.NewRun(s.DB))(s.Ctx, socket.Request{Verb: socket.VerbRuns})
+	resp := socket.NewRunsHandler(repository.NewRun(s.DB), s.projects)(s.Ctx, socket.Request{Verb: socket.VerbRuns})
 
-	s.Contains(resp.Output, "ACM-3\timplementing\twidgets\tpaused (step)\n")
-	s.Contains(resp.Output, "ACM-1\timplementing\twidgets\n")
+	s.Contains(resp.Output, "ACM-3\timplementing\twidgets\tnormal\tpaused (step)\n")
+	s.Contains(resp.Output, "ACM-1\timplementing\twidgets\tnormal\n")
 }
 
 // lane wraps handler in the QA lane of the watch.
@@ -370,14 +446,70 @@ func (s *ResourceTestSuite) enterQA(key domain.IssueKey) socket.Response {
 	})(s.Ctx, socket.Request{Verb: socket.VerbStatus, Key: string(key), Phase: "qa"})
 }
 
-func (s *ResourceTestSuite) TestOnlyOneRunEntersQA() {
+func (s *ResourceTestSuite) setProduct(key domain.IssueKey, product string) {
+	_, err := s.DB.ExecContext(s.Ctx, `UPDATE run SET product = ? WHERE issue_key = ?`, product, key)
+	s.Require().NoError(err)
+}
+
+func (s *ResourceTestSuite) TestLightRunsEnterQASideBySide() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, lightQA)
+
+	for _, key := range []domain.IssueKey{newRunKey, oldRunKey, midRunKey} {
+		s.Equal(socket.CodeOK, s.enterQA(key).Code)
+	}
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: ""}, s.pauses())
+}
+
+func (s *ResourceTestSuite) TestAHeavyRunWaitsWithItsSessionOpenWhileTheMemoryIsShort() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+
+	resp := s.enterQA(oldRunKey)
+	s.tick(calmDevice)
+
+	s.Equal(socket.CodePaused, resp.Code)
+	s.Contains(resp.Error, "it needs 3000 MB")
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: domain.PauseLane, midRunKey: "", newRunKey: ""}, s.pauses())
+	s.Empty(s.closer.closed)
+	s.Empty(s.device.killed)
+}
+
+func (s *ResourceTestSuite) TestARunWithNoFigureRunsBesideAnotherWhenTheMemoryCoversIt() {
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.Equal(socket.CodeOK, s.enterQA(midRunKey).Code)
+}
+
+func (s *ResourceTestSuite) TestAMeasuredRunIsNeverHeldBackByAnUnmeasuredOne() {
+	s.setProduct(newRunKey, "gadgets")
+	s.projects.set(gadgetsRepo, domain.MemoryQA, lightQA)
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	gate := s.runningGate(oldRunKey)
+
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+	select {
+	case resp := <-gate:
+		s.Fail("the gate stopped", resp.Error)
+	default:
+	}
+}
+
+func (s *ResourceTestSuite) TestARunWithNoFigureWaitsWhenItsEstimateDoesNotFit() {
+	s.device.sample = midDevice
 	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
 
 	resp := s.enterQA(oldRunKey)
 
 	s.Equal(socket.CodePaused, resp.Code)
-	s.Contains(resp.Error, "ACM-3 is in QA")
-	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: domain.PauseLane, midRunKey: "", newRunKey: ""}, s.pauses())
+	s.Contains(resp.Error, "it needs 1024 MB")
+}
+
+func (s *ResourceTestSuite) TestAQAStepAloneOnABusyDeviceStillStarts() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
+	s.device.sample = midDevice
+
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 }
 
 func (s *ResourceTestSuite) TestPlanningAndImplementingGoOnBesideQA() {
@@ -389,7 +521,8 @@ func (s *ResourceTestSuite) TestPlanningAndImplementingGoOnBesideQA() {
 	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: ""}, s.pauses())
 }
 
-func (s *ResourceTestSuite) TestARedProofWaitsWhileAnotherRunIsInQA() {
+func (s *ResourceTestSuite) TestARedProofWaitsWhileAHeavyRunIsInQA() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
 	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
 
 	resp := s.lane(func(context.Context, socket.Request) socket.Response {
@@ -400,41 +533,32 @@ func (s *ResourceTestSuite) TestARedProofWaitsWhileAnotherRunIsInQA() {
 	s.Equal(domain.PauseLane, s.pauses()[oldRunKey])
 }
 
-func (s *ResourceTestSuite) TestRunsAlreadyInQAKeepOnlyTheOldestAndParkTheRest() {
+func (s *ResourceTestSuite) TestRunsAlreadyInQAAllGoOn() {
 	for _, key := range []domain.IssueKey{oldRunKey, midRunKey, newRunKey} {
 		s.Require().NoError(s.runs.SetPhase(s.Ctx, key, "qa", s.Clock.Now()))
 	}
 
 	s.tick(calmDevice)
 
-	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: domain.PauseParked, newRunKey: domain.PauseParked}, s.pauses())
-	s.ElementsMatch([]int{201, 202, 301, 302}, s.device.killed)
-	s.ElementsMatch([]string{"sess-ACM-2", "sess-ACM-3"}, s.closer.closed)
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: ""}, s.pauses())
+	s.Empty(s.closer.closed)
 }
 
-func (s *ResourceTestSuite) TestARefusedRunParksWhileTheLaneStaysTaken() {
+func (s *ResourceTestSuite) TestAWaitingRunGoesOnWithTheResumeLineOnceTheMemoryIsThere() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
 	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
 	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
-
-	s.tick(calmDevice)
-
-	s.Equal(domain.PauseParked, s.pauses()[oldRunKey])
-	s.Equal([]string{"sess-ACM-1"}, s.closer.closed)
-}
-
-func (s *ResourceTestSuite) TestAParkedRunStartsAgainWithTheResumeLineWhenTheLaneIsFree() {
-	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
-	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
-	s.tick(calmDevice)
 	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "review", s.Clock.Now()))
 
 	s.tick(calmDevice)
 
 	s.Equal(domain.PauseNone, s.pauses()[oldRunKey])
 	s.Equal([]string{"ACM-1: autopilot resumed ACM-1: continue the run"}, s.waker.lines)
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 }
 
-func (s *ResourceTestSuite) TestTheLaneGoesToTheOldestWaitingRunWhenQAEnds() {
+func (s *ResourceTestSuite) TestTheMemoryGoesToTheOldestWaitingRunAndTheNextKeepsWaiting() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
 	s.Equal(socket.CodeOK, s.enterQA(midRunKey).Code)
 	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
 	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
@@ -446,7 +570,31 @@ func (s *ResourceTestSuite) TestTheLaneGoesToTheOldestWaitingRunWhenQAEnds() {
 	s.Equal([]string{"ACM-1: autopilot resumed ACM-1: continue the run"}, s.waker.lines)
 }
 
-func (s *ResourceTestSuite) TestAWaitingRunWithAHigherPriorityTakesTheLaneFromTheRunInQA() {
+func (s *ResourceTestSuite) TestAHigherProjectGoesFirstWhenTheMemoryIsShort() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
+	s.projects.set(gadgetsRepo, domain.MemoryQA, heavyQA)
+	s.setProduct(newRunKey, "gadgets")
+	s.Equal(socket.CodeOK, s.enterQA(midRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, midRunKey, "review", s.Clock.Now()))
+
+	s.tick(calmDevice)
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: domain.PauseLane, midRunKey: "", newRunKey: ""}, s.pauses())
+}
+
+func (s *ResourceTestSuite) TestALowerProjectThatFitsBesideAHigherOneStillRuns() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, lightQA)
+	s.projects.set(gadgetsRepo, domain.MemoryQA, heavyQA)
+	s.setProduct(newRunKey, "gadgets")
+
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+}
+
+func (s *ResourceTestSuite) TestAWaitingRunWithAHigherPriorityParksTheRunInQA() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
 	s.Require().NoError(s.runs.SetPriority(s.Ctx, newRunKey, domain.PriorityUrgent, s.Clock.Now()))
@@ -459,23 +607,80 @@ func (s *ResourceTestSuite) TestAWaitingRunWithAHigherPriorityTakesTheLaneFromTh
 	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
 }
 
-func (s *ResourceTestSuite) TestAHigherPriorityWaitsForTheRunningGateOfTheRunInQA() {
+func (s *ResourceTestSuite) TestAHigherPriorityParksTheLowerRunAndStopsItsRunningGate() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	gate := s.runningGate(oldRunKey)
 	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
 	s.Require().NoError(s.runs.SetPriority(s.Ctx, newRunKey, domain.PriorityUrgent, s.Clock.Now()))
 
 	s.tick(calmDevice)
+	s.tick(calmDevice)
 
-	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: domain.PauseParked}, s.pauses())
-	select {
-	case resp := <-gate:
-		s.Fail("the gate stopped", resp.Error)
-	default:
-	}
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: domain.PauseParked, midRunKey: "", newRunKey: ""}, s.pauses())
+	resp := <-gate
+	s.NotEqual(socket.CodeOK, resp.Code)
+	s.ElementsMatch([]int{101, 102}, s.device.killed)
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
 }
 
-func (s *ResourceTestSuite) TestAnOwnersTestFreezesTheQARunAndStopsItsGate() {
+func (s *ResourceTestSuite) TestAnUnmeasuredLowerRunIsParkedForAHigherOne() {
+	s.device.sample = midDevice
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	gate := s.runningGate(oldRunKey)
+	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+	s.Require().NoError(s.runs.SetPriority(s.Ctx, newRunKey, domain.PriorityUrgent, s.Clock.Now()))
+
+	s.tick(midDevice)
+
+	s.Equal(domain.PauseParked, s.pauses()[oldRunKey])
+	resp := <-gate
+	s.NotEqual(socket.CodeOK, resp.Code)
+}
+
+func (s *ResourceTestSuite) TestTheRunInQACannotStartANewGateWhileAHigherPriorityRunNeedsTheMemory() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+	s.Require().NoError(s.runs.SetPriority(s.Ctx, newRunKey, domain.PriorityHigh, s.Clock.Now()))
+
+	resp := s.lane(func(context.Context, socket.Request) socket.Response {
+		return socket.Response{Output: "gate ran"}
+	})(s.Ctx, socket.Request{Verb: socket.VerbGate, Key: string(oldRunKey)})
+	s.tick(calmDevice)
+	s.tick(calmDevice)
+
+	s.Equal(socket.CodePaused, resp.Code, resp.Output)
+	s.Equal(domain.PauseNone, s.pauses()[newRunKey])
+	s.Equal([]string{"ACM-3: autopilot resumed ACM-3: continue the run"}, s.waker.lines)
+}
+
+func (s *ResourceTestSuite) TestAQAStepAloneStoresItsMeasuredMemory() {
+	s.device.memory = map[int]uint64{101: 600 << 20, 102: 400 << 20}
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.tick(calmDevice)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, oldRunKey, "review", s.Clock.Now()))
+
+	s.tick(calmDevice)
+
+	s.Equal([]string{"widgets-app QA 1024"}, s.projects.stored)
+}
+
+func (s *ResourceTestSuite) TestAQAStepBesideAnotherStoresItsOwnMemory() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, lightQA)
+	s.device.memory = map[int]uint64{101: 150 << 20, 102: 50 << 20, 301: 10 << 20, 302: 10 << 20}
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+	s.tick(calmDevice)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, oldRunKey, "review", s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "review", s.Clock.Now()))
+
+	s.tick(calmDevice)
+
+	s.Equal([]string{"widgets-app QA 224"}, s.projects.stored)
+}
+
+func (s *ResourceTestSuite) TestAnOwnersTestWithNoFigureParksTheQARunAndStopsItsGate() {
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	gate := s.runningGate(oldRunKey)
 	s.tests.set(true)
@@ -489,28 +694,40 @@ func (s *ResourceTestSuite) TestAnOwnersTestFreezesTheQARunAndStopsItsGate() {
 	s.Empty(s.texts(), "a QA lane wait posts nothing to the thread")
 }
 
+func (s *ResourceTestSuite) TestAMeasuredOwnersTestThatFitsLeavesTheQARunsAlone() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, lightQA)
+	s.projects.set("widgets-app", domain.MemoryTest, measuredTest)
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.tests.set(true)
+
+	s.Require().NoError(s.watch.ForTest(s.Ctx))
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: ""}, s.pauses())
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+}
+
 func (s *ResourceTestSuite) TestAnOwnersTestStopsARedProofOutsideQA() {
 	gate := s.runningGate(newRunKey)
 	s.tests.set(true)
 
-	s.tick(calmDevice)
+	s.Require().NoError(s.watch.ForTest(s.Ctx))
 
 	s.Equal(socket.CodePaused, (<-gate).Code)
 	s.Equal(domain.PauseTest, s.pauses()[newRunKey])
 	s.Equal([]string{"sess-ACM-3"}, s.closer.closed)
 }
 
-func (s *ResourceTestSuite) TestNoRunEntersQAWhileTheOwnerTests() {
+func (s *ResourceTestSuite) TestNoRunEntersQAWhileAnUnmeasuredOwnersTestRuns() {
 	s.tests.set(true)
 
 	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
 }
 
-func (s *ResourceTestSuite) TestTheEndOfATestGivesTheLaneBack() {
+func (s *ResourceTestSuite) TestTheEndOfATestGivesTheMemoryBack() {
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	gate := s.runningGate(oldRunKey)
 	s.tests.set(true)
-	s.tick(calmDevice)
+	s.Require().NoError(s.watch.ForTest(s.Ctx))
 	<-gate
 	s.tests.set(false)
 
@@ -518,6 +735,17 @@ func (s *ResourceTestSuite) TestTheEndOfATestGivesTheLaneBack() {
 
 	s.Equal(domain.PauseNone, s.pauses()[oldRunKey])
 	s.Equal([]string{"ACM-1: autopilot resumed ACM-1: continue the run"}, s.waker.lines)
+}
+
+func (s *ResourceTestSuite) TestAnOwnersTestAloneStoresItsMeasuredMemory() {
+	s.tests.set(true)
+	s.Require().NoError(s.watch.ForTest(s.Ctx))
+	s.tick(domain.Resources{MemTotal: 10 * gib, MemAvailable: 5*gib + gib/2, Load1: 1, CPUs: 4})
+	s.tests.set(false)
+
+	s.tick(calmDevice)
+
+	s.Equal([]string{"widgets-app test 512"}, s.projects.stored)
 }
 
 func (s *ResourceTestSuite) TestABusyDeviceNeverPausesTheRunInQA() {
@@ -529,6 +757,19 @@ func (s *ResourceTestSuite) TestABusyDeviceNeverPausesTheRunInQA() {
 	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: domain.PauseStep, midRunKey: domain.PauseStep, newRunKey: ""}, s.pauses())
 }
 
+func (s *ResourceTestSuite) TestABusyDevicePausesTheLowerProjectFirst() {
+	s.setProduct(oldRunKey, "gadgets")
+
+	s.tick(busyDevice)
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: domain.PauseStep}, s.pauses())
+	s.setProduct(newRunKey, "gadgets")
+	s.tick(busyDevice)
+	s.Equal(domain.PauseNone, s.pauses()[newRunKey], "a run of a highest project goes on first")
+	s.tick(busyDevice)
+	s.Equal(domain.PauseStep, s.pauses()[midRunKey])
+}
+
 // startTool makes pid a detached tool in the worktree of key.
 func (s *ResourceTestSuite) startTool(key domain.IssueKey, pid int) {
 	base := fmt.Sprintf("/runs/%s", key)
@@ -536,31 +777,33 @@ func (s *ResourceTestSuite) startTool(key domain.IssueKey, pid int) {
 	s.device.tools[base] = append(s.device.tools[base], pid)
 }
 
-func (s *ResourceTestSuite) TestAParkedRunLeavesItsToolsToTheLaneHolder() {
+func (s *ResourceTestSuite) TestAParkedRunLeavesItsToolsAtFirst() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
-	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "qa", s.Clock.Now()))
-	s.startTool(newRunKey, 399)
+	s.startTool(oldRunKey, 199)
+	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+	s.Require().NoError(s.runs.SetPriority(s.Ctx, newRunKey, domain.PriorityUrgent, s.Clock.Now()))
 
 	s.tick(calmDevice)
 
-	s.Equal(domain.PauseParked, s.pauses()[newRunKey])
-	s.ElementsMatch([]int{301, 302}, s.device.killed)
+	s.Equal(domain.PauseParked, s.pauses()[oldRunKey])
+	s.ElementsMatch([]int{101, 102}, s.device.killed)
 }
 
-func (s *ResourceTestSuite) TestToolsEndWhenNoQAStepNeedsThem() {
+func (s *ResourceTestSuite) TestToolsEndOnceTheirRunHoldsNoQAStep() {
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	s.startTool(oldRunKey, 199)
 	s.startTool(newRunKey, 399)
 	s.tick(calmDevice)
-	s.Empty(s.device.killed)
+	s.Equal([]int{399}, s.device.killed)
 	s.Require().NoError(s.runs.SetPhase(s.Ctx, oldRunKey, "review", s.Clock.Now()))
 
 	s.tick(calmDevice)
 
-	s.ElementsMatch([]int{199, 399}, s.device.killed)
+	s.Contains(s.device.killed, 199)
 }
 
-func (s *ResourceTestSuite) TestAnOwnersTestEndsTheTools() {
+func (s *ResourceTestSuite) TestAnUnmeasuredOwnersTestEndsTheTools() {
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	s.startTool(midRunKey, 299)
 	s.tests.set(true)
@@ -570,27 +813,28 @@ func (s *ResourceTestSuite) TestAnOwnersTestEndsTheTools() {
 	s.Contains(s.device.killed, 299)
 }
 
-func (s *ResourceTestSuite) TestTheEndOfATestRestoresEveryRunParkedForItButNotTheQueue() {
+func (s *ResourceTestSuite) TestTheEndOfATestRestoresEveryRunParkedForItAndTheWaitingRunKeepsItsSession() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	s.Equal(socket.CodePaused, s.enterQA(midRunKey).Code)
-	s.tick(calmDevice)
 	s.tests.set(true)
-	s.tick(calmDevice)
+	s.Require().NoError(s.watch.ForTest(s.Ctx))
 	s.Equal(domain.PauseTest, s.pauses()[oldRunKey])
 	s.tests.set(false)
 
 	s.tick(calmDevice)
 	s.tick(calmDevice)
 
-	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: domain.PauseParked, newRunKey: ""}, s.pauses())
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: domain.PauseLane, newRunKey: ""}, s.pauses())
 	s.Equal([]string{"ACM-1: autopilot resumed ACM-1: continue the run"}, s.waker.lines)
+	s.Equal([]string{"sess-ACM-1"}, s.closer.closed)
 }
 
 func (s *ResourceTestSuite) TestARestartAnswersOnlyAfterTheRunningGateEnds() {
 	gate := s.runningGate(oldRunKey)
 	restarted := make(chan struct{})
 	answer := make(chan socket.Response, 1)
-	restart := socket.NewRestartHandler(s.steps, func() { close(restarted) })
+	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", func() { close(restarted) })
 	go func() { answer <- restart(s.Ctx, socket.Request{Verb: socket.VerbRestart}) }()
 
 	select {
@@ -606,8 +850,23 @@ func (s *ResourceTestSuite) TestARestartAnswersOnlyAfterTheRunningGateEnds() {
 	<-restarted
 }
 
+func (s *ResourceTestSuite) TestARestartIsRefusedWhileTheOwnerTestsTheApp() {
+	s.tests.set(true)
+	restarted := false
+	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", func() { restarted = true })
+
+	resp := restart(s.Ctx, socket.Request{Verb: socket.VerbRestart})
+
+	s.Equal(socket.CodeError, resp.Code)
+	s.Contains(resp.Error, "the owner tests widgets-app")
+	s.False(restarted, "a restart stops the owner's test")
+	s.tests.set(false)
+	s.Equal(socket.CodeOK, restart(s.Ctx, socket.Request{Verb: socket.VerbRestart}).Code)
+	s.True(restarted)
+}
+
 func (s *ResourceTestSuite) TestAGateDuringARestartIsRefusedAndDoesNotRun() {
-	restart := socket.NewRestartHandler(s.steps, func() {})
+	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", func() {})
 	s.Require().Equal(socket.CodeOK, restart(s.Ctx, socket.Request{Verb: socket.VerbRestart}).Code)
 
 	resp := s.lane(func(context.Context, socket.Request) socket.Response {
@@ -617,4 +876,67 @@ func (s *ResourceTestSuite) TestAGateDuringARestartIsRefusedAndDoesNotRun() {
 
 	s.Equal(socket.CodePaused, resp.Code)
 	s.Contains(resp.Error, "the service restarts")
+}
+
+func (s *ResourceTestSuite) TestABusyDeviceNeverPausesARunOfAHighestPriorityProject() {
+	s.setPhase(oldRunKey, "qa")
+	s.setProduct(newRunKey, "gadgets")
+
+	for range 4 {
+		s.tick(busyDevice)
+	}
+
+	s.Equal(domain.PauseNone, s.pauses()[newRunKey], "a highest project goes on under load")
+	s.Equal(domain.PauseStep, s.pauses()[midRunKey])
+}
+
+func (s *ResourceTestSuite) TestAPausedRunOfAHighestPriorityProjectGoesOnAtOnce() {
+	s.setPhase(oldRunKey, "qa")
+	s.tick(busyDevice)
+	s.Require().Equal(domain.PauseStep, s.pauses()[newRunKey])
+	s.setProduct(newRunKey, "gadgets")
+
+	s.tick(busyDevice)
+
+	s.Equal(domain.PauseNone, s.pauses()[newRunKey])
+}
+
+func (s *ResourceTestSuite) setPhase(key domain.IssueKey, phase string) {
+	_, err := s.DB.ExecContext(s.Ctx, `UPDATE run SET phase = ? WHERE issue_key = ?`, phase, key)
+	s.Require().NoError(err)
+}
+
+func (s *ResourceTestSuite) TestTheLaneNeverWakesARunThatItsQAStepThenRefuses() {
+	// room for the owner's test and one unmeasured QA step, not for two
+	tight := domain.Resources{MemTotal: 10 * gib, MemAvailable: 3*gib + 300<<20, Load1: 1, CPUs: 4}
+	s.device.sample = tight
+	s.projects.set("widgets-app", domain.MemoryTest, measuredTest)
+	s.tests.set(true)
+	s.Require().NoError(s.runs.SetPause(s.Ctx, oldRunKey, domain.PauseTest, nil, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "qa", s.Clock.Now()))
+	refused := s.enterQA(newRunKey)
+	s.Require().Equal(socket.CodePaused, refused.Code, "the run parked for the test goes first")
+
+	for range 3 {
+		s.tick(tight)
+		if s.pauses()[newRunKey] == domain.PauseNone {
+			s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code, "a woken run must get its QA step")
+			return
+		}
+	}
+	s.Equal(domain.PauseLane, s.pauses()[newRunKey])
+}
+
+func (s *ResourceTestSuite) TestARunTheLaneWokeGetsItsQAStepEvenWhenTheMemoryDroppedMeanwhile() {
+	tight := domain.Resources{MemTotal: 10 * gib, MemAvailable: 2*gib + 100<<20, Load1: 1, CPUs: 4}
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.device.sample = tight
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "qa", s.Clock.Now()))
+	s.Require().Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+
+	s.tick(calmDevice)
+	s.Require().Equal(domain.PauseNone, s.pauses()[newRunKey], "the lane wakes the run")
+	s.device.sample = tight
+
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code, "the woken run gets the step it was woken for")
 }

@@ -163,7 +163,9 @@ For every hard decision, in this order:
    OpenCode reviewer, steps 2–6 run in a liaison subagent instead (see *Liaison*).
 2. **Reviewer: its own view, blind.** Research the code and the rules: the workspace skill
    and the `CLAUDE.md` conventions (layering, package layout, test policy), and existing
-   code that already does the job. Write your view file, then send `VIEW: <path>`. Never
+   code that already does the job. Every fact in a view (a file is applied, released, used,
+   missing) traces to a tool output, named in the view; a rule traces to its skill file and
+   line. Write your view file, then send `VIEW: <path>`. Never
    read the writer's view file before you send yours. A `QUESTION:` about the problem
    is allowed first; a question that asks for the writer's opinion is not.
 3. **Writer: exchange views.** When the reviewer's `VIEW:` arrives, send
@@ -173,7 +175,8 @@ For every hard decision, in this order:
 4. **Writer: merge.** Read both views and send `MERGE:` with the joint decision. List
    every difference between the two views and say which side wins and why, from the
    code; or combine them. When the views match, say so and name what each view
-   checked. Taking only your own view, point by point, is not a merge: a better idea of
+   checked. A difference that a fact or a rule decides wins only after you check it
+   yourself: run the command, read the skill line. An unchecked claim loses. Taking only your own view, point by point, is not a merge: a better idea of
    the reviewer's view must be in it.
 5. **Reviewer: answer the merge.**
    - `AGREE: <the strongest objection I checked> — <why it does not hold, file:line>`.
@@ -249,7 +252,10 @@ question or request of the user:**
    - about none of them: `thread: new`.
 1. Write your view file (see *The decision loop*). It is your whole position for the
    liaison: add every constraint from the conversation that the code does not show
-   (what the user decided, earlier decisions). For a user question, the view is
+   (what the user decided, earlier decisions). Load the subject skills that the routers
+   name for the files of the decision (a migration → the database skill) and quote each
+   rule that binds it, with its file and line, in `problem:` as a constraint (step 2). A
+   rule is a constraint, not a view: the reviewer subagent gets it. For a user question, the view is
    `user asked: <verbatim>. My answer: <answer>`.
 2. Start the liaison in the background: in PLAN a `planner-subagent`, in IMPL a
    `main-subagent` (`SKILL.md` → *Stages*), with `description: "pair: liaison"` and this

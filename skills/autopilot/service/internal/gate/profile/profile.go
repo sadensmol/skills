@@ -34,6 +34,9 @@ const (
 
 const diffCoverVersion = "11.0.2"
 
+// gitDiffRelative is the environment that makes git diff list the paths relative to its working folder.
+const gitDiffRelative = "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.relative GIT_CONFIG_VALUE_0=true"
+
 // overrideDir names the subfolder of the repo where the tests run.
 const overrideDir = "dir"
 
@@ -440,8 +443,9 @@ func (p Profile) DiffCoverage(ctx context.Context, d Dirs, coverage, compareRef 
 		return DiffCoverage{}, &CouldNotRunError{Step: "diff coverage", Err: errors.New("the test run wrote no coverage report")}
 	}
 	report := filepath.Join(d.Out, "diff-cover.json")
-	command := fmt.Sprintf("uvx diff-cover@%s %s --compare-branch=%s --format %s",
-		diffCoverVersion, quote(coverage), quote(compareRef), quote(fmt.Sprintf("json:%s", report)))
+	// diff.relative makes git name the changed files from the test folder, as the coverage report does
+	command := fmt.Sprintf("%s uvx diff-cover@%s %s --compare-branch=%s --format %s",
+		gitDiffRelative, diffCoverVersion, quote(coverage), quote(compareRef), quote(fmt.Sprintf("json:%s", report)))
 	if err := p.runStep(ctx, d, "diff coverage", "diff-cover", command); err != nil {
 		return DiffCoverage{}, err
 	}
@@ -507,6 +511,11 @@ func (p Profile) Mutation(ctx context.Context, d Dirs, files []string) (Mutation
 	defer cancel()
 	logPath := filepath.Join(d.Out, "mutation.log")
 	code, err := execute(boxCtx, d.Repo, logPath, command)
+	if err == nil && boxCtx.Err() == nil && endedBySignal(code) {
+		// a signal from outside the gate ended the tool, not the change: run it once more
+		log.Warn().Ctx(ctx).Msgf("a signal ended the mutation tool in %s (exit %d): it runs again", d.Repo, code)
+		code, err = execute(boxCtx, d.Repo, logPath, command)
+	}
 	if ctx.Err() != nil {
 		return Mutation{}, fmt.Errorf("mutation stopped: %w", ctx.Err())
 	}
@@ -614,6 +623,12 @@ func (p Profile) runStep(ctx context.Context, d Dirs, step, logName, command str
 		return &CouldNotRunError{Step: step, Log: logPath, ExitCode: code}
 	}
 	return nil
+}
+
+// endedBySignal says whether an exit code of execute comes from a signal: -1 when the shell itself got it, 128+n
+// when the shell reports a child that a signal ended.
+func endedBySignal(code int) bool {
+	return code == -1 || code > 128
 }
 
 // execute runs command through sh in its own process group, so a time box

@@ -392,6 +392,23 @@ func TestDiffCoverage(t *testing.T) {
 	}
 }
 
+func TestDiffCoverage_ReadsTheGitPathsRelativeToTheTestFolder(t *testing.T) {
+	repo := repoWith(t, "package.json")
+	args := filepath.Join(t.TempDir(), "args")
+	fakePath(t, map[string]string{
+		"uvx": fmt.Sprintf(`echo "git:$GIT_CONFIG_KEY_0=$GIT_CONFIG_VALUE_0" > %s; for a in "$@"; do case "$a" in json:*) printf '%%s' '{"src_stats": {}}' > "${a#json:}";; esac; done`, args),
+	})
+	p, err := profile.Detect(repo, nil)
+	require.NoError(t, err)
+
+	_, err = p.DiffCoverage(context.Background(), dirs(t, repo), "/cov/lcov.info", "origin/main")
+
+	require.NoError(t, err)
+	call, err := os.ReadFile(args)
+	require.NoError(t, err)
+	assert.Contains(t, string(call), "git:diff.relative=true")
+}
+
 func TestDiffCoverage_ToolFailsMeansCouldNotRun(t *testing.T) {
 	repo := repoWith(t, "go.mod")
 	fakePath(t, map[string]string{"uvx": "exit 1"})
@@ -610,6 +627,35 @@ func TestMutation_ToolFailsMeansCouldNotRun(t *testing.T) {
 	require.ErrorIs(t, err, profile.ErrCouldNotRun)
 }
 
+func TestMutation_RunsAgainWhenASignalEndedTheTool(t *testing.T) {
+	repo := repoWith(t, "go.mod")
+	fixture := filepath.Join(t.TempDir(), "report.json")
+	writeFile(t, fixture, gremlinsReport)
+	first := filepath.Join(t.TempDir(), "first")
+	fakePathWithSystem(t, nil)
+	p, err := profile.Detect(repo, map[string]string{
+		"mutation": fmt.Sprintf("if [ ! -e %[1]s ]; then touch %[1]s; kill -TERM $$; fi; mkdir -p \"$(dirname {report})\" && cp %[2]s {report}", first, fixture),
+	})
+	require.NoError(t, err)
+
+	got, err := p.Mutation(context.Background(), dirs(t, repo), []string{"calc.go"})
+
+	require.NoError(t, err)
+	assert.Equal(t, profile.StatusMeasured, got.Status)
+	assert.Equal(t, 2, got.Killed)
+}
+
+func TestMutation_ASignalInEveryRunMeansCouldNotRun(t *testing.T) {
+	repo := repoWith(t, "go.mod")
+	fakePath(t, nil)
+	p, err := profile.Detect(repo, map[string]string{"mutation": "kill -TERM $$"})
+	require.NoError(t, err)
+
+	_, err = p.Mutation(context.Background(), dirs(t, repo), []string{"calc.go"})
+
+	require.ErrorIs(t, err, profile.ErrCouldNotRun)
+}
+
 func TestTestID(t *testing.T) {
 	const repo = "/work/acme-api"
 	tests := map[string]struct {
@@ -782,7 +828,7 @@ func TestUnreportedCode(t *testing.T) {
 		"node lcov": {
 			marker: "package.json",
 			report: fmt.Sprintf("TN:\nSF:%s/src/a.js\nDA:1,1\nend_of_record\nSF:src/c.ts\nend_of_record\n", real),
-			files:  []string{"src/a.js", "src/b.ts", "src/c.ts", "src/a.test.js"},
+			files:  []string{"src/a.js", "src/b.ts", "src/c.ts", "src/a.test.js", "vite.config.ts", "app/vitest.config.mts"},
 			want:   []string{"src/b.ts"},
 		},
 		"everything reported": {

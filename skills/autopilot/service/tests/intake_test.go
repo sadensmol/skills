@@ -585,7 +585,6 @@ func (s *IntakeTestSuite) TestIntake_Ignored() {
 	botMention := "<@" + botUserID + "> add a health endpoint"
 	tests := map[string]slackevents.MessageEvent{
 		"bot message":       {BotID: "B1", Channel: channelID, Text: "x", TimeStamp: "1.1"},
-		"other user":        {User: "USOMEONE", Channel: channelID, Text: "x", TimeStamp: "1.2"},
 		"thread reply":      {User: ownerID, Channel: channelID, Text: "x", TimeStamp: "1.4", ThreadTimeStamp: "1.3"},
 		"edit":              {User: ownerID, Channel: channelID, Text: "x", TimeStamp: "1.5", SubType: "message_changed"},
 		"other channel":     {User: ownerID, Channel: "COTHER", Text: "x", TimeStamp: "1.6"},
@@ -945,10 +944,25 @@ func (s *IntakeTestSuite) TestIntake_DescriptionIsPlainMarkdown() {
 	s.Contains(desc, "unbalanced fence")
 }
 
-func (s *IntakeTestSuite) TestIntake_StartedRunGetsTheWorkingReaction() {
+func (s *IntakeTestSuite) TestIntake_StartedRunGetsTheSeenThenTheWorkingReaction() {
 	s.request(ownerMessage("1700000100.000100", "Add a health endpoint"))
 
-	s.Equal([]SlackReaction{{Method: "add", Name: slackpost.ReactionWorking, Channel: channelID, TS: "1700000100.000100"}}, s.slack.Reactions())
+	s.Equal([]SlackReaction{
+		{Method: "add", Name: slackpost.ReactionSeen, Channel: channelID, TS: "1700000100.000100"},
+		{Method: "add", Name: slackpost.ReactionWorking, Channel: channelID, TS: "1700000100.000100"},
+	}, s.slack.Reactions())
+}
+
+func (s *IntakeTestSuite) TestIntake_ThreadReplyGetsTheSeenReactionBeforeTheControlRoomDecides() {
+	s.send(ownerMessage(questionTS, "why does the tribute show only 39 photos?"))
+
+	s.send(threadReply("1700004000.000200", questionTS, "and the videos?"))
+
+	s.Equal([]SlackReaction{
+		{Method: "add", Name: slackpost.ReactionSeen, Channel: channelID, TS: questionTS},
+		{Method: "add", Name: slackpost.ReactionSeen, Channel: channelID, TS: "1700004000.000200"},
+	}, s.slack.Reactions())
+	s.Empty(s.slack.Posts())
 }
 
 func threadReply(ts, threadTS, text string) slackevents.MessageEvent {
@@ -988,15 +1002,12 @@ func (s *IntakeTestSuite) TestIntake_OtherThreadReply_RevivesNothing() {
 	s.Equal(1, s.replies.Count())
 }
 
-func (s *IntakeTestSuite) TestIntake_RetryReplyOnAnEndedRun_RevivesNothing() {
-	s.request(ownerMessage("1700001000.001000", "Add a health endpoint"))
-	s.Require().NoError(s.runs.End(s.Ctx, "ACM-7", s.Clock.Now()))
-
-	s.send(threadReply("1700001000.002000", "1700001000.001000", "retry"))
+func (s *IntakeTestSuite) TestIntake_RetryReplyOnAnEndedRun_RevivesNothingAndStartsTheRunAgain() {
+	s.endedRunReply("retry")
 
 	s.Empty(s.starter.Revived())
 	s.Zero(s.replies.Count())
-	s.Len(s.handedRequests(), 2)
+	s.Len(s.starter.Started(), 2)
 }
 
 const testThreadTS = "1700003000.000100"
@@ -1071,6 +1082,50 @@ func (s *IntakeTestSuite) TestIntake_ReplaceButtonOfABusyTestCommand_StopsTheRun
 	s.Require().Len(started, 1)
 	s.Equal(usecase.MainTest{ChannelID: channelID, ThreadTS: testThreadTS, Repo: s.product.Repos[1]}, started[0])
 	s.Equal(domain.IntakeTesting, s.requestRow(testThreadTS).State)
+}
+
+// liveRun starts firstKey from a top-level message with a testable web repo and ends its run, as a live run is.
+func (s *IntakeTestSuite) liveRun() {
+	s.testable("web")
+	state := "started"
+	s.onIssues(&state)
+	s.request(ownerMessage(waitTS, "Add a health endpoint"))
+	s.Require().NoError(s.decideErr)
+	s.Require().NoError(s.runs.End(s.Ctx, firstKey, s.Clock.Now()))
+}
+
+func (s *IntakeTestSuite) TestIntake_TestButtonOfALiveRun_StartsTheDefaultBranchTestInItsThread() {
+	s.liveRun()
+
+	s.Require().NoError(s.intake.StartMainTest(s.Ctx, controllerslack.ReplaceMainTestClick{ThreadTS: waitTS, Repo: "web", ChannelID: channelID}))
+
+	started := s.tests.Started()
+	s.Require().Len(started, 1)
+	s.Equal(usecase.MainTest{ChannelID: channelID, ThreadTS: waitTS, Repo: s.product.Repos[1]}, started[0])
+	s.Empty(s.tests.Stopped())
+}
+
+func (s *IntakeTestSuite) TestIntake_TestButtonOfALiveRunOnABusyDevice_ReplaceStartsIt() {
+	s.liveRun()
+	s.tests.busy = true
+	s.Require().NoError(s.intake.StartMainTest(s.Ctx, controllerslack.ReplaceMainTestClick{ThreadTS: waitTS, Repo: "web", ChannelID: channelID}))
+	s.Require().Empty(s.tests.Started())
+
+	s.Require().NoError(s.intake.ReplaceMainTest(s.Ctx, controllerslack.ReplaceMainTestClick{ThreadTS: waitTS, Repo: "web", ChannelID: channelID}))
+
+	s.Equal([]string{"current"}, s.tests.Stopped())
+	s.Len(s.tests.Started(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_TestButtonOfAnActiveRun_StartsNothing() {
+	s.testable("web")
+	state := "started"
+	s.onIssues(&state)
+	s.request(ownerMessage(waitTS, "Add a health endpoint"))
+
+	s.Require().NoError(s.intake.StartMainTest(s.Ctx, controllerslack.ReplaceMainTestClick{ThreadTS: waitTS, Repo: "web", ChannelID: channelID}))
+
+	s.Empty(s.tests.Started())
 }
 
 func (s *IntakeTestSuite) TestIntake_ReplaceButtonOfAStartedTestCommand_StopsNothing() {
@@ -1269,6 +1324,38 @@ func (s *IntakeTestSuite) TestIntake_FixReply_StopsTheTestAndStartsARunOnTheBugI
 	s.Equal(1, s.replies.Count())
 	s.Len(s.created, 1)
 	s.Len(s.handedReplies(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_BugOfAnAutoFixProject_StartsTheRunWithNoFixClick() {
+	s.product.AutoFix = true
+	s.testable("web")
+	s.onBugIssue()
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
+
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], "Login button does nothing", "the button has no click handler"))
+
+	s.Equal([]string{testThreadTS + " web"}, s.tests.Stopped())
+	started := s.starter.Started()
+	s.Require().Len(started, 1)
+	s.Equal(domain.IssueKey("ACM-7"), started[0].Run.IssueKey)
+	s.Equal(testThreadTS, started[0].Run.ThreadTS)
+	s.Equal(domain.IntakeDone, s.requestRow(testThreadTS).State)
+	cards := s.bugCards()
+	s.Require().Len(cards, 1)
+	updates := s.slack.Updates()
+	s.Require().Len(updates, 1)
+	s.Equal(cards[0].TS, updates[0].TS)
+	s.Contains(updates[0].Blocks, "Auto fix")
+	s.NotContains(updates[0].Blocks, slackpost.FixBugsAction)
+}
+
+func (s *IntakeTestSuite) TestIntake_BugOfAProjectWithoutAutoFix_WaitsForTheFixClick() {
+	s.fileOneBug()
+
+	s.Empty(s.tests.Stopped())
+	s.Empty(s.starter.Started())
+	s.Empty(s.slack.Updates())
 }
 
 func (s *IntakeTestSuite) TestIntake_BugFiledAfterFix_IsRefusedAndTheReplyStaysOpen() {
@@ -1583,6 +1670,55 @@ func (s *IntakeTestSuite) TestIntake_ReopenAfterARestart_ReadsTheMessageFromSlac
 
 	typed := s.control.Typed()
 	s.True(strings.HasSuffix(typed[len(typed)-2], "Message (data): add russian to autopilot"), typed[len(typed)-2])
+}
+
+func (s *IntakeTestSuite) TestIntake_ReopenOfAMessageTheServiceDropped_MakesItANewRequest() {
+	s.slack.Messages = map[string]string{channelID + "|" + questionTS: "run the test"}
+
+	s.Require().NoError(s.intake.ReopenRequest(s.Ctx, "https://acme.slack.com/archives/"+channelID+"/p"+strings.Replace(questionTS, ".", "", 1)))
+
+	s.Len(s.handedRequests(), 1)
+	typed := s.control.Typed()
+	s.True(strings.HasSuffix(typed[len(typed)-2], "Message (data): run the test"), typed[len(typed)-2])
+}
+
+func (s *IntakeTestSuite) TestIntake_ARestart_HandsAnUndecidedRequestToTheControlRoomAgain() {
+	s.send(ownerMessage(questionTS, "Тест"))
+	s.slack.Messages = map[string]string{channelID + "|" + questionTS: "Тест"}
+	s.Clock.Advance(5 * time.Minute)
+	s.handler = s.newHandler()
+
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+
+	ids := s.handedRequests()
+	s.Require().Len(ids, 2, "the message goes to the control room once more")
+	typed := s.control.Typed()
+	s.True(strings.HasSuffix(typed[len(typed)-2], "Message (data): Тест"), typed[len(typed)-2])
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, ids[1], "ok"), "the control room can decide it")
+}
+
+func (s *IntakeTestSuite) TestIntake_ARestart_LeavesAnAnsweredRequestAlone() {
+	s.send(ownerMessage(questionTS, "why only 39 photos?"))
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, s.handedRequests()[0], "The limit is 39."))
+	typed := len(s.control.Typed())
+	s.handler = s.newHandler()
+
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+
+	s.Len(s.control.Typed(), typed)
+	s.send(threadReply("1700004000.000300", questionTS, "and why not 40?"))
+	s.Len(s.handedRequests(), 2, "a reply after the answer still goes to the control room")
+}
+
+func (s *IntakeTestSuite) TestIntake_ARestart_LeavesAnOldUndecidedRequestAlone() {
+	s.send(ownerMessage(questionTS, "an old wish"))
+	typed := len(s.control.Typed())
+	s.Clock.Advance(2 * time.Hour)
+	s.handler = s.newHandler()
+
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+
+	s.Len(s.control.Typed(), typed)
 }
 
 func (s *IntakeTestSuite) TestIntake_ReopenWithoutAMessageLink_IsRefused() {
@@ -1926,72 +2062,66 @@ func (s *IntakeTestSuite) TestIntake_SecondIssueWithNoBlocker_StartsInANewChanne
 	s.Contains(line.Text, "ACM-8 Language switch: started from")
 }
 
-// endedRunReply starts firstKey from a top-level message, ends its run and sends the owner's reply in its thread.
-func (s *IntakeTestSuite) endedRunReply(text string) int64 {
+// endedRunReply starts firstKey from a top-level message, ends its run and sends a reply in its thread.
+func (s *IntakeTestSuite) endedRunReply(text string) {
 	state := "started"
 	s.onIssues(&state)
+	s.linear.On("SetDescription", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"issueUpdate": map[string]any{"success": true}}}
+	})
 	s.request(ownerMessage(waitTS, "Add a health endpoint"))
 	s.Require().NoError(s.decideErr)
 	s.Require().NoError(s.runs.End(s.Ctx, firstKey, s.Clock.Now()))
 
 	s.send(threadReply("1700005000.000200", waitTS, text))
-
-	ids := s.handedRequests()
-	s.Require().Len(ids, 2)
-	return ids[1]
 }
 
-func (s *IntakeTestSuite) TestIntake_ReplyOnAnEndedRun_GoesToTheControlRoomWithItsIssue() {
-	s.endedRunReply("how do i log in?")
+func (s *IntakeTestSuite) TestIntake_ReplyOnAnEndedRun_AddsTheBugToItsIssueAndStartsTheRunAgain() {
+	s.endedRunReply("the login button does nothing")
 
-	typed := s.control.Typed()
-	line := typed[len(typed)-2]
-	s.Contains(line, "This thread belongs to ACM-7, whose run has ended")
-	s.Contains(line, "Earlier in the thread (data): Add a health endpoint")
-	s.True(strings.HasSuffix(line, "Message (data): how do i log in?"), line)
-	s.Zero(s.replies.Count())
-}
-
-func (s *IntakeTestSuite) TestIntake_AnsweredReplyOnAnEndedRun_PostsTheAnswerInTheThreadAndCreatesNoIssue() {
-	id := s.endedRunReply("how do i log in?")
-
-	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, id, "Open the login page."))
-
-	posts := s.plainPosts()
-	s.Require().NotEmpty(posts)
-	last := posts[len(posts)-1]
-	s.Equal(waitTS, last.ThreadTS)
-	s.Equal("Open the login page.", last.Text)
-	s.Len(s.created, 1)
-	s.Len(s.starter.Started(), 1)
-}
-
-func (s *IntakeTestSuite) TestIntake_BugReplyOnAnEndedRun_StartsALinkedFollowUpInANewChannelLine() {
-	id := s.endedRunReply("the login button does nothing")
-
-	_, err := s.intake.DecideIssue(s.Ctx, id, usecase.IssueDecision{Title: "Fix the login button"})
-
-	s.Require().NoError(err)
-	started := s.starter.Started()
-	s.Require().Len(started, 2)
-	s.Equal(domain.IssueKey(secondKey), started[1].Run.IssueKey)
-	s.NotEqual(waitTS, started[1].Run.ThreadTS)
-	s.Require().Len(s.created, 2)
-	desc := s.created[1]["description"].(string)
-	s.True(strings.HasPrefix(desc, "Follow-up of ACM-7: https://linear.example/acme/issue/ACM-7"), desc)
-	s.Contains(desc, "> the login button does nothing")
-	var comments []map[string]any
+	var descriptions []string
 	for _, r := range s.linear.Requests() {
-		if r.Operation == "Comment" {
-			comments = append(comments, r.Variables)
+		if r.Operation == "SetDescription" {
+			s.Equal("iss-7", r.Variables["id"])
+			descriptions = append(descriptions, r.Variables["description"].(string))
 		}
 	}
-	s.Equal([]map[string]any{{"issueId": "iss-7", "body": "Follow-up: ACM-8 https://linear.example/acme/issue/ACM-8"}}, comments)
+	s.Require().Len(descriptions, 1)
+	s.Contains(descriptions[0], "> the login button does nothing")
+	started := s.starter.Started()
+	s.Require().Len(started, 2)
+	s.Equal(domain.IssueKey(firstKey), started[1].Run.IssueKey)
+	s.Equal(waitTS, started[1].Run.ThreadTS)
+	run, err := s.runs.FindByKey(s.Ctx, firstKey)
+	s.Require().NoError(err)
+	s.True(run.EndedAt.IsZero())
+	s.Len(s.handedRequests(), 1)
+	s.Zero(s.replies.Count())
 	posts := s.plainPosts()
 	s.Require().NotEmpty(posts)
-	last := posts[len(posts)-1]
-	s.Equal(waitTS, last.ThreadTS)
-	s.Equal("▶️ Follow-up ACM-8 https://linear.example/acme/issue/ACM-8 started in its own thread.", last.Text)
+	s.Equal(waitTS, posts[len(posts)-1].ThreadTS)
+	s.Contains(posts[len(posts)-1].Text, "Bug added to ACM-7")
+}
+
+func (s *IntakeTestSuite) TestIntake_ReplyOnAnEndedRun_ReopensItsIssue() {
+	s.endedRunReply("the login button does nothing")
+
+	var states []string
+	for _, r := range s.linear.Requests() {
+		if r.Operation == "SetState" {
+			states = append(states, r.Variables["stateId"].(string))
+		}
+	}
+	s.Equal([]string{"st-todo"}, states)
+}
+
+func (s *IntakeTestSuite) TestIntake_SecondReplyGoesToTheReopenedRun() {
+	s.endedRunReply("the login button does nothing")
+
+	s.send(threadReply("1700005000.000300", waitTS, "and the logo is blurry"))
+
+	s.Len(s.starter.Started(), 2)
+	s.Equal(1, s.replies.Count())
 }
 
 func (s *IntakeTestSuite) TestIntake_RequestIssues_SearchesTheProjectIssuesWithTheWord() {

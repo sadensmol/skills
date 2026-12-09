@@ -157,6 +157,35 @@ func (r *Run) ListPaused(ctx context.Context) ([]domain.Run, error) {
 	return runs, nil
 }
 
+// Reopen starts an ended run again at phase: its session, card, pause, PRs, loops and verdicts are cleared, and
+// its issue key, channel and thread stay.
+func (r *Run) Reopen(ctx context.Context, key domain.IssueKey, phase domain.Phase, now time.Time) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("cannot reopen run %s: %w", key, err)
+	}
+	defer tx.Rollback() //nolint:errcheck // a no-op after the commit
+	res, err := tx.ExecContext(ctx, `
+UPDATE run SET ended_at = NULL, phase = ?, previous_phase = '', card_ts = '', session_id = '', worktree_base = '',
+    agent_session = '', pause = '', pause_hit = 0, paused_pids = '[]', last_post_at = NULL, updated_at = ?
+WHERE issue_key = ?`, phase, formatTime(now), key)
+	if err != nil {
+		return fmt.Errorf("cannot reopen run %s: %w", key, err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return fmt.Errorf("cannot reopen run %s: %w", key, domain.ErrNotFound)
+	}
+	for _, table := range []string{"run_repo", "run_loop", "verdict"} {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE issue_key = ?`, key); err != nil {
+			return fmt.Errorf("cannot clear %s of run %s: %w", table, key, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("cannot reopen run %s: %w", key, err)
+	}
+	return nil
+}
+
 func (r *Run) End(ctx context.Context, key domain.IssueKey, now time.Time) error {
 	return r.exec(ctx, key, `UPDATE run SET ended_at = ?, updated_at = ? WHERE issue_key = ?`, formatTime(now), formatTime(now), key)
 }

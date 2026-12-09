@@ -54,7 +54,7 @@ project file.
 | File | Keys |
 |---|---|
 | `settings.json` | `company` (the workspace name), `agterm_workspace`, `slack.workspace`, `linear.workspace`, `linear.team` (the shared team), `linear.statuses.<phase>`, `linear.default_label` |
-| `projects/<project>.json` | `slack_channel`, `linear_team`, `linear_project` (required when projects share a team), `repos[]` (`name`, `default_branch`, `deploy`: see *Deploy of a repo*), and the project's own settings, tokens and secrets |
+| `projects/<project>.json` | `slack_channel`, `linear_team`, `linear_project` (required when projects share a team), `priority` (optional: see *Priority and memory*), `auto_merge` (optional `true` or `false`: merge each ready PR at once, with no buttons), `auto_fix` (optional: a bug that the control room files in a test thread starts its fix run at once, with no **Fix** click), `auto_test` (optional: when a run's merge is live, start the test of the default branch at once, with no **Test** click); the same three keys in `settings.json` are the defaults of every project, `repos[]` (`name`, `default_branch`, `deploy`: see *Deploy of a repo*; optional `test`, `qa_memory_mb`, `test_memory_mb`), and the project's own settings, tokens and secrets |
 
 - `scripts/registry.py check` validates both. `registry.py products` / `repos` list the
   projects. `registry.py get <key>` reads `settings.json` only.
@@ -89,6 +89,23 @@ puts a **Test** button on the PR card of the repo. `start`, `stop` and `url` are
 | `check_url` | Optional. Where autopilot itself reaches the started app, when `url` does not route from the service (for example a service in a container on the host of `url`). Autopilot then waits on `check_url`, and the browser still opens `url`. |
 
 Example: `"test": {"start": "make run", "stop": "make stop", "url": "http://<host>:18000"}`.
+
+### Priority and memory
+
+Autopilot decides from measured memory which QA steps and owner tests run at the same time.
+
+| Key | Meaning |
+|---|---|
+| `priority` | Optional, on the project: `highest`, `high`, `normal` (the default) or `low`. A higher project always goes first: the control room takes its Slack requests, test replies and deploy faults first, its QA steps get the memory first, and a lower project's run parks or pauses first. Change it with `autopilot project-priority <project> <level>`. |
+| `qa_memory_mb` | Optional, on a repo: the measured peak memory in MB of its red proof, gate and QA checks. |
+| `test_memory_mb` | Optional, on a repo: the measured peak memory in MB of the owner's test of the repo. |
+
+Autopilot measures and writes both memory keys itself. A QA step is measured by the memory
+of its own processes, so a repo without a figure counts as 1024 MB and runs beside other
+steps. An owner's test without a figure runs alone once. The service stores each peak and
+raises a figure when a later run needs more. A higher priority always wins: a waiting run
+parks lower runs, gates included, when it needs their memory. Set a figure by hand only
+from a real measurement.
 
 # `new` — start a new project
 
@@ -158,6 +175,14 @@ Use the browser server from Step 2 only. In the workspace's Slack workspace:
 3. When the workspace runs autopilot (`.workspace/autopilot/` exists), also post
    `/invite @autopilot`. The service does not start when a project channel lacks its bot.
 4. Check: the channel shows in the sidebar, and each invited bot is in its member list.
+5. When the workspace runs autopilot, check the scopes of its bot token. The installed app
+   must grant every bot scope of the service's manifest (`sadensmol-autopilot` →
+   `service/deploy/slack-manifest.yaml`). The `x-oauth-scopes` response header of
+   `auth.test` lists the granted scopes; print only that header, never the token. A scope
+   is missing: add it in the app's *OAuth & Permissions* → *Bot Token Scopes* with the
+   browser server, click *Reinstall to <workspace>*, allow it, and check the header again
+   where the service runs. A missing scope fails only the feature that needs it (a voice
+   answer upload needs `files:write`), so no other check finds it.
 
 Create the channels that the workspace structure gives a project. Create none for a feature
 unless the structure says so.
@@ -224,6 +249,11 @@ language (`go.mod`, `package.json`, `pyproject.toml`, `setup.py` or `requirement
    files of the target host, the ignore files and a short `README` (run, test, deploy,
    where the secrets live). Keep only the parts the skeleton uses: the features come as
    issues.
+   Add the project memory: `AGENTS.md` says what the project is and holds every lasting rule
+   of the user's request (a style, the music, the language of the texts, the platforms), one
+   line each. `CLAUDE.md` starts with the line `@AGENTS.md`. Autopilot keeps both up to date
+   (`sadensmol-autopilot` → `references/run.md` → *Project memory*), and its first run adds
+   them to an existing repo that lacks them.
 3. **Check it locally.** Build, test, build the container image and call its version
    endpoint, run the secret scan.
 4. **Commit and push** the skeleton as the first commit of the default branch. The user's

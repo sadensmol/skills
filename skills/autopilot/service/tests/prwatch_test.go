@@ -889,3 +889,48 @@ func (s *PRWatchTestSuite) TestPRWatch_FailedWantedMergeDropsTheWishAndTellsTheT
 	s.Require().Len(repos, 1)
 	s.False(repos[0].MergeWanted)
 }
+
+// openAutoMerge opens the PR of a project whose auto merge is on, with the merge of the service.
+func (s *PRWatchTestSuite) openAutoMerge() {
+	s.T().Setenv("FAKE_GH_DIR", s.ghDir)
+	s.writeGH("repo.json", `{"allow_merge_commit":false,"allow_squash_merge":true,"allow_rebase_merge":true}`)
+	registry := testRegistry()
+	registry.Projects[0].AutoMerge = true
+	ask := s.newAsk()
+	poster := slackpost.NewPoster(s.slack.API())
+	open := usecase.NewPROpen(usecase.PROpenData{
+		Registry: registry,
+		GH:       gh.New(s.fakeBin("fake-gh.sh"), time.Second),
+		OwnerID:  statusOwnerID,
+		Slack:    poster,
+		Runs:     s.runs,
+		Verdicts: s.verdicts,
+		Guard:    ask,
+		Merger: usecase.NewPRMerge(usecase.PRMergeData{
+			GH: gh.New(s.fakeBin("fake-gh.sh"), time.Second), OwnerID: statusOwnerID, Slack: poster, Runs: s.runs, Now: s.Clock.Now,
+		}),
+		Now: s.Clock.Now,
+	})
+	s.Require().NoError(open.Open(s.Ctx, statusRunKey, prURL))
+}
+
+func (s *PRWatchTestSuite) TestPROpen_AutoMergeMergesAtOnceWithNoButtons() {
+	s.view("OPEN", `"mergeable":"MERGEABLE"`)
+
+	s.openAutoMerge()
+
+	s.Contains(s.ghLog(), "pr\tmerge\t"+prURL+"\t--squash\t--delete-branch\n")
+	post := s.slack.Posts()[len(s.slack.Posts())-1]
+	s.Equal("✅ PR ready: "+prURL+"\nAuto merge is on: merging it now.", post.Text)
+	s.NotContains(post.Blocks, `"action_id":"`+slackpost.MergeAction+`"`)
+	s.NotContains(post.Blocks, `"action_id":"review-pr"`)
+}
+
+func (s *PRWatchTestSuite) TestPROpen_AutoMergeThatFailsTellsTheThread() {
+	s.view("OPEN", `"mergeable":"MERGEABLE"`)
+	s.writeGH("merge-fails", "Pull request is not mergeable")
+
+	s.openAutoMerge()
+
+	s.Contains(s.lastPost(), "could not merge "+prURL+": ")
+}

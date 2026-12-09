@@ -9,6 +9,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/sadensmol/autopilot/internal/config"
+	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/gh"
 	"github.com/sadensmol/autopilot/internal/slackpost"
@@ -50,19 +51,34 @@ type IDeploySessions interface {
 	Type(ctx context.Context, sessionID, text string) error
 }
 
+// IDeploySlack is the part of the Slack poster that the deploy watch uses.
+type IDeploySlack interface {
+	IPRWatchSlack
+	LiveCard(ctx context.Context, channelID string, c slackpost.LiveCard) error
+}
+
+// IDeployTests starts the owner's test of the default branch in the thread of a run that is live.
+type IDeployTests interface {
+	StartMainTest(ctx context.Context, c controllerslack.ReplaceMainTestClick) error
+}
+
 type DeployWatchData struct {
 	Registry config.Registry
 	// Interval is the pause between two polls of the pending deploys.
 	Interval time.Duration
 	Linear   IMirrorLinear
-	Slack    IPRWatchSlack
+	Slack    IDeploySlack
 	Runs     IDeployRuns
 	GH       IDeployGit
 	Checks   IDeployCheck
 	// AgtermWorkspace holds the control room session, which gets the fault of a stuck deploy.
 	AgtermWorkspace string
 	Sessions        IDeploySessions
-	Now             func() time.Time
+	// Control queues the faults for the control room by project priority; nil types them at once.
+	Control IControlRoom
+	// Tests starts the test of a live run of a project with auto_test on.
+	Tests IDeployTests
+	Now   func() time.Time
 	// Sleep pauses between two polls; it returns the context's error when the context ends.
 	Sleep func(ctx context.Context, d time.Duration) error
 }
@@ -296,11 +312,23 @@ func (w *DeployWatch) live(ctx context.Context, p domain.PendingDeploy, project 
 	if manual := handDeploys(project, repos); manual != "" {
 		line = fmt.Sprintf("%s Deploy by hand: %s.", line, manual)
 	}
-	if err := w.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, line); err != nil {
+	card := slackpost.LiveCard{ThreadTS: run.ThreadTS, Text: line, TestRepos: testRepos(project, repos, p.Repo.Repo)}
+	autoTest := project.AutoTest && w.d.Tests != nil && len(card.TestRepos) > 0
+	if autoTest {
+		card.Text = fmt.Sprintf("✅ %s is live (%s). The test starts now.", run.IssueKey, where)
+		if manual := handDeploys(project, repos); manual != "" {
+			card.Text = fmt.Sprintf("%s Deploy by hand: %s.", card.Text, manual)
+		}
+		card.TestRepos = card.TestRepos[1:]
+	}
+	if err := w.d.Slack.LiveCard(ctx, run.ChannelID, card); err != nil {
 		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 	}
 	if err := w.d.Runs.SetPhase(ctx, run.IssueKey, donePhase, w.d.Now()); err != nil {
 		return fmt.Errorf("cannot set phase of run %s: %w", run.IssueKey, err)
+	}
+	if autoTest {
+		w.autoTest(ctx, run, testRepos(project, repos, p.Repo.Repo)[0])
 	}
 	if err := w.store(ctx, p, domain.DeployDeployed); err != nil {
 		return err
@@ -310,6 +338,21 @@ func (w *DeployWatch) live(ctx context.Context, p domain.PendingDeploy, project 
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot add the done reaction of run %s", run.IssueKey)
 	}
 	return nil
+}
+
+// autoTest starts the default branch test of repo in the thread of a live run, as a click on its Test button does.
+// A test that cannot start gets the Test button instead, so the owner starts it.
+func (w *DeployWatch) autoTest(ctx context.Context, run domain.Run, repo string) {
+	click := controllerslack.ReplaceMainTestClick{ThreadTS: run.ThreadTS, Repo: repo, ChannelID: run.ChannelID}
+	err := w.d.Tests.StartMainTest(ctx, click)
+	if err == nil {
+		return
+	}
+	log.Error().Ctx(ctx).Err(err).Msgf("cannot start the test of %s after run %s went live", repo, run.IssueKey)
+	card := slackpost.LiveCard{ThreadTS: run.ThreadTS, Text: fmt.Sprintf("The test of %s did not start: %s", repo, err), TestRepos: []string{repo}}
+	if err := w.d.Slack.LiveCard(ctx, run.ChannelID, card); err != nil {
+		log.Error().Ctx(ctx).Err(err).Msgf("cannot post the Test button of %s in run %s", repo, run.IssueKey)
+	}
 }
 
 // stuck posts the stuck line of a deploy, stores it as faulted, puts the stuck reaction in place of the working one
@@ -346,6 +389,12 @@ func (w *DeployWatch) handFault(ctx context.Context, p domain.PendingDeploy, rep
 	line := fmt.Sprintf("autopilot fault %s: deploy of %s %s; proof: %s; fix: find why CI on %s fails at %s, fix it "+
 		"with a PR, then run autopilot merge-fix %s <PR url>; the deploy check then passes",
 		p.Run.IssueKey, p.Repo.Repo, fault.fails, proof, repo.DefaultBranch, p.Repo.Merge.ShortSHA(), p.Run.IssueKey)
+	if w.d.Control != nil {
+		if err := w.d.Control.Send(ctx, p.Run.Product, line); err != nil {
+			log.Error().Ctx(ctx).Err(err).Msgf("cannot hand the deploy fault of run %s to the control room", p.Run.IssueKey)
+		}
+		return
+	}
 	control, err := w.d.Sessions.SessionByName(ctx, w.d.AgtermWorkspace, controlSession)
 	if err != nil {
 		log.Error().Ctx(ctx).Err(err).Msgf("cannot hand the deploy fault of run %s to the control room", p.Run.IssueKey)
@@ -383,4 +432,19 @@ func handDeploys(project config.Project, repos []domain.RunRepo) string {
 		return only
 	}
 	return strings.Join(texts, "; ")
+}
+
+// testRepos are the merged repos of a run that have a test, live is the one that just went live: the live line gets
+// a Test button for each.
+func testRepos(project config.Project, repos []domain.RunRepo, live string) []string {
+	var out []string
+	for _, r := range repos {
+		if r.Merge.DeployState == "" && r.Repo != live {
+			continue
+		}
+		if repo, ok := project.Repo(r.Repo); ok && repo.Test.Start != "" {
+			out = append(out, r.Repo)
+		}
+	}
+	return out
 }

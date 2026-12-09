@@ -9,9 +9,15 @@ operation · backfills · data fixes
   table that the task added with plain literal rows: no `SELECT` from other tables and no
   `ON CONFLICT`, unless the task explicitly needs rows derived from released data. The
   rules below bind released migrations.
-- Never edit a migration or a fixture after it is applied anywhere. Add a new file with a
-  new timestamp. The tool records applied files by name, so it never applies an edited
-  file again.
+- **One task, one migration per change (MUST FOLLOW).** A later request in the same task
+  (more rows, another column, a fix) goes into the task's own migration file, never a
+  second file. A file is the task's own when the default branch does not have it:
+  `git log origin/<default> -- <file>` prints nothing. A local or test database that ran
+  the file does not make it released: it is rebuilt from the migrations. Never claim a
+  file is "applied" without the command output that shows it.
+- Never edit a released migration or fixture: one merged to the default branch or applied
+  on a shared environment. Add a new file with a new timestamp. The tool records applied
+  files by name, so it never applies an edited file again.
 - Write forward-only migrations when the project does not use down migrations. Leave the
   Down section empty, and undo a change with a new Up migration.
 - Squash old migrations only when every environment has applied them.

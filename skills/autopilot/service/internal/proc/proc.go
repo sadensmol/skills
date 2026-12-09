@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/sadensmol/autopilot/internal/domain"
 )
@@ -199,6 +200,86 @@ func (s *System) Stop(pids []int) error {
 // Continue sends SIGCONT to each process; a process that is gone is skipped.
 func (s *System) Continue(pids []int) error {
 	return signal(pids, syscall.SIGCONT)
+}
+
+// Memory sums the proportional resident memory (Pss) of the processes in bytes, so pages that they share count
+// once; a process that is gone is skipped. Off Linux it is zero.
+func (s *System) Memory(_ context.Context, pids []int) (uint64, error) {
+	if runtime.GOOS != "linux" {
+		return 0, nil
+	}
+	var total uint64
+	for _, pid := range pids {
+		kib, ok, err := pssOf(pid)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			total += kib << 10
+		}
+	}
+	return total, nil
+}
+
+// CPUTime sums the user and system time that the processes used so far; a process that is gone is skipped. Off
+// Linux it is zero.
+func (s *System) CPUTime(_ context.Context, pids []int) (time.Duration, error) {
+	if runtime.GOOS != "linux" {
+		return 0, nil
+	}
+	var ticks uint64
+	for _, pid := range pids {
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+				continue
+			}
+			return 0, fmt.Errorf("cannot read the cpu time of process %d: %w", pid, err)
+		}
+		// the program name in parentheses may hold spaces: the fields after it are counted from its end
+		rest := string(data)
+		if i := strings.LastIndexByte(rest, ')'); i >= 0 {
+			rest = rest[i+1:]
+		}
+		fields := strings.Fields(rest)
+		// utime and stime are fields 14 and 15 of the line, 12 and 13 after the name
+		if len(fields) < 13 {
+			continue
+		}
+		for _, f := range fields[11:13] {
+			n, err := strconv.ParseUint(f, 10, 64)
+			if err != nil {
+				return 0, fmt.Errorf("cannot parse the cpu time %q of process %d: %w", f, pid, err)
+			}
+			ticks += n
+		}
+	}
+	// the kernel counts in USER_HZ, 100 a second on Linux
+	return time.Duration(ticks) * (time.Second / 100), nil
+}
+
+// pssOf reads the Pss of a process in KiB from /proc/<pid>/smaps_rollup; ok is false when the process is gone.
+func pssOf(pid int) (uint64, bool, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/smaps_rollup", pid))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrPermission) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("cannot read the memory of process %d: %w", pid, err)
+	}
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 || fields[0] != "Pss:" {
+			continue
+		}
+		kib, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			return 0, false, fmt.Errorf("cannot parse the Pss %q of process %d: %w", fields[1], pid, err)
+		}
+		return kib, true, nil
+	}
+	return 0, false, nil
 }
 
 // Kill sends SIGKILL to each process; a process that is gone is skipped.

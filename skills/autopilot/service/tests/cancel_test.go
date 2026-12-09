@@ -91,10 +91,10 @@ func (s *CancelTestSuite) TestWorktreeStaysAfterCancel() {
 	s.FileExists(filepath.Join(s.base, "run", "run-log.md"))
 }
 
-func (s *CancelTestSuite) TestClickByAnotherUserDoesNothing() {
+func (s *CancelTestSuite) TestClickByAnotherChannelMemberCancels() {
 	s.clickAs("U-OTHER", statusChannelID, s.newCanceller(s.newAsk()))
 
-	s.assertUntouched()
+	s.NotEmpty(s.stateChanges())
 }
 
 func (s *CancelTestSuite) TestClickInAnotherServedChannelDoesNothing() {

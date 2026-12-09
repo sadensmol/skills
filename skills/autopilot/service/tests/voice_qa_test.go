@@ -629,3 +629,42 @@ func TestVoice_SlackManifestAsksForTheFileUploadScope(t *testing.T) {
 	require.Contains(t, manifest.OAuth.Scopes.Bot, "files:write")
 	require.Contains(t, manifest.OAuth.Scopes.Bot, "files:read")
 }
+
+func (s *IntakeTestSuite) TestVoice_IssueFromAVoiceMessage_PostsAndSpeaksTheAnswer() {
+	const say = "Создала задачу, это займёт около 40 минут."
+	s.onFileUpload("up-voice")
+	s.hearWith(s.voiceOn())
+	s.send(fileMessage("1700000100.000100", "", s.voiceClip("clip-1.webm", webmClip, "Add a health endpoint")))
+	ids := s.handedRequests()
+	s.Require().Len(ids, 1)
+
+	s.Require().NoError(s.decideIssue(ids[0], usecase.IssueDecision{Title: "Add a health endpoint", Say: say}))
+
+	s.Require().Len(s.created, 1)
+	s.Contains(postTexts(s.plainPosts()), say)
+	s.Eventually(func() bool {
+		up := s.slack.Uploads()
+		return len(up) == 1 && strings.HasSuffix(string(up[0].Content), say)
+	}, 5*time.Second, 20*time.Millisecond, "the answer is spoken: %v", s.slack.Uploads())
+}
+
+func (s *IntakeTestSuite) TestIntake_IssueFromATypedMessage_PostsTheAnswerAsTextOnly() {
+	const say = "Created the issue; it takes about 30 minutes."
+	s.hearWith(s.voiceOn())
+	s.send(ownerMessage("1700000100.000100", "Add a health endpoint"))
+	ids := s.handedRequests()
+	s.Require().Len(ids, 1)
+
+	s.Require().NoError(s.decideIssue(ids[0], usecase.IssueDecision{Title: "Add a health endpoint", Say: say}))
+
+	s.Contains(postTexts(s.plainPosts()), say)
+	s.Never(func() bool { return len(s.slack.Uploads()) > 0 }, 300*time.Millisecond, 20*time.Millisecond)
+}
+
+func postTexts(posts []SlackPost) []string {
+	out := make([]string, 0, len(posts))
+	for _, p := range posts {
+		out = append(out, p.Text)
+	}
+	return out
+}

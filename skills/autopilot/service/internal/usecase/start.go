@@ -554,6 +554,28 @@ func (s *RunStarter) undo(ctx context.Context, made startState) {
 	}
 }
 
+// Unstick closes the live session of a run that made no progress, and starts it again: the new session resumes the
+// old conversation when its transcript exists, and goes on from the run log. A failed start asks the owner for help.
+func (s *RunStarter) Unstick(ctx context.Context, run domain.Run, product config.Project) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if run.SessionID != "" {
+		if err := s.d.Sessions.Close(ctx, run.SessionID); err != nil && !errors.Is(err, agterm.ErrNoSession) {
+			return fmt.Errorf("cannot close the stalled session %s of run %s: %w", run.SessionID, run.IssueKey, err)
+		}
+		run.SessionID = ""
+	}
+	if _, err := s.revive(ctx, run, product); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Stuck asks the owner for help with a run that the service could not get going again.
+func (s *RunStarter) Stuck(ctx context.Context, run domain.Run, cause string) {
+	s.stuck(ctx, run, cause)
+}
+
 // stuck asks the owner for help in the thread and on the issue, and keeps the run active: a retry reply or a
 // restart of the service revives it.
 func (s *RunStarter) stuck(ctx context.Context, run domain.Run, cause string) {

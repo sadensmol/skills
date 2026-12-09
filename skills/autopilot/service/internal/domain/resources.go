@@ -67,3 +67,20 @@ func (l ResourceLimits) Pressure(r Resources) Pressure {
 		return PressureMid
 	}
 }
+
+// MemoryKind names a measured memory figure of a repo.
+type MemoryKind int
+
+const (
+	// MemoryQA is the peak of the repo's red proof, gate and QA checks.
+	MemoryQA MemoryKind = iota
+	// MemoryTest is the peak of the owner's test of the repo.
+	MemoryTest
+)
+
+func (k MemoryKind) String() string {
+	if k == MemoryTest {
+		return "test"
+	}
+	return "QA"
+}
