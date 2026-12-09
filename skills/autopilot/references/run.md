@@ -377,7 +377,9 @@ in that order first. Nothing of this is the run's choice: never check the device
   by side. A QA step alone on the device always starts. A repo with no figure yet counts as
   1024 MB and never holds the lane alone: the service measures each QA step by the memory of
   its own processes, beside other steps too, writes the figure and raises it when a later
-  step needs more. Planning, implementing and PR work go on beside every QA step.
+  step needs more. An owner's test with no figure yet counts as 1024 MB too, and the service
+  measures it beside the QA steps: the drop of the available memory, less what the QA steps
+  grew by. Planning, implementing and PR work go on beside every QA step.
   A step that does not fit (`autopilot status <KEY> qa`, `autopilot red`, `autopilot gate`)
   exits `76`: end the turn, and run the same command again after the resume line. A run
   that waits keeps its session open. When memory is short, the order counts: project
@@ -387,7 +389,7 @@ in that order first. Nothing of this is the run's choice: never check the device
   back a higher one. Only two cases close a session (park): a waiting run of a higher
   priority needs the memory of a lower run's QA step, also while that step's red proof or
   gate runs (the gate stops and runs again after the resume), or the owner starts a test
-  that does not fit beside the QA steps (a test with no figure runs alone). A parked run starts again from its transcript with the resume line. A background
+  that does not fit beside the QA steps. A parked run starts again from its transcript with the resume line. A background
   tool that a QA step started in the run base, such as a model server, keeps running while
   its run holds a QA step, and the service ends it after.
 

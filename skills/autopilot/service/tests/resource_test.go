@@ -55,12 +55,31 @@ type fakeDevice struct {
 	stopped   []int
 	continued []int
 	killed    []int
+	// inUse is the memory in bytes of each running gate: it is out of the available memory, as on a real device
+	inUse map[domain.IssueKey]uint64
 }
 
 func (d *fakeDevice) Sample(context.Context) (domain.Resources, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.sample, nil
+	sample := d.sample
+	for _, b := range d.inUse {
+		sample.MemAvailable -= min(b, sample.MemAvailable)
+	}
+	return sample, nil
+}
+
+func (d *fakeDevice) use(key domain.IssueKey, b uint64) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.inUse == nil {
+		d.inUse = map[domain.IssueKey]uint64{}
+	}
+	if b == 0 {
+		delete(d.inUse, key)
+		return
+	}
+	d.inUse[key] = b
 }
 
 func (d *fakeDevice) Under(_ context.Context, dir string) ([]int, error) {
@@ -426,6 +445,13 @@ func (s *ResourceTestSuite) runningGate(key domain.IssueKey) <-chan socket.Respo
 	started := make(chan struct{})
 	answer := make(chan socket.Response, 1)
 	gate := s.lane(func(ctx context.Context, _ socket.Request) socket.Response {
+		// the running gate uses its QA memory, as a real one does
+		mb := s.projects.Figure(widgetsRepo, domain.MemoryQA)
+		if mb == 0 {
+			mb = 1024
+		}
+		s.device.use(key, uint64(mb)<<20)
+		defer s.device.use(key, 0)
 		close(started)
 		<-ctx.Done()
 		return socket.Response{Code: socket.CodeError, Error: "gate stopped"}
@@ -576,7 +602,7 @@ func (s *ResourceTestSuite) TestAHigherProjectGoesFirstWhenTheMemoryIsShort() {
 	s.setProduct(newRunKey, "gadgets")
 	s.Equal(socket.CodeOK, s.enterQA(midRunKey).Code)
 	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
-	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code, "a run of a highest project never waits")
 	s.Require().NoError(s.runs.SetPhase(s.Ctx, midRunKey, "review", s.Clock.Now()))
 
 	s.tick(calmDevice)
@@ -680,9 +706,10 @@ func (s *ResourceTestSuite) TestAQAStepBesideAnotherStoresItsOwnMemory() {
 	s.Equal([]string{"widgets-app QA 224"}, s.projects.stored)
 }
 
-func (s *ResourceTestSuite) TestAnOwnersTestWithNoFigureParksTheQARunAndStopsItsGate() {
+func (s *ResourceTestSuite) TestAnUnmeasuredOwnersTestThatDoesNotFitParksTheQARunAndStopsItsGate() {
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	gate := s.runningGate(oldRunKey)
+	s.device.sample = midDevice
 	s.tests.set(true)
 
 	s.Require().NoError(s.watch.ForTest(s.Ctx))
@@ -706,8 +733,19 @@ func (s *ResourceTestSuite) TestAMeasuredOwnersTestThatFitsLeavesTheQARunsAlone(
 	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
 }
 
+func (s *ResourceTestSuite) TestAnUnmeasuredOwnersTestThatFitsLeavesTheQARunsAlone() {
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.tests.set(true)
+
+	s.Require().NoError(s.watch.ForTest(s.Ctx))
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: ""}, s.pauses())
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+}
+
 func (s *ResourceTestSuite) TestAnOwnersTestStopsARedProofOutsideQA() {
 	gate := s.runningGate(newRunKey)
+	s.device.sample = midDevice
 	s.tests.set(true)
 
 	s.Require().NoError(s.watch.ForTest(s.Ctx))
@@ -717,15 +755,23 @@ func (s *ResourceTestSuite) TestAnOwnersTestStopsARedProofOutsideQA() {
 	s.Equal([]string{"sess-ACM-3"}, s.closer.closed)
 }
 
-func (s *ResourceTestSuite) TestNoRunEntersQAWhileAnUnmeasuredOwnersTestRuns() {
+func (s *ResourceTestSuite) TestNoRunEntersQAWhileAnUnmeasuredOwnersTestTakesTheMemory() {
+	s.device.sample = midDevice
 	s.tests.set(true)
 
 	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
 }
 
+func (s *ResourceTestSuite) TestARunEntersQABesideAnUnmeasuredOwnersTestWhenTheMemoryCoversBoth() {
+	s.tests.set(true)
+
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+}
+
 func (s *ResourceTestSuite) TestTheEndOfATestGivesTheMemoryBack() {
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	gate := s.runningGate(oldRunKey)
+	s.device.sample = midDevice
 	s.tests.set(true)
 	s.Require().NoError(s.watch.ForTest(s.Ctx))
 	<-gate
@@ -741,6 +787,22 @@ func (s *ResourceTestSuite) TestAnOwnersTestAloneStoresItsMeasuredMemory() {
 	s.tests.set(true)
 	s.Require().NoError(s.watch.ForTest(s.Ctx))
 	s.tick(domain.Resources{MemTotal: 10 * gib, MemAvailable: 5*gib + gib/2, Load1: 1, CPUs: 4})
+	s.tests.set(false)
+
+	s.tick(calmDevice)
+
+	s.Equal([]string{"widgets-app test 512"}, s.projects.stored)
+}
+
+func (s *ResourceTestSuite) TestAnOwnersTestBesideAQAStepStoresItsOwnMemory() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, lightQA)
+	s.device.memory = map[int]uint64{101: 100 << 20}
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.tick(calmDevice)
+	s.tests.set(true)
+	s.Require().NoError(s.watch.ForTest(s.Ctx))
+	s.device.memory[101] = 400 << 20
+	s.tick(domain.Resources{MemTotal: 10 * gib, MemAvailable: 6*gib - (300+512)<<20, Load1: 1, CPUs: 4})
 	s.tests.set(false)
 
 	s.tick(calmDevice)
@@ -803,9 +865,10 @@ func (s *ResourceTestSuite) TestToolsEndOnceTheirRunHoldsNoQAStep() {
 	s.Contains(s.device.killed, 199)
 }
 
-func (s *ResourceTestSuite) TestAnUnmeasuredOwnersTestEndsTheTools() {
+func (s *ResourceTestSuite) TestAnOwnersTestThatParksEveryQAStepEndsTheTools() {
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	s.startTool(midRunKey, 299)
+	s.device.sample = midDevice
 	s.tests.set(true)
 
 	s.Require().NoError(s.watch.ForTest(s.Ctx))
@@ -817,6 +880,7 @@ func (s *ResourceTestSuite) TestTheEndOfATestRestoresEveryRunParkedForItAndTheWa
 	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	s.Equal(socket.CodePaused, s.enterQA(midRunKey).Code)
+	s.device.sample = midDevice
 	s.tests.set(true)
 	s.Require().NoError(s.watch.ForTest(s.Ctx))
 	s.Equal(domain.PauseTest, s.pauses()[oldRunKey])
@@ -834,7 +898,7 @@ func (s *ResourceTestSuite) TestARestartAnswersOnlyAfterTheRunningGateEnds() {
 	gate := s.runningGate(oldRunKey)
 	restarted := make(chan struct{})
 	answer := make(chan socket.Response, 1)
-	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", func() { close(restarted) })
+	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", time.Minute, func() { close(restarted) })
 	go func() { answer <- restart(s.Ctx, socket.Request{Verb: socket.VerbRestart}) }()
 
 	select {
@@ -853,7 +917,7 @@ func (s *ResourceTestSuite) TestARestartAnswersOnlyAfterTheRunningGateEnds() {
 func (s *ResourceTestSuite) TestARestartIsRefusedWhileTheOwnerTestsTheApp() {
 	s.tests.set(true)
 	restarted := false
-	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", func() { restarted = true })
+	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", time.Minute, func() { restarted = true })
 
 	resp := restart(s.Ctx, socket.Request{Verb: socket.VerbRestart})
 
@@ -866,7 +930,7 @@ func (s *ResourceTestSuite) TestARestartIsRefusedWhileTheOwnerTestsTheApp() {
 }
 
 func (s *ResourceTestSuite) TestAGateDuringARestartIsRefusedAndDoesNotRun() {
-	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", func() {})
+	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", time.Minute, func() {})
 	s.Require().Equal(socket.CodeOK, restart(s.Ctx, socket.Request{Verb: socket.VerbRestart}).Code)
 
 	resp := s.lane(func(context.Context, socket.Request) socket.Response {
@@ -876,6 +940,34 @@ func (s *ResourceTestSuite) TestAGateDuringARestartIsRefusedAndDoesNotRun() {
 
 	s.Equal(socket.CodePaused, resp.Code)
 	s.Contains(resp.Error, "the service restarts")
+}
+
+func (s *ResourceTestSuite) TestARestartThatWaitsTooLongIsCalledOffAndResumesTheRefusedRuns() {
+	gate := s.runningGate(oldRunKey)
+	resumed := make(chan []domain.IssueKey, 1)
+	s.steps.OnCalledOff(func(keys []domain.IssueKey) { resumed <- keys })
+	restarted := false
+	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", 200*time.Millisecond, func() { restarted = true })
+	answer := make(chan socket.Response, 1)
+	go func() { answer <- restart(s.Ctx, socket.Request{Verb: socket.VerbRestart}) }()
+	s.Eventually(func() bool {
+		resp := s.lane(func(context.Context, socket.Request) socket.Response { return socket.Response{} })(
+			s.Ctx, socket.Request{Verb: socket.VerbGate, Key: string(newRunKey)})
+		return resp.Code == socket.CodePaused && strings.Contains(resp.Error, "the service restarts")
+	}, time.Second, 10*time.Millisecond)
+
+	resp := <-answer
+
+	s.Equal(socket.CodeError, resp.Code)
+	s.Contains(resp.Error, "restart called off")
+	s.False(restarted)
+	s.Equal([]domain.IssueKey{newRunKey}, <-resumed)
+	ran := false
+	s.lane(func(context.Context, socket.Request) socket.Response { ran = true; return socket.Response{} })(
+		s.Ctx, socket.Request{Verb: socket.VerbGate, Key: string(newRunKey)})
+	s.True(ran, "a step starts again once the restart is called off")
+	s.steps.Stop(oldRunKey)
+	<-gate
 }
 
 func (s *ResourceTestSuite) TestABusyDeviceNeverPausesARunOfAHighestPriorityProject() {
@@ -939,4 +1031,25 @@ func (s *ResourceTestSuite) TestARunTheLaneWokeGetsItsQAStepEvenWhenTheMemoryDro
 	s.device.sample = tight
 
 	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code, "the woken run gets the step it was woken for")
+}
+
+func (s *ResourceTestSuite) TestARunningQAStepIsNotCountedTwiceAgainstTheFreeMemory() {
+	// the gate's 1 GiB is already out of the available memory; what is left covers one more step, not two
+	tight := domain.Resources{MemTotal: 10 * gib, MemAvailable: 3*gib + 400<<20, Load1: 1, CPUs: 4}
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	gate := s.runningGate(oldRunKey)
+	defer func() { s.steps.Stop(oldRunKey); <-gate }()
+	s.device.sample = tight
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "qa", s.Clock.Now()))
+
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code, "the free memory covers the step")
+}
+
+func (s *ResourceTestSuite) TestARunOfAHighestProjectNeverWaitsForTheLane() {
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.device.sample = domain.Resources{MemTotal: 10 * gib, MemAvailable: gib + 300<<20, Load1: 1, CPUs: 4}
+	s.setProduct(newRunKey, "gadgets")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "qa", s.Clock.Now()))
+
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
 }

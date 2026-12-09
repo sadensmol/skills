@@ -443,9 +443,10 @@ func (p Profile) DiffCoverage(ctx context.Context, d Dirs, coverage, compareRef 
 		return DiffCoverage{}, &CouldNotRunError{Step: "diff coverage", Err: errors.New("the test run wrote no coverage report")}
 	}
 	report := filepath.Join(d.Out, "diff-cover.json")
-	// diff.relative makes git name the changed files from the test folder, as the coverage report does
-	command := fmt.Sprintf("%s uvx diff-cover@%s %s --compare-branch=%s --format %s",
-		gitDiffRelative, diffCoverVersion, quote(coverage), quote(compareRef), quote(fmt.Sprintf("json:%s", report)))
+	// no diff.relative here: diff-cover takes the git paths from the repo root and maps them to the test folder
+	// itself, so relative paths match no file of the coverage report
+	command := fmt.Sprintf("uvx diff-cover@%s %s --compare-branch=%s --format %s",
+		diffCoverVersion, quote(coverage), quote(compareRef), quote(fmt.Sprintf("json:%s", report)))
 	if err := p.runStep(ctx, d, "diff coverage", "diff-cover", command); err != nil {
 		return DiffCoverage{}, err
 	}

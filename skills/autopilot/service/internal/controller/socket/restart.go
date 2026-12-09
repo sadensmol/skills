@@ -3,6 +3,7 @@ package socket
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/sadensmol/autopilot/internal/domain"
 )
@@ -13,15 +14,17 @@ type ITestHolder interface {
 }
 
 // NewRestartHandler refuses while an owner's test of this workspace runs, since serve stops the test as it exits.
-// Otherwise it waits until no red proof or gate runs and starts none meanwhile, then calls restart. A restart that
-// kills a running gate makes the run gate again.
-func NewRestartHandler(steps *Steps, tests ITestHolder, workspace string, restart func()) HandlerFunc {
+// Otherwise it waits until no red proof or gate runs and starts none meanwhile, then calls restart. The wait lasts
+// at most limit: a long gate must not hold every other run, so the restart is called off and the refused runs go on.
+func NewRestartHandler(steps *Steps, tests ITestHolder, workspace string, limit time.Duration, restart func()) HandlerFunc {
 	return func(ctx context.Context, _ Request) Response {
 		if err := ownerTest(tests, workspace); err != nil {
 			return Response{Code: CodeError, Error: err.Error()}
 		}
-		if err := steps.Drain(ctx); err != nil {
-			return Response{Code: CodeError, Error: err.Error()}
+		drainCtx, cancel := context.WithTimeout(ctx, limit)
+		defer cancel()
+		if err := steps.Drain(drainCtx); err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("restart called off after %s: a red proof or gate still runs; try again later (%v)", limit, err)}
 		}
 		// a test that started during the drain stops too: check again
 		if err := ownerTest(tests, workspace); err != nil {

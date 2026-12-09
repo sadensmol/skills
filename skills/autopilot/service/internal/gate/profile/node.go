@@ -88,7 +88,12 @@ func detectNodeRunner(dir string) (nodeRunner, error) {
 		test:   fmt.Sprintf("%s --all --reporter=lcov --report-dir={coverage_dir} node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination={junit}", c8),
 		count:  "node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit --test-reporter-destination={junit}",
 		plain:  "node --test",
-		probes: []probe{{tool: fmt.Sprintf("c8 %s", c8Version), command: fmt.Sprintf("%s --version", c8)}},
+		probes: []probe{
+			// the junit reporter of node:test names the test file only from Node 25: an older one gives test ids
+			// without the file, which match no criterion and collide across files
+			{tool: "node >= 25", command: `node -e "process.exit(Number(process.versions.node.split('.')[0]) >= 25 ? 0 : 1)"`},
+			{tool: fmt.Sprintf("c8 %s", c8Version), command: fmt.Sprintf("%s --version", c8)},
+		},
 	}, nil
 }
 

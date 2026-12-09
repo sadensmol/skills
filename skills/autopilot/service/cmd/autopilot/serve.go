@@ -224,7 +224,14 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbStatus, socket.PauseGuard(repository.NewRun(db), asks, timeNow,
 		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewStatusHandler(status))))
-	mux.Register(socket.VerbRestart, socket.NewRestartHandler(steps, testSlots, registry.AgtermWorkspace, func() {
+	steps.OnCalledOff(func(keys []domain.IssueKey) {
+		for _, key := range keys {
+			if err := starter.Deliver(ctx, key, fmt.Sprintf("autopilot resumed %s: continue the run", key)); err != nil {
+				log.Warn().Ctx(ctx).Err(err).Msgf("cannot resume run %s after a restart was called off", key)
+			}
+		}
+	})
+	mux.Register(socket.VerbRestart, socket.NewRestartHandler(steps, testSlots, registry.AgtermWorkspace, restartDrainLimit, func() {
 		// the answer reaches the caller before serve stops and closes its connections
 		time.AfterFunc(restartAnswerGrace, func() { stopServe(errRestartRequested) })
 	}))
@@ -713,6 +720,8 @@ const (
 	testPollInterval  = 5 * time.Second
 	testProbeTimeout  = 5 * time.Second
 	restartAnswerGrace = time.Second
+	// restartDrainLimit bounds the wait of a restart for the running red proofs and gates; the restart is called off after it.
+	restartDrainLimit = 10 * time.Minute
 	// testSlotFolder is under the home folder, so every service of the device shares the one test slot.
 	testSlotFolder = ".local/state/autopilot"
 )
