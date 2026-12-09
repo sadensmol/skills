@@ -144,6 +144,11 @@ type IMainTests interface {
 	StopCurrent(ctx context.Context) (bool, error)
 }
 
+// IControlRoom hands a line to the control room in project priority order.
+type IControlRoom interface {
+	Send(ctx context.Context, project, line string) error
+}
+
 // IControlSessions types a line into the control room session.
 type IControlSessions interface {
 	SessionByName(ctx context.Context, workspace, name string) (string, error)
@@ -161,6 +166,8 @@ type IThreadReplies interface {
 }
 
 type IntakeData struct {
+	// Control queues the lines for the control room by project priority; nil types them at once.
+	Control IControlRoom
 	// BotUserID is the Slack user id of the app; a mention of it does not stop a request.
 	BotUserID       string
 	Registry        config.Registry
@@ -478,6 +485,22 @@ func (i *Intake) linkedIssue(ctx context.Context, m controllerslack.Message, key
 	return issue, false, nil
 }
 
+// toControl hands a line to the control room: through the queue, which takes the lines of a higher project first,
+// or typed at once when the intake has no queue.
+func (i *Intake) toControl(ctx context.Context, product config.Project, line string) error {
+	if i.d.Control != nil {
+		return i.d.Control.Send(ctx, product.SlackChannel, line)
+	}
+	control, err := i.d.Sessions.SessionByName(ctx, i.d.AgtermWorkspace, controlSession)
+	if err == nil {
+		err = i.d.Sessions.Type(ctx, control, line)
+	}
+	if err == nil {
+		err = i.d.Sessions.Type(ctx, control, "\r")
+	}
+	return err
+}
+
 // handOverRequest types a top-level message, or the owner's reply in its thread, into the control room session.
 // The service has no model to tell a question from a request for work, so the control room decides. A redelivery
 // of a message that waits for the control room in this process is dropped.
@@ -528,14 +551,7 @@ func (i *Intake) handOverRequest(ctx context.Context, request, reply controllers
 		attached = fmt.Sprintf("; attached files: %s", strings.Join(files, ", "))
 	}
 	line := fmt.Sprintf(requestLine, id, product.SlackChannel, earlier+spokenNote(handed)+languageNote(handed), flatText(handed.Text), attached)
-	control, err := i.d.Sessions.SessionByName(ctx, i.d.AgtermWorkspace, controlSession)
-	if err == nil {
-		err = i.d.Sessions.Type(ctx, control, line)
-	}
-	if err == nil {
-		err = i.d.Sessions.Type(ctx, control, "\r")
-	}
-	if err != nil {
+	if err := i.toControl(ctx, product, line); err != nil {
 		i.closeRequest(ctx, id)
 		i.tell(ctx, request, fmt.Sprintf("Could not pass this message to the control room, so nothing was done: %s. Send it again when auto main runs.", err))
 		return fmt.Errorf("cannot hand message %s of thread %s to the control room: %w", handed.TS, request.TS, err)
@@ -1325,14 +1341,8 @@ func (i *Intake) handOver(ctx context.Context, m controllerslack.Message, req do
 	}
 	text := strings.TrimSpace(spacePattern.ReplaceAllString(plainText(m.Text), " "))
 	line := fmt.Sprintf(testReplyLine, id, req.TestRepo, issue, text, attached, spokenNote(m)+languageNote(m))
-	control, err := i.d.Sessions.SessionByName(ctx, i.d.AgtermWorkspace, controlSession)
-	if err == nil {
-		err = i.d.Sessions.Type(ctx, control, line)
-	}
-	if err == nil {
-		err = i.d.Sessions.Type(ctx, control, "\r")
-	}
-	if err != nil {
+	product := i.d.ChannelProducts[m.ChannelID]
+	if err := i.toControl(ctx, product, line); err != nil {
 		i.closeReply(ctx, id)
 		i.tell(ctx, controllerslack.Message{ChannelID: m.ChannelID, TS: m.ThreadTS},
 			fmt.Sprintf("Could not pass this reply to the control room, so nothing was filed: %s. Reply again when auto main runs.", err))
