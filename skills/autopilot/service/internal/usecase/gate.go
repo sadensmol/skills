@@ -89,6 +89,10 @@ func (g *Gate) Red(ctx context.Context, key domain.IssueKey, repo, sha string) (
 			reProof = fmt.Sprintf("%s: red re-proven at %s on base %s, the merged %s, after the base %s; QA test files changed since %s: %s",
 				repo, red.TestsSHA, red.BaseSHA, t.repo.DefaultBranch, previous.BaseSHA, previous.TestsSHA, changed)
 		}
+		if result.Kept {
+			reProof = fmt.Sprintf("%s: red proof of %s kept at %s: after the merge of %s no red base builds the tests, which only adapt to the merged API and add no red test; QA test files changed since %s: %s",
+				repo, previous.TestsSHA, red.TestsSHA, t.repo.DefaultBranch, previous.TestsSHA, changed)
+		}
 		red.ReProofs = append(append([]string(nil), previous.ReProofs...), reProof)
 	}
 	if err := g.d.Runs.SetRedBase(ctx, key, red, g.d.Now()); err != nil {

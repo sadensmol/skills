@@ -33,7 +33,7 @@ type IWaitRepository interface {
 
 // IWaitStarter starts the run of a waiting issue.
 type IWaitStarter interface {
-	StartWaiting(ctx context.Context, key domain.IssueKey, blockers []domain.IssueKey) error
+	StartWaiting(ctx context.Context, wait domain.Wait, blockers []domain.IssueKey) error
 }
 
 // IWaitSlack tells the thread of a waiting issue why it did not start.
@@ -119,7 +119,7 @@ func (w *Waits) check(ctx context.Context, wait domain.Wait) error {
 		return err
 	}
 	log.Info().Ctx(ctx).Msgf("blockers of %s are done: starting its run", wait.IssueKey)
-	if err := w.d.Starter.StartWaiting(ctx, wait.IssueKey, keys); err != nil {
+	if err := w.d.Starter.StartWaiting(ctx, wait, keys); err != nil {
 		w.tell(ctx, wait, fmt.Sprintf(waitStartFailed, wait.IssueKey, err, wait.IssueKey))
 		return fmt.Errorf("cannot start waiting issue %s: %w", wait.IssueKey, err)
 	}

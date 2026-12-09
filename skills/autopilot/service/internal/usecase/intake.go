@@ -398,25 +398,27 @@ func (i *Intake) StartIssue(ctx context.Context, key domain.IssueKey) error {
 	if err != nil {
 		return fmt.Errorf("cannot read issue %s: %w", key, err)
 	}
-	return i.startInChannel(ctx, issue, fmt.Sprintf("▶️ %s %s: started from the control room.", issue.Key, issue.Title))
+	return i.startInChannel(ctx, issue, fmt.Sprintf("▶️ %s %s: started from the control room.", issue.Key, issue.Title), controllerslack.Message{})
 }
 
-// StartWaiting starts the run of a waiting issue whose blockers are done, in a new line of its project's channel.
-func (i *Intake) StartWaiting(ctx context.Context, key domain.IssueKey, blockers []domain.IssueKey) error {
-	issue, err := i.d.Linear.IssueByKey(ctx, string(key))
+// StartWaiting starts the run of a waiting issue whose blockers are done, in the thread that asked for it.
+func (i *Intake) StartWaiting(ctx context.Context, wait domain.Wait, blockers []domain.IssueKey) error {
+	issue, err := i.d.Linear.IssueByKey(ctx, string(wait.IssueKey))
 	if err != nil {
-		return fmt.Errorf("cannot read issue %s: %w", key, err)
+		return fmt.Errorf("cannot read issue %s: %w", wait.IssueKey, err)
 	}
 	names := make([]string, 0, len(blockers))
 	for _, b := range blockers {
 		names = append(names, string(b))
 	}
-	return i.startInChannel(ctx, issue, fmt.Sprintf("▶️ %s %s: started, because %s is done.", issue.Key, issue.Title, strings.Join(names, ", ")))
+	line := fmt.Sprintf("▶️ %s %s: started, because %s is done.", issue.Key, issue.Title, strings.Join(names, ", "))
+	return i.startInChannel(ctx, issue, line, controllerslack.Message{ChannelID: wait.ChannelID, TS: wait.ThreadTS})
 }
 
-// startInChannel posts line as a top-level line in the channel of the issue's project and runs the issue in that
-// line's thread, as a start message of the owner does. It ends the issue's wait: a start does not wait any more.
-func (i *Intake) startInChannel(ctx context.Context, issue linear.Issue, line string) error {
+// startInChannel posts line and runs the issue in the thread that asked for it, when that thread is in the channel of
+// the issue's project and holds no run yet. Else it posts line as a top-level line of that channel and runs the issue
+// in that line's thread, as a start message of the owner does. It ends the issue's wait: a start does not wait any more.
+func (i *Intake) startInChannel(ctx context.Context, issue linear.Issue, line string, asked controllerslack.Message) error {
 	key := domain.IssueKey(issue.Key)
 	run, err := i.d.Runs.FindByKey(ctx, key)
 	switch {
@@ -438,16 +440,32 @@ func (i *Intake) startInChannel(ctx context.Context, issue linear.Issue, line st
 	if _, err := i.d.Waits.End(ctx, key, i.d.Now()); err != nil {
 		return err
 	}
-	ts, err := i.d.Slack.Post(ctx, channelID, line)
-	if err != nil {
-		return fmt.Errorf("cannot post the start line of %s: %w", key, err)
+	m := controllerslack.Message{ChannelID: channelID}
+	if asked.TS != "" && asked.ChannelID == channelID {
+		free, err := i.threadIsFree(ctx, asked)
+		if err != nil {
+			return err
+		}
+		if free {
+			m.TS = asked.TS
+		}
 	}
-	m := controllerslack.Message{ChannelID: channelID, TS: ts}
-	if _, err := i.d.Requests.Claim(ctx, channelID, ts, i.d.Now()); err != nil {
+	if m.TS != "" {
+		if err := i.d.Slack.Thread(ctx, channelID, m.TS, line); err != nil {
+			return fmt.Errorf("cannot post the start line of %s: %w", key, err)
+		}
+	} else {
+		ts, err := i.d.Slack.Post(ctx, channelID, line)
+		if err != nil {
+			return fmt.Errorf("cannot post the start line of %s: %w", key, err)
+		}
+		m.TS = ts
+	}
+	if _, err := i.d.Requests.Claim(ctx, channelID, m.TS, i.d.Now()); err != nil {
 		return fmt.Errorf("cannot record the start of %s: %w", key, err)
 	}
 	intakeIssue := domain.IntakeIssue{ID: issue.ID, Key: issue.Key, Title: issue.Title, URL: issue.URL}
-	if err := i.d.Requests.SetIssue(ctx, channelID, ts, intakeIssue, i.d.Now()); err != nil {
+	if err := i.d.Requests.SetIssue(ctx, channelID, m.TS, intakeIssue, i.d.Now()); err != nil {
 		return fmt.Errorf("cannot record the issue of the start of %s: %w", key, err)
 	}
 	return i.openRun(ctx, m, product, intakeIssue)
@@ -868,7 +886,7 @@ func (i *Intake) DecideIssue(ctx context.Context, id int64, d IssueDecision) (do
 		return intakeIssue, err
 	}
 	if !thread {
-		if err := i.startInChannel(ctx, issue, fmt.Sprintf("▶️ %s %s: started from %s.", issue.Key, issue.Title, permalink)); err != nil {
+		if err := i.startInChannel(ctx, issue, fmt.Sprintf("▶️ %s %s: started from %s.", issue.Key, issue.Title, permalink), controllerslack.Message{}); err != nil {
 			return intakeIssue, err
 		}
 		if ended {

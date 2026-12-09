@@ -34,6 +34,9 @@ type RedData struct {
 type RedResult struct {
 	Proof          domain.RedBase
 	ChangedQAFiles []string
+	// Kept is a re-proof after a merge on which no red base builds: the tests only adapt to the merged API, and the
+	// stored proof stands for them.
+	Kept bool
 }
 
 // Red applies only QA's test files of SHA onto the red base and runs the tests there. Every criterion test in
@@ -41,83 +44,108 @@ type RedResult struct {
 // keep every QA test file, red test and criterion test of the previous proof. A re-proof after a merge of newer
 // default branch commits proves the whole criteria set again, on the merged default branch commit plus the contract.
 func (g *Gate) Red(ctx context.Context, d RedData) (RedResult, error) {
-	proof, changed, err := g.red(ctx, d)
-	return RedResult{Proof: proof, ChangedQAFiles: changed}, err
+	proof, changed, kept, err := g.red(ctx, d)
+	return RedResult{Proof: proof, ChangedQAFiles: changed, Kept: kept}, err
 }
 
-func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, error) {
+func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bool, error) {
 	sha, err := refuseUnlessAt(ctx, d.Checkout, d.SHA)
 	if err != nil {
-		return domain.RedBase{}, nil, err
+		return domain.RedBase{}, nil, false, err
 	}
 	criteria, qaFiles, err := loadRunTests(d.RunBase)
 	if err != nil {
-		return domain.RedBase{}, nil, fmt.Errorf("%w: %w", ErrRefused, err)
+		return domain.RedBase{}, nil, false, fmt.Errorf("%w: %w", ErrRefused, err)
 	}
 	if problems := engine.QAOwnershipProblems(criteria, qaFiles); len(problems) > 0 {
-		return domain.RedBase{}, nil, fmt.Errorf("%w: run/criteria.json:\n  - %s", ErrRefused, strings.Join(problems, "\n  - "))
+		return domain.RedBase{}, nil, false, fmt.Errorf("%w: run/criteria.json:\n  - %s", ErrRefused, strings.Join(problems, "\n  - "))
 	}
 	tracked, err := trackedFiles(ctx, d.Checkout, sha)
 	if err != nil {
-		return domain.RedBase{}, nil, fmt.Errorf("cannot list the files of %s: %w", sha, err)
+		return domain.RedBase{}, nil, false, fmt.Errorf("cannot list the files of %s: %w", sha, err)
 	}
 	files, tests := redTests(criteria, qaFiles, tracked)
 	ids := junitNames(tests)
 	if len(ids) == 0 {
-		return domain.RedBase{}, nil, fmt.Errorf("%w: no criterion test of run/criteria.json is in a QA test file of %s at %s", ErrRefused, d.Checkout, sha)
+		return domain.RedBase{}, nil, false, fmt.Errorf("%w: no criterion test of run/criteria.json is in a QA test file of %s at %s", ErrRefused, d.Checkout, sha)
 	}
 	base := d.Previous.BaseSHA
+	afterMerge := false
 	if d.Previous.TestsSHA != "" {
 		merged, err := mergedDefault(ctx, d.Checkout, sha, d.DefaultBranch, d.Previous.BaseSHA)
 		if err != nil {
-			return domain.RedBase{}, nil, err
+			return domain.RedBase{}, nil, false, err
 		}
 		if merged != "" {
+			afterMerge = true
 			if base, err = mergedBase(ctx, d.Checkout, merged, d.Previous.BaseSHA); err != nil {
-				return domain.RedBase{}, nil, err
+				return domain.RedBase{}, nil, false, err
 			}
 		} else if problems := droppedFromProof(d.Previous, files, tests); len(problems) > 0 {
-			return domain.RedBase{}, nil, fmt.Errorf("%w: a re-proof keeps every test of the proof at %s:\n  - %s", ErrRefused, d.Previous.TestsSHA, strings.Join(problems, "\n  - "))
+			return domain.RedBase{}, nil, false, fmt.Errorf("%w: a re-proof keeps every test of the proof at %s:\n  - %s", ErrRefused, d.Previous.TestsSHA, strings.Join(problems, "\n  - "))
 		}
 	}
 	parent, err := redBase(ctx, d.Checkout, sha, base)
 	if err != nil {
-		return domain.RedBase{}, nil, err
+		return domain.RedBase{}, nil, false, err
 	}
 	var changed []string
 	if d.Previous.TestsSHA != "" {
 		if changed, err = changedQAFiles(ctx, d.Checkout, d.Previous.TestsSHA, sha, union(d.Previous.QAFiles, files)); err != nil {
-			return domain.RedBase{}, nil, err
+			return domain.RedBase{}, nil, false, err
 		}
 	}
 	out, err := emptyFolder(d.Out)
 	if err != nil {
-		return domain.RedBase{}, nil, err
+		return domain.RedBase{}, nil, false, err
 	}
 
 	boxCtx, cancel := context.WithTimeout(ctx, g.d.Timeout)
 	defer cancel()
 	trees, err := newScratch(d.Checkout)
 	if err != nil {
-		return domain.RedBase{}, nil, err
+		return domain.RedBase{}, nil, false, err
 	}
-	defer trees.remove(ctx)
+	// a fallback to the original red base swaps trees
+	defer func() { trees.remove(ctx) }()
 	det, results, err := g.redRun(boxCtx, trees, redRunData{parent: parent, sha: sha, files: files, overrides: d.Overrides, out: out})
+	if err == nil && afterMerge && parent != d.Previous.BaseSHA && noneReported(ids, results) {
+		// the merged red base does not build, as a field that both sides of a conflict added: the proof stays on
+		// the original red base
+		log.Warn().Ctx(ctx).Msgf("the red base %s of %s reports none of the red tests: the proof runs on the original red base %s", parent, sha, d.Previous.BaseSHA)
+		if parent, err = redBase(ctx, d.Checkout, sha, d.Previous.BaseSHA); err != nil {
+			return domain.RedBase{}, nil, false, err
+		}
+		if out, err = emptyFolder(d.Out); err != nil {
+			return domain.RedBase{}, nil, false, err
+		}
+		trees.remove(ctx)
+		if trees, err = newScratch(d.Checkout); err != nil {
+			return domain.RedBase{}, nil, false, err
+		}
+		det, results, err = g.redRun(boxCtx, trees, redRunData{parent: parent, sha: sha, files: files, overrides: d.Overrides, out: out})
+	}
 	switch {
 	case ctx.Err() != nil:
-		return domain.RedBase{}, nil, fmt.Errorf("red proof of %s stopped: %w", sha, ctx.Err())
+		return domain.RedBase{}, nil, false, fmt.Errorf("red proof of %s stopped: %w", sha, ctx.Err())
 	case err != nil && boxCtx.Err() != nil:
-		return domain.RedBase{}, nil, fmt.Errorf("red proof of %s hit its time box of %s: %w", sha, g.d.Timeout, err)
+		return domain.RedBase{}, nil, false, fmt.Errorf("red proof of %s hit its time box of %s: %w", sha, g.d.Timeout, err)
 	case err != nil:
-		return domain.RedBase{}, nil, err
+		return domain.RedBase{}, nil, false, err
 	}
 	if problems := engine.ValidateCriteria(criteria, det.Language); len(problems) > 0 {
-		return domain.RedBase{}, nil, fmt.Errorf("%w: run/criteria.json:\n  - %s", ErrRefused, strings.Join(problems, "\n  - "))
+		return domain.RedBase{}, nil, false, fmt.Errorf("%w: run/criteria.json:\n  - %s", ErrRefused, strings.Join(problems, "\n  - "))
+	}
+	if afterMerge && noneReported(ids, results) && adaptsOnly(d.Previous, ids, files, tests) {
+		// no base builds: the merged one breaks and the original lacks the merged API that the tests now use. Tests
+		// that only adapt to that API, with no new red test, keep the stored proof; the gate proves them green
+		log.Warn().Ctx(ctx).Msgf("no red base of %s builds the tests; the tests only adapt to the merged API, so the proof at %s is kept", sha, d.Previous.TestsSHA)
+		return domain.RedBase{BaseSHA: d.Previous.BaseSHA, TestsSHA: sha, TestIDs: ids, QAFiles: files, CriteriaTests: tests}, changed, true, nil
 	}
 	if problems := notRed(ids, results); len(problems) > 0 {
-		return domain.RedBase{}, nil, fmt.Errorf("%w for %s on base %s:\n  - %s", ErrNotRed, sha, parent, strings.Join(problems, "\n  - "))
+		return domain.RedBase{}, nil, false, fmt.Errorf("%w for %s on base %s:\n  - %s", ErrNotRed, sha, parent, strings.Join(problems, "\n  - "))
 	}
-	return domain.RedBase{BaseSHA: parent, TestsSHA: sha, TestIDs: ids, QAFiles: files, CriteriaTests: tests}, changed, nil
+	return domain.RedBase{BaseSHA: parent, TestsSHA: sha, TestIDs: ids, QAFiles: files, CriteriaTests: tests}, changed, false, nil
 }
 
 // droppedFromProof lists the QA test files and criterion tests of the previous proof that a re-proof no longer has.
@@ -333,6 +361,29 @@ func redTests(criteria engine.Criteria, qaFiles, tracked []string) ([]string, []
 		}
 	}
 	return files, tests
+}
+
+// adaptsOnly tells whether a re-proof keeps every test of the previous proof and adds no red test to it.
+func adaptsOnly(previous domain.RedBase, ids, files []string, tests []domain.CriterionTest) bool {
+	if len(droppedFromProof(previous, files, tests)) > 0 {
+		return false
+	}
+	for _, id := range ids {
+		if !slices.Contains(previous.TestIDs, id) {
+			return false
+		}
+	}
+	return true
+}
+
+// noneReported tells whether the JUnit report holds none of ids, as when the tests do not build.
+func noneReported(ids []string, results junitResults) bool {
+	for _, id := range ids {
+		if _, ok := results.outcomeOf(id); ok {
+			return false
+		}
+	}
+	return true
 }
 
 func notRed(ids []string, results junitResults) []string {

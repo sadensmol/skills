@@ -33,7 +33,9 @@ The service refuses to start when the folder `.workspace/autopilot` has a mode o
      `url`, `tunnel: cloudflared` opens a cloudflared quick tunnel to the page and one to each test app at each
      start, for a device that no browser reaches on its network. It needs `cloudflared` on `PATH` (the remote
      box has it). The tunnel addresses are public and change at each start: the service redraws the open PR
-     cards with the new Test link.
+     cards with the new Test link. Each tunnel opens in the background and tries again after a failure (from 30
+     seconds, doubling up to 5 minutes), as when several quick tunnels at once hit the trycloudflare rate limit
+     (HTTP 429); a card reads the tunnel address when it posts.
    - `voice` (optional): the two speech commands of voice messages, see section 4a. Without it, voice messages are off.
    - Timings, all whole numbers above zero. Defaults: `heartbeat_minutes` 30, `loop_cap` 3, `pr_poll_minutes` 5, `gate_timeout_minutes` 45.
    - `resources` (optional): the limits of the resource watch. Every minute it reads the free memory (`/proc/meminfo`;

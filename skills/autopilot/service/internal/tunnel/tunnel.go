@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -67,4 +68,58 @@ func Open(ctx context.Context, bin, origin string, wait time.Duration) (string, 
 	case <-ctx.Done():
 		return "", errors.Join(fmt.Errorf("the tunnel to %s was not opened", origin), ctx.Err())
 	}
+}
+
+// URLs holds the public URL of each tunnel that is open; Keep fills it in the background.
+type URLs struct {
+	mu   sync.RWMutex
+	urls map[string]string
+}
+
+func NewURLs() *URLs {
+	return &URLs{urls: map[string]string{}}
+}
+
+// Get is the public URL of the tunnel name, when it is open.
+func (u *URLs) Get(name string) (string, bool) {
+	u.mu.RLock()
+	defer u.mu.RUnlock()
+	url, ok := u.urls[name]
+	return url, ok
+}
+
+// Spec is one tunnel that Keep opens: Path is added to its public URL; Retry is the first wait after a failure,
+// which doubles up to MaxRetry.
+type Spec struct {
+	Bin, Name, Origin, Path string
+	Wait, Retry, MaxRetry   time.Duration
+}
+
+// Keep opens the tunnel of spec in the background, again after each failure, such as the rate limit of quick
+// tunnels when several open at once, until it opens or ctx ends.
+func (u *URLs) Keep(ctx context.Context, spec Spec) {
+	go func() {
+		delay := spec.Retry
+		for {
+			url, err := Open(ctx, spec.Bin, spec.Origin, spec.Wait)
+			if err == nil {
+				url += spec.Path
+				u.mu.Lock()
+				u.urls[spec.Name] = url
+				u.mu.Unlock()
+				log.Info().Msgf("tunnel of %s: %s", spec.Name, url)
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			log.Warn().Err(err).Msgf("cannot open the tunnel of %s: it tries again in %s", spec.Name, delay)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			delay = min(delay*2, spec.MaxRetry)
+		}
+	}()
 }
