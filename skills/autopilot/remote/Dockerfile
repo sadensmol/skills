@@ -5,7 +5,8 @@ FROM ubuntu:24.04
 
 ARG GO_VERSION=1.27.4
 ARG GH_VERSION=2.104.0
-ARG NODE_MAJOR=22
+# 25 or later: the node:test junit reporter names the test file only from Node 25 (the gate probes it)
+ARG NODE_MAJOR=26
 ARG NVIDIA_CTK_VERSION=1.19.1-1
 ARG BOX_USER=agent
 

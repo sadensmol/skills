@@ -392,7 +392,7 @@ func TestDiffCoverage(t *testing.T) {
 	}
 }
 
-func TestDiffCoverage_ReadsTheGitPathsRelativeToTheTestFolder(t *testing.T) {
+func TestDiffCoverage_ReadsTheGitPathsFromTheRepoRoot(t *testing.T) {
 	repo := repoWith(t, "package.json")
 	args := filepath.Join(t.TempDir(), "args")
 	fakePath(t, map[string]string{
@@ -406,7 +406,8 @@ func TestDiffCoverage_ReadsTheGitPathsRelativeToTheTestFolder(t *testing.T) {
 	require.NoError(t, err)
 	call, err := os.ReadFile(args)
 	require.NoError(t, err)
-	assert.Contains(t, string(call), "git:diff.relative=true")
+	// diff-cover maps root paths to the test folder itself; relative paths match no file of the report
+	assert.NotContains(t, string(call), "diff.relative")
 }
 
 func TestDiffCoverage_ToolFailsMeansCouldNotRun(t *testing.T) {
@@ -1110,4 +1111,67 @@ func TestTestDirFor_TheDirOverrideWins(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, filepath.Join(repo, "service"), dir)
+}
+
+func TestMutation_GoSamplesTheChangedFilesWhenTheDiffHasTooManyMutants(t *testing.T) {
+	repo := repoWith(t, "go.mod")
+	for _, f := range []string{"a.go", "b.go", "c.go"} {
+		writeFile(t, filepath.Join(repo, f), "package calc\n")
+	}
+	args := filepath.Join(t.TempDir(), "args")
+	// a dry run lists 20 runnable mutants in each file: 60 in all, above the cap of 30
+	dry := `for f in a.go b.go c.go; do i=0; while [ $i -lt 20 ]; do echo "   RUNNABLE ARITHMETIC_BASE at $f:$i:1"; i=$((i+1)); done; done`
+	fakePathWithSystem(t, map[string]string{"go": fmt.Sprintf(`case "$*" in *--dry-run*) %s;; *) echo "$@" > %s;; esac`, dry, args)})
+	p, err := profile.Detect(repo, nil)
+	require.NoError(t, err)
+	d := dirs(t, repo)
+	d.Base = "abc123"
+
+	_, err = p.Mutation(context.Background(), d, []string{"a.go", "b.go", "c.go"})
+
+	require.NoError(t, err)
+	call, err := os.ReadFile(args)
+	require.NoError(t, err)
+	excluded := 0
+	for _, f := range []string{`a\.go`, `b\.go`, `c\.go`} {
+		if strings.Contains(string(call), f) {
+			excluded++
+		}
+	}
+	assert.Equal(t, 2, excluded, "only one file of 20 mutants fits the cap of 30: %s", call)
+}
+
+func TestMutation_GoMutatesEveryChangedFileWhenTheMutantsFitTheCap(t *testing.T) {
+	repo := repoWith(t, "go.mod")
+	for _, f := range []string{"a.go", "b.go"} {
+		writeFile(t, filepath.Join(repo, f), "package calc\n")
+	}
+	args := filepath.Join(t.TempDir(), "args")
+	dry := `echo "   RUNNABLE ARITHMETIC_BASE at a.go:1:1"; echo "   NOT COVERED ARITHMETIC_BASE at b.go:1:1"`
+	fakePathWithSystem(t, map[string]string{"go": fmt.Sprintf(`case "$*" in *--dry-run*) %s;; *) echo "$@" > %s;; esac`, dry, args)})
+	p, err := profile.Detect(repo, nil)
+	require.NoError(t, err)
+	d := dirs(t, repo)
+	d.Base = "abc123"
+
+	_, err = p.Mutation(context.Background(), d, []string{"a.go", "b.go"})
+
+	require.NoError(t, err)
+	call, err := os.ReadFile(args)
+	require.NoError(t, err)
+	assert.NotContains(t, string(call), `a\.go`)
+	assert.NotContains(t, string(call), `b\.go`)
+}
+
+func TestProbe_NodeTestRunnerNeedsANodeWhoseJUnitNamesTheFile(t *testing.T) {
+	repo := repoWith(t, "package.json")
+	// node 22 runs the probe script and exits 1: its junit reporter writes no file attribute
+	fakePath(t, map[string]string{"node": `case "$*" in *versions*) exit 1;; esac`, "npx": "exit 0", "uvx": "exit 0"})
+	p, err := profile.Detect(repo, nil)
+	require.NoError(t, err)
+
+	err = p.Probe(context.Background(), dirs(t, repo))
+
+	require.ErrorIs(t, err, profile.ErrCouldNotRun)
+	assert.Contains(t, err.Error(), "node >= 25")
 }

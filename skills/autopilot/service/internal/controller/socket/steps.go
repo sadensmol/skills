@@ -21,6 +21,16 @@ type Steps struct {
 	// drains counts the restarts that wait; while one waits, no new red proof or gate starts.
 	drains int
 	idle   chan struct{}
+	// refused holds the runs whose step a drain refused; a drain that ends with no restart resumes them.
+	refused map[domain.IssueKey]struct{}
+	resume  func([]domain.IssueKey)
+}
+
+// OnCalledOff sets what resumes the runs whose step a drain refused, when the drain ends with no restart.
+func (s *Steps) OnCalledOff(resume func([]domain.IssueKey)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.resume = resume
 }
 
 func NewSteps() *Steps {
@@ -64,9 +74,7 @@ func (s *Steps) Drain(ctx context.Context) error {
 	case <-idle:
 		return nil
 	case <-ctx.Done():
-		s.mu.Lock()
-		s.drains--
-		s.mu.Unlock()
+		s.Undrain()
 		return fmt.Errorf("the wait for the running red proofs and gates ended: %w", ctx.Err())
 	}
 }
@@ -75,8 +83,20 @@ func (s *Steps) Drain(ctx context.Context) error {
 func (s *Steps) Undrain() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.drains > 0 {
-		s.drains--
+	if s.drains == 0 {
+		return
+	}
+	s.drains--
+	if s.drains > 0 || len(s.refused) == 0 {
+		return
+	}
+	keys := make([]domain.IssueKey, 0, len(s.refused))
+	for key := range s.refused {
+		keys = append(keys, key)
+	}
+	s.refused = nil
+	if s.resume != nil {
+		go s.resume(keys)
 	}
 }
 
@@ -85,6 +105,10 @@ func (s *Steps) track(ctx context.Context, key domain.IssueKey) (context.Context
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.drains > 0 {
+		if s.refused == nil {
+			s.refused = map[domain.IssueKey]struct{}{}
+		}
+		s.refused[key] = struct{}{}
 		return nil, nil, false
 	}
 	stepCtx, cancel := context.WithCancelCause(ctx)

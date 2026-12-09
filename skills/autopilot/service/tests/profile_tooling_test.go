@@ -205,3 +205,40 @@ func junitTestIDs(t *testing.T, p profile.Profile, repo, path string) []string {
 	walk(root)
 	return ids
 }
+
+// A repo whose module sits in a subfolder (the dir override) must still match its changed lines with the
+// coverage report and with the mutation run.
+func TestProfileTooling_GoModuleInASubfolder(t *testing.T) {
+	fx := toolingFixtures["go"]
+	for _, bin := range fx.runtime {
+		if _, err := exec.LookPath(bin); err != nil {
+			t.Skipf("base runtime %q is not on PATH", bin)
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	sub := func(files map[string]string) map[string]string {
+		out := map[string]string{"README.md": "acme\n"}
+		for name, body := range files {
+			out[filepath.Join("svc", name)] = body
+		}
+		return out
+	}
+	repo := toolingRepo(t, toolingFixture{base: sub(fx.base), change: sub(fx.change)})
+	dirs := profile.Dirs{Repo: filepath.Join(repo, "svc"), Out: t.TempDir(), Base: "main"}
+	p, err := profile.Usable(dirs.Repo, nil)
+	require.NoError(t, err)
+	require.NoError(t, p.Probe(ctx, dirs))
+	run, err := p.Tests(ctx, dirs)
+	require.NoError(t, err)
+
+	cover, err := p.DiffCoverage(ctx, dirs, run.Coverage, "main")
+	require.NoError(t, err)
+	mutation, err := p.Mutation(ctx, dirs, []string{fx.changed})
+	require.NoError(t, err)
+
+	assert.Equal(t, profile.StatusMeasured, cover.Status)
+	assert.Greater(t, cover.Lines, cover.Missing, "the changed lines of the subfolder must match the coverage report")
+	assert.Equal(t, profile.StatusMeasured, mutation.Status)
+	assert.Positive(t, mutation.Killed, "the mutation run must find the changed lines of the subfolder")
+}

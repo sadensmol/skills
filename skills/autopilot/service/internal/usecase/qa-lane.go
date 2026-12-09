@@ -26,7 +26,7 @@ var ErrLaneBusy = errors.New("no memory for the QA step")
 // Only when the memory is short does the order count: project priority, then issue priority, then the oldest run.
 // A run that waits keeps its session. A waiting run parks every run of a lower order whose QA memory it needs, even
 // one whose red proof or gate runs: its session closes and its processes end. An owner's test with no room parks
-// QA runs too.
+// QA runs too; a test with no figure yet counts as unmeasuredTestMB, so the QA steps that fit beside it go on.
 
 // IProjects are the project priorities and the measured memory figures of the repos.
 type IProjects interface {
@@ -47,19 +47,22 @@ const figureStep = 32
 // unmeasuredQAMB is the QA memory in MB that a repo with no measured figure counts as.
 const unmeasuredQAMB = 1024
 
-// meter measures the peak memory of a QA step or of an owner's test. A QA step's meter sums the memory of the
-// processes in its run's worktrees, so other steps beside it do not change it. A test's meter is the drop of the
-// available memory below the baseline taken at its start, so it counts only while the test runs alone.
+// unmeasuredTestMB is the memory in MB that the owner's test of a repo with no measured figure counts as.
+const unmeasuredTestMB = 1024
+
+// meter measures the peak memory of a QA step or of an owner's test, in bytes. A QA step's meter sums the memory of
+// the processes in its run's worktrees, so other steps beside it do not change it. A test runs in containers that no
+// worktree holds, so its meter is the drop of the available memory below the baseline taken at its start, less what
+// the measured QA steps grew by since then.
 type meter struct {
-	kind     domain.MemoryKind
-	repos    []string
-	baseline uint64
-	low      uint64
-	// base is the worktree base of the run of a QA step; peak is the most memory its processes held, in bytes
+	kind  domain.MemoryKind
+	repos []string
+	// baseline and qaBaseline are the available memory and the memory of the measured QA steps at the test's start
+	baseline   uint64
+	qaBaseline uint64
+	// base is the worktree base of the run of a QA step
 	base string
 	peak uint64
-	// spoiled is set once a QA step runs beside a test's meter: the drop is not the test's own then
-	spoiled bool
 }
 
 // meterKey names a meter: the run of a QA step, or the repo of an owner's test.
@@ -75,6 +78,8 @@ type lanePlan struct {
 	test    domain.TestSlot
 	testing bool
 	sample  domain.Resources
+	// running are the runs whose red proof or gate runs now: their memory is already out of the sample
+	running []domain.IssueKey
 }
 
 // Enter lets the run move into phase qa or start a red proof or gate when the device has the memory for it. The
@@ -90,6 +95,7 @@ func (w *ResourceWatch) Enter(ctx context.Context, key domain.IssueKey) (func(),
 	// a run the lane woke for its QA step gets it: the memory it was woken for is kept for it, and a check of a later
 	// sample would only send it back to wait
 	_, granted := w.grants[key]
+	granted = granted || w.highestKey(plan, key)
 	why, err := w.blocked(ctx, plan, key)
 	if err != nil {
 		w.lane.Unlock()
@@ -107,9 +113,9 @@ func (w *ResourceWatch) Enter(ctx context.Context, key domain.IssueKey) (func(),
 	return nil, fmt.Errorf("%w: %s", ErrLaneBusy, why)
 }
 
-// ForTest makes room for an owner's test that just took the device. When its repo has a figure and the memory covers
-// it beside the QA steps, they go on. Else the QA steps park, the lowest order first, until it fits; with no figure
-// all of them park, and the test is measured alone.
+// ForTest makes room for an owner's test that just took the device. When the memory covers its figure beside the QA
+// steps, they go on. Else the QA steps park, the lowest order first, until it fits. A repo with no test figure counts
+// as unmeasuredTestMB, and its test is measured beside the QA steps that go on.
 func (w *ResourceWatch) ForTest(ctx context.Context) error {
 	w.lane.Lock()
 	defer w.lane.Unlock()
@@ -118,10 +124,15 @@ func (w *ResourceWatch) ForTest(ctx context.Context) error {
 		return err
 	}
 	figure := w.d.Projects.Figure(plan.test.Repo, domain.MemoryTest)
+	if figure == 0 {
+		figure = unmeasuredTestMB
+	}
+	// read before the parks: the memory of a parked step leaves the QA steps and comes back to the available memory
+	qa := w.readQAMeters(ctx)
 	holders := slices.Clone(plan.holders)
 	for len(holders) > 0 {
-		used, known := w.needOf(ctx, holders)
-		if figure > 0 && known && w.room(plan.sample)-used >= figure {
+		used, _ := w.needOf(ctx, holders)
+		if w.room(plan.sample)-used >= figure {
 			break
 		}
 		last := holders[len(holders)-1]
@@ -134,9 +145,9 @@ func (w *ResourceWatch) ForTest(ctx context.Context) error {
 		if err := w.endTools(ctx, plan.active, nil); err != nil {
 			return err
 		}
-		w.meters[meterKey{repo: plan.test.Repo}] = &meter{kind: domain.MemoryTest, repos: []string{plan.test.Repo},
-			baseline: plan.sample.MemAvailable, low: plan.sample.MemAvailable}
 	}
+	w.meters[meterKey{repo: plan.test.Repo}] = &meter{kind: domain.MemoryTest, repos: []string{plan.test.Repo},
+		baseline: plan.sample.MemAvailable, qaBaseline: qa}
 	return nil
 }
 
@@ -154,6 +165,7 @@ func (w *ResourceWatch) plan(ctx context.Context) (lanePlan, error) {
 		return lanePlan{}, fmt.Errorf("cannot read the resources: %w", err)
 	}
 	running := w.d.Steps.Running()
+	p.running = running
 	now := w.d.Now()
 	for _, run := range p.active {
 		granted, ok := w.grants[run.IssueKey]
@@ -187,6 +199,12 @@ func (w *ResourceWatch) inOrder(active []domain.Run) []domain.Run {
 		return 0
 	})
 	return out
+}
+
+// highestKey reports whether the run of key belongs to a project of the highest priority: such a run never waits.
+func (w *ResourceWatch) highestKey(p lanePlan, key domain.IssueKey) bool {
+	i := slices.IndexFunc(p.active, func(r domain.Run) bool { return r.IssueKey == key })
+	return i >= 0 && w.highest(p.active[i])
 }
 
 // need is the QA figure of a run in MB: the sum over the repos it touched, or over its project's repos before it
@@ -261,15 +279,20 @@ func (w *ResourceWatch) blocked(ctx context.Context, p lanePlan, key domain.Issu
 // blockedBy says why run cannot start a QA step beside others (the QA steps that run or were granted) while ahead
 // (earlier runs that wait) keep their memory. A run with no figure counts as unmeasuredQAMB.
 func (w *ResourceWatch) blockedBy(ctx context.Context, p lanePlan, run domain.Run, others, ahead []domain.Run) string {
+	if w.highest(run) {
+		return ""
+	}
 	testFigure := 0
 	if p.testing {
 		if testFigure = w.d.Projects.Figure(p.test.Repo, domain.MemoryTest); testFigure == 0 {
-			return fmt.Sprintf("the owner tests %s on the device, and its memory is measured alone", p.test.Repo)
+			testFigure = unmeasuredTestMB
 		}
 	}
 	if len(others) == 0 && !p.testing && len(ahead) == 0 {
 		return ""
 	}
+	// a running red proof or gate already uses its memory, so the sample shows it: count only the steps still to come
+	others = slices.DeleteFunc(slices.Clone(others), func(r domain.Run) bool { return slices.Contains(p.running, r.IssueKey) })
 	need, _ := w.need(ctx, run)
 	used, _ := w.needOf(ctx, others)
 	kept, _ := w.needOf(ctx, ahead)
@@ -392,14 +415,8 @@ func (w *ResourceWatch) outranks(a, b domain.Run) bool {
 	return a.Priority.Before(b.Priority)
 }
 
-// startQAMeter measures the QA step of key by the memory of its own processes; it spoils the meter of an owner's
-// test that runs, whose figure is the drop of the available memory.
+// startQAMeter measures the QA step of key by the memory of its own processes.
 func (w *ResourceWatch) startQAMeter(ctx context.Context, p lanePlan, key domain.IssueKey) {
-	for k, m := range w.meters {
-		if k.repo != "" {
-			m.spoiled = true
-		}
-	}
 	if _, ok := w.meters[meterKey{run: key}]; ok {
 		return
 	}
@@ -422,12 +439,13 @@ func (w *ResourceWatch) measure(ctx context.Context) {
 		log.Warn().Ctx(ctx).Err(err).Msg("cannot read the memory for the QA meters")
 		return
 	}
-	w.lower(sample)
-	w.readQAMeters(ctx)
+	w.measureTests(sample, w.readQAMeters(ctx))
 }
 
-// readQAMeters raises the meter of each QA step to the memory its processes hold now. The caller holds the lane.
-func (w *ResourceWatch) readQAMeters(ctx context.Context) {
+// readQAMeters raises the meter of each QA step to the memory its processes hold now, and returns the sum of that
+// memory in bytes. The caller holds the lane.
+func (w *ResourceWatch) readQAMeters(ctx context.Context) uint64 {
+	var total uint64
 	for k, m := range w.meters {
 		if m.base == "" {
 			continue
@@ -437,33 +455,31 @@ func (w *ResourceWatch) readQAMeters(ctx context.Context) {
 			var used uint64
 			if used, err = w.d.Processes.Memory(ctx, pids); err == nil {
 				m.peak = max(m.peak, used)
+				total += used
 				continue
 			}
 		}
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the memory of the QA step of %s", k.run)
 	}
+	return total
 }
 
-// lower lowers the meter of each owner's test to the available memory now.
-func (w *ResourceWatch) lower(sample domain.Resources) {
+// measureTests raises the meter of each owner's test to the drop of the available memory below its baseline, less
+// what the measured QA steps (qa, in bytes) grew by since the test started.
+func (w *ResourceWatch) measureTests(sample domain.Resources, qa uint64) {
 	for _, m := range w.meters {
-		if m.base == "" {
-			m.low = min(m.low, sample.MemAvailable)
+		if m.base != "" {
+			continue
+		}
+		if start, now := m.baseline+m.qaBaseline, sample.MemAvailable+qa; start > now {
+			m.peak = max(m.peak, start-now)
 		}
 	}
 }
 
-// endMeters stores the figure of each meter whose step or test has ended; a spoiled meter stores nothing.
+// endMeters stores the figure of each meter whose step or test has ended.
 func (w *ResourceWatch) endMeters(ctx context.Context, p lanePlan) {
-	w.lower(p.sample)
-	w.readQAMeters(ctx)
-	if p.testing && len(p.holders) > 0 {
-		for _, m := range w.meters {
-			if m.base == "" {
-				m.spoiled = true
-			}
-		}
-	}
+	w.measureTests(p.sample, w.readQAMeters(ctx))
 	for k, m := range w.meters {
 		ended := k.run != "" && !slices.ContainsFunc(p.holders, func(h domain.Run) bool { return h.IssueKey == k.run })
 		if k.repo != "" {
@@ -473,14 +489,7 @@ func (w *ResourceWatch) endMeters(ctx context.Context, p lanePlan) {
 			continue
 		}
 		delete(w.meters, k)
-		if m.spoiled {
-			continue
-		}
-		used := m.baseline - min(m.low, m.baseline)
-		if m.base != "" {
-			used = m.peak
-		}
-		peak := figureStep * int((used+figureStep*mib-1)/(figureStep*mib))
+		peak := figureStep * int((m.peak+figureStep*mib-1)/(figureStep*mib))
 		peak = max(peak, figureStep)
 		for _, repo := range m.repos {
 			old := w.d.Projects.Figure(repo, m.kind)

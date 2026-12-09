@@ -1,13 +1,26 @@
 package profile
 
 import (
+	"bufio"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
+
+	"github.com/rs/zerolog/log"
 )
+
+// goMutantCap is the most mutants one gate mutates: with --integration each mutant runs the whole suite, so a
+// large diff outlasts any time box. A larger diff mutates a sample of its changed files.
+const goMutantCap = 30
+
+// goRunnable is a line of a gremlins dry run that names a mutant it would run.
+var goRunnable = regexp.MustCompile(`^\s*RUNNABLE\s+\S+\s+at\s+(.+?):\d+:\d+\s*$`)
 
 const (
 	gotestsumVersion        = "v1.13.0"
@@ -64,7 +77,7 @@ var goCrash = regexp.MustCompile(`(?m)^(panic: |fatal error: )`)
 
 // goMutateCommand limits gremlins to files: it takes no file list, so every
 // other Go source file of the module is excluded by an exact-path pattern.
-func goMutateCommand(_ context.Context, d Dirs, files []string) (string, error) {
+func goMutateCommand(ctx context.Context, d Dirs, files []string) (string, error) {
 	keep := map[string]bool{}
 	for _, f := range files {
 		keep[f] = true
@@ -81,6 +94,13 @@ func goMutateCommand(_ context.Context, d Dirs, files []string) (string, error) 
 		// print them from there when the module is a subfolder of the repo.
 		cmd.WriteString(gitDiffRelative + " ")
 		diff = " --diff " + quote(d.Base)
+	}
+	if d.Base != "" {
+		sample, err := goSample(ctx, d, cmd.String()+fmt.Sprintf("%s unleash --dry-run --integration --coverpkg ./...%s", gremlins, diff), files)
+		if err != nil {
+			return "", err
+		}
+		keep = sample
 	}
 	cmd.WriteString(fmt.Sprintf("%s unleash --silent --integration --coverpkg ./...%s --output %s", gremlins, diff, quote(filepath.Join(d.Out, "gremlins.json"))))
 	err := filepath.WalkDir(d.Repo, func(path string, e fs.DirEntry, err error) error {
@@ -109,6 +129,68 @@ func goMutateCommand(_ context.Context, d Dirs, files []string) (string, error) 
 	}
 	cmd.WriteString(" .")
 	return cmd.String(), nil
+}
+
+// goSample counts the runnable mutants of each changed file with a gremlins dry run. When they are more than
+// goMutantCap, it keeps a sample of the files whose mutants fit the cap; the order comes from the file names and the
+// base, so a gate at the same change samples the same files. With no file that fits, it keeps the smallest one.
+func goSample(ctx context.Context, d Dirs, dryRun string, files []string) (map[string]bool, error) {
+	logPath := filepath.Join(d.Out, "mutation-dry-run.log")
+	if _, err := execute(ctx, d.Repo, logPath, dryRun); err != nil {
+		return nil, &CouldNotRunError{Step: "mutation dry run", Log: logPath, Err: err}
+	}
+	counts, err := goRunnableCounts(logPath)
+	if err != nil {
+		return nil, &CouldNotRunError{Step: "mutation dry run", Log: logPath, Err: err}
+	}
+	keep := map[string]bool{}
+	total := 0
+	for _, f := range files {
+		keep[f] = true
+		total += counts[f]
+	}
+	if total <= goMutantCap {
+		return keep, nil
+	}
+	order := slices.Clone(files)
+	rank := func(f string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(d.Base+"\x00"+f))) }
+	slices.SortFunc(order, func(a, b string) int { return strings.Compare(rank(a), rank(b)) })
+	sample := map[string]bool{}
+	sum := 0
+	for _, f := range order {
+		if counts[f] > 0 && sum+counts[f] <= goMutantCap {
+			sample[f] = true
+			sum += counts[f]
+		}
+	}
+	if len(sample) == 0 {
+		smallest := ""
+		for _, f := range order {
+			if counts[f] > 0 && (smallest == "" || counts[f] < counts[smallest]) {
+				smallest = f
+			}
+		}
+		sample[smallest] = true
+		sum = counts[smallest]
+	}
+	log.Info().Ctx(ctx).Msgf("mutation samples %d of %d mutants in %s: %d of %d changed files", sum, total, d.Repo, len(sample), len(files))
+	return sample, nil
+}
+
+func goRunnableCounts(logPath string) (map[string]int, error) {
+	f, err := os.Open(logPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	counts := map[string]int{}
+	lines := bufio.NewScanner(f)
+	for lines.Scan() {
+		if m := goRunnable.FindStringSubmatch(lines.Text()); m != nil {
+			counts[filepath.ToSlash(m[1])]++
+		}
+	}
+	return counts, lines.Err()
 }
 
 func readGremlins(path string) (Mutation, error) {
