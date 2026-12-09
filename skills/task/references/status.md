@@ -78,6 +78,9 @@ command -v gh >/dev/null 2>&1 &&
 Keep `url` in the field list (the PR cell is a link). Name the failing job from
 `statusCheckRollup`; never just "checks failing".
 
+**Delegation.** When `$WT/.task-delegation.json` exists, read each issue as
+`references/delegate.md` → *How the other subcommands treat a delegated task* says.
+
 **What runs now.** `foreground`/`splitForeground` above are each pane's live argv. A
 sibling session whose `cwd` is under `$WT` is a console this task opened (an infra
 stack, a long run) — list those too.
@@ -91,6 +94,7 @@ stack, a long run) — list those too.
 | **testing (babysitting)** | a test/build command in the foreground, a live sibling console under `$WT`, or pending PR checks |
 | **code review** | an open PR with `reviewDecision` empty or `REVIEW_REQUIRED`, or plannotator `review` in the foreground |
 | **finishing** | every changed repo has a PR, checks green, nothing merged |
+| **delegated — agent working** | an active Multica run on an issue of `.task-delegation.json` |
 | **blocked** | failing checks, `CHANGES_REQUESTED`, or `mergeable: CONFLICTING` |
 | **done** | every PR merged, every tree clean, nothing ahead of upstream |
 

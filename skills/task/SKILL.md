@@ -1,6 +1,6 @@
 ---
 name: sadensmol-task
-description: "Task/worktree management entry point: dispatches `/task SUBCOMMAND` to the workspace's `WORKSPACE-task` skill by agterm workspace or cwd, and runs the workspace-agnostic subcommands itself. Use when the user says: \"task new BRANCH\", \"new task\", \"task plan\", \"task list\", \"task status\", \"task switch\", \"task switch --pair\", \"task switch --single\", \"task pair\", \"task fresh\", \"task changes\", \"show changes\", \"task discuss\", \"discuss this aside\", \"task zed\", \"task code\", \"task console\", \"task review\", \"task reviewd\", \"review decisions\", \"task reviewq\", \"review questions\", \"task reviews\", \"review the plan steps\", \"task finish\", \"task cleanup\", \"task pull\", \"create worktree\", \"task help\", or a bare \"/task\" or \"/task …\"."
+description: "Task/worktree management entry point: dispatches `/task SUBCOMMAND` to the workspace's `WORKSPACE-task` skill by agterm workspace or cwd, and runs the workspace-agnostic subcommands itself. Use when the user says: \"task new BRANCH\", \"new task\", \"task plan\", \"task list\", \"task status\", \"task switch\", \"task switch --pair\", \"task switch --single\", \"task pair\", \"task fresh\", \"task changes\", \"show changes\", \"task discuss\", \"discuss this aside\", \"task zed\", \"task code\", \"task console\", \"task review\", \"task reviewd\", \"review decisions\", \"task reviewq\", \"review questions\", \"task reviews\", \"review the plan steps\", \"task finish\", \"task cleanup\", \"task pull\", \"task delegate multica\", \"delegate to a Multica agent\", \"task multica\", \"create worktree\", \"task help\", or a bare \"/task\" or \"/task …\"."
 ---
 
 # Task (dispatcher)
@@ -87,6 +87,7 @@ You need the plugin namespace `<workspace>`, which gives `<workspace>-task`. In 
 | `status`, `status --all`, `list`, `switch` (incl. `--pair` / `--single`) | `references/status.md` |
 | `pair` | `references/pair-mode.md` → *`pair`* |
 | `fresh` | `references/fresh.md` |
+| `delegate multica [agent]`, `multica [status\|log\|comment\|steer\|takeover\|handback\|cancel\|close]` | `references/delegate.md` |
 
 **`switch` picks an existing worktree, not a session.** It selects the worktree's live
 session, or opens one first with the workspace's `new-task.sh <branch> --open`. It never does
@@ -103,6 +104,10 @@ Never re-interpret, expand or run a delegated subcommand yourself. The one excep
 the default flow (a workspace with no `<workspace>-task` skill, rule 1 or 3 of Step 2): there
 this skill runs them itself, from `## Subcommands` and `references/defaults/`, with the
 same full argument string.
+
+**A delegated task.** Before you forward `finish` or `cleanup`, check
+`<worktree-base>/.task-delegation.json`. When it exists, read `references/delegate.md` →
+*How the other subcommands treat a delegated task* first.
 
 A base on `new` is forwarded verbatim, never interpreted; an issue-tracker URL as the
 branch becomes the tracker's real branch name. Before you forward `new` or `plan`, read
@@ -702,3 +707,4 @@ you write, review or answer. The summary in this skill is not the full rule.
 | You start a local stack | `references/infra.md` |
 | A `.md` with a mermaid block goes to plannotator, a hand-over or a commit | `references/mermaid.md` |
 | You add a new workspace | `references/adding-a-workspace.md` |
+| A task is delegated (`.task-delegation.json`), or the user names Multica | `references/delegate.md` |
