@@ -85,7 +85,8 @@ func newStallFixture(t *testing.T) *stallFixture {
 		t:        t,
 		base:     base,
 		projects: t.TempDir(),
-		now:      time.Date(2026, 12, 9, 9, 0, 0, 0, time.UTC),
+		// the clock starts after the real time: the files it touches are newer than the ones the test made
+		now: time.Now().Add(time.Hour).Truncate(time.Second),
 		fakes: &stallFakes{
 			text: "✻ Working… (12s · 1.2k tokens)\n❯ \n Main · Opus 5.5 · 30% · cpu 44%",
 			runs: []domain.Run{{IssueKey: stallKey, ChannelID: stallChannel, SessionID: stallSession, AgentSession: stallAgent,
