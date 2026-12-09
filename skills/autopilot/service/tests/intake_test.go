@@ -1961,7 +1961,7 @@ func (s *IntakeTestSuite) TestWaits_BlockerNotDone_TheIssueKeepsWaiting() {
 	s.Len(s.slack.Posts(), 1)
 }
 
-func (s *IntakeTestSuite) TestWaits_BlockerDone_StartsTheIssueOnceInANewChannelLine() {
+func (s *IntakeTestSuite) TestWaits_BlockerDone_StartsTheIssueOnceInTheThreadThatAskedForIt() {
 	state := "started"
 	s.onIssues(&state)
 	s.waitForBlocker()
@@ -1973,12 +1973,35 @@ func (s *IntakeTestSuite) TestWaits_BlockerDone_StartsTheIssueOnceInANewChannelL
 	started := s.starter.Started()
 	s.Require().Len(started, 1)
 	s.Equal(domain.IssueKey(firstKey), started[0].Run.IssueKey)
+	s.Equal(waitTS, started[0].Run.ThreadTS)
+	s.Equal(waitTS, started[0].Run.RequestTS)
+	posts := s.slack.Posts()
+	s.Require().Len(posts, 3)
+	s.Equal(waitTS, posts[1].ThreadTS)
+	s.Contains(posts[1].Text, "ACM-7 Russian language: started, because ACM-3 is done.")
+	s.Equal(waitTS, posts[2].ThreadTS)
+	s.Contains(posts[2].Blocks, `"value":"ACM-7"`)
+}
+
+func (s *IntakeTestSuite) TestWaits_BlockerDoneWhileAnotherRunHoldsTheThread_StartsTheIssueInANewChannelLine() {
+	state := "started"
+	s.onIssues(&state)
+	s.waitForBlocker()
+	_, err := s.runs.Create(s.Ctx, domain.Run{IssueKey: "ACM-5", Product: "widgets", ChannelID: channelID,
+		RequestTS: waitTS, ThreadTS: waitTS, Phase: "planning"}, s.Clock.Now())
+	s.Require().NoError(err)
+	state = "completed"
+
+	s.Require().NoError(s.waits().Tick(s.Ctx))
+
+	started := s.starter.Started()
+	s.Require().Len(started, 1)
+	s.NotEqual(waitTS, started[0].Run.ThreadTS)
 	posts := s.slack.Posts()
 	s.Require().Len(posts, 3)
 	s.Empty(posts[1].ThreadTS)
 	s.Contains(posts[1].Text, "ACM-7 Russian language: started, because ACM-3 is done.")
 	s.Equal(posts[1].TS, started[0].Run.ThreadTS)
-	s.Contains(posts[2].Blocks, `"value":"ACM-7"`)
 }
 
 func (s *IntakeTestSuite) TestWaits_BlockerCanceled_EndsTheWaitAndTellsTheThread() {

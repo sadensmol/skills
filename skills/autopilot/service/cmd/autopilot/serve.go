@@ -250,7 +250,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates))))
 	ghClient := gh.New("gh", ghTimeout)
 	pageURL, appURLs := openTunnels(ctx, settings, registry)
-	testPages := usecase.NewTestPages(pageURL, registry)
+	testPages := usecase.NewLiveTestPages(pageURL, registry)
 	prTest := usecase.NewPRTest(usecase.PRTestData{
 		Cleanup:         testCleanup,
 		Workspace:       registry.AgtermWorkspace,
@@ -777,26 +777,36 @@ func workspaceKey(workspaceURL string) string {
 // tunnelWait is how long a quick tunnel may take to print its public URL.
 const tunnelWait = time.Minute
 
+// tunnelRetry is the first wait after a quick tunnel does not open, as when several open at once and hit the rate
+// limit of trycloudflare; it doubles up to tunnelMaxRetry.
+const (
+	tunnelRetry    = 30 * time.Second
+	tunnelMaxRetry = 5 * time.Minute
+)
+
+// testPageTunnel names the test page among the tunnels.
+const testPageTunnel = "test page"
+
 // openTunnels gives the test page address and the public address of each test app. Without test_page.tunnel it is
 // test_page.url and no app address. With it, it opens a cloudflared quick tunnel to the page and one to the app of
-// each repo with a test; they run until ctx ends. A tunnel that does not open is logged: the cards then show no
-// Test button, or the app's own URL.
-func openTunnels(ctx context.Context, settings config.Settings, registry config.Registry) (string, map[string]string) {
+// each repo with a test, in the background and each again until it opens; they run until ctx ends. Until a tunnel
+// opens, the cards show no Test button, or the app's own URL.
+func openTunnels(ctx context.Context, settings config.Settings, registry config.Registry) (func() string, *tunnel.URLs) {
+	urls := tunnel.NewURLs()
 	if settings.TestPage.Tunnel != config.TunnelCloudflared {
-		return settings.TestPage.URL, nil
+		return func() string { return settings.TestPage.URL }, urls
+	}
+	pageURL := func() string {
+		url, _ := urls.Get(testPageTunnel)
+		return url
 	}
 	_, port, err := net.SplitHostPort(settings.TestPage.Listen)
 	if err != nil {
 		log.Error().Err(err).Msgf("cannot read the port of test_page.listen %q: the cards show no Test button", settings.TestPage.Listen)
-		return "", nil
+	} else {
+		urls.Keep(ctx, tunnel.Spec{Bin: "cloudflared", Name: testPageTunnel, Origin: "http://127.0.0.1:" + port,
+			Wait: tunnelWait, Retry: tunnelRetry, MaxRetry: tunnelMaxRetry})
 	}
-	pageURL, err := tunnel.Open(ctx, "cloudflared", "http://127.0.0.1:"+port, tunnelWait)
-	if err != nil {
-		log.Error().Err(err).Msg("cannot open the tunnel to the test page: the cards show no Test button")
-		return "", nil
-	}
-	log.Info().Msgf("test page tunnel: %s", pageURL)
-	appURLs := map[string]string{}
 	for _, project := range registry.Projects {
 		for _, repo := range project.Repos {
 			if !repo.Test.Enabled() {
@@ -807,18 +817,13 @@ func openTunnels(ctx context.Context, settings config.Settings, registry config.
 				log.Error().Err(err).Msgf("cannot read the test URL of %s", repo.Name)
 				continue
 			}
-			public, err := tunnel.Open(ctx, "cloudflared", probe.Scheme+"://"+probe.Host, tunnelWait)
-			if err != nil {
-				log.Error().Err(err).Msgf("cannot open the tunnel to the test app of %s: its page shows %s", repo.Name, repo.Test.URL)
-				continue
-			}
+			path := ""
 			if browser, err := url.Parse(repo.Test.URL); err == nil {
-				public += browser.RequestURI()
-				public = strings.TrimSuffix(public, "/")
+				path = strings.TrimSuffix(browser.RequestURI(), "/")
 			}
-			appURLs[repo.Name] = public
-			log.Info().Msgf("test app tunnel of %s: %s", repo.Name, public)
+			urls.Keep(ctx, tunnel.Spec{Bin: "cloudflared", Name: repo.Name, Origin: probe.Scheme + "://" + probe.Host, Path: path,
+				Wait: tunnelWait, Retry: tunnelRetry, MaxRetry: tunnelMaxRetry})
 		}
 	}
-	return pageURL, appURLs
+	return pageURL, urls
 }

@@ -211,6 +211,17 @@ additions of `request-duplicate` and `test-duplicate`, and every line in this se
    status) gets an answer that names the button or the `status` message that does it.
 5. A test: `autopilot request-test <id>`, or `autopilot request-test <id> <repo>` when the project has more than one
    repo with a `test` key. The thread becomes a test thread (*Test replies*). It creates no issue.
+   - **Start it at once (MUST FOLLOW).** A test request goes before every other step of this session: run
+     `request-test` first, then go on with faults or service work. A second test request for an app whose test runs starts
+     no second test: the service shows the running test's card again in the new thread, with Open app and Stop
+     test, so the owner need not look for the first thread.
+   - **The owner gets a public link, never `localhost` (MUST FOLLOW).** With `test_page.tunnel: cloudflared` the
+     card must show the repo's `trycloudflare.com` tunnel. After `request-test`, read the `test of <repo> … is up at
+     <url>` line of the service log. A `localhost` or other box-only address there is a fault: the tunnel of that
+     repo did not open (`supervise.log`: `cannot open the tunnel of <repo>`). The service retries every tunnel
+     until it opens; when it still has none, fix the cause, restart the service (*Restart*), then reopen the
+     owner's message (`request-reopen`, step 8) and start the test again on the tunnel. Never post a link you did
+     not open first, and never stop or start the owner's test by hand.
 6. Work: follow *Work requests* below. Only work creates an issue.
 7. Not clear: ask the owner one short question with `autopilot request-answer <id> "<question>"`, for example
    "Do you want an answer, or should I fix it?". Do nothing else. The owner's reply comes back as a new line.
@@ -258,7 +269,8 @@ makes the issue wait for it, and the service starts the run when the blocker is 
    - The output names the new key: `created <KEY>; its run started` or `created <KEY>; it waits for <KEYS>`. Use that
      key in `--after` of a later issue of the same message.
    - The first issue that starts at once runs in the message's thread. Each other issue that starts at once runs in
-     a new line of the channel. A waiting issue says `⏸ <KEY> <title>: waits for <KEYS>` in the thread.
+     a new line of the channel. A waiting issue says `⏸ <KEY> <title>: waits for <KEYS>` in the thread. When its
+     blockers are done, it runs in that same thread; only when another run holds the thread does it get a new line.
    - The title names the work in a few words. The service puts the owner's words in each issue.
 4. **Answer the owner** when no issue was created (every part was covered): `autopilot request-answer <id>
    "<the covering keys and their status>"`. When issues were created, the `--say` of the last call is the answer.

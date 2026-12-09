@@ -60,18 +60,28 @@ var ErrTestStarting = errors.New("the test is still starting; stop it when it is
 
 // TestPages builds the address of the test page of a run's repo.
 type TestPages struct {
-	base     string
+	base     func() string
 	registry config.Registry
 }
 
 // NewTestPages takes base, the test page address of the settings; an empty base gives no test page.
 func NewTestPages(base string, registry config.Registry) TestPages {
-	return TestPages{base: strings.TrimRight(base, "/"), registry: registry}
+	return NewLiveTestPages(func() string { return base }, registry)
+}
+
+// NewLiveTestPages reads the test page address at each use, as a tunnel that opens after the start gives it; ""
+// gives no test page.
+func NewLiveTestPages(base func() string, registry config.Registry) TestPages {
+	return TestPages{base: func() string { return strings.TrimRight(base(), "/") }, registry: registry}
 }
 
 // URL is the test page of the repo of a run, or "" when the repo has no test.
 func (p TestPages) URL(run domain.Run, repo string) string {
-	if p.base == "" {
+	if p.base == nil {
+		return ""
+	}
+	base := p.base()
+	if base == "" {
 		return ""
 	}
 	project, ok := p.registry.Project(run.Product)
@@ -81,7 +91,20 @@ func (p TestPages) URL(run domain.Run, repo string) string {
 	if r, ok := project.Repo(repo); !ok || !r.Test.Enabled() {
 		return ""
 	}
-	return fmt.Sprintf("%s/test/%s/%s", p.base, run.IssueKey, repo)
+	return fmt.Sprintf("%s/test/%s/%s", base, run.IssueKey, repo)
+}
+
+// IAppURLs gives the public address of the test app of a repo, such as its tunnel, once it is open.
+type IAppURLs interface {
+	Get(repo string) (string, bool)
+}
+
+// StaticURLs is a fixed IAppURLs.
+type StaticURLs map[string]string
+
+func (u StaticURLs) Get(repo string) (string, bool) {
+	url, ok := u[repo]
+	return url, ok
 }
 
 // ITestGit checks out a ref of origin, such as the head of a pull request or the default branch.
@@ -139,7 +162,7 @@ type PRTestData struct {
 	HTTP      *http.Client
 	// AppURLs maps a repo to the public address of its test app, such as a tunnel; a repo without one shows its
 	// test URL.
-	AppURLs map[string]string
+	AppURLs IAppURLs
 	// FreeMemory returns the bytes the system can still give.
 	FreeMemory func() (uint64, error)
 	// Background is the parent of a test, which outlives the click.
@@ -571,6 +594,17 @@ func (t *PRTest) TestMain(ctx context.Context, m MainTest) (bool, error) {
 		// a redelivered command whose test already holds the slot
 		return true, nil
 	}
+	if !claimed && holder.Workspace == t.d.Workspace && holder.IssueKey == "" && holder.Repo == m.Repo.Name {
+		// the same app is under test already: its card again, here, so the owner need not look for the first thread
+		appURL := t.appURL(m.Repo)
+		text := fmt.Sprintf("🧪 The test of %s on %s already runs since %s: %s", m.Repo.Name, m.Repo.DefaultBranch,
+			holder.At.UTC().Format(time.RFC3339), appURL)
+		card := slackpost.TestCard{ThreadTS: m.ThreadTS, Repo: m.Repo.Name, AppURL: appURL, Text: text, TestThreadTS: holder.ThreadTS}
+		if _, err := t.d.Slack.TestCard(ctx, m.ChannelID, card); err != nil {
+			return false, fmt.Errorf("cannot post the running test of %s to thread %s: %w", m.Repo.Name, m.ThreadTS, err)
+		}
+		return false, nil
+	}
 	if !claimed {
 		card := slackpost.BusyCard{ThreadTS: m.ThreadTS, Text: busyLine(m.Repo.Name, holder), Action: slackpost.ReplaceMainTestAction,
 			Value: fmt.Sprintf("%s %s", m.ThreadTS, m.Repo.Name)}
@@ -639,7 +673,10 @@ func mainTestCard(threadTS string, repo config.Repo, sha, appURL string) slackpo
 
 // appURL is the address of the test app of repo: its tunnel, or its test URL.
 func (t *PRTest) appURL(repo config.Repo) string {
-	if u, ok := t.d.AppURLs[repo.Name]; ok {
+	if t.d.AppURLs == nil {
+		return repo.Test.URL
+	}
+	if u, ok := t.d.AppURLs.Get(repo.Name); ok {
 		return u
 	}
 	return repo.Test.URL

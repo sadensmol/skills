@@ -50,3 +50,26 @@ func TestOpen_FailsWhenTheBinaryIsMissing(t *testing.T) {
 
 	require.Error(t, err)
 }
+
+func TestKeep_OpensTheTunnelAgainAfterARateLimit(t *testing.T) {
+	bin, dir := fakeBin(t, "429once")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	urls := tunnel.NewURLs()
+
+	urls.Keep(ctx, tunnel.Spec{Bin: bin, Name: "app", Origin: "http://127.0.0.1:8120", Path: "/play", Wait: 5 * time.Second, Retry: 10 * time.Millisecond, MaxRetry: 20 * time.Millisecond})
+
+	require.Eventually(t, func() bool {
+		u, ok := urls.Get("app")
+		return ok && u == "https://brave-fox-12.trycloudflare.com/play"
+	}, 5*time.Second, 10*time.Millisecond)
+	argv, err := os.ReadFile(filepath.Join(dir, "argv.log"))
+	require.NoError(t, err)
+	require.Equal(t, 2, strings.Count(string(argv), "tunnel --no-autoupdate"))
+}
+
+func TestURLs_HoldNothingBeforeTheTunnelOpens(t *testing.T) {
+	_, ok := tunnel.NewURLs().Get("app")
+
+	require.False(t, ok)
+}

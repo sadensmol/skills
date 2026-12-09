@@ -1046,6 +1046,81 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeKeepsBothSidesOfAContractConfl
 	s.Contains(core, "register main api")
 }
 
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseBothSidesDoNotBuildStaysOnTheOriginalRedBase() {
+	s.commit("contract stubs", map[string]string{"src/core.txt": "core\ndeclare Repos []string\n"})
+	s.provenRed(nil)
+	original := s.git(s.checkout, "rev-parse", s.qaSHA+"^1")
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	s.commit("main moves on", map[string]string{"src/core.txt": "core\ndeclare Repos map[string]Repo\n"})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	reworked := s.commit("qa reworks the tests for the merged main", map[string]string{
+		addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddZero needs:src/add.txt\n",
+	})
+	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
+		{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
+		{ID: "T3", Level: engine.LevelUnit, Kind: engine.KindNegative, File: addTestFile, JUnitName: "acme.add.TestAddZero"},
+	}}}})
+
+	red, err := s.uc.Red(s.Ctx, gateKey, gateRepo, reworked)
+
+	s.Require().NoError(err)
+	s.Equal(original, red.BaseSHA, "a both-sides merge that does not build falls back to the original red base")
+}
+
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeThatBuildsOnNoBaseKeepsTheProofWhenTheTestsOnlyAdapt() {
+	s.commit("contract stubs", map[string]string{"src/core.txt": "core\ndeclare Repos []string\n"})
+	s.provenRed(nil)
+	original := s.git(s.checkout, "rev-parse", s.qaSHA+"^1")
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	s.commit("main moves on", map[string]string{"src/core.txt": "core\ndeclare Repos map[string]Repo\n", "src/main-api.txt": "api\n"})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	adapted := s.commit("qa adapts the tests to the merged main API", map[string]string{
+		addTestFile: qaTestsAdded + "acme.add TestUsesMainAPI builds-with:src/main-api.txt\n",
+	})
+
+	red, err := s.uc.Red(s.Ctx, gateKey, gateRepo, adapted)
+
+	s.Require().NoError(err)
+	s.Equal(original, red.BaseSHA)
+	s.Equal(adapted, red.TestsSHA)
+	s.Equal([]string{testAdd, testAddNeg}, red.TestIDs)
+	s.Require().Len(red.ReProofs, 1)
+	s.Contains(red.ReProofs[0], "kept")
+	verdict := s.runGate(adapted)
+	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckRedGreen).Status, checkOf(verdict, gate.CheckRedGreen).Detail)
+}
+
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeThatBuildsOnNoBaseRefusesANewRedTest() {
+	s.commit("contract stubs", map[string]string{"src/core.txt": "core\ndeclare Repos []string\n"})
+	s.provenRed(nil)
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	s.commit("main moves on", map[string]string{"src/core.txt": "core\ndeclare Repos map[string]Repo\n", "src/main-api.txt": "api\n"})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	reworked := s.commit("qa adds a test on the merged main API", map[string]string{
+		addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddZero needs:src/add.txt\nacme.add TestUsesMainAPI builds-with:src/main-api.txt\n",
+	})
+	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
+		{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
+		{ID: "T3", Level: engine.LevelUnit, Kind: engine.KindNegative, File: addTestFile, JUnitName: "acme.add.TestAddZero"},
+	}}}})
+
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, reworked)
+
+	s.Require().ErrorIs(err, gate.ErrNotRed)
+	repos, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Equal(s.qaSHA, repos[0].RedTestsSHA)
+}
+
 func (s *GateTestSuite) TestRed_ReProofAfterAMergeOfMainMustBeRedOnTheMergedMain() {
 	s.provenRed(nil)
 	s.git(s.checkout, "checkout", "--quiet", "main")

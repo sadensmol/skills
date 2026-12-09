@@ -2,6 +2,7 @@ package slackpost
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,9 +13,9 @@ import (
 )
 
 const (
-	CancelAction = "cancel-run"
-	MergeAction  = "merge-pr"
-	TestAction   = "test-pr"
+	CancelAction   = "cancel-run"
+	MergeAction    = "merge-pr"
+	TestAction     = "test-pr"
 	StopTestAction = "stop-test"
 	// StopMainTestAction stops the default branch test that a test command started.
 	StopMainTestAction = "stop-main-test"
@@ -240,6 +241,9 @@ type TestCard struct {
 	AppURL   string
 	// State, when set, replaces the buttons with this small line.
 	State string
+	// TestThreadTS is the thread of the running test that Stop test stops, when the card is shown again in another
+	// thread; empty is ThreadTS.
+	TestThreadTS string
 }
 
 // TestCard posts the card of a default branch test in its thread and returns its ts.
@@ -281,7 +285,7 @@ func testCardBlocks(c TestCard) []slack.Block {
 	return []slack.Block{section, slack.NewActionBlock("test-actions",
 		slack.NewButtonBlockElement(openAppAction, c.Repo,
 			slack.NewTextBlockObject(slack.PlainTextType, openAppText, false, false)).WithURL(c.AppURL),
-		slack.NewButtonBlockElement(StopMainTestAction, fmt.Sprintf("%s %s", c.ThreadTS, c.Repo),
+		slack.NewButtonBlockElement(StopMainTestAction, fmt.Sprintf("%s %s", cmp.Or(c.TestThreadTS, c.ThreadTS), c.Repo),
 			slack.NewTextBlockObject(slack.PlainTextType, stopTestText, false, false)).WithStyle(slack.StyleDanger),
 	)}
 }

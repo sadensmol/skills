@@ -32,7 +32,10 @@ import (
 //   - .stub/mutation.json {"killed","survived","invalid"} is what the mutation tool reports;
 //   - .stub/mutation-timeout makes the mutation run hit its time box;
 //   - .stub/probe-fails makes the tool probe fail, as a failed download does;
-//   - .stub/sleep makes the test run wait until its context ends.
+//   - .stub/sleep makes the test run wait until its context ends;
+//   - a file that holds two lines "declare <name> …" of one name does not compile: the run reports no testcase;
+//   - a testcase rule builds-with:<path> passes when path exists, else the run reports no testcase, as a test
+//     package that needs an API the checkout lacks.
 type StubProfile struct {
 	mu            sync.Mutex
 	compareRefs   []string
@@ -190,6 +193,9 @@ func (p *StubProfile) Tests(ctx context.Context, d profile.Dirs) (profile.TestRu
 
 // stubCases reads the testcases of the checkout; again is true for a later test run of the checkout.
 func stubCases(repo string, again bool) ([]stubJUnitCase, error) {
+	if broken, err := stubRedeclares(repo); err != nil || broken {
+		return nil, err
+	}
 	var cases []stubJUnitCase
 	err := filepath.WalkDir(repo, func(path string, e fs.DirEntry, err error) error {
 		if err != nil {
@@ -213,6 +219,12 @@ func stubCases(repo string, again bool) ([]stubJUnitCase, error) {
 				continue
 			}
 			rule := fields[2]
+			if need, ok := strings.CutPrefix(rule, "builds-with:"); ok {
+				if !stubExists(repo, need) {
+					return errStubNoBuild
+				}
+				rule = "pass"
+			}
 			if rule == "flaky" && again {
 				rule = "fail"
 			}
@@ -220,8 +232,13 @@ func stubCases(repo string, again bool) ([]stubJUnitCase, error) {
 		}
 		return scanner.Err()
 	})
+	if errors.Is(err, errStubNoBuild) {
+		return nil, nil
+	}
 	return cases, err
 }
+
+var errStubNoBuild = errors.New("the test package does not build")
 
 func stubCase(repo, classname, name, rule string) stubJUnitCase {
 	c := stubJUnitCase{Classname: classname, Name: name}
@@ -299,6 +316,40 @@ func (p *StubProfile) Mutation(ctx context.Context, d profile.Dirs, files []stri
 
 func (p *StubProfile) TestID(_ string, c profile.JUnitCase) string {
 	return fmt.Sprintf("%s.%s", c.Classname, c.Name)
+}
+
+// stubRedeclares tells whether a file of repo declares one name twice, as a merge that keeps both sides can.
+func stubRedeclares(repo string) (bool, error) {
+	broken := false
+	err := filepath.WalkDir(repo, func(path string, e fs.DirEntry, err error) error {
+		if err != nil || broken {
+			return err
+		}
+		if e.IsDir() {
+			if e.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		body, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		seen := map[string]bool{}
+		for _, line := range strings.Split(string(body), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 || fields[0] != "declare" {
+				continue
+			}
+			if seen[fields[1]] {
+				broken = true
+				return nil
+			}
+			seen[fields[1]] = true
+		}
+		return nil
+	})
+	return broken, err
 }
 
 func stubExists(repo, rel string) bool {

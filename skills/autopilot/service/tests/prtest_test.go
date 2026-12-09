@@ -401,7 +401,7 @@ func (s *PRTestTestSuite) lastPost() string {
 func (s *PRTestTestSuite) TestTest_ShowsTheTunnelURLOfTheAppInPlaceOfItsURL() {
 	const tunnelURL = "https://brave-fox-12.trycloudflare.com"
 	d := s.testerData("acme", s.registry(s.appTest()))
-	d.AppURLs = map[string]string{prRepo: tunnelURL}
+	d.AppURLs = usecase.StaticURLs{prRepo: tunnelURL}
 	tester := usecase.NewPRTest(d)
 
 	s.click(tester)
@@ -600,6 +600,27 @@ func (s *PRTestTestSuite) TestTestMain_WhileAnotherTestRunsOffersToReplaceIt() {
 	s.Contains(busy.Blocks, mainThreadTS+" "+prRepo)
 }
 
+func (s *PRTestTestSuite) TestTestMain_WhileTheSameAppIsUnderTestShowsItsCardAgainInTheNewThread() {
+	registry := s.registry(s.appTest())
+	tester := s.newTester(registry)
+	s.testMain(tester, registry)
+	s.eventuallyTestCard()
+	const againTS = "1700002999.000100"
+
+	started, err := tester.TestMain(s.Ctx, usecase.MainTest{ChannelID: statusChannelID, ThreadTS: againTS, Repo: registry.Projects[0].Repos[0]})
+
+	s.Require().NoError(err)
+	s.False(started, "the running test goes on, no second test starts")
+	posts := s.slack.Posts()
+	again := posts[len(posts)-1]
+	s.Equal(againTS, again.ThreadTS)
+	s.Contains(again.Text, "already")
+	s.Contains(again.Blocks, `"url":"`+s.app.URL+`"`)
+	s.Contains(again.Blocks, `"action_id":"`+slackpost.StopMainTestAction+`"`)
+	s.Contains(again.Blocks, mainThreadTS+" "+prRepo, "Stop test stops the running test")
+	s.NotContains(again.Blocks, slackpost.ReplaceMainTestAction)
+}
+
 func (s *PRTestTestSuite) TestReplaceClick_StopsTheDefaultBranchTestAndStartsThePRTest() {
 	registry := s.registry(s.appTest())
 	tester := s.newTester(registry)
@@ -652,7 +673,7 @@ func (s *PRTestTestSuite) TestReplaceClick_OnTheRunningTestKeepsIt() {
 // restartedTester is the tester of a new service of the same workspace, whose test app has a new tunnel address.
 func (s *PRTestTestSuite) restartedTester(registry config.Registry, appURL string) *usecase.PRTest {
 	d := s.testerData("acme", registry)
-	d.AppURLs = map[string]string{prRepo: appURL}
+	d.AppURLs = usecase.StaticURLs{prRepo: appURL}
 	return usecase.NewPRTest(d)
 }
 
