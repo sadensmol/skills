@@ -84,6 +84,8 @@ type Request struct {
 	// After are the issue keys that block a new issue; More keeps its request open for another issue.
 	After []string `json:"after,omitempty"`
 	More  bool     `json:"more,omitempty"`
+	// Say is the short answer that request-issue posts, and speaks for a voice message, once the issue exists.
+	Say string `json:"say,omitempty"`
 }
 
 type Response struct {

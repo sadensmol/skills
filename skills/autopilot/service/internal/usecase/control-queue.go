@@ -57,10 +57,10 @@ type ControlQueue struct {
 }
 
 type controlLine struct {
-	project  string
-	seq      int
-	at       time.Time
-	text     string
+	project string
+	seq     int
+	at      time.Time
+	text    string
 }
 
 func NewControlQueue(d ControlQueueData) *ControlQueue {

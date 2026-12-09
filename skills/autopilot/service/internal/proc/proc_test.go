@@ -215,3 +215,26 @@ func TestMemoryCountsTheProcessesAndSkipsAGoneOne(t *testing.T) {
 		t.Fatalf("a gone process lowered the sum: %d < %d", withGone, own)
 	}
 }
+
+func TestCPUTimeGrowsWithWork(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("cpu time is read from /proc on Linux only")
+	}
+	sys := proc.New()
+	pid := []int{os.Getpid()}
+	before, err := sys.CPUTime(context.Background(), pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for start := time.Now(); time.Since(start) < 300*time.Millisecond; {
+	}
+	after, err := sys.CPUTime(context.Background(), append(pid, 1<<30))
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after <= before {
+		t.Fatalf("the cpu time did not grow with work: %s then %s", before, after)
+	}
+}

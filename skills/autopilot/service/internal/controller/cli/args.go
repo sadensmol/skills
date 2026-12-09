@@ -130,8 +130,8 @@ var specs = map[string]verbSpec{
 	socket.VerbTestBug:    testReplySpec(socket.VerbTestBug, "one-line summary", "why it is a bug"),
 	socket.VerbRequestAnswer: testReplySpec(socket.VerbRequestAnswer, "answer or question"),
 	socket.VerbRequestIssue: {
-		usage:      `autopilot request-issue <reply id> "<issue title>" [--after <KEY> ...] [--more]`,
-		valueFlags: []string{"after"},
+		usage:      `autopilot request-issue <reply id> "<issue title>" [--after <KEY> ...] [--more] [--say "<answer>"]`,
+		valueFlags: []string{"after", "say"},
 		boolFlags:  []string{"more"},
 		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
 			req, err := testReplySpec(socket.VerbRequestIssue, "issue title").build(pos, nil)
@@ -145,6 +145,9 @@ var specs = map[string]verbSpec{
 				req.After = append(req.After, strings.TrimSpace(key))
 			}
 			req.More = len(flags["more"]) > 0
+			if says := flags["say"]; len(says) > 0 {
+				req.Say = strings.TrimSpace(says[len(says)-1])
+			}
 			return req, nil
 		},
 	},

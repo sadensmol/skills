@@ -48,7 +48,7 @@ func NewRequestIssueHandler(r IRequests) HandlerFunc {
 		for _, k := range req.After {
 			after = append(after, domain.IssueKey(k))
 		}
-		issue, err := r.DecideIssue(ctx, req.ID, usecase.IssueDecision{Title: req.Text, After: after, More: req.More})
+		issue, err := r.DecideIssue(ctx, req.ID, usecase.IssueDecision{Title: req.Text, After: after, More: req.More, Say: req.Say})
 		if err != nil {
 			if issue.Key != "" {
 				return Response{Code: CodeError, Error: fmt.Sprintf("created %s, then failed: %v", issue.Key, err)}

@@ -241,8 +241,14 @@ makes the issue wait for it, and the service starts the run when the blocker is 
 3. **Create the issues in order.** One call per issue:
 
    ```bash
-   autopilot request-issue <id> "<title>" [--after <KEY> ...] [--more]
+   autopilot request-issue <id> "<title>" [--after <KEY> ...] [--more] [--say "<answer>"]
    ```
+
+   - `--say "<answer>"` (MUST FOLLOW on the last call, the one without `--more`): the short answer to the owner.
+     The service posts it in the thread once the issue exists, and speaks it when the message was a voice message.
+     Write it in the language of the message (SKILL.md → *Answer a person in their language*), at most two short
+     sentences: what was created, and the estimate (*Estimates*). Example: "Создал задачу ABC-123, экран выбора
+     персонажа. Это займёт около 60 минут." Never skip it: a voice message always gets a spoken answer.
 
    - `--after <KEY>` (repeatable): the issue waits for `<KEY>`. The service makes `<KEY>` block it in Linear and
      records the wait. It starts the run when every blocker is done (Linear status type `completed`), the
@@ -254,8 +260,18 @@ makes the issue wait for it, and the service starts the run when the blocker is 
    - The first issue that starts at once runs in the message's thread. Each other issue that starts at once runs in
      a new line of the channel. A waiting issue says `⏸ <KEY> <title>: waits for <KEYS>` in the thread.
    - The title names the work in a few words. The service puts the owner's words in each issue.
-4. **Answer the owner** only when no issue was created (every part was covered): `autopilot request-answer <id>
-   "<the covering keys and their status>"`. Each created issue tells the thread itself.
+4. **Answer the owner** when no issue was created (every part was covered): `autopilot request-answer <id>
+   "<the covering keys and their status>"`. When issues were created, the `--say` of the last call is the answer.
+
+### Estimates (MUST FOLLOW)
+
+Every new task and every bug fix gets an estimate in the answer that starts it: "about X minutes" (or hours), in the
+language of the message. It is the time until the change is live or in its PR, waits for blockers and a busy device
+included. Base it on the size of the work and on how long similar runs of the project took (`autopilot runs`, the
+run cards). Rough sizes: a text, colour or image change about 20–30 minutes; one new screen or feature about 45–90
+minutes; work across several screens or repos 2 hours or more. Add the time of the runs ahead of it in the QA lane.
+The `fix` reply of a test thread starts a run without this session: that run posts its estimate after its plan
+(`run.md` → *Plan*).
 
 Example: "add Russian, including Russian voice; voice is a separate task, run this only once it is done", and
 `ABC-94` (voice) is in QA. Create one issue: `autopilot request-issue <id> "Russian language support" --after

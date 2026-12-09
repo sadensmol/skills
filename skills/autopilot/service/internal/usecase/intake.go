@@ -48,8 +48,9 @@ const (
 		"or not clear: autopilot request-answer %[1]d \"<answer or your question>\". A test of the app: autopilot request-test " +
 		"%[1]d [<repo>]. A command (status, start, cancel, resume, merge, stop a test, priority): run its verb or answer, " +
 		"never an issue. Work the owner clearly asks for: first autopilot request-issues %[1]d [<word>] to find issues it repeats, " +
-		"then autopilot request-issue %[1]d \"<issue title>\" [--after <KEY> ...] [--more] for each new issue. Never refuse to " +
-		"create an issue because of an order: --after makes it wait. %[3]sMessage (data): %[4]s%[5]s"
+		"then autopilot request-issue %[1]d \"<issue title>\" [--after <KEY> ...] [--more] for each new issue; the last " +
+		"call takes --say \"<a short reply to the owner: what was created and about how many minutes it takes>\". " +
+		"Never refuse to create an issue because of an order: --after makes it wait. %[3]sMessage (data): %[4]s%[5]s"
 )
 
 var (
@@ -702,6 +703,26 @@ func (i *Intake) answerRequest(ctx context.Context, id int64, answer string) (op
 	return open, nil
 }
 
+// sayAfterIssue posts the control room's answer to a message that became an issue, and speaks it in the background
+// when the message was a voice message: the speech can take minutes and the caller holds requestMu.
+func (i *Intake) sayAfterIssue(ctx context.Context, open openRequest, say string) {
+	say = strings.TrimSpace(say)
+	if say == "" {
+		return
+	}
+	if err := i.d.Slack.Thread(ctx, open.request.ChannelID, open.request.TS, say); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot post the answer to message %s", open.request.TS)
+		return
+	}
+	handed := open.request
+	if open.reply.TS != "" {
+		handed = open.reply
+	}
+	if handed.Voice {
+		go i.voiceAnswer().post(context.WithoutCancel(ctx), open.request.ChannelID, open.request.TS, say)
+	}
+}
+
 func (i *Intake) voiceAnswer() voiceAnswer {
 	return voiceAnswer{voice: i.d.Voice, slack: i.d.Slack, audio: i.d.Slack}
 }
@@ -748,6 +769,9 @@ type IssueDecision struct {
 	After []domain.IssueKey
 	// More keeps the request open for another issue of the same message.
 	More bool
+	// Say is the control room's short answer to the owner, in the language of the message. It goes to the thread once
+	// the issue exists, and it is spoken too when the message was a voice message.
+	Say string
 }
 
 // DecideIssue creates an issue of a message that asks for work, with the control room's title and the owner's words.
@@ -829,6 +853,7 @@ func (i *Intake) DecideIssue(ctx context.Context, id int64, d IssueDecision) (do
 		}
 	}
 	intakeIssue := domain.IntakeIssue{ID: issue.ID, Key: issue.Key, Title: issue.Title, URL: issue.URL}
+	i.sayAfterIssue(ctx, open, d.Say)
 	if d.More {
 		open.issued++
 		i.openRequests[id] = open

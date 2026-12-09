@@ -905,3 +905,38 @@ func (s *ResourceTestSuite) setPhase(key domain.IssueKey, phase string) {
 	_, err := s.DB.ExecContext(s.Ctx, `UPDATE run SET phase = ? WHERE issue_key = ?`, phase, key)
 	s.Require().NoError(err)
 }
+
+func (s *ResourceTestSuite) TestTheLaneNeverWakesARunThatItsQAStepThenRefuses() {
+	// room for the owner's test and one unmeasured QA step, not for two
+	tight := domain.Resources{MemTotal: 10 * gib, MemAvailable: 3*gib + 300<<20, Load1: 1, CPUs: 4}
+	s.device.sample = tight
+	s.projects.set("widgets-app", domain.MemoryTest, measuredTest)
+	s.tests.set(true)
+	s.Require().NoError(s.runs.SetPause(s.Ctx, oldRunKey, domain.PauseTest, nil, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "qa", s.Clock.Now()))
+	refused := s.enterQA(newRunKey)
+	s.Require().Equal(socket.CodePaused, refused.Code, "the run parked for the test goes first")
+
+	for range 3 {
+		s.tick(tight)
+		if s.pauses()[newRunKey] == domain.PauseNone {
+			s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code, "a woken run must get its QA step")
+			return
+		}
+	}
+	s.Equal(domain.PauseLane, s.pauses()[newRunKey])
+}
+
+func (s *ResourceTestSuite) TestARunTheLaneWokeGetsItsQAStepEvenWhenTheMemoryDroppedMeanwhile() {
+	tight := domain.Resources{MemTotal: 10 * gib, MemAvailable: 2*gib + 100<<20, Load1: 1, CPUs: 4}
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.device.sample = tight
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "qa", s.Clock.Now()))
+	s.Require().Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+
+	s.tick(calmDevice)
+	s.Require().Equal(domain.PauseNone, s.pauses()[newRunKey], "the lane wakes the run")
+	s.device.sample = tight
+
+	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code, "the woken run gets the step it was woken for")
+}
