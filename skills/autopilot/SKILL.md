@@ -42,14 +42,14 @@ The arguments are the text after `/autopilot`, or the message that loaded this s
 
 **A run worktree never enters the control room (MUST FOLLOW).** Check this before you use
 the table. When a part of the cwd path is `.autopilot-runs`, refuse every control-room
-mode (empty, `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `priority <KEY> <level>`, `cancel <KEY>`, `resume <KEY>`, `remote …`).
+mode (empty, `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `priority <KEY> <level>`, `project-priority …`, `cancel <KEY>`, `resume <KEY>`, `remote …`).
 Say in one line: "Control-room verbs run only in the `auto main` session, not in a run
 worktree." Then stop and do nothing else.
 
 | Arguments or message | Mode | Read |
 |---|---|---|
 | empty | control room: start | `references/control-room.md` → *Start* |
-| `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `priority <KEY> <level>`, `cancel <KEY>`, `resume <KEY>` | control room: verb | `references/control-room.md` → *Verbs* |
+| `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `priority <KEY> <level>`, `project-priority [<project> <level>]`, `cancel <KEY>`, `resume <KEY>` | control room: verb | `references/control-room.md` → *Verbs* |
 | `remote [--size SIZE]` | remote box: check every step, fix what is missing, show `auto main` | `references/remote.md` → *Remote* |
 | `remote setup <ssh-host> [--port N] [--alias NAME]` | remote box: install or upgrade | `references/remote.md` → *Setup* |
 | `remote migrate [--force]` | remote box: move `.workspace/` in again | `references/remote.md` → *Migrate* |
@@ -133,3 +133,7 @@ installed, go on with this skill alone.
   arguments, `3` the service is down, `75` an ask is still open, `76` the run is paused
   for resources (`references/run.md` → *Resource pause*).
 - Plain English in every note, comment and PR text: short sentences, active voice.
+- **Answer a person in their language (MUST FOLLOW).** Every text that answers a person's Slack message
+  (`request-answer`, the answer `autopilot post` to an owner message, an `autopilot ask` in reply to one) is in
+  the language of that message, also for a voice transcript. Short and plain in that language. The issue,
+  comments, the run log, commits and the PR stay in English.

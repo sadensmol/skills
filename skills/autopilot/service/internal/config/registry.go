@@ -11,11 +11,21 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/sadensmol/autopilot/internal/domain"
 )
 
 // defaultDeployTimeout is how long after a merge the service waits for the deploy of a repo when its registry
 // entry names no timeout_minutes.
 const defaultDeployTimeout = 60 * time.Minute
+
+// autoMergeKey, autoFixKey and autoTestKey turn an automatic step on or off, in settings.json for the workspace and in
+// a project file for its project.
+const (
+	autoMergeKey = "auto_merge"
+	autoFixKey   = "auto_fix"
+	autoTestKey  = "auto_test"
+)
 
 // phases are the run phases that need a Linear status name.
 var phases = []string{"todo", "planning", "implementing", "qa", "review", "pr", "blocked", "done", "canceled"}
@@ -37,6 +47,10 @@ type Registry struct {
 		DefaultLabel string
 	}
 	Projects []Project
+	// AutoMerge, AutoFix and AutoTest are the workspace defaults of the project keys of the same names.
+	AutoMerge bool
+	AutoFix   bool
+	AutoTest  bool
 }
 
 // Project is one project autopilot serves: its Slack channel, its Linear team and its repos.
@@ -47,6 +61,17 @@ type Project struct {
 	// several projects share LinearTeam. Empty: new issues get no Linear project.
 	LinearProject string
 	Repos         []Repo
+	// Priority orders the projects when the device is short of memory; normal by default.
+	Priority domain.ProjectPriority
+	// AutoFix starts the fix run as soon as the control room files a bug of a test thread, with no Fix click.
+	AutoFix bool
+	// AutoTest starts the owner's test of the default branch as soon as a run's merge is live, with no Test click.
+	AutoTest bool
+	// AutoMerge merges a ready PR of the project at once, with no merge or review buttons; the project file's
+	// auto_merge key overrides the workspace one.
+	AutoMerge bool
+	// File is the project file the project comes from; the service writes the measured memory figures there.
+	File string
 }
 
 // Repo is one repository of a project.
@@ -57,6 +82,10 @@ type Repo struct {
 	ProfileOverrides map[string]string
 	Deploy           RepoDeploy
 	Test             RepoTest
+	// QAMemoryMB is the measured peak memory of the repo's red proof, gate and QA checks; zero: not measured yet.
+	QAMemoryMB int
+	// TestMemoryMB is the measured peak memory of the owner's test of the repo; zero: not measured yet.
+	TestMemoryMB int
 }
 
 // RepoTest says how the owner tries a PR of the repo before the merge. It is empty when the repo has no test key.
@@ -152,7 +181,7 @@ func LoadRegistry(workspaceFolder string) (Registry, error) {
 		if err != nil {
 			return Registry{}, err
 		}
-		p, err := projectOf(obj)
+		p, err := projectOf(obj, r)
 		if err != nil {
 			return Registry{}, err
 		}
@@ -160,6 +189,7 @@ func LoadRegistry(workspaceFolder string) (Registry, error) {
 			return Registry{}, fmt.Errorf("slack_channel %s is in both %s and %s", p.SlackChannel, other, file)
 		}
 		fileOf[p.SlackChannel] = file
+		p.File = file
 		r.Projects = append(r.Projects, p)
 	}
 	if err := r.validateSharedTeams(fileOf); err != nil {
@@ -214,6 +244,15 @@ func registryOf(o jsonObject) (Registry, error) {
 	if r.Linear.Team, err = lin.str("team"); err != nil {
 		return Registry{}, err
 	}
+	if r.AutoMerge, err = o.boolean(autoMergeKey, false); err != nil {
+		return Registry{}, err
+	}
+	if r.AutoFix, err = o.boolean(autoFixKey, false); err != nil {
+		return Registry{}, err
+	}
+	if r.AutoTest, err = o.boolean(autoTestKey, false); err != nil {
+		return Registry{}, err
+	}
 	statuses, err := lin.object("statuses")
 	if err != nil {
 		return Registry{}, err
@@ -250,9 +289,19 @@ func statusesOf(o jsonObject) (map[string]string, error) {
 	return out, nil
 }
 
-func projectOf(o jsonObject) (Project, error) {
+// projectOf reads one project file; workspace gives the defaults of the keys a project file may leave out.
+func projectOf(o jsonObject, workspace Registry) (Project, error) {
 	var p Project
 	var err error
+	if p.AutoMerge, err = o.boolean(autoMergeKey, workspace.AutoMerge); err != nil {
+		return Project{}, err
+	}
+	if p.AutoFix, err = o.boolean(autoFixKey, workspace.AutoFix); err != nil {
+		return Project{}, err
+	}
+	if p.AutoTest, err = o.boolean(autoTestKey, workspace.AutoTest); err != nil {
+		return Project{}, err
+	}
 	if p.SlackChannel, err = o.required("slack_channel"); err != nil {
 		return Project{}, err
 	}
@@ -261,6 +310,13 @@ func projectOf(o jsonObject) (Project, error) {
 	}
 	if p.LinearProject, err = o.str("linear_project"); err != nil {
 		return Project{}, err
+	}
+	level, err := o.str(ProjectPriorityKey)
+	if err != nil {
+		return Project{}, err
+	}
+	if p.Priority, err = domain.ParseProjectPriority(level); err != nil {
+		return Project{}, fmt.Errorf("key %s in %s: %w", ProjectPriorityKey, o.path, err)
 	}
 	repos, err := o.list("repos")
 	if err != nil {
@@ -293,6 +349,12 @@ func repoOf(o jsonObject) (Repo, error) {
 	}
 	if r.Test, err = testOf(o); err != nil {
 		return Repo{}, fmt.Errorf("repo %s: %w", r.Name, err)
+	}
+	if r.QAMemoryMB, err = o.wholeNumber(QAMemoryKey, 1); err != nil {
+		return Repo{}, err
+	}
+	if r.TestMemoryMB, err = o.wholeNumber(TestMemoryKey, 1); err != nil {
+		return Repo{}, err
 	}
 	overrides, err := o.object("profile_overrides")
 	if err != nil || overrides.keys == nil {
@@ -458,6 +520,32 @@ func (o jsonObject) required(name string) (string, error) {
 		return "", fmt.Errorf("key %s is missing in %s", o.key(name), o.path)
 	}
 	return v, err
+}
+
+// wholeNumber reads an optional whole number key of at least least; a missing key and JSON null are zero.
+func (o jsonObject) wholeNumber(name string, least int) (int, error) {
+	raw, ok := o.keys[name]
+	if !ok || isNull(raw) {
+		return 0, nil
+	}
+	var v int
+	if err := json.Unmarshal(raw, &v); err != nil || v < least {
+		return 0, fmt.Errorf("key %s must be a whole number of at least %d in %s", o.key(name), least, o.path)
+	}
+	return v, nil
+}
+
+// boolean reads an optional true or false key; a missing key and JSON null are otherwise.
+func (o jsonObject) boolean(name string, otherwise bool) (bool, error) {
+	raw, ok := o.keys[name]
+	if !ok || isNull(raw) {
+		return otherwise, nil
+	}
+	var v bool
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return false, fmt.Errorf("key %s must be true or false in %s", o.key(name), o.path)
+	}
+	return v, nil
 }
 
 // object reads an object key; a missing key and JSON null are an object with no keys.

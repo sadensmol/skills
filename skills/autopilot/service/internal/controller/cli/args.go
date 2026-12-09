@@ -130,8 +130,8 @@ var specs = map[string]verbSpec{
 	socket.VerbTestBug:    testReplySpec(socket.VerbTestBug, "one-line summary", "why it is a bug"),
 	socket.VerbRequestAnswer: testReplySpec(socket.VerbRequestAnswer, "answer or question"),
 	socket.VerbRequestIssue: {
-		usage:      `autopilot request-issue <reply id> "<issue title>" [--after <KEY> ...] [--more]`,
-		valueFlags: []string{"after"},
+		usage:      `autopilot request-issue <reply id> "<issue title>" [--after <KEY> ...] [--more] [--say "<answer>"]`,
+		valueFlags: []string{"after", "say"},
 		boolFlags:  []string{"more"},
 		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
 			req, err := testReplySpec(socket.VerbRequestIssue, "issue title").build(pos, nil)
@@ -145,6 +145,9 @@ var specs = map[string]verbSpec{
 				req.After = append(req.After, strings.TrimSpace(key))
 			}
 			req.More = len(flags["more"]) > 0
+			if says := flags["say"]; len(says) > 0 {
+				req.Say = strings.TrimSpace(says[len(says)-1])
+			}
 			return req, nil
 		},
 	},
@@ -225,6 +228,18 @@ var specs = map[string]verbSpec{
 				return socket.Request{}, err
 			}
 			return socket.Request{Verb: socket.VerbPriority, Key: pos[0], Text: pos[1]}, nil
+		},
+	},
+	socket.VerbProjectPriority: {
+		usage: "autopilot project-priority [<project> <highest|high|normal|low>]",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if len(pos) == 0 {
+				return socket.Request{Verb: socket.VerbProjectPriority}, nil
+			}
+			if err := exactly(2)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbProjectPriority, Key: pos[0], Text: pos[1]}, nil
 		},
 	},
 	socket.VerbRestart: {

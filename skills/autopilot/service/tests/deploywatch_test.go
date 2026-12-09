@@ -1,6 +1,8 @@
 package tests
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/sadensmol/autopilot/internal/agterm"
 	"github.com/sadensmol/autopilot/internal/config"
+	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/gh"
 	"github.com/sadensmol/autopilot/internal/linear"
@@ -35,6 +38,18 @@ type DeployWatchTestSuite struct {
 	ghDir     string
 	agtermDir string
 	registry  config.Registry
+	tests     *liveTests
+}
+
+// liveTests records each default branch test the deploy watch starts; err fails every start.
+type liveTests struct {
+	started []controllerslack.ReplaceMainTestClick
+	err     error
+}
+
+func (t *liveTests) StartMainTest(_ context.Context, c controllerslack.ReplaceMainTestClick) error {
+	t.started = append(t.started, c)
+	return t.err
 }
 
 func TestDeployWatchTestSuite(t *testing.T) {
@@ -56,6 +71,7 @@ func (s *DeployWatchTestSuite) SetupTest() {
 	s.agtermDir = os.Getenv("FAKE_AGTERM_DIR")
 	s.Require().NoError(os.WriteFile(filepath.Join(s.agtermDir, "tree.json"), []byte(treeControlOnly), 0o644))
 	s.registry = deployRegistry(config.RepoDeploy{Job: deployJob, Timeout: time.Hour})
+	s.tests = new(liveTests)
 	s.merge(prRepo, prURL)
 	s.Require().NoError(s.runs.End(s.Ctx, statusRunKey, s.Clock.Now()))
 }
@@ -131,6 +147,7 @@ func (s *DeployWatchTestSuite) tick() {
 		Checks:          shell.New(),
 		AgtermWorkspace: s.registry.AgtermWorkspace,
 		Sessions:        agterm.New(agtermBin, "/tmp/ap-test.sock"),
+		Tests:           s.tests,
 		Now:             s.Clock.Now,
 	})
 	s.Require().NoError(watch.Tick(s.Ctx))
@@ -322,4 +339,60 @@ func (s *DeployWatchTestSuite) TestRunWithTwoReposIsLiveWhenBothAre() {
 	s.tick()
 
 	s.Equal([]string{"✅ ACM-9 is live (acme-api abc1234, acme-web abc1234). Ready to test."}, s.texts())
+}
+
+func (s *DeployWatchTestSuite) TestLiveLineOfARepoWithATestHasATestButton() {
+	s.registry.Projects[0].Repos[0].Test = config.RepoTest{Start: "make up", Stop: "make down", URL: "http://box.example:18000"}
+	s.deployJobIs("completed", "success")
+
+	s.tick()
+
+	s.Equal([]string{liveLine}, s.texts())
+	post := s.slack.Posts()[0]
+	s.Contains(post.Blocks, `"action_id":"`+slackpost.StartMainTestAction+`"`)
+	s.Contains(post.Blocks, `"value":"`+statusThreadTS+` `+prRepo+`"`)
+}
+
+func (s *DeployWatchTestSuite) TestLiveRunOfAnAutoTestProject_StartsTheTestWithNoTestButton() {
+	s.registry.Projects[0].AutoTest = true
+	s.registry.Projects[0].Repos[0].Test = config.RepoTest{Start: "make up", Stop: "make down", URL: "http://box.example:18000"}
+	s.deployJobIs("completed", "success")
+
+	s.tick()
+
+	s.Equal([]string{"✅ ACM-9 is live (abc1234). The test starts now."}, s.texts())
+	s.NotContains(s.slack.Posts()[0].Blocks, slackpost.StartMainTestAction)
+	s.Equal([]controllerslack.ReplaceMainTestClick{{ThreadTS: statusThreadTS, Repo: prRepo, ChannelID: statusChannelID}}, s.tests.started)
+}
+
+func (s *DeployWatchTestSuite) TestAutoTestThatCannotStart_PostsTheTestButton() {
+	s.registry.Projects[0].AutoTest = true
+	s.registry.Projects[0].Repos[0].Test = config.RepoTest{Start: "make up", Stop: "make down", URL: "http://box.example:18000"}
+	s.tests.err = errors.New("the service is still starting")
+	s.deployJobIs("completed", "success")
+
+	s.tick()
+
+	posts := s.slack.Posts()
+	s.Require().Len(posts, 2)
+	s.Contains(posts[1].Text, "did not start")
+	s.Contains(posts[1].Blocks, `"action_id":"`+slackpost.StartMainTestAction+`"`)
+}
+
+func (s *DeployWatchTestSuite) TestLiveRunOfAProjectWithoutAutoTest_StartsNoTest() {
+	s.registry.Projects[0].Repos[0].Test = config.RepoTest{Start: "make up", Stop: "make down", URL: "http://box.example:18000"}
+	s.deployJobIs("completed", "success")
+
+	s.tick()
+
+	s.Empty(s.tests.started)
+}
+
+func (s *DeployWatchTestSuite) TestLiveLineOfARepoWithoutATestHasNoButton() {
+	s.deployJobIs("completed", "success")
+
+	s.tick()
+
+	s.Equal([]string{liveLine}, s.texts())
+	s.NotContains(s.slack.Posts()[0].Blocks, slackpost.StartMainTestAction)
 }

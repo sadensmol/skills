@@ -26,6 +26,11 @@ type IPROpenRuns interface {
 	Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error)
 }
 
+// IPRAutoMerge merges the ready PR of a project whose auto merge is on.
+type IPRAutoMerge interface {
+	MergeRepo(ctx context.Context, run domain.Run, repo domain.RunRepo) error
+}
+
 // IPROpenVerdicts reads the gate verdicts.
 type IPROpenVerdicts interface {
 	Latest(ctx context.Context, key domain.IssueKey, repo string) (domain.Verdict, error)
@@ -39,6 +44,7 @@ type IPROpenGit interface {
 // IPROpenSlack is the part of the Slack poster that a PR registration uses.
 type IPROpenSlack interface {
 	IPRCardSlack
+	IStatusSlack
 	Mention(ctx context.Context, channelID, threadTS, userID, text string) error
 	PRCard(ctx context.Context, channelID, threadTS string, c slackpost.PRCard) (string, error)
 }
@@ -56,7 +62,9 @@ type PROpenData struct {
 	TestPages TestPages
 	// Tests, when set, closes the test of the version that a rework replaces.
 	Tests IPRTests
-	Now   func() time.Time
+	// Merger merges the PR at once when the project's auto merge is on; nil leaves every PR to the owner.
+	Merger IPRAutoMerge
+	Now    func() time.Time
 }
 
 // PROpen records the PR of a run and hands it to the owner with the manual checks of the latest verdict.
@@ -106,8 +114,26 @@ func (p *PROpen) Open(ctx context.Context, key domain.IssueKey, rawURL string) e
 	if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return fmt.Errorf("cannot read the verdict of %s in run %s: %w", ref.Repo, key, err)
 	}
+	if project.AutoMerge && p.d.Merger != nil {
+		return p.autoMerge(ctx, run, ref, prOpenText(prURL, verdict))
+	}
 	return p.postCard(ctx, run, ref, prOpenText(prURL, verdict))
 }
+
+// autoMerge tells the thread that the ready PR merges now and merges it, with no buttons and no question to the
+// owner. A failed merge is told in the thread by the merge; the PR watch finishes the run after the merge.
+func (p *PROpen) autoMerge(ctx context.Context, run domain.Run, ref gh.PRRef, text string) error {
+	if err := p.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, text+"\n"+autoMergeLine); err != nil {
+		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
+	}
+	if err := p.d.Runs.SetLastPostAt(ctx, run.IssueKey, p.d.Now()); err != nil {
+		return fmt.Errorf("cannot store the post time of run %s: %w", run.IssueKey, err)
+	}
+	return p.d.Merger.MergeRepo(ctx, run, domain.RunRepo{Repo: ref.Repo, PRURL: ref.URL()})
+}
+
+// autoMergeLine follows the ready line of a PR whose project merges by itself.
+const autoMergeLine = "Auto merge is on: merging it now."
 
 // postCard posts the PR card with its buttons to the thread and stores it.
 func (p *PROpen) postCard(ctx context.Context, run domain.Run, ref gh.PRRef, text string) error {
@@ -162,7 +188,12 @@ func (p *PROpen) Reworked(ctx context.Context, key domain.IssueKey, rawURL, summ
 			summary = fmt.Sprintf("%s\nCould not close the old test: %s", summary, err)
 		}
 	}
-	if err := p.postCard(ctx, run, ref, reworkText(ref.URL(), summary, verdict)); err != nil {
+	text := reworkText(ref.URL(), summary, verdict)
+	if project, err := runProject(p.d.Registry, run); err == nil && project.AutoMerge && p.d.Merger != nil {
+		prCards{slack: p.d.Slack, ownerID: p.d.OwnerID}.redraw(ctx, run, repos[i], prCardReplaced, "")
+		return p.autoMerge(ctx, run, ref, text)
+	}
+	if err := p.postCard(ctx, run, ref, text); err != nil {
 		return err
 	}
 	prCards{slack: p.d.Slack, ownerID: p.d.OwnerID}.redraw(ctx, run, repos[i], prCardReplaced, "")

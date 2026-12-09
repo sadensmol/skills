@@ -89,32 +89,39 @@ func (m *PRMerge) Merge(ctx context.Context, click controllerslack.MergeClick) e
 	if click.MessageTS != "" {
 		repo.PRCard.TS = click.MessageTS
 	}
+	return m.MergeRepo(ctx, run, repo)
+}
+
+// MergeRepo merges the PR of a repo of an active run, as a click on its Merge button does: its card, when it has
+// one, shows the merge. Auto merge calls it when the PR is ready, with no card.
+func (m *PRMerge) MergeRepo(ctx context.Context, run domain.Run, repo domain.RunRepo) error {
 	cards := prCards{slack: m.d.Slack, ownerID: m.d.OwnerID, testPages: m.d.TestPages}
 	cards.redraw(ctx, run, repo, prCardMerging, "")
-	ref, err := gh.ParsePRURL(click.PRURL)
+	prURL := repo.PRURL
+	ref, err := gh.ParsePRURL(prURL)
 	if err != nil {
 		return fmt.Errorf("cannot merge the PR of run %s: %w", run.IssueKey, err)
 	}
 	method, err := m.d.GH.MergeMethod(ctx, ref)
 	if err == nil {
-		err = m.d.GH.Merge(ctx, click.PRURL, method)
+		err = m.d.GH.Merge(ctx, prURL, method)
 	}
 	if err == nil {
 		return nil
 	}
-	if pr, viewErr := m.d.GH.View(ctx, click.PRURL); viewErr == nil && pr.Conflicting() {
+	if pr, viewErr := m.d.GH.View(ctx, prURL); viewErr == nil && pr.Conflicting() {
 		if err := m.d.Runs.SetMergeWanted(ctx, run.IssueKey, repo.Repo, true, m.d.Now()); err != nil {
 			return fmt.Errorf("cannot store the merge wish of %s in run %s: %w", repo.Repo, run.IssueKey, err)
 		}
-		log.Info().Ctx(ctx).Msgf("%s of run %s conflicts with its base branch: merging it once the run resolves it", click.PRURL, run.IssueKey)
+		log.Info().Ctx(ctx).Msgf("%s of run %s conflicts with its base branch: merging it once the run resolves it", prURL, run.IssueKey)
 		cards.redraw(ctx, run, repo, prCardConflict, "")
 		return nil
 	} else if viewErr != nil {
-		log.Warn().Ctx(ctx).Err(viewErr).Msgf("cannot read %s of run %s after its merge failed", click.PRURL, run.IssueKey)
+		log.Warn().Ctx(ctx).Err(viewErr).Msgf("cannot read %s of run %s after its merge failed", prURL, run.IssueKey)
 	}
 	cards.redraw(ctx, run, repo, "", "")
-	log.Warn().Ctx(ctx).Err(err).Msgf("cannot merge %s of run %s", click.PRURL, run.IssueKey)
-	if err := m.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, slackpost.Escape(fmt.Sprintf("could not merge %s: %s", click.PRURL, err))); err != nil {
+	log.Warn().Ctx(ctx).Err(err).Msgf("cannot merge %s of run %s", prURL, run.IssueKey)
+	if err := m.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, slackpost.Escape(fmt.Sprintf("could not merge %s: %s", prURL, err))); err != nil {
 		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 	}
 	if err := m.d.Runs.SetLastPostAt(ctx, run.IssueKey, m.d.Now()); err != nil {

@@ -1,85 +1,301 @@
 package usecase
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/domain"
 )
 
-// ErrLaneBusy refuses a QA or test step while the QA lane is taken.
-var ErrLaneBusy = errors.New("the QA lane is taken")
+// ErrLaneBusy refuses a QA or test step while the device has no memory for it.
+var ErrLaneBusy = errors.New("no memory for the QA step")
 
-// The QA lane gives the test steps the whole device, one at a time: a run in phase qa, or a red proof or gate that
-// runs, holds it. Planning, implementing and PR work go on beside it. An owner's test takes the lane from everyone.
-// A run that waits for the lane parks: its session closes, so the lane holder or the test gets the memory.
+// The QA lane decides by measured memory. Each repo has a measured peak of its QA steps (a run in phase qa, a red
+// proof or a gate) and of the owner's test, in its project file. A QA step starts when the available memory, less
+// the memory the other QA steps and the test hold and the memory kept free, covers its figure: light projects run
+// their QA steps side by side. A step alone on the device always starts. A repo with no figure yet counts as
+// unmeasuredQAMB until the service has measured the memory of its own processes, so it never holds the lane alone.
+// Only when the memory is short does the order count: project priority, then issue priority, then the oldest run.
+// A run that waits keeps its session. A waiting run parks every run of a lower order whose QA memory it needs, even
+// one whose red proof or gate runs: its session closes and its processes end. An owner's test with no room parks
+// QA runs too.
 
-// Enter lets the run move into phase qa or start a red proof or gate when the lane is free or already the run's. The
+// IProjects are the project priorities and the measured memory figures of the repos.
+type IProjects interface {
+	Project(channel string) (config.ProjectLoad, bool)
+	Figure(repo string, kind domain.MemoryKind) int
+	Store(repo string, kind domain.MemoryKind, mb int) error
+}
+
+// grantTimeout is how long a run that the lane woke keeps its memory before it starts its QA step.
+const grantTimeout = 30 * time.Minute
+
+// mib is one MiB in bytes; the figures are in MiB, written MB.
+const mib = 1 << 20
+
+// figureStep rounds a measured peak up to a multiple of it, in MB.
+const figureStep = 32
+
+// unmeasuredQAMB is the QA memory in MB that a repo with no measured figure counts as.
+const unmeasuredQAMB = 1024
+
+// meter measures the peak memory of a QA step or of an owner's test. A QA step's meter sums the memory of the
+// processes in its run's worktrees, so other steps beside it do not change it. A test's meter is the drop of the
+// available memory below the baseline taken at its start, so it counts only while the test runs alone.
+type meter struct {
+	kind     domain.MemoryKind
+	repos    []string
+	baseline uint64
+	low      uint64
+	// base is the worktree base of the run of a QA step; peak is the most memory its processes held, in bytes
+	base string
+	peak uint64
+	// spoiled is set once a QA step runs beside a test's meter: the drop is not the test's own then
+	spoiled bool
+}
+
+// meterKey names a meter: the run of a QA step, or the repo of an owner's test.
+type meterKey struct {
+	run  domain.IssueKey
+	repo string
+}
+
+// lanePlan is the state of the device that one lane decision reads.
+type lanePlan struct {
+	active  []domain.Run
+	holders []domain.Run
+	test    domain.TestSlot
+	testing bool
+	sample  domain.Resources
+}
+
+// Enter lets the run move into phase qa or start a red proof or gate when the device has the memory for it. The
 // caller holds the lane decision until it calls the returned func, once the step is on record. A refused run waits
-// for the lane: its session gets exit 76 and the resume line once the lane is free.
+// with its session open: its session gets exit 76 and the resume line once the memory is there.
 func (w *ResourceWatch) Enter(ctx context.Context, key domain.IssueKey) (func(), error) {
 	w.lane.Lock()
-	active, err := w.d.Runs.ListActive(ctx)
+	plan, err := w.plan(ctx)
 	if err != nil {
 		w.lane.Unlock()
-		return nil, fmt.Errorf("cannot list runs: %w", err)
+		return nil, err
 	}
-	taken, err := w.laneTaken(active, key)
-	if err != nil || taken == "" {
-		if err != nil {
-			w.lane.Unlock()
-			return nil, err
-		}
+	why, err := w.blocked(ctx, plan, key)
+	if err != nil {
+		w.lane.Unlock()
+		return nil, err
+	}
+	if why == "" {
+		delete(w.grants, key)
+		w.startQAMeter(ctx, plan, key)
 		return w.lane.Unlock, nil
 	}
 	defer w.lane.Unlock()
 	if err := w.waitForLane(ctx, key); err != nil {
 		return nil, err
 	}
-	return nil, fmt.Errorf("%w: %s", ErrLaneBusy, taken)
+	return nil, fmt.Errorf("%w: %s", ErrLaneBusy, why)
 }
 
-// ForTest takes the lane at once for an owner's test that just took the device.
+// ForTest makes room for an owner's test that just took the device. When its repo has a figure and the memory covers
+// it beside the QA steps, they go on. Else the QA steps park, the lowest order first, until it fits; with no figure
+// all of them park, and the test is measured alone.
 func (w *ResourceWatch) ForTest(ctx context.Context) error {
+	w.lane.Lock()
+	defer w.lane.Unlock()
+	plan, err := w.plan(ctx)
+	if err != nil || !plan.testing {
+		return err
+	}
+	figure := w.d.Projects.Figure(plan.test.Repo, domain.MemoryTest)
+	holders := slices.Clone(plan.holders)
+	for len(holders) > 0 {
+		used, known := w.needOf(ctx, holders)
+		if figure > 0 && known && w.room(plan.sample)-used >= figure {
+			break
+		}
+		last := holders[len(holders)-1]
+		if err := w.park(ctx, last.IssueKey, domain.PauseTest, fmt.Sprintf("the owner tests %s on the device", plan.test.Repo)); err != nil {
+			return err
+		}
+		holders = holders[:len(holders)-1]
+	}
+	if len(holders) == 0 {
+		if err := w.endTools(ctx, plan.active, nil); err != nil {
+			return err
+		}
+		w.meters[meterKey{repo: plan.test.Repo}] = &meter{kind: domain.MemoryTest, repos: []string{plan.test.Repo},
+			baseline: plan.sample.MemAvailable, low: plan.sample.MemAvailable}
+	}
+	return nil
+}
+
+// plan reads the runs, the QA steps, the test slot and the memory, with the runs in lane order.
+func (w *ResourceWatch) plan(ctx context.Context) (lanePlan, error) {
 	active, err := w.d.Runs.ListActive(ctx)
 	if err != nil {
-		return fmt.Errorf("cannot list runs: %w", err)
+		return lanePlan{}, fmt.Errorf("cannot list runs: %w", err)
 	}
-	_, err = w.balanceLane(ctx, active)
-	return err
+	p := lanePlan{active: w.inOrder(active)}
+	if p.test, p.testing, err = w.d.Tests.Current(); err != nil {
+		return lanePlan{}, fmt.Errorf("cannot read the test slot: %w", err)
+	}
+	if p.sample, err = w.d.Sampler.Sample(ctx); err != nil {
+		return lanePlan{}, fmt.Errorf("cannot read the resources: %w", err)
+	}
+	running := w.d.Steps.Running()
+	now := w.d.Now()
+	for _, run := range p.active {
+		granted, ok := w.grants[run.IssueKey]
+		if ok && now.Sub(granted) > grantTimeout {
+			delete(w.grants, run.IssueKey)
+			ok = false
+		}
+		if ok || (!run.Pause.WaitsForLane() && (run.Phase == qaPhase || slices.Contains(running, run.IssueKey))) {
+			p.holders = append(p.holders, run)
+		}
+	}
+	return p, nil
 }
 
-// laneTaken says why the lane is not free for key, or "" when it is.
-func (w *ResourceWatch) laneTaken(active []domain.Run, key domain.IssueKey) (string, error) {
-	test, testing, err := w.d.Tests.Current()
+// inOrder sorts the runs for the lane: project priority first, then the order of ListActive (issue priority, then the
+// oldest).
+func (w *ResourceWatch) inOrder(active []domain.Run) []domain.Run {
+	rank := func(r domain.Run) domain.ProjectPriority {
+		load, _ := w.d.Projects.Project(r.Product)
+		return load.Priority
+	}
+	out := slices.Clone(active)
+	slices.SortStableFunc(out, func(a, b domain.Run) int {
+		pa, pb := rank(a), rank(b)
+		switch {
+		case pa.Before(pb):
+			return -1
+		case pb.Before(pa):
+			return 1
+		}
+		return 0
+	})
+	return out
+}
+
+// need is the QA figure of a run in MB: the sum over the repos it touched, or over its project's repos before it
+// touched one. A repo with no figure counts as unmeasuredQAMB, and known is false then.
+func (w *ResourceWatch) need(ctx context.Context, run domain.Run) (int, bool) {
+	repos := w.reposOf(ctx, run)
+	if len(repos) == 0 {
+		return unmeasuredQAMB, false
+	}
+	total, known := 0, true
+	for _, repo := range repos {
+		figure := w.d.Projects.Figure(repo, domain.MemoryQA)
+		if figure == 0 {
+			figure, known = unmeasuredQAMB, false
+		}
+		total += figure
+	}
+	return total, known
+}
+
+func (w *ResourceWatch) reposOf(ctx context.Context, run domain.Run) []string {
+	touched, err := w.d.Runs.Repos(ctx, run.IssueKey)
 	if err != nil {
-		return "", fmt.Errorf("cannot read the test slot: %w", err)
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot list the repos of run %s: its project's repos count", run.IssueKey)
 	}
-	if testing {
-		return fmt.Sprintf("the owner tests %s on the device", test.Repo), nil
-	}
-	if w.granted != "" && w.granted != key {
-		return fmt.Sprintf("%s takes the lane first", w.granted), nil
-	}
-	for _, other := range w.d.Steps.Running() {
-		if other != key {
-			return fmt.Sprintf("%s runs its tests", other), nil
+	if len(touched) > 0 {
+		names := make([]string, 0, len(touched))
+		for _, r := range touched {
+			names = append(names, r.Repo)
 		}
+		return names
 	}
-	for _, run := range active {
-		if run.IssueKey != key && run.Phase == qaPhase && !run.Pause.WaitsForLane() {
-			return fmt.Sprintf("%s is in QA", run.IssueKey), nil
-		}
-	}
-	return "", nil
+	load, _ := w.d.Projects.Project(run.Product)
+	return load.Repos
 }
 
-// waitForLane records that the run waits for the lane, with its refused step, so the resume wakes its session.
+// needOf sums the QA figures of runs; known is false when one of them has none.
+func (w *ResourceWatch) needOf(ctx context.Context, runs []domain.Run) (int, bool) {
+	total, known := 0, true
+	for _, run := range runs {
+		mb, ok := w.need(ctx, run)
+		total += mb
+		known = known && ok
+	}
+	return total, known
+}
+
+// room is the available memory in MB less the share the resource watch keeps free.
+func (w *ResourceWatch) room(sample domain.Resources) int {
+	keep := float64(sample.MemTotal) * w.d.Limits.MemoryHighPercent / 100
+	return int((float64(sample.MemAvailable) - keep) / mib)
+}
+
+// blocked says why the run of key cannot start a QA step now, or "" when it can. Waiting runs before it in lane
+// order keep their memory: a later run never takes what an earlier waiting run needs.
+func (w *ResourceWatch) blocked(ctx context.Context, p lanePlan, key domain.IssueKey) (string, error) {
+	i := slices.IndexFunc(p.active, func(r domain.Run) bool { return r.IssueKey == key })
+	if i < 0 {
+		return "", fmt.Errorf("run %s is not active", key)
+	}
+	run := p.active[i]
+	others := slices.DeleteFunc(slices.Clone(p.holders), func(r domain.Run) bool { return r.IssueKey == key })
+	var ahead []domain.Run
+	for _, r := range p.active[:i] {
+		if r.Pause.WaitsForLane() && !slices.ContainsFunc(p.holders, func(h domain.Run) bool { return h.IssueKey == r.IssueKey }) {
+			ahead = append(ahead, r)
+		}
+	}
+	return w.blockedBy(ctx, p, run, others, ahead), nil
+}
+
+// blockedBy says why run cannot start a QA step beside others (the QA steps that run or were granted) while ahead
+// (earlier runs that wait) keep their memory. A run with no figure counts as unmeasuredQAMB.
+func (w *ResourceWatch) blockedBy(ctx context.Context, p lanePlan, run domain.Run, others, ahead []domain.Run) string {
+	testFigure := 0
+	if p.testing {
+		if testFigure = w.d.Projects.Figure(p.test.Repo, domain.MemoryTest); testFigure == 0 {
+			return fmt.Sprintf("the owner tests %s on the device, and its memory is measured alone", p.test.Repo)
+		}
+	}
+	if len(others) == 0 && !p.testing && len(ahead) == 0 {
+		return ""
+	}
+	need, _ := w.need(ctx, run)
+	used, _ := w.needOf(ctx, others)
+	kept, _ := w.needOf(ctx, ahead)
+	free := w.room(p.sample) - used - kept - testFigure
+	if free >= need {
+		return ""
+	}
+	var parts []string
+	if used > 0 {
+		parts = append(parts, fmt.Sprintf("the QA of %s holds %d MB", keysOf(others), used))
+	}
+	if testFigure > 0 {
+		parts = append(parts, fmt.Sprintf("the owner's test of %s holds %d MB", p.test.Repo, testFigure))
+	}
+	if kept > 0 {
+		parts = append(parts, fmt.Sprintf("%s go first with %d MB", keysOf(ahead), kept))
+	}
+	return fmt.Sprintf("it needs %d MB and only %d MB is free for it (%s)", need, max(free, 0), strings.Join(parts, ", "))
+}
+
+func keysOf(runs []domain.Run) string {
+	keys := make([]string, 0, len(runs))
+	for _, r := range runs {
+		keys = append(keys, string(r.IssueKey))
+	}
+	return strings.Join(keys, ", ")
+}
+
+// waitForLane records that the run waits for memory, with its refused step, so the resume wakes its session.
 func (w *ResourceWatch) waitForLane(ctx context.Context, key domain.IssueKey) error {
 	defer w.d.Guard.LockRun(key)()
 	run, err := w.d.Runs.FindByKey(ctx, key)
@@ -98,104 +314,177 @@ func (w *ResourceWatch) waitForLane(ctx context.Context, key domain.IssueKey) er
 	return nil
 }
 
-// balanceLane keeps at most one lane holder: during an owner's test none, else the first run in phase qa by priority.
-// Each other holder and each waiting run with a live session parks; a free lane goes to the first waiting run, and a
-// waiting run with a higher priority than the holder takes the lane from it once no red proof or gate of a holder runs. It reports whether it acted.
-func (w *ResourceWatch) balanceLane(ctx context.Context, active []domain.Run) (bool, error) {
+// balanceLane runs once a tick. It stores the measured figures, gives the runs parked for an ended test their
+// sessions back, and wakes each waiting run that the memory covers, in lane order. When the first waiting run that
+// does not fit has a higher order than a QA step without a running red proof or gate, that step parks for it. It
+// reports whether it acted.
+func (w *ResourceWatch) balanceLane(ctx context.Context) (bool, error) {
 	w.lane.Lock()
 	defer w.lane.Unlock()
-	test, testing, err := w.d.Tests.Current()
+	p, err := w.plan(ctx)
 	if err != nil {
-		return false, fmt.Errorf("cannot read the test slot: %w", err)
+		return false, err
 	}
-	running := w.d.Steps.Running()
-	holders := slices.DeleteFunc(slices.Clone(active), func(r domain.Run) bool {
-		return r.Pause.WaitsForLane() || (r.Phase != qaPhase && !slices.Contains(running, r.IssueKey))
-	})
-	w.endGrant(active)
-	if !testing && len(holders) > 0 {
-		i := slices.IndexFunc(active, func(r domain.Run) bool { return r.Pause.WaitsForLane() })
-		stepRuns := slices.ContainsFunc(holders, func(r domain.Run) bool { return slices.Contains(running, r.IssueKey) })
-		if i >= 0 && !stepRuns && active[i].Priority.Before(holders[0].Priority) {
-			return true, w.takeLane(ctx, active[i], holders)
-		}
-	}
-	keep, why := 1, ""
-	switch {
-	case testing:
-		keep, why = 0, fmt.Sprintf("the owner tests %s on the device", test.Repo)
-	case len(holders) > 0:
-		why = fmt.Sprintf("%s is in QA", holders[0].IssueKey)
-	case len(running) > 0:
-		why = fmt.Sprintf("%s runs its tests", running[0])
-	}
-	if testing || why == "" {
-		if err := w.endTools(ctx, active); err != nil {
-			return false, err
-		}
-	}
-	if !testing {
-		if restored, err := w.restoreAfterTest(ctx, active); err != nil || restored {
+	w.endMeters(ctx, p)
+	if !p.testing {
+		if restored, err := w.restoreAfterTest(ctx, p.active); err != nil || restored {
 			return restored, err
 		}
 	}
-	if why == "" {
-		if w.granted != "" {
-			return false, nil
-		}
-		i := slices.IndexFunc(active, func(r domain.Run) bool { return r.Pause.WaitsForLane() })
-		if i < 0 {
-			return false, nil
-		}
-		return true, w.resume(ctx, active[i].IssueKey, "the QA lane is free")
-	}
-	var taken []domain.IssueKey
-	for _, run := range holders[min(keep, len(holders)):] {
-		taken = append(taken, run.IssueKey)
-	}
-	pause := domain.PauseParked
-	if testing {
-		pause = domain.PauseTest
+	if err := w.endTools(ctx, p.active, p.holders); err != nil {
+		return false, err
 	}
 	acted := false
-	for _, run := range active {
-		if run.Pause != domain.PauseLane && !slices.Contains(taken, run.IssueKey) {
+	var ahead []domain.Run
+	for i, run := range p.active {
+		if !run.Pause.WaitsForLane() || run.Pause == domain.PauseTest || slices.ContainsFunc(p.holders, func(h domain.Run) bool { return h.IssueKey == run.IssueKey }) {
 			continue
 		}
-		if err := w.park(ctx, run.IssueKey, pause, why); err != nil {
-			return acted, err
+		why := w.blockedBy(ctx, p, run, p.holders, ahead)
+		if why == "" {
+			if err := w.resume(ctx, run.IssueKey, "the device has the memory for its QA step"); err != nil {
+				return acted, err
+			}
+			w.grants[run.IssueKey] = w.d.Now()
+			p.holders = append(p.holders, run)
+			acted = true
+			continue
 		}
-		acted = true
+		if len(ahead) == 0 && !p.testing {
+			if parked, err := w.makeRoom(ctx, p, run, p.active[i+1:]); err != nil || parked {
+				return true, err
+			}
+		}
+		ahead = append(ahead, run)
 	}
 	return acted, nil
 }
 
-// takeLane parks every holder and starts the waiting run with the higher priority. No other run gets the lane before
-// that run enters QA.
-func (w *ResourceWatch) takeLane(ctx context.Context, waiter domain.Run, holders []domain.Run) error {
-	why := fmt.Sprintf("%s has a higher priority", waiter.IssueKey)
-	for _, run := range holders {
-		if err := w.park(ctx, run.IssueKey, domain.PauseParked, why); err != nil {
-			return err
+// makeRoom parks the QA step of the lowest order that the waiter outranks, also when its red proof or gate runs: a
+// higher priority always gets the memory. One step parks per tick, so the memory it frees shows before the next
+// decision. It reports whether it parked one.
+func (w *ResourceWatch) makeRoom(ctx context.Context, p lanePlan, waiter domain.Run, later []domain.Run) (bool, error) {
+	for _, run := range slices.Backward(later) {
+		if !w.outranks(waiter, run) || !slices.ContainsFunc(p.holders, func(h domain.Run) bool { return h.IssueKey == run.IssueKey }) {
+			continue
+		}
+		return true, w.park(ctx, run.IssueKey, domain.PauseParked, fmt.Sprintf("%s has a higher priority and needs its memory", waiter.IssueKey))
+	}
+	return false, nil
+}
+
+// outranks says whether a has a higher project priority than b, or the same one and a higher issue priority.
+func (w *ResourceWatch) outranks(a, b domain.Run) bool {
+	pa, _ := w.d.Projects.Project(a.Product)
+	pb, _ := w.d.Projects.Project(b.Product)
+	if pa.Priority != pb.Priority {
+		return pa.Priority.Before(pb.Priority)
+	}
+	return a.Priority.Before(b.Priority)
+}
+
+// startQAMeter measures the QA step of key by the memory of its own processes; it spoils the meter of an owner's
+// test that runs, whose figure is the drop of the available memory.
+func (w *ResourceWatch) startQAMeter(ctx context.Context, p lanePlan, key domain.IssueKey) {
+	for k, m := range w.meters {
+		if k.repo != "" {
+			m.spoiled = true
 		}
 	}
-	w.granted, w.grantedAt = waiter.IssueKey, w.d.Now()
-	return w.resume(ctx, waiter.IssueKey, fmt.Sprintf("it takes the QA lane with priority %s", waiter.Priority))
-}
-
-// endGrant frees the lane of a granted run once it holds the lane, waits again, ended, or did not come within
-// grantTimeout.
-func (w *ResourceWatch) endGrant(active []domain.Run) {
-	if w.granted == "" {
+	if _, ok := w.meters[meterKey{run: key}]; ok {
 		return
 	}
-	i := slices.IndexFunc(active, func(r domain.Run) bool { return r.IssueKey == w.granted })
-	if i < 0 || active[i].Phase == qaPhase || active[i].Pause.WaitsForLane() || w.d.Now().Sub(w.grantedAt) > grantTimeout {
-		w.granted = ""
+	i := slices.IndexFunc(p.active, func(r domain.Run) bool { return r.IssueKey == key })
+	if i < 0 || p.active[i].WorktreeBase == "" {
+		return
+	}
+	w.meters[meterKey{run: key}] = &meter{kind: domain.MemoryQA, repos: w.reposOf(ctx, p.active[i]), base: p.active[i].WorktreeBase}
+}
+
+// measure lowers each meter to the available memory now.
+func (w *ResourceWatch) measure(ctx context.Context) {
+	w.lane.Lock()
+	defer w.lane.Unlock()
+	if len(w.meters) == 0 {
+		return
+	}
+	sample, err := w.d.Sampler.Sample(ctx)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msg("cannot read the memory for the QA meters")
+		return
+	}
+	w.lower(sample)
+	w.readQAMeters(ctx)
+}
+
+// readQAMeters raises the meter of each QA step to the memory its processes hold now. The caller holds the lane.
+func (w *ResourceWatch) readQAMeters(ctx context.Context) {
+	for k, m := range w.meters {
+		if m.base == "" {
+			continue
+		}
+		pids, err := w.d.Processes.Under(ctx, m.base)
+		if err == nil {
+			var used uint64
+			if used, err = w.d.Processes.Memory(ctx, pids); err == nil {
+				m.peak = max(m.peak, used)
+				continue
+			}
+		}
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the memory of the QA step of %s", k.run)
 	}
 }
 
-const grantTimeout = 30 * time.Minute
+// lower lowers the meter of each owner's test to the available memory now.
+func (w *ResourceWatch) lower(sample domain.Resources) {
+	for _, m := range w.meters {
+		if m.base == "" {
+			m.low = min(m.low, sample.MemAvailable)
+		}
+	}
+}
+
+// endMeters stores the figure of each meter whose step or test has ended; a spoiled meter stores nothing.
+func (w *ResourceWatch) endMeters(ctx context.Context, p lanePlan) {
+	w.lower(p.sample)
+	w.readQAMeters(ctx)
+	if p.testing && len(p.holders) > 0 {
+		for _, m := range w.meters {
+			if m.base == "" {
+				m.spoiled = true
+			}
+		}
+	}
+	for k, m := range w.meters {
+		ended := k.run != "" && !slices.ContainsFunc(p.holders, func(h domain.Run) bool { return h.IssueKey == k.run })
+		if k.repo != "" {
+			ended = !p.testing || p.test.Repo != k.repo
+		}
+		if !ended {
+			continue
+		}
+		delete(w.meters, k)
+		if m.spoiled {
+			continue
+		}
+		used := m.baseline - min(m.low, m.baseline)
+		if m.base != "" {
+			used = m.peak
+		}
+		peak := figureStep * int((used+figureStep*mib-1)/(figureStep*mib))
+		peak = max(peak, figureStep)
+		for _, repo := range m.repos {
+			old := w.d.Projects.Figure(repo, m.kind)
+			log.Info().Ctx(ctx).Msgf("measured the %s memory of %s: %d MB (stored %d MB)", m.kind, repo, peak, old)
+			if peak <= old {
+				continue
+			}
+			if err := w.d.Projects.Store(repo, m.kind, peak); err != nil {
+				log.Error().Ctx(ctx).Err(err).Msgf("cannot store the %s memory of %s", m.kind, repo)
+			}
+		}
+	}
+}
 
 // park makes the run wait for the lane with no memory in use: its red proof or gate stops, its sessions close and
 // every process left in its worktrees ends. The resume starts the session again from its transcript.
@@ -215,13 +504,15 @@ func (w *ResourceWatch) park(ctx context.Context, key domain.IssueKey, pause dom
 	if err := w.d.Runs.SetPauseHit(ctx, key, w.d.Now()); err != nil {
 		return fmt.Errorf("cannot park run %s: %w", key, err)
 	}
+	delete(w.grants, key)
+	delete(w.meters, meterKey{run: key})
 	w.d.Steps.Stop(key)
 	closeRunSessions(ctx, w.d.Sessions, run)
 	pids, err := w.under(ctx, run)
 	if err != nil {
 		return err
 	}
-	// a detached tool, such as a model server, may serve the lane holder too: it ends with the lane
+	// a detached tool, such as a model server, may serve another QA step too: it ends once no QA step runs
 	tools, err := w.d.Processes.Tools(ctx, run.WorktreeBase)
 	if err != nil {
 		return fmt.Errorf("cannot find the tools of run %s: %w", key, err)
@@ -233,20 +524,20 @@ func (w *ResourceWatch) park(ctx context.Context, key domain.IssueKey, pause dom
 	if err := w.d.Processes.Kill(pids); err != nil {
 		return fmt.Errorf("cannot end the processes of run %s: %w", key, err)
 	}
-	log.Info().Ctx(ctx).Msgf("run %s parked for the QA lane, %d process(es) ended: %s", key, len(pids), why)
-	again := "when the lane is free"
+	log.Info().Ctx(ctx).Msgf("run %s parked, %d process(es) ended: %s", key, len(pids), why)
+	again := "when the device has the memory for it"
 	if pause == domain.PauseTest {
 		again = "when the test ends"
 	}
-	w.say(ctx, run, fmt.Sprintf("⏸️ %s waits for the QA lane: %s. Its session is closed to free the memory, and it starts again %s.", key, why, again))
+	w.say(ctx, run, fmt.Sprintf("⏸️ %s parks: %s. Its session is closed to free the memory, and it starts again %s.", key, why, again))
 	return nil
 }
 
-// endTools ends the detached tools that runs started in their worktrees, such as a model server of a test, once no QA
-// step needs them: the lane is free, or an owner's test took it.
-func (w *ResourceWatch) endTools(ctx context.Context, active []domain.Run) error {
+// endTools ends the detached tools that runs started in their worktrees, such as a model server of a test, of each
+// run that holds no QA step now.
+func (w *ResourceWatch) endTools(ctx context.Context, active, holders []domain.Run) error {
 	for _, run := range active {
-		if run.WorktreeBase == "" {
+		if run.WorktreeBase == "" || slices.ContainsFunc(holders, func(h domain.Run) bool { return h.IssueKey == run.IssueKey }) {
 			continue
 		}
 		tools, err := w.d.Processes.Tools(ctx, run.WorktreeBase)
@@ -277,4 +568,15 @@ func (w *ResourceWatch) restoreAfterTest(ctx context.Context, active []domain.Ru
 		restored = true
 	}
 	return restored, nil
+}
+
+// laneOrder compares two runs for a pressure decision: the run in phase qa first, then lane order.
+func laneOrder(inOrder []domain.Run) func(a, b domain.Run) int {
+	return func(a, b domain.Run) int {
+		if c := cmp.Compare(boolRank(a.Phase != qaPhase), boolRank(b.Phase != qaPhase)); c != 0 {
+			return c
+		}
+		return cmp.Compare(slices.IndexFunc(inOrder, func(r domain.Run) bool { return r.IssueKey == a.IssueKey }),
+			slices.IndexFunc(inOrder, func(r domain.Run) bool { return r.IssueKey == b.IssueKey }))
+	}
 }

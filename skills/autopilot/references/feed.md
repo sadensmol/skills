@@ -23,8 +23,9 @@ wants (`control-room.md` → *Requests*). A question gets an answer in the threa
 app starts a test and no issue. Only work that the owner clearly asks for creates issues. Each one starts a run
 at once, or waits until the issues it depends on are done. When the wish is not clear, the control room asks in the
 thread. Until a run starts in the thread or a test starts, each owner reply in the thread goes to `auto main` too.
-Each owner reply in the thread of a run that has ended goes to `auto main` as well: a question gets an answer there,
-and a bug or missed work becomes a new follow-up issue that runs in its own thread.
+Each reply in the thread of a run that has ended is a bug of that run: the service adds it to the issue's
+description as the next `## Bug <n>`, moves the issue back to its start status and starts the run again in the same
+thread. A later reply goes to that new run, as any reply to an active run does.
 
 ## Who writes what
 
@@ -39,7 +40,7 @@ and a bug or missed work becomes a new follow-up issue that runs in its own thre
 | `Could not pass this message to the control room, so nothing was done: <error>. …` | the service | a top-level message, or a reply in its thread, while `auto main` is not there |
 | `⛔ <KEY> is stuck: <reason>. Resume it from the control room when it is fixed.` | the service | a loop passes its cap, or `autopilot status <KEY> blocked` (no reason then) |
 | `<KEY> is stuck: <cause>. Fix it, then reply `+"`retry`"+` in this thread; a restart of the service retries it too.`, with an @mention and the same cause as an issue comment, when the run session cannot start, never gets a terminal or exits before it starts work. The run stays active | the service | — |
-| `▶️ Follow-up <KEY> <url> started in its own thread.` in the thread of an ended run | the service | `autopilot request-issue <id> "<title>"` for a reply in that thread |
+| `🐞 Bug added to <KEY> as bug <n>. The task is reopened, and its run starts again.`, then a new card with **Cancel**, in the thread of an ended run | the service | any reply in that thread |
 | `❓ <KEY> needs you: <question>`, one `• <label>` line per option, then `Reply in this thread.`, with an @mention | the service | `autopilot ask` |
 | `✅ PR ready: <url>`, with an @mention, a **Review** link, a **Merge** button (owner only) and, when the repo has a `test` key, a **Test** button (*Test a PR*). When the gate verdict has manual checks: `Check by hand before you merge:` and one `• <check>` line each | the service | `autopilot pr <KEY> <url>` |
 | `🔁 Rework done (<short SHA>): <what changed>`, the PR link, with an @mention, the manual checks and a new card: **Review**, **Merge** and, when the repo has a `test` key, **Test**. The old card shows `Replaced by a newer version below.`, and its test is closed | the service | `autopilot rework <KEY> <url> "<what changed>"`, after each pushed PR round |
@@ -49,7 +50,8 @@ and a bug or missed work becomes a new follow-up issue that runs in its own thre
 | `🚫 <KEY> canceled.` | the service | the owner's **Cancel** click |
 | `🚫 PR closed without a merge: <url>` | the service | — |
 | `✅ <KEY> done. Deploy it by hand: <manual text>.`, after the merge, when every merged repo has a `manual` deploy | the service | — |
-| `✅ <KEY> is live (<short SHA>). Ready to test.`, when the deploy job passed and the deploy check exits 0 for every merged repo. With more than one repo: `(<repo> <short SHA>, …)` | the service | — |
+| `✅ <KEY> is live (<short SHA>). Ready to test.`, when the deploy job passed and the deploy check exits 0 for every merged repo. With more than one repo: `(<repo> <short SHA>, …)`. Each merged repo with a `test` key gets a **Test** button: it starts the default branch test in this thread, or shows the busy card when another test runs. With `auto_test` on for the project the line ends `The test starts now.` and has no button: the service starts the test of the first such repo at once, and its card has **Open app** and **Stop test**. A test that cannot start gets a line with the **Test** button | the service | — |
+| `✅ PR ready: <url>` and `Auto merge is on: merging it now.`, with no buttons and no @mention, when `auto_merge` is on for the project. The service merges the PR at once; a failed merge is told as for a **Merge** click | the service | `autopilot pr <KEY> <url>` or `autopilot rework …` |
 | `⛔ <KEY> is stuck: deploy of <repo> failed: <job url>.` (or `failed: job was skipped.`) when the deploy job fails again after its rerun (*Deploy recovery*), or `… not live after <n> minutes.` when the deploy is not live within its `timeout_minutes` | the service | — |
 | A failed **Merge** click: `could not merge <url>: <error>`. A conflict with the base branch is no failure: the card shows `Merging once the run resolves the conflict with the base branch…`, and the service merges the PR when it is clean and green | the service | — |
 | `🧪 Test of <repo> is up: <url>`, with a **Stop test** button | the service | the owner's **Test** click |
@@ -64,7 +66,7 @@ and a bug or missed work becomes a new follow-up issue that runs in its own thre
 | `Could not pass this reply to the control room, so nothing was filed: <error>. …` | the service | a `test` thread reply while `auto main` is not there |
 | `🔧 <KEY>: merged a fix for the default branch: <url>`, when the checks of the control room's fix PR passed and the service merged it | the service | `autopilot merge-fix <KEY> <url>` (`control-room.md` → *Faults*) |
 | A stop note | the run session | `autopilot post <KEY> "<reason>"` (*Notes*) |
-| An `answer.wav` audio file after the text answer to an owner voice message: the control room's answer, or the run session's next post after a voice reply in the run thread | the service | `voice` in the settings (`service/docs/setup.md` → *Voice messages*) |
+| An `answer.wav` audio file after the text answer to an owner voice message, spoken in the language of the answer: the control room's answer, or the run session's next post after a voice reply in the run thread | the service | `voice` in the settings (`service/docs/setup.md` → *Voice messages*) |
 | `Voice messages are off, …`, `No speech found in the voice message, …`, `Could not transcribe the voice message, …: <error>` | the service | an owner voice message it cannot turn into text |
 | `Voice answer failed: <error>` | the service | a voice answer it could not speak or upload; the text answer is posted |
 
@@ -107,7 +109,8 @@ cannot tell a question from a bug, so it types each thread reply other than `fix
 why it is one. The first bug creates one Linear issue, `Bugs found testing <repo> on <default branch>`, in the
 project's Todo status. Each later bug is appended to its description as the next `## Bug <n>` section, so the run
 reads every bug. Each bug gets a card with its summary, the reason it is a bug, and two buttons. **Fix** (or the
-thread reply `fix`) stops the test and starts a normal run on that issue, in the same thread. **Cancel** cancels the
+thread reply `fix`) stops the test and starts a normal run on that issue, in the same thread. With `auto_fix` on for the project, the
+service does that as soon as the bug is filed: its card says `Auto fix` and has no buttons. **Cancel** cancels the
 issue in Linear and keeps the test running; the next bug starts a new issue. A click on the card of an issue that is
 canceled, or whose fix runs already, does nothing and says so on the card. From then on the thread is the run's feed. A `test` message that finds the device busy ends there.
 
@@ -156,9 +159,10 @@ while the run works, and while a merged run waits for its deploy. Every end of t
 it: a done or live line, a stuck deploy, a PR closed without a merge, a cancel and a failed
 start. A done or live run gets ✅ (`white_check_mark`); a stuck deploy gets ❌ (`x`).
 
-The service adds 👀 (`eyes`) to each owner message in the thread of an active run. It shows
-the owner that the service read the message. A message that answers no open ask goes to
-the run session, which answers it in the thread.
+The service adds 👀 (`eyes`) to each owner message in a project channel, top-level or in a thread,
+as its first step, before any slow work such as a voice transcript or the control room's decision. It shows
+the owner that the service read the message. A message in the thread of an active run that answers no open ask
+goes to the run session, which answers it in the thread.
 
 ## Notes
 

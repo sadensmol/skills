@@ -22,6 +22,8 @@ const (
 	// default branch test that found the device busy.
 	ReplaceTestAction     = "replace-test"
 	ReplaceMainTestAction = "replace-main-test"
+	// StartMainTestAction starts the default branch test of a repo in the thread of a run that is live.
+	StartMainTestAction = "start-main-test"
 	// FixBugsAction and CancelBugsAction act on the bug issue of a test thread.
 	FixBugsAction    = "fix-bugs"
 	CancelBugsAction = "cancel-bugs"
@@ -87,6 +89,43 @@ func (p *Poster) Thread(ctx context.Context, channelID, threadTS, text string) e
 	}
 	if _, _, err := p.api.PostMessageContext(ctx, channelID, opts...); err != nil {
 		return fmt.Errorf("cannot post text to slack channel %s: %w", channelID, err)
+	}
+	return nil
+}
+
+// LiveCard is the live line of a run, with one Test button for each repo of the run that has a test.
+type LiveCard struct {
+	ThreadTS string
+	Text     string
+	// TestRepos get a Test button each; its value is "<thread ts> <repo>".
+	TestRepos []string
+}
+
+// LiveCard posts the live line of a run to its thread; with no test repo it is plain text.
+func (p *Poster) LiveCard(ctx context.Context, channelID string, c LiveCard) error {
+	if len(c.TestRepos) == 0 {
+		return p.Thread(ctx, channelID, c.ThreadTS, c.Text)
+	}
+	buttons := make([]slack.BlockElement, 0, len(c.TestRepos))
+	for _, repo := range c.TestRepos {
+		label := testButtonText
+		if len(c.TestRepos) > 1 {
+			label = fmt.Sprintf("%s %s", testButtonText, repo)
+		}
+		buttons = append(buttons, slack.NewButtonBlockElement(StartMainTestAction, fmt.Sprintf("%s %s", c.ThreadTS, repo),
+			slack.NewTextBlockObject(slack.PlainTextType, label, false, false)).WithStyle(slack.StylePrimary))
+	}
+	if _, _, err := p.api.PostMessageContext(ctx, channelID,
+		slack.MsgOptionText(Escape(c.Text), false),
+		slack.MsgOptionBlocks(
+			slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, Escape(c.Text), false, false), nil, nil),
+			slack.NewActionBlock("live-actions", buttons...),
+		),
+		slack.MsgOptionDisableLinkUnfurl(),
+		slack.MsgOptionDisableMediaUnfurl(),
+		slack.MsgOptionTS(c.ThreadTS),
+	); err != nil {
+		return fmt.Errorf("cannot post the live line to thread %s: %w", c.ThreadTS, err)
 	}
 	return nil
 }
@@ -308,19 +347,37 @@ func (p *Poster) Permalink(ctx context.Context, channelID, ts string) (string, e
 }
 
 // Message returns the text and the author of one top-level message.
-func (p *Poster) Message(ctx context.Context, channelID, ts string) (text, userID string, err error) {
+func (p *Poster) Message(ctx context.Context, channelID, ts string) (Message, error) {
 	resp, err := p.api.GetConversationHistoryContext(ctx, &slack.GetConversationHistoryParameters{
 		ChannelID: channelID, Latest: ts, Oldest: ts, Inclusive: true, Limit: 1,
 	})
 	if err != nil {
-		return "", "", fmt.Errorf("cannot read slack message %s in %s: %w", ts, channelID, err)
+		return Message{}, fmt.Errorf("cannot read slack message %s in %s: %w", ts, channelID, err)
 	}
 	for _, m := range resp.Messages {
 		if m.Timestamp == ts {
-			return m.Text, m.User, nil
+			out := Message{Text: m.Text, UserID: m.User}
+			for _, f := range m.Files {
+				out.Files = append(out.Files, File{Name: f.Name, Mimetype: f.Mimetype, URL: f.URLPrivateDownload})
+			}
+			return out, nil
 		}
 	}
-	return "", "", fmt.Errorf("cannot read slack message %s in %s: %w", ts, channelID, errNoMessage)
+	return Message{}, fmt.Errorf("cannot read slack message %s in %s: %w", ts, channelID, errNoMessage)
+}
+
+// Message is a channel message that Poster.Message read back.
+type Message struct {
+	Text   string
+	UserID string
+	Files  []File
+}
+
+// File is a file attached to a Message.
+type File struct {
+	Name     string
+	Mimetype string
+	URL      string
 }
 
 // Download reads a file attached to a message. Without the files:read scope Slack answers with its
@@ -452,7 +509,7 @@ type BugCard struct {
 // BugCard posts the card of a bug in its test thread and returns its ts.
 func (p *Poster) BugCard(ctx context.Context, channelID string, c BugCard) (string, error) {
 	_, ts, err := p.api.PostMessageContext(ctx, channelID,
-		slack.MsgOptionText(Escape(bugCardText(c)), false),
+		slack.MsgOptionText(Escape(c.Text()), false),
 		slack.MsgOptionBlocks(bugCardBlocks(c)...),
 		slack.MsgOptionTS(c.ThreadTS),
 		slack.MsgOptionDisableLinkUnfurl(),
@@ -479,7 +536,8 @@ func (p *Poster) CloseBugCard(ctx context.Context, channelID, ts, text, state st
 	return nil
 }
 
-func bugCardText(c BugCard) string {
+// Text is the plain text of the card, the one CloseBugCard redraws it from.
+func (c BugCard) Text() string {
 	return fmt.Sprintf("Bug %d added to %s: %s. Why it is a bug: %s.", c.Number, c.IssueKey, c.Summary, c.Why)
 }
 

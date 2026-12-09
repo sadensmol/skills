@@ -252,7 +252,8 @@ const ownerMessageLine = "autopilot owner message on %[1]s: answer it in at most
 // reaction. It answers the open ask, when there is one; else it goes to the run session, which answers it in the thread.
 func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error {
 	text := strings.TrimSpace(m.Text)
-	if m.UserID != a.d.OwnerID || text == "" {
+	// any person in the channel may answer: only people with access to the channel can write there
+	if m.UserID == "" || text == "" {
 		return nil
 	}
 	run, err := a.d.Runs.FindByRequest(ctx, m.ChannelID, m.ThreadTS)
@@ -272,7 +273,7 @@ func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error 
 	defer a.lockRun(run.IssueKey)()
 	ask, err := a.d.Asks.FindOpen(ctx, run.IssueKey)
 	if errors.Is(err, domain.ErrNotFound) {
-		line := fmt.Sprintf(ownerMessageLine, run.IssueKey, strings.Join(strings.Fields(text), " "), spokenNote(m))
+		line := fmt.Sprintf(ownerMessageLine, run.IssueKey, strings.Join(strings.Fields(text), " "), spokenNote(m)+languageNote(m))
 		if err := a.d.Waker.Deliver(ctx, run.IssueKey, line); err != nil {
 			return fmt.Errorf("cannot send the owner's message to run %s: %w", run.IssueKey, err)
 		}

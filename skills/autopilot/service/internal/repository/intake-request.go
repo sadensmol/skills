@@ -67,6 +67,26 @@ SELECT state, issue_id, issue_key, issue_title, issue_url, test_repo FROM intake
 	return req, nil
 }
 
+// Deciding returns the messages that wait for the control room's decision and were taken in since the time given.
+func (r *IntakeRequest) Deciding(ctx context.Context, since time.Time) ([]domain.IntakeRequest, error) {
+	rows, err := r.db.QueryContext(ctx, `
+SELECT channel_id, request_ts FROM intake_request WHERE state = ? AND test_repo = '' AND updated_at >= ? ORDER BY created_at`,
+		domain.IntakeDeciding, formatTime(since))
+	if err != nil {
+		return nil, fmt.Errorf("cannot list the requests that wait for a decision: %w", err)
+	}
+	defer rows.Close()
+	var out []domain.IntakeRequest
+	for rows.Next() {
+		req := domain.IntakeRequest{State: domain.IntakeDeciding}
+		if err := rows.Scan(&req.ChannelID, &req.RequestTS); err != nil {
+			return nil, fmt.Errorf("cannot read a request that waits for a decision: %w", err)
+		}
+		out = append(out, req)
+	}
+	return out, rows.Err()
+}
+
 // SetIssue records the created issue and moves the row to IntakeIssued.
 func (r *IntakeRequest) SetIssue(ctx context.Context, channelID, requestTS string, issue domain.IntakeIssue, now time.Time) error {
 	result, err := r.db.ExecContext(ctx, `

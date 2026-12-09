@@ -10,9 +10,10 @@ import (
 	"github.com/sadensmol/autopilot/internal/slackpost"
 )
 
-// BlockActions takes a button click after the ack; only the owner in a served channel counts.
+// BlockActions takes a button click after the ack; a click of any person in a served channel counts: only people
+// with access to the channel see its buttons.
 func (h *Handler) BlockActions(ctx context.Context, cb slack.InteractionCallback) {
-	if cb.User.ID != h.ownerID || !h.served(cb.Channel.ID) {
+	if cb.User.ID == "" || !h.served(cb.Channel.ID) {
 		log.Ctx(ctx).Info().Msgf("ignored a click of user %s in %s", cb.User.ID, cb.Channel.ID)
 		return
 	}
@@ -80,6 +81,19 @@ func (h *Handler) BlockActions(ctx context.Context, cb slack.InteractionCallback
 				defer cancel()
 				if err := h.intake.ReplaceMainTest(workCtx, click); err != nil {
 					log.Ctx(workCtx).Error().Err(err).Msgf("cannot replace the running test with the default branch test of %s in thread %s", click.Repo, click.ThreadTS)
+				}
+			})
+		case slackpost.StartMainTestAction:
+			threadTS, repo, ok := strings.Cut(action.Value, " ")
+			if !ok {
+				continue
+			}
+			click := ReplaceMainTestClick{ThreadTS: threadTS, Repo: repo, ChannelID: cb.Channel.ID}
+			h.pending.Go(func() {
+				workCtx, cancel := context.WithTimeout(h.background, workTimeout)
+				defer cancel()
+				if err := h.intake.StartMainTest(workCtx, click); err != nil {
+					log.Ctx(workCtx).Error().Err(err).Msgf("cannot start the default branch test of %s in thread %s", click.Repo, click.ThreadTS)
 				}
 			})
 		case slackpost.StopTestAction:

@@ -71,6 +71,15 @@ func (s *Steps) Drain(ctx context.Context) error {
 	}
 }
 
+// Undrain ends a drain that did not lead to a restart, so red proofs and gates start again.
+func (s *Steps) Undrain() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.drains > 0 {
+		s.drains--
+	}
+}
+
 // track registers a step; it refuses one while a restart drains the steps.
 func (s *Steps) track(ctx context.Context, key domain.IssueKey) (context.Context, func(), bool) {
 	s.mu.Lock()

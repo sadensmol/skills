@@ -245,12 +245,21 @@ func (s *AskTestSuite) TestAgtermTextFieldAnswer() {
 	s.Equal("Sky", got.Answer)
 }
 
-func (s *AskTestSuite) TestNonOwnerAndOtherThreadRepliesAreIgnored() {
+func (s *AskTestSuite) TestAChannelMemberAnswersTheAsk() {
+	ask := s.open("Which database?")
+	member := s.ownerReply("pg")
+	member.UserID = "U-MEMBER"
+
+	s.Require().NoError(s.uc.ThreadReply(s.Ctx, member))
+
+	stored, err := s.asks.Find(s.Ctx, ask.ID)
+	s.Require().NoError(err)
+	s.Equal("pg", stored.Answer)
+}
+
+func (s *AskTestSuite) TestOtherThreadAndEmptyRepliesAreIgnored() {
 	ask := s.open("Which database?")
 
-	stranger := s.ownerReply("pg")
-	stranger.UserID = "U-STRANGER"
-	s.Require().NoError(s.uc.ThreadReply(s.Ctx, stranger))
 	elsewhere := s.ownerReply("pg")
 	elsewhere.ThreadTS = "1700009999.000000"
 	s.Require().NoError(s.uc.ThreadReply(s.Ctx, elsewhere))
@@ -306,11 +315,11 @@ func (s *AskTestSuite) TestOwnerReplyThatAnswersTheAskGetsTheSeenReaction() {
 	s.Equal([]SlackReaction{{Method: "add", Name: slackpost.ReactionSeen, Channel: askChannelID, TS: "1700001500.000100"}}, s.slack.Reactions())
 }
 
-func (s *AskTestSuite) TestNonOwnerReplyGetsNoReaction() {
-	stranger := s.ownerReply("hello")
-	stranger.UserID = "U-STRANGER"
+func (s *AskTestSuite) TestAReplyWithoutAUserGetsNoReaction() {
+	nobody := s.ownerReply("hello")
+	nobody.UserID = ""
 
-	s.Require().NoError(s.uc.ThreadReply(s.Ctx, stranger))
+	s.Require().NoError(s.uc.ThreadReply(s.Ctx, nobody))
 
 	s.Empty(s.slack.Reactions())
 }

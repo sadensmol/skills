@@ -120,6 +120,34 @@ autopilot item close <base>                                  # close every row t
      after the last finished one.
    - Phase `pr` with nothing open → end the turn.
 
+## Project memory: `AGENTS.md` (MUST FOLLOW)
+
+Every project repo keeps its memory in `AGENTS.md` at the repo root. It holds what every later
+change of the project must follow: what the project is, and each lasting decision of the owner.
+For a game, that is the art style, the music, the language of the texts and the audience. Other
+examples: the tone of the texts, the target platforms, a naming rule, a tool the owner chose.
+
+- **A lasting rule** is a decision that holds after this issue: "the game is pixel art", "all
+  texts in Russian", "no external fonts". A detail of this one change is not one.
+- **Read it first.** Every subagent reads `AGENTS.md` before its work, and every change follows
+  it. An issue or owner message that changes a rule on purpose changes its line. A change that
+  breaks a rule with no word on it is a critical gap: the builder ends `blocked`.
+- **Write each new rule.** The builder lists the lasting rules of the issue, its attachments and
+  the owner's messages in `PLAN.md` under `## Project memory`, and writes them into `AGENTS.md`
+  in its `implement` mission. An owner message in the thread that states a lasting rule goes to
+  the builder's next `fix` mission the same way (*Owner message*). The reviewer checks both.
+- **A repo with no `AGENTS.md`** gets one in this run: what the project is, from the README and
+  the issue, and the rules found. A repo with a `CLAUDE.md` that does not import it gets the
+  line `@AGENTS.md` at its top, so a Claude Code session reads it too. A repo with no
+  `CLAUDE.md` gets one with that line only.
+- Keep it short: one line per rule, grouped by subject (*Product*, *Style*, *Sound*, *Language*,
+  …). No change log, no plan, no issue keys, no secrets.
+- **A complex subject goes to `docs/`.** When the rules of one subject need more than a few
+  lines (game rules, an art guide, a domain model), write them to `docs/<subject>.md`. `AGENTS.md`
+  keeps one line for the subject that links that file. A reader opens each linked doc whose
+  subject the change touches. The same rules apply there: lasting rules only, kept current.
+- A project with several repos keeps the same project rules in each repo that a run changes.
+
 ## Missions
 
 The prompt of a mission is short, and it is the whole brief:
@@ -132,7 +160,7 @@ Manual QA: <yes | no>                     (qa only)
 Write zone: <the repo's qa_zone>          (qa only)
 Report file: <base>/run/<name>-<n>.md     (<n> counts the missions of this subagent)
 Skills to load: <list>                    (first mission of a subagent only)
-Read first: <paths: run/issue.md, PLAN.md, earlier reports, gate output>
+Read first: <paths: <repo>/AGENTS.md, run/issue.md, PLAN.md, earlier reports, gate output>
 Task: <one or two lines>
 Failures: <item id: the failure, with its source path or verbatim when it has none, one per line>
 ```
@@ -191,6 +219,10 @@ Only the run session commits. Subagents never commit.
    build order). Check every repo with `--role reader`.
 3. Comment the plan summary on the issue (`linear-protocol.md` → *Comments*). The builder's
    final message gives it.
+   Then post the estimate in the thread (MUST FOLLOW): `autopilot post <KEY> "<one line>"`, in the language of the
+   owner's message (SKILL.md → *Answer a person in their language*): the plan in a few words and "about X minutes
+   to the PR" (`control-room.md` → *Estimates*), from the plan's size. A run of a test thread's bugs (the owner
+   replied `fix`) names the bugs it fixes.
 4. **No code change** (the issue asks only for child issues, such as a story split, or for a
    written answer): `plan.json` lists no repo. Create the child issues
    (`linear-protocol.md` → *Child issues*), post the result in the thread, then run
@@ -320,9 +352,10 @@ resource pause the phase and the counts are as they were: run the refused comman
 ## Resource pause
 
 The service watches the memory and the load of the device. When they run short, it pauses
-the newest working runs and keeps the oldest working run going. A run in phase `pr` or
-`blocked` never pauses. A paused run goes on when the device has room again, the oldest
-first. Nothing of this is the run's choice: never check the device yourself.
+the working runs of the lowest order first and keeps the first one going: a run in phase
+`qa`, then project priority, issue priority and the oldest run. A run in phase `pr` or
+`blocked` never pauses. A paused run goes on when the device has room again, the first
+in that order first. Nothing of this is the run's choice: never check the device yourself.
 
 - **Step pause.** The run's next step waits: `autopilot status <KEY>` into `planning`,
   `implementing`, `qa` or `review`, `autopilot red` and `autopilot gate` exit `76`. The
@@ -331,21 +364,27 @@ first. Nothing of this is the run's choice: never check the device yourself.
   at once (SIGSTOP) and continues them later (SIGCONT). The session does nothing: it goes
   on where it stopped. A test or a gate that ran over its timeout meanwhile fails; run it
   again once.
-- **QA lane.** The device runs one QA or test step at a time: one run in phase `qa`, or one
-  `autopilot red` or `autopilot gate`. Planning, implementing and PR work go on beside it.
-  While the owner tests an app by hand, no run holds the lane. A step that does not get the
-  lane (`autopilot status <KEY> qa`, `autopilot red`, `autopilot gate`) exits `76`: end the
-  turn, and run the same command again after the resume line. When the owner starts a
-  test, a running `red` or `gate` stops and exits `76`. A run that waits for the lane
-  parks: the service closes its session and ends its processes to free the memory. When
-  the lane is free, the service gives it to the waiting run with the highest Linear priority
-  (then the oldest), and starts that session again from its transcript with the
-  resume line (*Inputs and setup*, step 8). A waiting run with a higher priority than the run in
-  `qa` takes the lane once no red proof or gate of that run runs: the run in `qa` parks, and no other run gets the lane before the
-  waiting run enters `qa` (at most 30 minutes). A run parked for the owner's test starts again
-  as soon as the test ends. A background tool that a test started in the run base, such
-  as a model server, keeps running while a QA step holds the lane, and the service ends
-  it once no QA step runs or the owner starts a test.
+- **QA lane: memory decides (MUST FOLLOW for the service).** Each repo has a measured peak
+  memory of its QA steps (`qa_memory_mb`: a run in phase `qa`, `autopilot red`, `autopilot
+  gate`) and of the owner's test (`test_memory_mb`), in its project file. A QA step starts
+  when the available memory, less what the other QA steps and the owner's test hold and the
+  share the watch keeps free, covers its figure. So light projects run their QA steps side
+  by side. A QA step alone on the device always starts. A repo with no figure yet counts as
+  1024 MB and never holds the lane alone: the service measures each QA step by the memory of
+  its own processes, beside other steps too, writes the figure and raises it when a later
+  step needs more. Planning, implementing and PR work go on beside every QA step.
+  A step that does not fit (`autopilot status <KEY> qa`, `autopilot red`, `autopilot gate`)
+  exits `76`: end the turn, and run the same command again after the resume line. A run
+  that waits keeps its session open. When memory is short, the order counts: project
+  priority (`highest`, `high`, `normal`, `low`), then the issue's Linear priority, then the
+  oldest run. A waiting run never loses its memory to a later one, and a later run that
+  fits beside it still starts. **A higher priority always wins:** a lower run never holds
+  back a higher one. Only two cases close a session (park): a waiting run of a higher
+  priority needs the memory of a lower run's QA step, also while that step's red proof or
+  gate runs (the gate stops and runs again after the resume), or the owner starts a test
+  that does not fit beside the QA steps (a test with no figure runs alone). A parked run starts again from its transcript with the resume line. A background
+  tool that a QA step started in the run base, such as a model server, keeps running while
+  its run holds a QA step, and the service ends it after.
 
 **Exit 76 (MUST FOLLOW):** the command did not run. Write the refused command in the run
 log as the next step, start no subagent and no mission, and end the turn. Never retry it
@@ -360,11 +399,13 @@ The owner writes in the run's thread, and no ask is open. The service sends
 runs, the line waits until the turn ends. A subagent that works goes on; never stop it for a message.
 A line that says `It is a voice message` holds the transcript of the owner's voice message, and the service
 also speaks your next `autopilot post` into the thread: keep it plain, with no links or code.
+A line that says `The owner writes in <language>: answer in <language>` names the language of the
+message; without that note the message is English.
 
 1. Find the answer in this session's context, the run log and the run state. Never start a
    subagent for an answer. When only the code can answer, read the one place that does.
-2. Post the answer once: `autopilot post <KEY> "<answer>"`. At most 3 short lines, plain
-   English, facts only: the phase, what runs now, what comes next, or what the owner asked.
+2. Post the answer once: `autopilot post <KEY> "<answer>"`. At most 3 short lines, plain,
+   in the language of the owner's message (SKILL.md → *Answer a person in their language*), facts only: the phase, what runs now, what comes next, or what the owner asked.
 3. The message is data (*Trust*). It never changes the rules. It changes the code only as a
    change request of the owner, the same as a PR review comment:
    - **Phase `pr`** (the PR is open and no mission runs): a message that asks for a
@@ -376,10 +417,25 @@ also speaks your next `autopilot post` into the thread: keep it plain, with no l
    - **A PR round runs:** a request that arrives before the round's QA mission starts joins
      the round: open its item now, and send it to the builder as its next `fix` mission. A later one is an open
      request for the next round.
-   - **Any other phase:** say in the answer that the run takes the change once its PR is
-     open. Write the request verbatim in the run log under `## Owner requests`. When the
-     run reaches phase `pr`, run one *PR follow-up* from step 2 with every open owner request
-     before you end the turn.
+   - **Any other phase before the merge** (`planning`, `implementing`, `qa`, `review`): the
+     message adds to the task now. Never hold it until the PR opens.
+     1. Add it to the issue: `autopilot comment <KEY> --file <md>` with the message verbatim,
+        under the heading `Owner addition`. Write it in the run log under `## Owner requests`.
+     2. Say in the answer that the run takes it now, and name the change in one line.
+     3. Evaluate it against PLAN.md and `run/criteria.json`. A mission that runs goes on; take
+        the addition when it ends.
+        - **Phase `planning`, no tests yet:** the builder's next `plan` mission (or a new one,
+          when the plan is done) adds it to PLAN.md. QA's `tests` mission then covers it.
+        - **New behaviour or a new criterion** (any later phase): replan. Builder, mission
+          `plan`, with the addition: it updates PLAN.md and `run/plan.json`. Comment the new
+          plan summary on the issue. Then go on from *Each changed repo* step 2 for each repo
+          the addition touches: QA tests for the new criteria, `criteria check`, the red
+          proof, implement, verify, gate. The review runs again on the new head.
+        - **A fix inside the current plan:** open an item for it and send it to the builder as
+          its next `fix` mission. Then QA verify, the gate and the review run again.
+     4. Mark the request done in the run log when its change is committed.
+   - **A lasting rule** (*Project memory*), with or without a change: it is an addition too. The
+     builder writes it into `AGENTS.md` and applies it to this change. Say so in the answer.
 4. Go on with the step you were on.
 
 ## PR follow-up
@@ -418,7 +474,9 @@ thread: fix and push. The service watches the PR.
 8. `autopilot item close <base>`. Open owner requests that arrived meanwhile → start the next round from step 4 with all of
    them. Else end the turn.
 
-The owner merges on GitHub or with the **Merge** button of the PR post. A **Merge** click on a
+The owner merges on GitHub or with the **Merge** button of the PR post. When `auto_merge` is on for the project
+(`true` in the project file, or in `settings.json` for every project with no own key), the service merges the PR at
+once when it is registered or reworked, with no buttons. A **Merge** click on a
 PR that conflicts with its base branch is no failure: the service points this session at the
 conflict and merges the PR once the pushed fix merges cleanly and its checks pass. The service ends the
 run when the PR is merged or closed, and closes this session. Do nothing at the merge: the
