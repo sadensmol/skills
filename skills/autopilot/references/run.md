@@ -104,7 +104,12 @@ autopilot item close <base>                                  # close every row t
    the repo, the mission, the subagent id, the commit SHA or the verdict. Read it first after a pause.
 8. **A restarted run session.** The service starts the run session again in the same run
    base when the old one died (a service start in a working phase, the owner's `retry` reply, or
-   a line that arrives while a run waits for a person). In Claude Code it resumes the old
+   a line that arrives while a run waits for a person), and when a working run made no progress
+   for 30 minutes: its screen, the files of the run base, its Claude Code transcripts (subagents
+   included) and the cpu time of its processes all stayed the same. A run that waits for a
+   person, a pause or its own red proof or gate is never restarted. The stalled session closes,
+   the processes it left in the run base end, and the new session resumes the transcript. After
+   3 restarts in a row with no progress the service asks the owner in the thread. In Claude Code it resumes the old
    conversation when its transcript exists, with the line `autopilot restarted <KEY>: continue
    the run`; else it starts a new one with `/autopilot run <KEY>`. At a service start it also
    types that line into a run session that still lives and shows its prompt.

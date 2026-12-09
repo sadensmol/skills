@@ -539,6 +539,32 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Board:      board,
 	})
 	starter.ReviveStuck(ctx, served)
+	// a run session that makes no progress starts again from its transcript
+	stallWatch := usecase.NewStallWatch(usecase.StallWatchData{
+		Runs:           repository.NewRun(db),
+		Sessions:       agtermClient,
+		Processes:      proc.New(),
+		Steps:          steps,
+		Asks:           repository.NewAsk(db),
+		Starter:        starter,
+		ClaudeProjects: claudeProjects(),
+		Products:       served,
+		Tick:           stallTick,
+		Quiet:          stallQuiet,
+		CPUBudget:      stallCPUBudget,
+		MaxRestarts:    stallMaxRestarts,
+		Now:            timeNow,
+		Sleep:          sleepContext,
+	})
+	stallCtx, stopStall := context.WithCancel(ctx)
+	stallDone := make(chan error, 1)
+	go func() { stallDone <- stallWatch.Run(stallCtx) }()
+	defer func() {
+		stopStall()
+		if err := <-stallDone; err != nil && !errors.Is(err, context.Canceled) {
+			log.Error().Err(err).Msg("the stall watch stopped with an error")
+		}
+	}()
 	// the open requests live in memory: a restart hands the undecided ones to the control room again
 	go func() {
 		if err := intake.RecoverRequests(ctx); err != nil {
@@ -665,6 +691,15 @@ const (
 	heartbeatTick     = time.Minute
 	// waitTick is the pause between two checks of the issues that wait for their blockers.
 	waitTick = time.Minute
+	// stallTick is the pause between two looks for run sessions that make no progress.
+	stallTick = time.Minute
+	// stallQuiet is how long a working run may show no change of its screen, its files and its cpu time before its
+	// session starts again.
+	stallQuiet = 30 * time.Minute
+	// stallCPUBudget is the cpu time the processes of a working run use in stallQuiet at least.
+	stallCPUBudget = 30 * time.Second
+	// stallMaxRestarts is how many restarts in a row with no progress come before the owner is asked.
+	stallMaxRestarts = 3
 	// controlQueueTick is the pause between two looks at the control room for the next queued line.
 	controlQueueTick = 3 * time.Second
 	// resourceTick is one minute, the window of the load average that the resource watch reads.

@@ -364,8 +364,6 @@ func (w *ResourceWatch) balanceLane(ctx context.Context) (bool, error) {
 				return true, err
 			}
 		}
-		log.Debug().Ctx(ctx).Msgf("run %s keeps waiting for the QA lane: %s (ahead %s, holders %s, testing %t)",
-			run.IssueKey, why, keysOf(ahead), keysOf(p.holders), p.testing)
 		ahead = append(ahead, run)
 	}
 	return acted, nil

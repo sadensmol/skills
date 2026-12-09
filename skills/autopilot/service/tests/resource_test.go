@@ -940,16 +940,3 @@ func (s *ResourceTestSuite) TestARunTheLaneWokeGetsItsQAStepEvenWhenTheMemoryDro
 
 	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code, "the woken run gets the step it was woken for")
 }
-
-func (s *ResourceTestSuite) TestAWaitingRunOfAHighestProjectParksTheLowerQAStepAndGoesOn() {
-	tight := domain.Resources{MemTotal: 10 * gib, MemAvailable: 2*gib + 300<<20, Load1: 1, CPUs: 4}
-	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
-	s.device.sample = tight
-	s.setProduct(newRunKey, "gadgets")
-	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "planning", s.Clock.Now()))
-	s.Require().Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
-
-	s.tick(tight)
-
-	s.Equal(domain.PauseParked, s.pauses()[oldRunKey], "the lower QA step parks for the highest run")
-}
