@@ -79,7 +79,7 @@ func goMutateCommand(_ context.Context, d Dirs, files []string) (string, error) 
 		// --diff mutates only the changed lines: a whole file of mutants, each running the whole suite, outlasts any
 		// time box. gremlins matches the paths of `git diff` against the module folder, so diff.relative makes git
 		// print them from there when the module is a subfolder of the repo.
-		cmd.WriteString("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.relative GIT_CONFIG_VALUE_0=true ")
+		cmd.WriteString(gitDiffRelative + " ")
 		diff = " --diff " + quote(d.Base)
 	}
 	cmd.WriteString(fmt.Sprintf("%s unleash --silent --integration --coverpkg ./...%s --output %s", gremlins, diff, quote(filepath.Join(d.Out, "gremlins.json"))))

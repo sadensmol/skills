@@ -227,6 +227,18 @@ var specs = map[string]verbSpec{
 			return socket.Request{Verb: socket.VerbPriority, Key: pos[0], Text: pos[1]}, nil
 		},
 	},
+	socket.VerbProjectPriority: {
+		usage: "autopilot project-priority [<project> <highest|high|normal|low>]",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if len(pos) == 0 {
+				return socket.Request{Verb: socket.VerbProjectPriority}, nil
+			}
+			if err := exactly(2)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbProjectPriority, Key: pos[0], Text: pos[1]}, nil
+		},
+	},
 	socket.VerbRestart: {
 		usage: "autopilot restart",
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {

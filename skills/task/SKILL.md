@@ -1,6 +1,6 @@
 ---
 name: sadensmol-task
-description: "Task/worktree management entry point: dispatches `/task SUBCOMMAND` to the workspace's `WORKSPACE-task` skill by agterm workspace or cwd, and runs the workspace-agnostic subcommands itself. Use when the user says: \"task new BRANCH\", \"new task\", \"task plan\", \"task list\", \"task status\", \"task switch\", \"task switch --pair\", \"task switch --single\", \"task pair\", \"task fresh\", \"task changes\", \"show changes\", \"task zed\", \"task code\", \"task console\", \"task review\", \"task reviewd\", \"review decisions\", \"task reviewq\", \"review questions\", \"task reviews\", \"review the plan steps\", \"task finish\", \"task cleanup\", \"task pull\", \"create worktree\", \"task help\", or a bare \"/task\" or \"/task …\"."
+description: "Task/worktree management entry point: dispatches `/task SUBCOMMAND` to the workspace's `WORKSPACE-task` skill by agterm workspace or cwd, and runs the workspace-agnostic subcommands itself. Use when the user says: \"task new BRANCH\", \"new task\", \"task plan\", \"task list\", \"task status\", \"task switch\", \"task switch --pair\", \"task switch --single\", \"task pair\", \"task fresh\", \"task changes\", \"show changes\", \"task discuss\", \"discuss this aside\", \"task zed\", \"task code\", \"task console\", \"task review\", \"task reviewd\", \"review decisions\", \"task reviewq\", \"review questions\", \"task reviews\", \"review the plan steps\", \"task finish\", \"task cleanup\", \"task pull\", \"create worktree\", \"task help\", or a bare \"/task\" or \"/task …\"."
 ---
 
 # Task (dispatcher)
@@ -80,6 +80,7 @@ You need the plugin namespace `<workspace>`, which gives `<workspace>-task`. In 
 | `zed`, `code`, `console` | `references/editor-console.md` |
 | `review` (and "open plannotator" / "open annotate") | `sadensmol-review` → `references/diff.md` |
 | `changes` ("show changes") | `references/changes.md` |
+| `discuss [topic]`, and the lines `task discuss #<n> question …` and `task discuss #<n> decided: …` | `references/discuss.md` |
 | `reviewd` ("review decisions") | `sadensmol-review` → `references/decisions.md` |
 | `reviewq` ("review questions") | `sadensmol-review` → `references/questions.md` |
 | `reviews` ("review the plan steps") | `sadensmol-review` → `references/plan-steps.md` |

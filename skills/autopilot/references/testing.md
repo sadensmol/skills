@@ -46,7 +46,8 @@ A repo with no `dir` override can hold a second project with its own marker file
 such as Go tests at the root and a web app with its own `package.json` in `web/`. The red proof,
 the gate and `criteria check` test the folder of QA's test files: the nearest folder above them
 that holds a marker file. A change whose QA tests sit in `web/` runs the `web/` profile, with
-its JUnit names and its coverage. QA's tests of one run go in one test folder of a repo; test
+its JUnit names and its coverage: `diff-coverage` reads the changed files from that folder, as its coverage report
+names them. QA's tests of one run go in one test folder of a repo; test
 files in two folders are refused. Split such work into one issue per folder.
 
 ## Commands from QA reports
@@ -120,7 +121,7 @@ line per red re-proof. The checks:
 | `tests-pass` | every test passes on the head in two fresh runs of the test command (Go runs with `-count=1`, so no result comes from the cache). A test that fails only in the second run is flaky: the detail is `flaky: <test ids> failed in one of two runs`. Fix the race in the test or the code; never retry the gate to get past it |
 | `red-green` | every test proven red now passes, and no QA test file changed against the stored proof |
 | `criteria` | the criteria table is valid and QA-owned, and every criterion test passed |
-| `diff-coverage` | the changed code lines are covered at least to the floor |
+| `diff-coverage` | the changed code lines are covered at least to the floor. Test files and tool config files (`*.config.*`, such as `vite.config.ts`) are no code lines |
 | `mutation` | the mutation score of the changed lines (Go, Python) or the changed files reaches the floor; `n/a` in a manual-QA repo |
 | `test-count` | the test count is not below the merge base with the default branch, and no new skip marker exists. The merge base runs without coverage, so a coverage tool that the change adds is not needed there |
 
@@ -133,7 +134,8 @@ A check is `pass`, `fail`, `n/a` (nothing to measure) or `could-not-run`.
   for a block, then a fix round with each failed check and its detail. The route of a check:
   `diff-coverage` and `mutation` → `qa` (more tests), and no builder mission; a check about a
   test (for example a QA test that cannot pass) → `qa`; every other check → the builder.
-- **A check `could-not-run`** (a tool could not install or start): run the gate once
+- **A check `could-not-run`** (a tool could not install or start): when a signal from outside the gate ended the
+  mutation tool, the gate already ran it once more. Run the gate once
   more. Fails again → ask the owner. It is not a code failure.
 - **Exit 76**: the run is paused for resources or waits for the QA lane, and no verdict was stored. Follow `run.md` →
   *Resource pause*: end the turn, and run the same line again after the resume.

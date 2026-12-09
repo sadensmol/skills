@@ -1,7 +1,6 @@
 package usecase
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -25,6 +24,8 @@ type IRunProcesses interface {
 	Continue(pids []int) error
 	Kill(pids []int) error
 	Tools(ctx context.Context, dir string) ([]int, error)
+	// Memory is the resident memory of the processes in bytes.
+	Memory(ctx context.Context, pids []int) (uint64, error)
 }
 
 // IResourceRuns is the part of the run store that the resource watch uses.
@@ -34,6 +35,7 @@ type IResourceRuns interface {
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
 	SetPause(ctx context.Context, key domain.IssueKey, pause domain.Pause, pids []int, now time.Time) error
 	SetPauseHit(ctx context.Context, key domain.IssueKey, now time.Time) error
+	Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error)
 }
 
 // ITestHolder tells whether an owner's test holds the device.
@@ -58,6 +60,9 @@ type ResourceWatchData struct {
 	// ResumeTicks is how many calm ticks in a row let one paused run go on.
 	ResumeTicks int
 	Tick        time.Duration
+	// MeterTick is how often the memory is read while a QA step or a test is measured.
+	MeterTick time.Duration
+	Projects  IProjects
 	Sampler     IResourceSampler
 	Processes   IRunProcesses
 	Runs        IResourceRuns
@@ -71,28 +76,31 @@ type ResourceWatchData struct {
 	Sleep func(ctx context.Context, d time.Duration) error
 }
 
-// ResourceWatch keeps the device usable. The oldest working run always goes on. Under high pressure the newest
-// working run that still goes on pauses at its next step; under critical memory the newest working run that is
-// not frozen yet freezes at once. Once the device is calm for ResumeTicks ticks, the oldest paused run goes on.
-// It acts on one run per tick, so the load average can follow each change. The QA lane (qa-lane.go) comes first.
+// ResourceWatch keeps the device usable. The first working run in lane order, and every run of a highest priority
+// project, always go on: a run in phase qa, then
+// project priority, issue priority and age. Under high pressure the last working run that still goes on pauses at
+// its next step; under critical memory the last working run that is not frozen yet freezes at once. Once the device
+// is calm for ResumeTicks ticks, the first paused run goes on. It acts on one run per tick, so the load average can
+// follow each change. The QA lane (qa-lane.go) comes first.
 type ResourceWatch struct {
 	d    ResourceWatchData
 	calm int
-	// lane serializes every decision about the QA lane
+	// lane serializes every decision about the QA lane and guards grants and meters
 	lane sync.Mutex
-	// granted is the run that took the lane from a lower priority: no other run gets the lane before it enters QA
-	granted   domain.IssueKey
-	grantedAt time.Time
+	// grants are the runs the lane woke for their QA step, with the time; their memory counts until they start it
+	grants map[domain.IssueKey]time.Time
+	meters map[meterKey]*meter
 }
 
 func NewResourceWatch(d ResourceWatchData) *ResourceWatch {
-	return &ResourceWatch{d: d}
+	return &ResourceWatch{d: d, grants: map[domain.IssueKey]time.Time{}, meters: map[meterKey]*meter{}}
 }
 
 // Run checks the device every tick until the context ends, then lets every frozen run go on to its next step:
 // no process stays stopped while no watch can continue it.
 func (w *ResourceWatch) Run(ctx context.Context) error {
 	defer w.unfreezeAll(context.WithoutCancel(ctx))
+	go w.runMeters(ctx)
 	for {
 		if err := w.Tick(ctx); err != nil && ctx.Err() == nil {
 			log.Error().Ctx(ctx).Err(err).Msg("resource check failed")
@@ -103,29 +111,50 @@ func (w *ResourceWatch) Run(ctx context.Context) error {
 	}
 }
 
+// runMeters reads the memory each MeterTick while a QA step or a test is measured, until the context ends.
+func (w *ResourceWatch) runMeters(ctx context.Context) {
+	ticker := time.NewTicker(w.d.MeterTick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			w.measure(ctx)
+		}
+	}
+}
+
 // Tick checks the device once and pauses or resumes at most one run.
 func (w *ResourceWatch) Tick(ctx context.Context) error {
 	if err := w.releaseEnded(ctx); err != nil {
 		return err
 	}
-	active, err := w.d.Runs.ListActive(ctx)
-	if err != nil {
-		return fmt.Errorf("cannot list runs: %w", err)
-	}
-	if acted, err := w.balanceLane(ctx, active); err != nil || acted {
+	if acted, err := w.balanceLane(ctx); err != nil || acted {
 		w.calm = 0
 		return err
 	}
+	all, err := w.d.Runs.ListActive(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot list runs: %w", err)
+	}
+	active := w.inOrder(all)
 	working := slices.DeleteFunc(slices.Clone(active), func(r domain.Run) bool {
 		return !slices.Contains(workPhases, r.Phase) || r.Pause.WaitsForLane()
 	})
-	// the QA lane holder counts as the oldest working run, so the pressure never stalls the lane
-	slices.SortStableFunc(working, func(a, b domain.Run) int {
-		return cmp.Compare(boolRank(a.Phase != qaPhase), boolRank(b.Phase != qaPhase))
-	})
-	if len(working) > 0 && working[0].Pause != domain.PauseNone {
-		w.calm = 0
-		return w.resume(ctx, working[0].IssueKey, "it is the oldest working run now")
+	// a run in phase qa comes first, so the pressure never stalls a QA step; then the lane order
+	slices.SortStableFunc(working, laneOrder(active))
+	// the first working run and every run of a highest priority project always go on
+	kept := func(i int, r domain.Run) bool { return i == 0 || w.highest(r) }
+	for i, run := range working {
+		if kept(i, run) && run.Pause != domain.PauseNone {
+			w.calm = 0
+			why := "it is the oldest working run now"
+			if i > 0 {
+				why = "its project has the highest priority"
+			}
+			return w.resume(ctx, run.IssueKey, why)
+		}
 	}
 	sample, err := w.d.Sampler.Sample(ctx)
 	if err != nil {
@@ -137,15 +166,15 @@ func (w *ResourceWatch) Tick(ctx context.Context) error {
 	}
 	switch pressure {
 	case domain.PressureCritical:
-		for _, run := range slices.Backward(working[min(1, len(working)):]) {
-			if run.Pause != domain.PauseFrozen {
+		for i, run := range slices.Backward(working) {
+			if !kept(i, run) && run.Pause != domain.PauseFrozen {
 				return w.freeze(ctx, run.IssueKey, domain.PauseFrozen,
 					fmt.Sprintf("⏸️ %s is frozen: the device is short of memory (%s). It goes on when the device has room.", run.IssueKey, sample))
 			}
 		}
 	case domain.PressureHigh:
-		for _, run := range slices.Backward(working[min(1, len(working)):]) {
-			if run.Pause == domain.PauseNone {
+		for i, run := range slices.Backward(working) {
+			if !kept(i, run) && run.Pause == domain.PauseNone {
 				return w.pauseStep(ctx, run.IssueKey, sample)
 			}
 		}
@@ -163,6 +192,12 @@ func (w *ResourceWatch) Tick(ctx context.Context) error {
 	case domain.PressureMid:
 	}
 	return nil
+}
+
+// highest reports whether the run's project has the highest priority: the resource watch never pauses such a run.
+func (w *ResourceWatch) highest(run domain.Run) bool {
+	load, _ := w.d.Projects.Project(run.Product)
+	return load.Priority == domain.ProjectHighest
 }
 
 // Release lets the processes of an ended run go on, so a cancel never leaves stopped processes behind.

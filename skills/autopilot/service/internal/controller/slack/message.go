@@ -45,6 +45,8 @@ type IIntake interface {
 	FixBugs(ctx context.Context, c BugClick) error
 	CancelBugs(ctx context.Context, c BugClick) error
 	ReplaceMainTest(ctx context.Context, c ReplaceMainTestClick) error
+	// StartMainTest takes a click on the Test button of a live line: the default branch test of the thread's repo.
+	StartMainTest(ctx context.Context, c ReplaceMainTestClick) error
 }
 
 // BugClick is a click on the Fix or Cancel button of a bug card in a test thread.
@@ -189,11 +191,12 @@ func (h *Handler) served(channelID string) bool {
 	return slices.Contains(h.channelIDs, channelID)
 }
 
-// Message takes a message event; only a plain message of the owner in a served channel counts.
+// Message takes a message event; a plain message of any person in a served channel counts: only people with
+// access to the channel can write there.
 func (h *Handler) Message(ctx context.Context, e *slackevents.MessageEvent) {
 	log.Ctx(ctx).Debug().Msgf("slack message %s in %s from %s, subtype %q, served %t", e.TimeStamp, e.Channel, e.User, e.SubType, h.served(e.Channel))
 	// other subtypes mark an edit, a delete, a join or a channel change; none of them is a request
-	if !slices.Contains(contentSubtypes, e.SubType) || e.BotID != "" || e.User != h.ownerID || !h.served(e.Channel) {
+	if !slices.Contains(contentSubtypes, e.SubType) || e.BotID != "" || e.User == "" || !h.served(e.Channel) {
 		return
 	}
 	m := Message{ChannelID: e.Channel, UserID: e.User, Text: e.Text, TS: e.TimeStamp, Files: filesOf(e)}

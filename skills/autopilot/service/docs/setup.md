@@ -79,8 +79,9 @@ Claude Code cannot read audio, so local models do the work.
    contract works too, such as a whisper.cpp build. Both commands or none; the service refuses to start when a
    command lacks its placeholder or its program is not found.
 4. The first voice message downloads the models into the user cache: the `small` Whisper model and the
-   `en_US-lessac-medium` Piper voice, about 600 MB. Change them with `--model <name>` (transcribe) and
-   `--voice <name>` (speak) after the placeholder. The first message is slow; the next ones are not.
+   `en_US-lessac-medium` Piper voice, about 600 MB. A text mostly in Cyrillic letters is spoken with the
+   `ru_RU-irina-medium` voice, which downloads on its first use. Change them with `--model <name>` (transcribe) and
+   `--voice <name>` (speak, one voice for every text) after the placeholder. The first message is slow; the next ones are not.
 5. Check on the device: `uv run --script deploy/voice/transcribe.py <clip.webm>` prints the words of a clip, and
    `echo "The run is done" | uv run --script deploy/voice/speak.py /tmp/answer.wav` writes a WAV file.
 

@@ -117,7 +117,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	}()
 
 	mux.Register(socket.VerbPing, socket.PingHandler)
-	mux.Register(socket.VerbRuns, socket.NewRunsHandler(repository.NewRun(db)))
+	projects := config.NewProjectStore(registry)
+	mux.Register(socket.VerbRuns, socket.NewRunsHandler(repository.NewRun(db), projects))
+	mux.Register(socket.VerbProjectPriority, socket.NewProjectPriorityHandler(projects))
 	api := slack.New(settings.SlackBotToken, slack.OptionAppLevelToken(settings.SlackAppToken))
 	poster := slackpost.NewPoster(api)
 	linearClient := linear.NewClient(linear.DefaultEndpoint, settings.LinearAPIKey, nil)
@@ -195,6 +197,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		},
 		ResumeTicks: settings.Resources.ResumeTicks,
 		Tick:        resourceTick,
+		MeterTick:   meterTick,
+		Projects:    projects,
 		Sampler:     proc.New(),
 		Processes:   proc.New(),
 		Runs:        repository.NewRun(db),
@@ -208,7 +212,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbStatus, socket.PauseGuard(repository.NewRun(db), asks, timeNow,
 		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewStatusHandler(status))))
-	mux.Register(socket.VerbRestart, socket.NewRestartHandler(steps, func() {
+	mux.Register(socket.VerbRestart, socket.NewRestartHandler(steps, testSlots, registry.AgtermWorkspace, func() {
 		// the answer reaches the caller before serve stops and closes its connections
 		time.AfterFunc(restartAnswerGrace, func() { stopServe(errRestartRequested) })
 	}))
@@ -252,6 +256,14 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:             timeNow,
 	})
 	defer prTest.Wait()
+	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
+		GH:        ghClient,
+		OwnerID:   settings.Owner.SlackUserID,
+		Slack:     poster,
+		Runs:      repository.NewRun(db),
+		TestPages: testPages,
+		Now:       timeNow,
+	})
 	prOpen := usecase.NewPROpen(usecase.PROpenData{
 		Registry:  registry,
 		GH:        ghClient,
@@ -262,6 +274,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Guard:     asks,
 		TestPages: testPages,
 		Tests:     prTest,
+		Merger:    prMerge,
 		Now:       timeNow,
 	})
 	mux.Register(socket.VerbRework, socket.NewReworkHandler(prOpen))
@@ -377,14 +390,6 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Runs:   repository.NewRun(db),
 		Now:    timeNow,
 	})))
-	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
-		GH:        ghClient,
-		OwnerID:   settings.Owner.SlackUserID,
-		Slack:     poster,
-		Runs:      repository.NewRun(db),
-		TestPages: testPages,
-		Now:       timeNow,
-	})
 	mux.Register(socket.VerbFix, socket.NewFixHandler(usecase.NewFixMerge(usecase.FixMergeData{
 		Registry: registry,
 		GH:       ghClient,
@@ -413,6 +418,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Checks:          shell.New(),
 		AgtermWorkspace: registry.AgtermWorkspace,
 		Sessions:        agtermClient,
+		Tests:           testReplies,
 		Now:             timeNow,
 		Sleep:           sleepContext,
 	})
@@ -519,6 +525,12 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Board:      board,
 	})
 	starter.ReviveStuck(ctx, served)
+	// the open requests live in memory: a restart hands the undecided ones to the control room again
+	go func() {
+		if err := intake.RecoverRequests(ctx); err != nil {
+			log.Error().Err(err).Msg("cannot hand the waiting messages to the control room again")
+		}
+	}()
 	socket := socketmode.New(api)
 	log.Info().Msgf("serving %d channel(s)", len(channelIDs))
 	err = controllerslack.Listen(ctx, socket, socket.Events, handler)
@@ -566,6 +578,14 @@ func (s *startingIntake) FileTestBug(ctx context.Context, id int64, summary, why
 		return errIntakeStarting
 	}
 	return intake.FileTestBug(ctx, id, summary, why)
+}
+
+func (s *startingIntake) StartMainTest(ctx context.Context, c controllerslack.ReplaceMainTestClick) error {
+	intake := s.intake.Load()
+	if intake == nil {
+		return errIntakeStarting
+	}
+	return intake.StartMainTest(ctx, c)
 }
 
 func (s *startingIntake) StartIssue(ctx context.Context, key domain.IssueKey) error {
@@ -633,6 +653,8 @@ const (
 	waitTick = time.Minute
 	// resourceTick is one minute, the window of the load average that the resource watch reads.
 	resourceTick = time.Minute
+	// meterTick is how often the memory is read while a QA step or a test is measured alone.
+	meterTick = 2 * time.Second
 	ghTimeout         = time.Minute
 	realizedAttempts  = 720 // one hour for a sleeping Mac
 	dialogAttempts    = 12  // one minute after the session is realized

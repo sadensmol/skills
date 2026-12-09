@@ -123,6 +123,9 @@ def problems(reg):
     for ph in statuses:
         if ph not in PHASES:
             out.append(f"key linear.statuses.{ph} is not a phase")
+    for key in AUTO_KEYS:
+        if reg.get(key) is not None and not isinstance(reg.get(key), bool):
+            out.append(f"key {key} must be true or false")
     products = reg.get("products", [])
     if not products:
         out.append(f"no project file in {projects_dir()}")
@@ -134,6 +137,11 @@ def problems(reg):
         if p.get("slack_channel") in seen:
             out.append(f"products[{i}]: channel {p.get('slack_channel')} is listed twice")
         seen.add(p.get("slack_channel"))
+        if p.get("priority") is not None and p.get("priority") not in PROJECT_PRIORITIES:
+            out.append(f"key products[{i}].priority must be one of {', '.join(PROJECT_PRIORITIES)}")
+        for key in AUTO_KEYS:
+            if p.get(key) is not None and not isinstance(p.get(key), bool):
+                out.append(f"key products[{i}].{key} must be true or false")
         if not p.get("repos"):
             out.append(f"key products[{i}].repos has no repo")
         for j, r in enumerate(p.get("repos", [])):
@@ -142,11 +150,20 @@ def problems(reg):
                     out.append(f"key products[{i}].repos[{j}].{key} is missing")
             out.extend(deploy_problems(f"products[{i}].repos[{j}]", r.get("deploy")))
             out.extend(test_problems(f"products[{i}].repos[{j}]", r.get("test")))
+            for key in ("qa_memory_mb", "test_memory_mb"):
+                mb = r.get(key)
+                if mb is not None and (isinstance(mb, bool) or not isinstance(mb, int) or mb < 1):
+                    out.append(f"key products[{i}].repos[{j}].{key} must be a whole number of at least 1")
     for i, p in enumerate(products):
         shared = sum(1 for q in products if q.get("linear_team") == p.get("linear_team")) > 1
         if shared and not p.get("linear_project"):
             out.append(f"products[{i}]: team {p.get('linear_team')} is shared, so linear_project is required")
     return out
+
+
+# PROJECT_PRIORITIES order the projects when the device is short of memory; a project without the key is normal.
+PROJECT_PRIORITIES = ("highest", "high", "normal", "low")
+AUTO_KEYS = ("auto_merge", "auto_fix", "auto_test")
 
 
 def deploy_problems(where, deploy):

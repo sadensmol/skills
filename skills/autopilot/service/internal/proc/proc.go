@@ -201,6 +201,49 @@ func (s *System) Continue(pids []int) error {
 	return signal(pids, syscall.SIGCONT)
 }
 
+// Memory sums the proportional resident memory (Pss) of the processes in bytes, so pages that they share count
+// once; a process that is gone is skipped. Off Linux it is zero.
+func (s *System) Memory(_ context.Context, pids []int) (uint64, error) {
+	if runtime.GOOS != "linux" {
+		return 0, nil
+	}
+	var total uint64
+	for _, pid := range pids {
+		kib, ok, err := pssOf(pid)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			total += kib << 10
+		}
+	}
+	return total, nil
+}
+
+// pssOf reads the Pss of a process in KiB from /proc/<pid>/smaps_rollup; ok is false when the process is gone.
+func pssOf(pid int) (uint64, bool, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/smaps_rollup", pid))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrPermission) {
+			return 0, false, nil
+		}
+		return 0, false, fmt.Errorf("cannot read the memory of process %d: %w", pid, err)
+	}
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 2 || fields[0] != "Pss:" {
+			continue
+		}
+		kib, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			return 0, false, fmt.Errorf("cannot parse the Pss %q of process %d: %w", fields[1], pid, err)
+		}
+		return kib, true, nil
+	}
+	return 0, false, nil
+}
+
 // Kill sends SIGKILL to each process; a process that is gone is skipped.
 func (s *System) Kill(pids []int) error {
 	return signal(pids, syscall.SIGKILL)
