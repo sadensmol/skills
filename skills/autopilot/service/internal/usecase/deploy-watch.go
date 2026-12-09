@@ -74,6 +74,8 @@ type DeployWatchData struct {
 	// AgtermWorkspace holds the control room session, which gets the fault of a stuck deploy.
 	AgtermWorkspace string
 	Sessions        IDeploySessions
+	// Control queues the faults for the control room by project priority; nil types them at once.
+	Control IControlRoom
 	// Tests starts the test of a live run of a project with auto_test on.
 	Tests IDeployTests
 	Now   func() time.Time
@@ -387,6 +389,12 @@ func (w *DeployWatch) handFault(ctx context.Context, p domain.PendingDeploy, rep
 	line := fmt.Sprintf("autopilot fault %s: deploy of %s %s; proof: %s; fix: find why CI on %s fails at %s, fix it "+
 		"with a PR, then run autopilot merge-fix %s <PR url>; the deploy check then passes",
 		p.Run.IssueKey, p.Repo.Repo, fault.fails, proof, repo.DefaultBranch, p.Repo.Merge.ShortSHA(), p.Run.IssueKey)
+	if w.d.Control != nil {
+		if err := w.d.Control.Send(ctx, p.Run.Product, line); err != nil {
+			log.Error().Ctx(ctx).Err(err).Msgf("cannot hand the deploy fault of run %s to the control room", p.Run.IssueKey)
+		}
+		return
+	}
 	control, err := w.d.Sessions.SessionByName(ctx, w.d.AgtermWorkspace, controlSession)
 	if err != nil {
 		log.Error().Ctx(ctx).Err(err).Msgf("cannot hand the deploy fault of run %s to the control room", p.Run.IssueKey)

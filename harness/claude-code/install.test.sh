@@ -47,7 +47,7 @@ JSON
 before="$(jq -S 'del(.statusLine, .subagentStatusLine, .awaySummaryEnabled)' "$cfg")"
 HOME="$h" CLAUDE_CONFIG_DIR= "$INSTALL" >/dev/null 2>&1
 eq "$(jq -S 'del(.statusLine, .subagentStatusLine, .awaySummaryEnabled)' "$cfg")" "$before" "existing config: other keys untouched"
-eq "$(jq -c .statusLine "$cfg")" "{\"type\":\"command\",\"command\":\"$STATUS\"}" "existing config: an old statusLine is replaced"
+eq "$(jq -c .statusLine "$cfg")" "{\"type\":\"command\",\"command\":\"$STATUS\",\"refreshInterval\":15}" "existing config: an old statusLine is replaced, redrawn every 15 seconds"
 [ -f "$cfg.bak" ] && ok "existing config: keeps a .bak" || bad "existing config: keeps a .bak"
 
 # --- 3. idempotent, dry run, refusal -----------------------------------------
@@ -68,7 +68,7 @@ line() {
   jq -nc --arg s "$1" --arg c "$2" --arg m "$3" --arg e "$4" --arg p "${5:-}" \
     '{session_id: $s, cwd: $c, model: {display_name: $m}} + (if $e == "" then {} else {effort: {level: $e}} end)
      + (if $p == "" then {} else {context_window: {used_percentage: ($p | tonumber)}} end)' \
-    | "$STATUS" | plain
+    | CLAUDE_STATUSLINE_DEVICE="${CLAUDE_STATUSLINE_DEVICE:-0}" "$STATUS" | plain
 }
 w="$(mktemp -d)"
 mkdir -p "$w/.worktrees/pair/.pair" "$w/.worktrees/old/.pair" "$w/.worktrees/single/repo" "$w/.worktrees/none"
@@ -84,6 +84,21 @@ eq "$(line z "$w/.worktrees/single/repo" "Fable 5.1" "")" "Planning · Fable 5.1
 eq "$(line z "$w/.worktrees/none" "Opus 5.5" high)" "Main · Opus 5.5 · high" "worktree without a task record: Main"
 eq "$(line x /tmp "Opus 5.5" high 41.6)" "Main · Opus 5.5 · 42% · high" "context fill: rounded, after the model"
 eq "$(line x /tmp "Fable 5.1" "" 7)" "Main · Fable 5.1 · 7%" "context fill without effort"
+
+# the device part, read from a fake /proc and /sys
+d="$(mktemp -d)"
+mkdir -p "$d/proc" "$d/sys/devices/platform/gpu.0"
+echo '3.00 2.00 1.00 1/100 42' > "$d/proc/loadavg"
+printf 'processor\t: 0\nprocessor\t: 1\nprocessor\t: 2\nprocessor\t: 3\n' > "$d/proc/cpuinfo"
+printf 'MemTotal:        1000 kB\nMemAvailable:     250 kB\n' > "$d/proc/meminfo"
+echo 420 > "$d/sys/devices/platform/gpu.0/load"
+dev="$(CLAUDE_STATUSLINE_DEVICE=1 CLAUDE_STATUSLINE_ROOT="$d" line x /tmp "Opus 5.5" high)"
+case "$dev" in
+  "Main · Opus 5.5 · high · $(hostname -s) cpu 75% gpu 42% mem 75% disk "*%) ok "remote device: host, cpu, gpu, memory and disk" ;;
+  *) bad "remote device: host, cpu, gpu, memory and disk" "$dev" ;;
+esac
+eq "$(CLAUDE_STATUSLINE_DEVICE=0 CLAUDE_STATUSLINE_ROOT="$d" line x /tmp "Opus 5.5" high)" "Main · Opus 5.5 · high" "device part off: the line is as before"
+eq "$(CLAUDE_STATUSLINE_DEVICE=1 CLAUDE_STATUSLINE_ROOT="$d/none" line x /nowhere "Opus 5.5" high 2>&1 | grep -c 'No such file')" "0" "device part with nothing to read: no error on the line"
 
 printf '\n%s\n' "subagent-statusline.sh"
 

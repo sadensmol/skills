@@ -96,7 +96,7 @@ Autopilot decides from measured memory which QA steps and owner tests run at the
 
 | Key | Meaning |
 |---|---|
-| `priority` | Optional, on the project: `highest`, `high`, `normal` (the default) or `low`. It counts only when memory is short: the QA steps of a higher project go first, and a lower project's run pauses first. Change it with `autopilot project-priority <project> <level>`. |
+| `priority` | Optional, on the project: `highest`, `high`, `normal` (the default) or `low`. A higher project always goes first: the control room takes its Slack requests, test replies and deploy faults first, its QA steps get the memory first, and a lower project's run parks or pauses first. Change it with `autopilot project-priority <project> <level>`. |
 | `qa_memory_mb` | Optional, on a repo: the measured peak memory in MB of its red proof, gate and QA checks. |
 | `test_memory_mb` | Optional, on a repo: the measured peak memory in MB of the owner's test of the repo. |
 

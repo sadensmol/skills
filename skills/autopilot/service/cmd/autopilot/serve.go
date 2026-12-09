@@ -124,6 +124,18 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	poster := slackpost.NewPoster(api)
 	linearClient := linear.NewClient(linear.DefaultEndpoint, settings.LinearAPIKey, nil)
 	agtermClient := agterm.New("agtermctl", agtermSocket)
+	// the control room takes the lines of a higher project first, one at a time while it is idle
+	controlQueue := usecase.NewControlQueue(usecase.ControlQueueData{
+		AgtermWorkspace: registry.AgtermWorkspace,
+		Sessions:        agtermClient,
+		Projects:        projects,
+		Tick:            controlQueueTick,
+		Now:             timeNow,
+	})
+	controlCtx, stopControl := context.WithCancel(ctx)
+	controlDone := make(chan struct{})
+	go func() { controlQueue.Run(controlCtx); close(controlDone) }()
+	defer func() { stopControl(); <-controlDone }()
 	starterCtx, stopStarter := context.WithCancel(ctx)
 	starter := usecase.NewRunStarter(usecase.RunStarterData{
 		WorkspaceFolder:  settings.WorkspaceFolder,
@@ -418,6 +430,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Checks:          shell.New(),
 		AgtermWorkspace: registry.AgtermWorkspace,
 		Sessions:        agtermClient,
+		Control:         controlQueue,
 		Tests:           testReplies,
 		Now:             timeNow,
 		Sleep:           sleepContext,
@@ -488,6 +501,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Usable:          profile.Usable,
 		AgtermWorkspace: registry.AgtermWorkspace,
 		Sessions:        agtermClient,
+		Control:         controlQueue,
 		FilesDir:        filepath.Join(settingsDir, testReplyFolder),
 		Voice:           speech,
 		Now:             timeNow,
@@ -651,6 +665,8 @@ const (
 	heartbeatTick     = time.Minute
 	// waitTick is the pause between two checks of the issues that wait for their blockers.
 	waitTick = time.Minute
+	// controlQueueTick is the pause between two looks at the control room for the next queued line.
+	controlQueueTick = 3 * time.Second
 	// resourceTick is one minute, the window of the load average that the resource watch reads.
 	resourceTick = time.Minute
 	// meterTick is how often the memory is read while a QA step or a test is measured alone.

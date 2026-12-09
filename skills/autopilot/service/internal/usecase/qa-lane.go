@@ -87,12 +87,15 @@ func (w *ResourceWatch) Enter(ctx context.Context, key domain.IssueKey) (func(),
 		w.lane.Unlock()
 		return nil, err
 	}
+	// a run the lane woke for its QA step gets it: the memory it was woken for is kept for it, and a check of a later
+	// sample would only send it back to wait
+	_, granted := w.grants[key]
 	why, err := w.blocked(ctx, plan, key)
 	if err != nil {
 		w.lane.Unlock()
 		return nil, err
 	}
-	if why == "" {
+	if granted || why == "" {
 		delete(w.grants, key)
 		w.startQAMeter(ctx, plan, key)
 		return w.lane.Unlock, nil
@@ -337,7 +340,13 @@ func (w *ResourceWatch) balanceLane(ctx context.Context) (bool, error) {
 	acted := false
 	var ahead []domain.Run
 	for i, run := range p.active {
-		if !run.Pause.WaitsForLane() || run.Pause == domain.PauseTest || slices.ContainsFunc(p.holders, func(h domain.Run) bool { return h.IssueKey == run.IssueKey }) {
+		if !run.Pause.WaitsForLane() || slices.ContainsFunc(p.holders, func(h domain.Run) bool { return h.IssueKey == run.IssueKey }) {
+			continue
+		}
+		if run.Pause == domain.PauseTest {
+			// it starts again when the test ends, and it keeps its memory like any earlier waiting run: Enter counts
+			// it too, so a later run woken past it would only be refused again
+			ahead = append(ahead, run)
 			continue
 		}
 		why := w.blockedBy(ctx, p, run, p.holders, ahead)
@@ -355,6 +364,8 @@ func (w *ResourceWatch) balanceLane(ctx context.Context) (bool, error) {
 				return true, err
 			}
 		}
+		log.Debug().Ctx(ctx).Msgf("run %s keeps waiting for the QA lane: %s (ahead %s, holders %s, testing %t)",
+			run.IssueKey, why, keysOf(ahead), keysOf(p.holders), p.testing)
 		ahead = append(ahead, run)
 	}
 	return acted, nil

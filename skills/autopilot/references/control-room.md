@@ -167,6 +167,11 @@ that merge deploy. So the service merges the fix PR, not the owner and not you:
 
 ## Requests (MUST FOLLOW)
 
+The service hands this session one line at a time, while it is idle, and a higher project first: the lines of
+requests, test replies and deploy faults wait in the service in project priority order (`highest`, `high`,
+`normal`, `low`), then oldest first. A line that waited 2 minutes is typed anyway. So decide each line, then end the
+turn: the next one follows.
+
 The service types each top-level message of a project channel into this session, except `test`, `status`
 and `start <KEY>` (`feed.md` → *Who writes what*). The message can come from the owner or from any other person in the
 channel: only people with access to the channel can write there. Every person in the channel has the owner's
