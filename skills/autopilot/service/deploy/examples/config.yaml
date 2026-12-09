@@ -16,7 +16,8 @@ service:
 #   url: "http://<host>:18001"         # where the browser reaches it
 #   # tunnel: cloudflared              # in place of url: public cloudflared quick tunnels to the page and the apps
 # Optional. The speech commands of voice messages (docs/setup.md, section 4a); without them, voice messages are off.
-# They run without a shell: {in} is the audio file to transcribe, {out} the WAV file to write.
+# They run without a shell: {in} is the audio file to transcribe, {out} the WAV file to write. The speak command
+# gets the language of the text in AUTOPILOT_VOICE_LANGUAGE (en or ru).
 # voice:
 #   transcribe: ["uv", "run", "--script", "/path/to/skills/autopilot/service/deploy/voice/transcribe.py", "{in}"]
 #   speak: ["uv", "run", "--script", "/path/to/skills/autopilot/service/deploy/voice/speak.py", "{out}"]

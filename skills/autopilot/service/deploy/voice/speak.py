@@ -4,10 +4,10 @@
 # ///
 """Write the speech of the text on stdin to a WAV file: the speak command of the autopilot voice settings.
 
-Usage: echo "text" | uv run --script speak.py <out.wav> [--voice <piper voice>]
+Usage: echo "text" | uv run --script speak.py <out.wav> [--voice en_US-lessac-medium] [--voice-ru ru_RU-irina-medium]
 
-Without --voice the voice follows the language of the text: a text mostly in Cyrillic letters gets a Russian voice,
-any other text an English one. The Piper voice downloads into the user cache on first use.
+The language of the text comes in AUTOPILOT_VOICE_LANGUAGE: ru speaks with the Russian voice, any other value or none
+with the English voice. Each Piper voice downloads into the user cache on its first use.
 """
 
 import argparse
@@ -25,27 +25,17 @@ def voice_dir() -> Path:
     return Path(cache) / "autopilot-voice" / "piper"
 
 
-ENGLISH_VOICE = "en_US-lessac-medium"
-RUSSIAN_VOICE = "ru_RU-irina-medium"
-
-
-def voice_for(text: str) -> str:
-    """The Piper voice of the text's language: Russian when most of its letters are Cyrillic, else English."""
-    letters = [c for c in text if c.isalpha()]
-    cyrillic = sum(1 for c in letters if "\u0400" <= c <= "\u04ff")
-    return RUSSIAN_VOICE if letters and cyrillic * 2 > len(letters) else ENGLISH_VOICE
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Write the speech of the text on stdin to a WAV file.")
     parser.add_argument("out", type=Path)
-    parser.add_argument("--voice", help="Piper voice name; by default the voice of the text's language")
+    parser.add_argument("--voice", default="en_US-lessac-medium", help="Piper voice name of English")
+    parser.add_argument("--voice-ru", default="ru_RU-irina-medium", help="Piper voice name of Russian")
     args = parser.parse_args()
     text = sys.stdin.read().strip()
     if not text:
         print("the text on stdin is empty", file=sys.stderr)
         return 1
-    name = args.voice or voice_for(text)
+    name = args.voice_ru if os.environ.get("AUTOPILOT_VOICE_LANGUAGE") == "ru" else args.voice
     folder = voice_dir()
     model = folder / f"{name}.onnx"
     if not model.is_file():
