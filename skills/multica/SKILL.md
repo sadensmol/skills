@@ -1,6 +1,6 @@
 ---
 name: sadensmol-multica
-description: "Use when work goes to or comes from Multica, the shared board for coding agents: delegating a task to a Multica agent (`/task delegate multica`), the state, runs, log or comments of a Multica issue (`/task multica …`), replying to or steering an agent, taking over or handing back its branch, cancelling a run, the `multica` CLI (install, login, auth status, daemon), or a Multica issue key or URL."
+description: "Use when work goes to or comes from Multica, the shared board for coding agents: delegating a task to a Multica agent (`/task delegate multica`), the state, runs, log or comments of a Multica issue (`/task multica …`), watching a delegated issue and relaying its changes, replying to or steering an agent, taking over or handing back its branch, cancelling a run, the `multica` CLI (install, login, auth status, daemon), or a Multica issue key or URL."
 ---
 
 # Multica
@@ -8,6 +8,17 @@ description: "Use when work goes to or comes from Multica, the shared board for 
 Multica is a team board where coding agents take issues, run on a runtime host, push a
 branch and open a PR. This skill holds the generic mechanics. The Multica workspace's own
 skills hold its conventions, and the workspace registry holds its facts.
+
+**Workspace layer (hook).** When a `<workspace>-multica` skill exists (`<workspace>` as in
+`sadensmol-task` → Step 2), load it after this one, before the pre-flight. It holds that
+workspace's access path, agents and server-skill summary, and it wins on a conflict.
+
+## CLI only (MUST FOLLOW)
+
+The user's rule (2026-12-09): "please use cli to deal with multica. never use web ui (only
+for login)". Every Multica read and write goes through the `multica` CLI. The browser is
+used only for a sign-in that a command opens (`multica login`, `cloudflared access login`).
+When the CLI is blocked, fix the access (*Pre-flight*); never fall back to the web app.
 
 ## Workspace data — the registry (MUST FOLLOW)
 
@@ -34,15 +45,36 @@ multica version && multica auth status
 - **No CLI:** ask the user, then `brew install multica-ai/tap/multica` (no Homebrew:
   the upstream `scripts/install.sh`). Point it at the registry:
   `multica config set server_url <server_url>` and `multica config set app_url <app_url>`.
-- **Not logged in:** the login is interactive. Ask the user to run `! multica login` (a
-  browser opens). Never ask for a token in chat, and never print one.
+- **Not logged in:** run the access-proxy check below first: a login cannot pass a proxy.
+  Then run `multica login` yourself as a background shell: it opens the browser, the user
+  signs in there, and the command saves the token. Never ask for a token in chat, and never
+  print one.
 - **An access-proxy block:** the error names a login host other than `server_url`, or holds
-  HTML instead of JSON. Check it with `curl -s -o /dev/null -w '%{http_code} %{redirect_url}'
-  <server_url>/api/config`: a 302 to another host means the API sits behind an access
-  proxy that the CLI cannot pass. Stop before any push or write. Name the proxy host, and
-  say the API must be reachable from this device without a browser login.
-  **Never send a write through the browser session** (`sadensmol-router` →
-  `references/browser-gate.md`).
+  HTML instead of JSON. Check it: `curl -s -o /dev/null -w '%{http_code} %{redirect_url}'
+  <server_url>/api/config`. A 302 to another host means a proxy sits in front of the API.
+  Fix it yourself; never hand the user a request to change the proxy. The user's words
+  (2026-12-09): "fix this shit! and interact through cli. if you don't know how - read the
+  docs!"
+  - **Cloudflare Access** (the 302 goes to `*.cloudflareaccess.com`): the browser passes on
+    its cookie, the CLI cannot send a token. A local proxy adds one. Repeat a step only when
+    its check fails:
+
+    | Step | Command | Check |
+    |---|---|---|
+    | Access token | `cloudflared access login <server_url> >/dev/null` (a browser opens; the output holds the token, so never show it) | `cloudflared access token -app=<server_url> >/dev/null && echo ok` |
+    | Proxy | `python3 -I <this skill dir>/scripts/cf-access-proxy.py --ensure` (`--status`, `--stop`) | `--status` prints `running, upstream ok` |
+    | CLI to proxy | `multica config set server_url http://127.0.0.1:18765` | `multica config show` |
+    | Login | `multica login` (a browser opens) | `multica auth status` |
+
+    The registry's `server_url` stays the real URL: it is the proxy's upstream. The proxy does
+    not survive a reboot: run `--ensure` before the first call of a session. A proxy reply
+    502 `run cloudflared access login …` means the Access token expired: repeat that step.
+    The proxy refuses browser requests (`Host` not local, `Origin`, `Sec-Fetch-*`), so no
+    web page can use the token through it; keep that check. Cloudflare answers 403 to the
+    `Python-urllib` user agent.
+  - **Another proxy:** read its docs for a CLI or service-token path (a token header, a
+    client certificate, a device client), and build the same local proxy for it. Stop only
+    when its docs show no such path; then name the proxy host and what it needs.
 - Do not start the daemon. It runs agents on this machine, and only the user decides that.
 
 ## The workspace's own skills come first (MUST FOLLOW)
@@ -72,7 +104,7 @@ Follow the workspace skill where it speaks. This skill fills only the gaps. With
 
 | Intent | Command |
 |---|---|
-| delegate (default, no `delegate` skill) | body to a temp file, then `multica issue create --title "<title>" --description-file "$f" --allow-external-file --status todo --assignee "<agent>" [--project <project>] --output json`; print the link |
+| delegate (default, no `delegate` skill) | body to a temp file, then `multica issue create --title "<title>" --description-file "$f" --allow-external-file --status todo --assignee "<agent>" [--project <project-id>] --output json`; print the link. `--project` takes the project id (a UUID prefix) from `multica project list --output json`, never its name |
 | state | `multica issue get <key>` → `status`, assignee, `blocked_by` |
 | active run | `multica issue runs <key> --active --output json` (empty = no agent runs now) |
 | all runs | `multica issue runs <key> --full-id` |
@@ -85,6 +117,8 @@ Follow the workspace skill where it speaks. This skill fills only the gaps. With
 | cancel a run | `multica issue cancel-task <run-id>`; the run id is `task_id` from `issue runs --active` |
 | unassign | `multica issue assign <key> --unassign` |
 | close | `multica issue status <key> done` or `cancelled` |
+| project for a repo | `multica project create --title <repo> --output json`, then `multica project resource add <project-id> --type local_directory --local-path <path on the runtime host> --daemon-id <daemon-id> --execution-mode worktree` (the daemon id: `multica runtime list`; copy an existing project's resource with `multica project resource list <project-id>`) |
+| watch issues | `python3 -I <this skill dir>/scripts/watch.py --state <file> [--interval 60] <key>…` as a background shell: it exits 0 with one line per change (status, assignee, run, comment, PR), or 2 with `ERROR …` after five failed polls |
 
 Statuses: `backlog`, `todo`, `in_progress`, `in_review`, `done`, `blocked`, `cancelled`,
 plus workspace keys (`multica issue status` with a bad value lists them). `todo` with an
@@ -107,6 +141,10 @@ The remote branch is the only state a run sees, and the only thing it leaves.
 - **Merged** means `gh pr view <pr-url> --json state` returns `MERGED`.
 
 ## Output
+
+A session that delegates watches its issues and relays every change to the user
+(`sadensmol-task` → `references/delegate.md` → *Watch*). The user never has to ask for the
+state.
 
 Per issue, at most five lines: the issue key as a link, its status, the active run (agent,
 state, start time), its PR, and the newest comment by an agent. Quote an agent's question
