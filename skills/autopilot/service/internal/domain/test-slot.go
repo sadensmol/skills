@@ -24,6 +24,15 @@ type TestSlot struct {
 	CardChannel string `json:",omitempty"`
 	CardTS      string `json:",omitempty"`
 	SHA         string `json:",omitempty"`
+	// Repeats are the cards that show a running default branch test again in other threads.
+	Repeats []TestCardRef `json:",omitempty"`
+}
+
+// TestCardRef is a posted card of a default branch test.
+type TestCardRef struct {
+	ChannelID string
+	ThreadTS  string
+	TS        string
 }
 
 // SameTest reports whether o is the same test as s: the same workspace, run or thread, and repo.

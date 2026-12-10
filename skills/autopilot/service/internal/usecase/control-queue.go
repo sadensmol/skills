@@ -16,19 +16,15 @@ import (
 )
 
 const (
-	// controlSettle is how long a typed line has to turn the control room busy before the next line may follow.
-	controlSettle = 10 * time.Second
-	// controlMaxWait is how long a line waits for an idle control room at most; then it is typed anyway, and the
-	// control room's own input queue keeps it.
-	controlMaxWait = 2 * time.Minute
 	// controlBusy is the agent status of a control room that works on a line.
 	controlBusy = "active"
 )
 
-// IControlQueueSessions finds, reads and types into the control room session.
+// IControlQueueSessions finds the control room session, and reads and types into it for the wake line.
 type IControlQueueSessions interface {
 	SessionByName(ctx context.Context, workspace, name string) (string, error)
 	State(ctx context.Context, sessionID string) (agterm.SessionState, error)
+	Text(ctx context.Context, sessionID string) (string, error)
 	Type(ctx context.Context, sessionID, text string) error
 }
 
@@ -41,19 +37,21 @@ type ControlQueueData struct {
 	AgtermWorkspace string
 	Sessions        IControlQueueSessions
 	Projects        IControlProjects
-	// Tick is the pause between two looks at the control room.
+	// Tick is the pause between two looks for lines that wait with no waiter.
 	Tick time.Duration
 	Now  func() time.Time
 }
 
-// ControlQueue hands lines to the control room one at a time, while it is idle, in project priority order: the line
-// of a higher project goes first, and lines of the same priority go oldest first.
+// ControlQueue keeps the lines for the control room until its waiter (`autopilot inbox wait`) takes them, one at a
+// time, in project priority order: the line of a higher project goes first, and lines of the same priority go oldest
+// first. The service never types a line into the control room: the owner types in the same input.
 type ControlQueue struct {
 	d       ControlQueueData
 	mu      sync.Mutex
 	pending []controlLine
 	seq     int
-	typedAt time.Time
+	room    *waitRoom
+	wokeAt  time.Time
 }
 
 type controlLine struct {
@@ -64,11 +62,11 @@ type controlLine struct {
 }
 
 func NewControlQueue(d ControlQueueData) *ControlQueue {
-	return &ControlQueue{d: d}
+	return &ControlQueue{d: d, room: newWaitRoom()}
 }
 
-// Send queues a line of the project of a Slack channel for the control room, and types it at once when the control
-// room is idle and no line of a higher priority waits. It fails only when the control room session does not exist.
+// Send queues a line of the project of a Slack channel for the control room and wakes its waiter. It fails only when
+// the control room session does not exist.
 func (q *ControlQueue) Send(ctx context.Context, project, line string) error {
 	if _, err := q.d.Sessions.SessionByName(ctx, q.d.AgtermWorkspace, controlSession); err != nil {
 		return fmt.Errorf("cannot find the control room session: %w", err)
@@ -77,32 +75,26 @@ func (q *ControlQueue) Send(ctx context.Context, project, line string) error {
 	q.seq++
 	q.pending = append(q.pending, controlLine{project: project, seq: q.seq, at: q.d.Now(), text: line})
 	q.mu.Unlock()
-	q.Pump(ctx)
+	q.room.notify()
 	return nil
 }
 
-// Run looks at the control room each tick and types the next line once it is idle, until the context ends.
-func (q *ControlQueue) Run(ctx context.Context) {
-	ticker := time.NewTicker(q.d.Tick)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			q.Pump(ctx)
+// Take waits for the next line in priority order and removes it from the queue, until the context ends.
+func (q *ControlQueue) Take(ctx context.Context) (string, error) {
+	return take(ctx, q.room, controlTarget, func() (string, bool, error) {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		if len(q.pending) == 0 {
+			return "", false, nil
 		}
-	}
+		q.sort()
+		next := q.pending[0]
+		q.pending = q.pending[1:]
+		return next.text, true, nil
+	})
 }
 
-// Pump types the first line in priority order when the control room is idle, or when that line waited
-// controlMaxWait.
-func (q *ControlQueue) Pump(ctx context.Context) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.pending) == 0 {
-		return
-	}
+func (q *ControlQueue) sort() {
 	priority := func(l controlLine) domain.ProjectPriority {
 		load, _ := q.d.Projects.Project(l.project)
 		return load.Priority
@@ -117,10 +109,33 @@ func (q *ControlQueue) Pump(ctx context.Context) {
 		}
 		return a.seq - b.seq
 	})
+}
+
+// Run looks each tick for lines that wait with no waiter, until the context ends.
+func (q *ControlQueue) Run(ctx context.Context) {
+	ticker := time.NewTicker(q.d.Tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			q.Pump(ctx)
+		}
+	}
+}
+
+// Pump types the wake line into an idle control room whose oldest line waited inboxWakeAfter with no waiter: a control
+// room that started before the inbox, or that forgot to start its waiter again. The owner's draft holds it.
+func (q *ControlQueue) Pump(ctx context.Context) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.pending) == 0 || q.room.attached(controlTarget) {
+		return
+	}
 	now := q.d.Now()
-	next := q.pending[0]
-	overdue := now.Sub(next.at) >= controlMaxWait
-	if !overdue && now.Sub(q.typedAt) < controlSettle {
+	oldest := slices.MinFunc(q.pending, func(a, b controlLine) int { return a.at.Compare(b.at) })
+	if now.Sub(oldest.at) < inboxWakeAfter || (!q.wokeAt.IsZero() && now.Sub(q.wokeAt) < inboxWakeAgain) {
 		return
 	}
 	control, err := q.d.Sessions.SessionByName(ctx, q.d.AgtermWorkspace, controlSession)
@@ -128,22 +143,21 @@ func (q *ControlQueue) Pump(ctx context.Context) {
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot find the control room: %d line(s) wait", len(q.pending))
 		return
 	}
-	if !overdue {
-		state, err := q.d.Sessions.State(ctx, control)
-		if err != nil && !errors.Is(err, agterm.ErrNoSession) {
-			log.Warn().Ctx(ctx).Err(err).Msg("cannot read the state of the control room")
-			return
-		}
-		if state.Status == controlBusy {
-			return
-		}
+	state, err := q.d.Sessions.State(ctx, control)
+	if err != nil && !errors.Is(err, agterm.ErrNoSession) {
+		log.Warn().Ctx(ctx).Err(err).Msg("cannot read the state of the control room")
+		return
 	}
-	for _, keys := range []string{next.text, "\r"} {
-		if err := q.d.Sessions.Type(ctx, control, keys); err != nil {
-			log.Error().Ctx(ctx).Err(err).Msg("cannot type a line into the control room: it is typed again later")
-			return
-		}
+	if state.Status == controlBusy {
+		return
 	}
-	q.pending = q.pending[1:]
-	q.typedAt = now
+	woke, err := typeWakeLine(ctx, q.d.Sessions, control, controlWakeLine)
+	if err != nil {
+		log.Error().Ctx(ctx).Err(err).Msg("cannot type the wake line into the control room")
+		return
+	}
+	if woke {
+		log.Warn().Ctx(ctx).Msgf("the control room has no inbox waiter: typed the wake line, %d line(s) wait", len(q.pending))
+		q.wokeAt = now
+	}
 }

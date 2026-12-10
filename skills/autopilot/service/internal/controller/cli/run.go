@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"time"
 
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 )
@@ -36,7 +37,7 @@ func IsVerb(name string) bool {
 // Run sends one verb to the service and returns the exit code.
 func Run(args []string, env Env, stdout, stderr io.Writer) int {
 	if len(args) == 0 || !IsVerb(args[0]) {
-		fmt.Fprintln(stderr, "usage: autopilot ping | post | status | ask | red | gate | comment | subtask | pr | rework | manual | runs | cancel | resume | finish | merge-fix | test-answer | test-bug | request-answer | request-test | request-issue | request-issues | request-reopen | issue | start | priority | restart")
+		fmt.Fprintln(stderr, "usage: autopilot ping | post | status | ask | red | gate | comment | subtask | pr | rework | manual | runs | cancel | resume | finish | merge-fix | test-answer | test-bug | request-answer | request-test | request-issue | request-issues | request-reopen | issue | start | priority | restart | inbox | fault | tell")
 		return ExitUsage
 	}
 	spec := specs[args[0]]
@@ -45,7 +46,8 @@ func Run(args []string, env Env, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "autopilot %s: %v\nusage: %s\n", args[0], err, spec.usage)
 		return ExitUsage
 	}
-	if slices.Contains(ownerVerbs, args[0]) {
+	// the control room's inbox is the owner's: a run takes only its own lines
+	if slices.Contains(ownerVerbs, args[0]) || (req.Verb == socket.VerbInbox && req.Key == "") {
 		if err := refuseInRunWorktree(env, args[0]); err != nil {
 			fmt.Fprintf(stderr, "autopilot %s: %v\n", args[0], err)
 			return ExitError
@@ -55,6 +57,9 @@ func Run(args []string, env Env, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stderr, "autopilot %s: %v\n", args[0], err)
 		return ExitError
+	}
+	if req.Verb == socket.VerbInbox {
+		return waitInbox(path, req, stdout, stderr)
 	}
 	resp, err := socket.Call(context.Background(), path, req)
 	if errors.Is(err, socket.ErrServiceDown) {
@@ -80,6 +85,27 @@ func Run(args []string, env Env, stdout, stderr io.Writer) int {
 		return ExitPaused
 	default:
 		return ExitError
+	}
+}
+
+// inboxRetry is the pause before a waiter asks again: the service restarts, or the wait ended with no line.
+const inboxRetry = 2 * time.Second
+
+// waitInbox waits until the service answers with lines, also across a restart of the service, and prints them. Only
+// an error of the request itself ends it without lines.
+func waitInbox(path string, req socket.Request, stdout, stderr io.Writer) int {
+	for {
+		resp, err := socket.Call(context.Background(), path, req)
+		switch {
+		case err != nil, resp.Code == socket.CodePending:
+			time.Sleep(inboxRetry)
+		case resp.Code != socket.CodeOK:
+			fmt.Fprintf(stderr, "autopilot inbox: %s\n", resp.Error)
+			return ExitError
+		default:
+			fmt.Fprintln(stdout, trimNewline(resp.Output))
+			return ExitOK
+		}
 	}
 }
 

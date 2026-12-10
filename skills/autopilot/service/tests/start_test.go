@@ -288,6 +288,7 @@ func (s *StartRunTestSuite) buildStarter(change func(*usecase.RunStarterData)) *
 		Requests:         s.reqs,
 		Worktrees:        git.New(),
 		Sessions:         agterm.New(fakeBin, "/tmp/ap-test.sock"),
+		Inbox:            usecase.NewRunInbox(usecase.RunInboxData{Runs: s.runs, Now: s.Clock.Now}),
 		Now:              s.Clock.Now,
 		Background:       s.Ctx,
 		PollInterval:     time.Millisecond,
@@ -922,7 +923,7 @@ func (s *StartRunTestSuite) TestReviveStuck_RevivesARunWithoutALiveSession() {
 	s.Equal("sess-2", s.stored().SessionID)
 }
 
-func (s *StartRunTestSuite) TestReviveStuck_LiveSessionAtItsPrompt_GetsTheContinueLine() {
+func (s *StartRunTestSuite) TestReviveStuck_LiveSessionAtItsPrompt_GetsTheContinueLineInItsInbox() {
 	s.writeFake("text.txt", readyScreen)
 	s.Require().NoError(s.start())
 	typed := len(s.callsOf("session", "type"))
@@ -930,10 +931,8 @@ func (s *StartRunTestSuite) TestReviveStuck_LiveSessionAtItsPrompt_GetsTheContin
 	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
 	s.starter.Wait()
 
-	calls := s.callsOf("session", "type")[typed:]
-	s.Require().Len(calls, 2)
-	s.Equal([]string{"sess-1", restartLine}, calls[0][len(calls[0])-2:])
-	s.Equal("\r", calls[1][len(calls[1])-1])
+	s.Len(s.callsOf("session", "type"), typed, "the service never types into a run session")
+	s.Equal([]string{restartLine}, inboxLines(s.T(), s.base()))
 	s.Len(s.callsOf("session", "new"), 1)
 	s.Empty(s.slack.Posts())
 }
@@ -1045,19 +1044,16 @@ func (s *StartRunTestSuite) inbox() string {
 	return filepath.Join(s.base(), "run", "inbox.md")
 }
 
-func (s *StartRunTestSuite) TestDeliver_LiveSessionGetsTheLineAndNoNewSession() {
+func (s *StartRunTestSuite) TestDeliver_LiveSessionGetsTheLinesInItsInboxAndNoNewSession() {
 	s.Require().NoError(s.start())
 	typed := len(s.callsOf("session", "type"))
 
 	s.Require().NoError(s.deliver("owner message one"))
 	s.Require().NoError(s.deliver("owner message two"))
 
-	calls := s.callsOf("session", "type")[typed:]
-	s.Require().Len(calls, 4)
-	s.Equal("owner message one", calls[0][len(calls[0])-1])
-	s.Equal("\r", calls[1][len(calls[1])-1])
+	s.Len(s.callsOf("session", "type"), typed, "the service never types into a run session")
+	s.Equal([]string{"owner message one", "owner message two"}, inboxLines(s.T(), s.base()))
 	s.Len(s.callsOf("session", "new"), 1)
-	s.NoFileExists(s.inbox())
 }
 
 func (s *StartRunTestSuite) TestDeliver_DeadSessionStartsOnceAndReadsTheLineFromTheInbox() {
@@ -1071,9 +1067,7 @@ func (s *StartRunTestSuite) TestDeliver_DeadSessionStartsOnceAndReadsTheLineFrom
 	s.Len(s.callsOf("session", "new"), 2, "the second line goes to the session that the first one started")
 	s.Equal("sess-2", s.stored().SessionID)
 	s.Equal(domain.Phase("pr"), s.stored().Phase)
-	data, err := os.ReadFile(s.inbox())
-	s.Require().NoError(err)
-	s.Equal("owner message one\n", string(data))
+	s.Equal([]string{"owner message one", "owner message two"}, inboxLines(s.T(), s.base()))
 }
 
 func (s *StartRunTestSuite) TestDeliver_FailedStartKeepsTheLine() {

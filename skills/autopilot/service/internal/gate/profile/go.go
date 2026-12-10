@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -75,6 +76,25 @@ func goProfile() Profile {
 // goCrash is the output of a test that panicked or crashed the runtime; t.Error and testify failures are assertions.
 var goCrash = regexp.MustCompile(`(?m)^(panic: |fatal error: )`)
 
+// gitRelativeBin writes a git wrapper that turns diff.relative on, into a folder under out, and returns the folder.
+// The wrapper runs git by its full path: go run puts folders in front of it on PATH, and a lookup would find the
+// wrapper again, without end.
+func gitRelativeBin(out string) (string, error) {
+	dir := filepath.Join(out, "git-relative")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("cannot create %s: %w", dir, err)
+	}
+	git, err := exec.LookPath("git")
+	if err != nil {
+		return "", fmt.Errorf("cannot find git: %w", err)
+	}
+	script := fmt.Sprintf("#!/bin/sh\nexec %s -c diff.relative=true \"$@\"\n", quote(git))
+	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(script), 0o755); err != nil {
+		return "", fmt.Errorf("cannot write the git wrapper: %w", err)
+	}
+	return dir, nil
+}
+
 // goMutateCommand limits gremlins to files: it takes no file list, so every
 // other Go source file of the module is excluded by an exact-path pattern.
 func goMutateCommand(ctx context.Context, d Dirs, files []string) (string, error) {
@@ -91,8 +111,13 @@ func goMutateCommand(ctx context.Context, d Dirs, files []string) (string, error
 	if d.Base != "" {
 		// --diff mutates only the changed lines: a whole file of mutants, each running the whole suite, outlasts any
 		// time box. gremlins matches the paths of `git diff` against the module folder, so diff.relative makes git
-		// print them from there when the module is a subfolder of the repo.
-		cmd.WriteString(gitDiffRelative + " ")
+		// print them from there when the module is a subfolder of the repo. Only git gets it, through a wrapper on
+		// PATH: in the environment every test that gremlins runs inherits it, and a test of git paths fails.
+		bin, err := gitRelativeBin(d.Out)
+		if err != nil {
+			return "", &CouldNotRunError{Step: "mutation", Log: filepath.Join(d.Out, "mutation.log"), Err: err}
+		}
+		cmd.WriteString("PATH=" + quote(bin) + `:"$PATH" `)
 		diff = " --diff " + quote(d.Base)
 	}
 	if d.Base != "" {

@@ -40,6 +40,41 @@ func required(flags map[string][]string, names ...string) error {
 }
 
 var specs = map[string]verbSpec{
+	socket.VerbInbox: {
+		usage:      "autopilot inbox wait [--run <KEY>]",
+		valueFlags: []string{"run"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 || pos[0] != "wait" || len(flags["run"]) > 1 {
+				return socket.Request{}, errArgs
+			}
+			req := socket.Request{Verb: socket.VerbInbox}
+			if len(flags["run"]) == 1 {
+				if flags["run"][0] == "" {
+					return socket.Request{}, errArgs
+				}
+				req.Key = flags["run"][0]
+			}
+			return req, nil
+		},
+	},
+	socket.VerbFault: {
+		usage: `autopilot fault <KEY> "<what fails>; proof: <the evidence>; fix: <your suggested fix>"`,
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if err := exactly(2)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbFault, Key: pos[0], Text: pos[1]}, nil
+		},
+	},
+	socket.VerbTell: {
+		usage: `autopilot tell <KEY> "<what changed>"`,
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if err := exactly(2)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbTell, Key: pos[0], Text: pos[1]}, nil
+		},
+	},
 	socket.VerbPing: {
 		usage: "autopilot ping",
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {

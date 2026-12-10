@@ -1,0 +1,117 @@
+package usecase
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/rs/zerolog/log"
+
+	"github.com/sadensmol/autopilot/internal/agterm"
+)
+
+const (
+	// inboxWakeAfter is how long a line waits for a session with no waiter before the service types a wake line.
+	inboxWakeAfter = time.Minute
+	// inboxWakeAgain is the pause between two wake lines for the same session.
+	inboxWakeAgain = 5 * time.Minute
+	// inboxRecheck bounds a wait with no signal, so a line that arrives in another way is still seen.
+	inboxRecheck = 5 * time.Second
+	// controlTarget is the waiter target of the control room; a run's target is its issue key.
+	controlTarget = "control"
+	// controlWakeLine starts the waiter of a control room that has none.
+	controlWakeLine = "autopilot inbox: lines wait for the control room. Run `autopilot inbox wait` as a background shell " +
+		"with no timeout, handle the line it prints, then start it again (control-room.md, Inbox)."
+	// runWakeLine starts the waiter of a run session that has none.
+	runWakeLine = "autopilot inbox %[1]s: lines wait for this run. Run `autopilot inbox wait --run %[1]s` as a background " +
+		"shell with no timeout, handle the lines it prints, then start it again (run.md, Inbox)."
+)
+
+// waitRoom wakes the waiters of an inbox when a line arrives, and knows which targets have a waiter now.
+type waitRoom struct {
+	mu      sync.Mutex
+	changed chan struct{}
+	waiting map[string]int
+}
+
+func newWaitRoom() *waitRoom {
+	return &waitRoom{changed: make(chan struct{}), waiting: map[string]int{}}
+}
+
+// notify wakes every waiter, so each one looks at its inbox again.
+func (r *waitRoom) notify() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	close(r.changed)
+	r.changed = make(chan struct{})
+}
+
+// enter records a waiter of the target and returns the channel that the next line closes.
+func (r *waitRoom) enter(target string) <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.waiting[target]++
+	return r.changed
+}
+
+func (r *waitRoom) leave(target string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.waiting[target]--
+	if r.waiting[target] <= 0 {
+		delete(r.waiting, target)
+	}
+}
+
+func (r *waitRoom) attached(target string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.waiting[target] > 0
+}
+
+// take calls try until it finds a line, and waits for the next line between two calls, until the context ends. The
+// waiter is recorded before each try, so a line that arrives during the try still wakes it.
+func take[T any](ctx context.Context, r *waitRoom, target string, try func() (T, bool, error)) (T, error) {
+	for {
+		changed := r.enter(target)
+		value, found, err := try()
+		if err != nil || found {
+			r.leave(target)
+			return value, err
+		}
+		select {
+		case <-ctx.Done():
+			r.leave(target)
+			var none T
+			return none, ctx.Err()
+		case <-changed:
+		case <-time.After(inboxRecheck):
+		}
+		r.leave(target)
+	}
+}
+
+// IWakeSessions reads and types into a session for the wake line of the inbox fallback.
+type IWakeSessions interface {
+	Text(ctx context.Context, sessionID string) (string, error)
+	Type(ctx context.Context, sessionID, text string) error
+}
+
+// typeWakeLine types the wake line into a session whose input box is empty; the owner's draft is never mixed in.
+// It is false when the input holds a draft.
+func typeWakeLine(ctx context.Context, sessions IWakeSessions, sessionID, line string) (bool, error) {
+	screen, err := sessions.Text(ctx, sessionID)
+	if err != nil {
+		return false, err
+	}
+	if agterm.Draft(screen) != "" {
+		log.Debug().Ctx(ctx).Msgf("the owner types in session %s: no wake line", sessionID)
+		return false, nil
+	}
+	for _, keys := range []string{line, "\r"} {
+		if err := sessions.Type(ctx, sessionID, keys); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}

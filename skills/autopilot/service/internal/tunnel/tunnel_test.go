@@ -68,6 +68,28 @@ func TestKeep_OpensTheTunnelAgainAfterARateLimit(t *testing.T) {
 	require.Equal(t, 2, strings.Count(string(argv), "tunnel --no-autoupdate"))
 }
 
+func TestAwait_WaitsUntilTheTunnelOpens(t *testing.T) {
+	bin, _ := fakeBin(t, "429once")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	urls := tunnel.NewURLs()
+	urls.Keep(ctx, tunnel.Spec{Bin: bin, Name: "app", Origin: "http://127.0.0.1:8120", Wait: 5 * time.Second, Retry: 200 * time.Millisecond, MaxRetry: time.Second})
+
+	urls.Await(ctx, "app")
+
+	_, ok := urls.Get("app")
+	require.True(t, ok)
+}
+
+func TestAwait_ReturnsAtOnceForATunnelThatIsNotKept(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	tunnel.NewURLs().Await(ctx, "app")
+
+	require.NoError(t, ctx.Err())
+}
+
 func TestURLs_HoldNothingBeforeTheTunnelOpens(t *testing.T) {
 	_, ok := tunnel.NewURLs().Get("app")
 

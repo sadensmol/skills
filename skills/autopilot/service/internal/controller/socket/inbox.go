@@ -1,0 +1,79 @@
+package socket
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/sadensmol/autopilot/internal/domain"
+)
+
+// IControlInbox holds the lines for the control room.
+type IControlInbox interface {
+	Take(ctx context.Context) (string, error)
+	Send(ctx context.Context, project, line string) error
+}
+
+// IRunInbox holds the lines for the run sessions.
+type IRunInbox interface {
+	Take(ctx context.Context, key domain.IssueKey) (string, error)
+}
+
+// IRunDeliverer puts a line into a run's inbox, and starts its session again when it is gone.
+type IRunDeliverer interface {
+	Deliver(ctx context.Context, key domain.IssueKey, line string) error
+}
+
+// IFaultRuns finds the run that reports a fault.
+type IFaultRuns interface {
+	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
+}
+
+// NewInboxHandler waits for the next line of the control room, or for the lines of the run in req.Key, and answers with
+// them. A wait that ends with no line, because the client or the service went away, answers CodePending: the waiter
+// asks again.
+func NewInboxHandler(control IControlInbox, runs IRunInbox) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		var (
+			lines string
+			err   error
+		)
+		if req.Key == "" {
+			lines, err = control.Take(ctx)
+		} else {
+			lines, err = runs.Take(ctx, domain.IssueKey(req.Key))
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return Response{Code: CodePending}
+		}
+		if err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("inbox: %v", err)}
+		}
+		return Response{Output: lines}
+	}
+}
+
+// NewFaultHandler hands a fault of a run, one that only the service side can fix, to the control room's inbox.
+func NewFaultHandler(runs IFaultRuns, control IControlInbox) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		run, err := runs.FindByKey(ctx, domain.IssueKey(req.Key))
+		if err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("fault %s: %v", req.Key, err)}
+		}
+		if err := control.Send(ctx, run.Product, fmt.Sprintf("autopilot fault %s: %s", req.Key, req.Text)); err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("fault %s: %v", req.Key, err)}
+		}
+		return Response{Output: "the control room has the fault"}
+	}
+}
+
+// NewTellHandler hands the control room's line to a run session's inbox: what it changed, so the run goes on.
+func NewTellHandler(runs IRunDeliverer) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		line := fmt.Sprintf("control room: %s; continue the run", req.Text)
+		if err := runs.Deliver(ctx, domain.IssueKey(req.Key), line); err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("tell %s: %v", req.Key, err)}
+		}
+		return Response{Output: fmt.Sprintf("the run session of %s has the line", req.Key)}
+	}
+}

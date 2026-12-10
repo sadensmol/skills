@@ -124,7 +124,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	poster := slackpost.NewPoster(api)
 	linearClient := linear.NewClient(linear.DefaultEndpoint, settings.LinearAPIKey, nil)
 	agtermClient := agterm.New("agtermctl", agtermSocket)
-	// the control room takes the lines of a higher project first, one at a time while it is idle
+	// the control room's waiter takes the lines of a higher project first, one at a time: nothing is typed into it
 	controlQueue := usecase.NewControlQueue(usecase.ControlQueueData{
 		AgtermWorkspace: registry.AgtermWorkspace,
 		Sessions:        agtermClient,
@@ -136,6 +136,18 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	controlDone := make(chan struct{})
 	go func() { controlQueue.Run(controlCtx); close(controlDone) }()
 	defer func() { stopControl(); <-controlDone }()
+	runInbox := usecase.NewRunInbox(usecase.RunInboxData{
+		Runs:     repository.NewRun(db),
+		Sessions: agtermClient,
+		Tick:     controlQueueTick,
+		Now:      timeNow,
+	})
+	inboxCtx, stopInbox := context.WithCancel(ctx)
+	inboxDone := make(chan struct{})
+	go func() { runInbox.Run(inboxCtx); close(inboxDone) }()
+	defer func() { stopInbox(); <-inboxDone }()
+	mux.Register(socket.VerbInbox, socket.NewInboxHandler(controlQueue, runInbox))
+	mux.Register(socket.VerbFault, socket.NewFaultHandler(repository.NewRun(db), controlQueue))
 	starterCtx, stopStarter := context.WithCancel(ctx)
 	starter := usecase.NewRunStarter(usecase.RunStarterData{
 		WorkspaceFolder:  settings.WorkspaceFolder,
@@ -149,6 +161,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Requests:         repository.NewIntakeRequest(db),
 		Worktrees:        git.New(),
 		Sessions:         agtermClient,
+		Inbox:            runInbox,
 		Now:              timeNow,
 		Background:       starterCtx,
 		PollInterval:     startPollInterval,
@@ -177,6 +190,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:          timeNow,
 		Sleep:        sleepContext,
 	})
+	mux.Register(socket.VerbTell, socket.NewTellHandler(starter))
 	mux.Register(socket.VerbAsk, socket.NewAskHandler(asks))
 	mux.Register(socket.VerbAskWait, socket.NewAskWaitHandler(asks))
 	status := usecase.NewStatus(usecase.StatusData{
@@ -479,8 +493,13 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	if err := prMerge.RefreshCards(ctx); err != nil {
 		log.Warn().Err(err).Msg("cannot refresh the open PR cards")
 	}
-	// after the refresh, which draws a PR card without its running test
-	prTest.Resume(ctx, served)
+	// after the refresh, which draws a PR card without its running test; in the background, as it waits for a tunnel
+	resumed := make(chan struct{})
+	go func() {
+		defer close(resumed)
+		prTest.Resume(ctx, served)
+	}()
+	defer func() { <-resumed }()
 
 	board := usecase.NewBoard(usecase.BoardData{
 		Linear: linearClient,

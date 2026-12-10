@@ -1,0 +1,11 @@
+[Unit]
+Description=autopilot remote: the out-of-memory killer never picks a control room or its service
+
+[Service]
+ExecStart=/usr/local/sbin/autopilot-oom-guard
+OOMScoreAdjust=-1000
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

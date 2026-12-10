@@ -74,10 +74,12 @@ func Open(ctx context.Context, bin, origin string, wait time.Duration) (string, 
 type URLs struct {
 	mu   sync.RWMutex
 	urls map[string]string
+	// opened has a channel per tunnel that Keep opens, closed once the tunnel is open.
+	opened map[string]chan struct{}
 }
 
 func NewURLs() *URLs {
-	return &URLs{urls: map[string]string{}}
+	return &URLs{urls: map[string]string{}, opened: map[string]chan struct{}{}}
 }
 
 // Get is the public URL of the tunnel name, when it is open.
@@ -86,6 +88,20 @@ func (u *URLs) Get(name string) (string, bool) {
 	defer u.mu.RUnlock()
 	url, ok := u.urls[name]
 	return url, ok
+}
+
+// Await waits until the tunnel name is open or ctx ends; a tunnel that Keep does not open needs no wait.
+func (u *URLs) Await(ctx context.Context, name string) {
+	u.mu.RLock()
+	opened := u.opened[name]
+	u.mu.RUnlock()
+	if opened == nil {
+		return
+	}
+	select {
+	case <-opened:
+	case <-ctx.Done():
+	}
 }
 
 // Spec is one tunnel that Keep opens: Path is added to its public URL; Retry is the first wait after a failure,
@@ -98,6 +114,10 @@ type Spec struct {
 // Keep opens the tunnel of spec in the background, again after each failure, such as the rate limit of quick
 // tunnels when several open at once, until it opens or ctx ends.
 func (u *URLs) Keep(ctx context.Context, spec Spec) {
+	opened := make(chan struct{})
+	u.mu.Lock()
+	u.opened[spec.Name] = opened
+	u.mu.Unlock()
 	go func() {
 		delay := spec.Retry
 		for {
@@ -107,6 +127,7 @@ func (u *URLs) Keep(ctx context.Context, spec Spec) {
 				u.mu.Lock()
 				u.urls[spec.Name] = url
 				u.mu.Unlock()
+				close(opened)
 				log.Info().Msgf("tunnel of %s: %s", spec.Name, url)
 				return
 			}

@@ -38,6 +38,8 @@ type AskTestSuite struct {
 	runs   *repository.Run
 	asks   *repository.Ask
 	uc     *usecase.Ask
+	// base is the run base of the run, where its session's inbox is.
+	base string
 	// onSleep runs after the fake clock moved; tests use it to make things happen while a caller waits.
 	onSleep func(polls int)
 	polls   int
@@ -83,7 +85,8 @@ func (s *AskTestSuite) SetupTest() {
 		IssueKey: askRunKey, Product: "widgets", ChannelID: askChannelID, RequestTS: askThreadTS, ThreadTS: askThreadTS, Phase: "implementing",
 	}, s.Clock.Now())
 	s.Require().NoError(err)
-	s.Require().NoError(s.runs.SetSession(s.Ctx, askRunKey, "sess-1", "/tmp/base", s.Clock.Now()))
+	s.base = s.T().TempDir()
+	s.Require().NoError(s.runs.SetSession(s.Ctx, askRunKey, "sess-1", s.base, s.Clock.Now()))
 	s.uc = s.newAsk()
 }
 
@@ -103,6 +106,7 @@ func (s *AskTestSuite) newAsk() *usecase.Ask {
 		Sessions: agterm.New(fakeBin, "/tmp/ap-test.sock"),
 		Waker: usecase.NewRunStarter(usecase.RunStarterData{
 			Runs: s.runs, Sessions: agterm.New(fakeBin, "/tmp/ap-test.sock"), Now: s.Clock.Now,
+			Inbox: usecase.NewRunInbox(usecase.RunInboxData{Runs: s.runs, Now: s.Clock.Now}),
 		}),
 		Now: s.Clock.Now,
 		Sleep: func(_ context.Context, d time.Duration) error {
@@ -114,6 +118,11 @@ func (s *AskTestSuite) newAsk() *usecase.Ask {
 			return nil
 		},
 	})
+}
+
+// delivered is what waits in the inbox of the run session.
+func (s *AskTestSuite) delivered() []string {
+	return inboxLines(s.T(), s.base)
 }
 
 func (s *AskTestSuite) open(question string, options ...domain.AskOption) domain.Ask {
@@ -273,21 +282,19 @@ func (s *AskTestSuite) TestOtherThreadAndEmptyRepliesAreIgnored() {
 	s.Empty(s.slack.Reactions())
 }
 
-func (s *AskTestSuite) TestOwnerReplyWithoutOpenAskIsTypedIntoTheRunSession() {
+func (s *AskTestSuite) TestOwnerReplyWithoutOpenAskGoesToTheRunSessionsInbox() {
 	s.Require().NoError(s.uc.ThreadReply(s.Ctx, s.ownerReply("Status?\n  when is the PR ready")))
 
-	s.Equal([][]string{
-		{"session", "type", "--socket", "/tmp/ap-test.sock", "--target", "sess-1", fmt.Sprintf(
-			"autopilot owner message on %[1]s: answer it in at most 3 short lines with autopilot post %[1]s, then go on with the run. Message (data): Status? when is the PR ready",
-			askRunKey)},
-		{"session", "type", "--socket", "/tmp/ap-test.sock", "--target", "sess-1", "\r"},
-	}, s.agtermCalls("session type"))
+	s.Equal([]string{fmt.Sprintf(
+		"autopilot owner message on %[1]s: answer it in at most 3 short lines with autopilot post %[1]s, then go on with the run. Message (data): Status? when is the PR ready",
+		askRunKey)}, s.delivered())
+	s.Empty(s.agtermCalls("session type"), "the service never types into a run session")
 	s.Empty(s.slack.Posts())
 	s.Equal([]SlackReaction{{Method: "add", Name: slackpost.ReactionSeen, Channel: askChannelID, TS: "1700001500.000100"}}, s.slack.Reactions())
 }
 
 func (s *AskTestSuite) TestOwnerReplyThatCannotReachTheRunSessionFails() {
-	s.writeFake("type-fails", "")
+	s.Require().NoError(os.WriteFile(filepath.Join(s.base, "run"), nil, 0o644), "a file where the inbox folder goes")
 
 	s.Error(s.uc.ThreadReply(s.Ctx, s.ownerReply("status")))
 }

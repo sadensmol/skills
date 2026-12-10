@@ -226,3 +226,9 @@ The image holds only what needs root or a system service; every step of the owne
 
 - `autopilot-disk` (root, through sudo) — open, close and report the encrypted disk.
 - `autopilot-lock` — close every session that works on the disk, stop the box's Docker, close the disk.
+- `autopilot-oom-guard` (root, a system service) — **out of memory, the kernel ends a task, never a control
+  room (MUST FOLLOW).** It keeps every `auto main` harness (`claude /autopilot`, `opencode --prompt /autopilot`)
+  and the service (`autopilot supervise`, `autopilot serve`) at `oom_score_adj` -1000, and gives each of their
+  other descendants (git, gates, tunnels, test apps) the value of its nearest unprotected ancestor again.
+  `/etc/systemd/user.conf.d/autopilot-oom.conf` sets `DefaultOOMPolicy=continue`, so a killed process takes
+  only itself down; with systemd's default `stop`, one killed `git` ended the whole `auto main` session.

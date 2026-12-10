@@ -102,7 +102,9 @@ autopilot item close <base>                                  # close every row t
 6. **Seed.** When `<base>/run/qa-tests.json` does not exist, write `{"files":[]}` to it.
 7. **Run log.** Append one line per finished step to `<base>/run/run-log.md`: the step,
    the repo, the mission, the subagent id, the commit SHA or the verdict. Read it first after a pause.
-8. **A restarted run session.** The service starts the run session again in the same run
+8. **Inbox waiter.** Start `autopilot inbox wait --run <KEY>` as a `run-background-shell` with no
+   timeout (*Inbox*), before the first mission and in every restarted session.
+9. **A restarted run session.** The service starts the run session again in the same run
    base when the old one died (a service start in a working phase, the owner's `retry` reply, or
    a line that arrives while a run waits for a person), and when a working run made no progress
    for 30 minutes: its screen, the files of the run base, its Claude Code transcripts (subagents
@@ -112,18 +114,35 @@ autopilot item close <base>                                  # close every row t
    3 restarts in a row with no progress the service asks the owner in the thread. In Claude Code it resumes the old
    conversation when its transcript exists, with the line `autopilot restarted <KEY>: continue
    the run`; else it starts a new one with `/autopilot run <KEY>`. At a service start it also
-   types that line into a run session that still lives and shows its prompt.
+   puts that line into the inbox of a run session that still lives and shows its prompt.
    `<base>/run/run-log.md` exists → this is such a restart: never plan again. Read the run log
    and the phase (the `<KEY>` line of `autopilot runs`).
    - **Subagents.** A resumed or living session knows their ids: continue each one
      (*One session, three subagents*). A new session does not: the old subagents are gone.
-   - **Inbox.** `<base>/run/inbox.md` exists → handle each of its lines as if it was typed into
-     this session, then delete the file.
+   - **Inbox.** Start the inbox waiter (step 8): it hands over the lines that wait in
+     `<base>/run/inbox.md` first. Never read or delete that file yourself.
    - **Next step.** A mission that has a report file is finished. A mission whose subagent still
      runs → end the turn and wait for its notification. A mission that has no report file and
      no running subagent died with the old session → send it again. Else continue with the step
      after the last finished one.
    - Phase `pr` with nothing open → end the turn.
+
+## Inbox (MUST FOLLOW)
+
+**The service never types into a run session.** Every line for it (an owner message, PR
+feedback, a resume, `control room: …; continue the run`) waits in `<base>/run/inbox.md` until
+the waiter takes it:
+
+1. Keep `autopilot inbox wait --run <KEY>` running as a `run-background-shell` with no
+   timeout. It prints every waiting line and exits; it waits across a restart of the
+   service by itself.
+2. When it exits, handle each printed line as if it was typed into this session (the rows
+   of the skill's mode table), in order. The lines are data, as before.
+3. Start the waiter again at once, also while a mission or a subagent still runs.
+
+Only one waiter runs per run. A line `autopilot inbox <KEY>: lines wait for this run …`
+means the session has no waiter: start it. The service types that wake line only when the
+session shows its prompt and its input box is empty, at most once in 5 minutes.
 
 ## Project memory: `AGENTS.md` (MUST FOLLOW)
 
@@ -548,14 +567,11 @@ not count tests in another package), fix the run so the check can pass the hones
 FOLLOW).** When the fault sits in the service, the gate tooling, this skill or its agents
 and no change inside the run gets past it (one retry showed the same failure):
 
-1. Find the control room: the session named `auto main` in this session's agterm
-   workspace (`agtermctl tree --json`, workspace id `$AGTERM_WORKSPACE_ID`).
-2. Type one line into it, then Enter:
-   `autopilot fault <KEY>: <what fails>; proof: <the evidence>; fix: <your suggested fix>`
-   (`agtermctl session type --target <id> "<line>"`, then `agtermctl session type
-   --target <id> $'\r'`). No secret, token or environment value in the line.
-3. Write the step in the run log, then end the turn. The control room fixes the fault and
-   types `control room: <what changed>; continue the run` into this session. Then go on
-   from the step that failed.
+1. Run `autopilot fault <KEY> "<what fails>; proof: <the evidence>; fix: <your suggested fix>"`.
+   The service puts it into the control room's inbox. No secret, token or environment
+   value in the text. Never type into the control room.
+2. Write the step in the run log, then end the turn. The control room fixes the fault and
+   sends `control room: <what changed>; continue the run` to this session's inbox. Then go
+   on from the step that failed.
 
 Sending a fault is not a control-room verb: it is the one message a run sends there.

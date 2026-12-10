@@ -461,6 +461,7 @@ func (s *AskTestSuite) voiceRun(v *voice.Voice) (*usecase.Intake, *usecase.Statu
 		Sessions: agterm.New(fakeBin, "/tmp/ap-test.sock"),
 		Waker: usecase.NewRunStarter(usecase.RunStarterData{
 			Runs: s.runs, Sessions: agterm.New(fakeBin, "/tmp/ap-test.sock"), Now: s.Clock.Now,
+			Inbox: usecase.NewRunInbox(usecase.RunInboxData{Runs: s.runs, Now: s.Clock.Now}),
 		}),
 		VoiceReplies: replies,
 		Now:          s.Clock.Now,
@@ -508,9 +509,9 @@ func (s *AskTestSuite) TestVoice_VoiceReplyInARunThread_ReachesTheRunSessionAsIt
 
 	s.Require().NoError(intake.ThreadReply(s.Ctx, s.voiceReply("1700001500.000100", "When is the PR ready?")))
 
-	typed := s.agtermCalls("session type")
-	s.Require().Len(typed, 2)
-	line := typed[0][len(typed[0])-1]
+	lines := s.delivered()
+	s.Require().Len(lines, 1)
+	line := lines[0]
 	s.Contains(line, "autopilot owner message on ACM-7")
 	s.Contains(line, "Message (data): ")
 	s.Contains(line, "When is the PR ready?")
@@ -530,6 +531,7 @@ func (s *AskTestSuite) TestVoice_VoiceReplyWhileAnAskIsOpen_AnswersItWithTheTran
 	s.Equal("Use SQLite for now.", stored.Answer)
 	s.Equal(domain.AnsweredBySlack, stored.AnsweredBy)
 	s.Empty(s.agtermCalls("session type"))
+	s.Empty(s.delivered())
 }
 
 func (s *AskTestSuite) TestVoice_VoiceReplyInARunThreadThatCannotBeTranscribed_ReachesNoSessionAndTellsTheThread() {
@@ -538,6 +540,7 @@ func (s *AskTestSuite) TestVoice_VoiceReplyInARunThreadThatCannotBeTranscribed_R
 	s.Require().Error(intake.ThreadReply(s.Ctx, s.voiceReply("1700001500.000100", "When is the PR ready?")))
 
 	s.Empty(s.agtermCalls("session type"))
+	s.Empty(s.delivered())
 	texts := s.threadTexts()
 	s.Require().Len(texts, 1)
 	s.Contains(texts[0], "model file is corrupt")

@@ -34,9 +34,6 @@ const (
 
 const diffCoverVersion = "11.0.2"
 
-// gitDiffRelative is the environment that makes git diff list the paths relative to its working folder.
-const gitDiffRelative = "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=diff.relative GIT_CONFIG_VALUE_0=true"
-
 // overrideDir names the subfolder of the repo where the tests run.
 const overrideDir = "dir"
 

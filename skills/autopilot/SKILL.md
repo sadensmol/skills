@@ -57,14 +57,22 @@ worktree." Then stop and do nothing else.
 | `run <KEY>` | run engine | `references/run.md`, then `testing.md`, `feed.md`, `linear-protocol.md` |
 | `PR feedback on <url>: run the follow-up loop; <causes>` | run engine | `references/run.md` → *PR follow-up* |
 | `autopilot resumed <KEY>: continue the run` (the owner's resume, or the end of a resource pause) | run engine | `references/run.md` → *Continue after a pause* |
-| `autopilot restarted <KEY>: continue the run` | run engine | `references/run.md` → *Inputs and setup*, step 8 |
+| `autopilot restarted <KEY>: continue the run` | run engine | `references/run.md` → *Inputs and setup*, step 9 |
 | `autopilot owner message on <KEY>: …` | run engine | `references/run.md` → *Owner message* |
-| `autopilot fault <KEY>: <text>` (typed into `auto main` by a run) | control room: fault | `references/control-room.md` → *Faults* |
-| `autopilot request <id> …` (typed into `auto main` by the service) | control room: request | `references/control-room.md` → *Requests* |
-| `autopilot test reply <id> …` (typed into `auto main` by the service) | control room: test reply | `references/control-room.md` → *Test replies* |
-| `control room: <text>; continue the run` (typed into a run session) | run engine | `references/run.md` → the step that sent the fault |
+| `autopilot fault <KEY>: <text>` (a run's fault, from the inbox of `auto main`) | control room: fault | `references/control-room.md` → *Faults* |
+| `autopilot request <id> …` (from the inbox of `auto main`) | control room: request | `references/control-room.md` → *Requests* |
+| `autopilot test reply <id> …` (from the inbox of `auto main`) | control room: test reply | `references/control-room.md` → *Test replies* |
+| `control room: <text>; continue the run` (from a run session's inbox) | run engine | `references/run.md` → the step that sent the fault |
+| `autopilot inbox: lines wait for the control room …` | control room: start the inbox waiter | `references/control-room.md` → *Inbox* |
+| `autopilot inbox <KEY>: lines wait for this run …` | run engine: start the inbox waiter | `references/run.md` → *Inbox* |
 
-A line typed into a run session needs no new reading: this skill and the references stay in its
+**The service never types into a session (MUST FOLLOW).** Every line above, except `run <KEY>`
+and the restart line a resumed session starts with, comes through the session's inbox waiter:
+`autopilot inbox wait` in `auto main`, `autopilot inbox wait --run <KEY>` in a run session. A
+session hands a line to another one only with `autopilot fault` (a run to the control room) or
+`autopilot tell` (the control room to a run), never with `agtermctl session type`.
+
+A line from the inbox needs no new reading: this skill and the references stay in its
 context. Read a file again only when the line says that it changed, or after compaction.
 
 Any other argument: say in one line that it is not an autopilot verb, then list the rows

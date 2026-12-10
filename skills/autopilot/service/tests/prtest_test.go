@@ -708,6 +708,154 @@ func (s *PRTestTestSuite) TestResume_RedrawsTheDefaultBranchTestCardWithTheNewAp
 	s.Contains(updates[len(updates)-1].Blocks, "Stopped the test of "+prRepo)
 }
 
+// markedApp is a test whose app answers only while its marker file exists: the start makes the file, the stop and
+// kill remove it.
+func (s *PRTestTestSuite) markedApp() (test config.RepoTest, kill func()) {
+	marker := filepath.Join(s.workspace, "app-up")
+	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := os.Stat(marker); err != nil {
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	s.T().Cleanup(app.Close)
+	return config.RepoTest{Start: "touch " + marker, Stop: "rm -f " + marker, URL: app.URL},
+		func() { s.Require().NoError(os.Remove(marker)) }
+}
+
+// storedCard waits until the slot holds a posted card, and returns the slot.
+func (s *PRTestTestSuite) storedCard() domain.TestSlot {
+	var slot domain.TestSlot
+	s.Require().Eventually(func() bool {
+		current, ok, err := testslot.New(s.slots).Current()
+		slot = current
+		return err == nil && ok && current.CardTS != ""
+	}, 5*time.Second, 10*time.Millisecond)
+	return slot
+}
+
+func (s *PRTestTestSuite) lastUpdate(ts string) SlackPost {
+	updates := slices.Clone(s.slack.Updates())
+	slices.Reverse(updates)
+	i := slices.IndexFunc(updates, func(u SlackPost) bool { return u.TS == ts })
+	s.Require().GreaterOrEqual(i, 0, "no update of the card %s", ts)
+	return updates[i]
+}
+
+func (s *PRTestTestSuite) TestResume_StartsADefaultBranchTestAgainWhenItsAppIsDead() {
+	test, kill := s.markedApp()
+	registry := s.registry(test)
+	s.testMain(s.newTester(registry), registry)
+	old := s.storedCard()
+	kill()
+
+	s.newTester(registry).Resume(s.Ctx, s.channels(registry))
+
+	var slot domain.TestSlot
+	s.Require().Eventually(func() bool {
+		slot = s.storedCard()
+		return slot.CardTS != old.CardTS
+	}, 5*time.Second, 10*time.Millisecond)
+	s.Equal(mainThreadTS, slot.ThreadTS)
+	s.FileExists(filepath.Join(s.workspace, "app-up"))
+	s.NotContains(s.lastUpdate(old.CardTS).Blocks, "open-test-app", "the old card opens nothing")
+}
+
+func (s *PRTestTestSuite) TestResume_StartsAPRTestAgainWhenItsAppIsDead() {
+	test, kill := s.markedApp()
+	registry := s.registry(test)
+	first := s.newTester(registry)
+	s.click(first)
+	s.Require().Equal(usecase.TestReady, s.settled(first).Phase)
+	first.Wait()
+	kill()
+	tester := s.newTester(registry)
+
+	tester.Resume(s.Ctx, s.channels(registry))
+
+	s.Equal(usecase.TestReady, s.settled(tester).Phase)
+	s.FileExists(filepath.Join(s.workspace, "app-up"))
+}
+
+func (s *PRTestTestSuite) TestTestMain_WhileTheSameAppIsUnderTestButDeadStartsItInTheNewThread() {
+	test, kill := s.markedApp()
+	registry := s.registry(test)
+	tester := s.newTester(registry)
+	s.testMain(tester, registry)
+	old := s.storedCard()
+	tester.Wait()
+	kill()
+	const againTS = "1700002999.000100"
+
+	started, err := tester.TestMain(s.Ctx, usecase.MainTest{ChannelID: statusChannelID, ThreadTS: againTS, Repo: registry.Projects[0].Repos[0]})
+
+	s.Require().NoError(err)
+	s.True(started)
+	slot := s.storedCard()
+	s.Equal(againTS, slot.ThreadTS)
+	s.FileExists(filepath.Join(s.workspace, "app-up"))
+	s.NotContains(s.lastUpdate(old.CardTS).Blocks, "open-test-app", "the old card opens nothing")
+}
+
+func (s *PRTestTestSuite) TestResume_RedrawsTheRepeatedCardWithTheNewAppAddressAndStopClosesIt() {
+	const newURL = "https://new-address.trycloudflare.com"
+	const againTS = "1700002999.000100"
+	registry := s.registry(s.appTest())
+	first := s.newTester(registry)
+	s.testMain(first, registry)
+	s.storedCard()
+	first.Wait()
+	_, err := first.TestMain(s.Ctx, usecase.MainTest{ChannelID: statusChannelID, ThreadTS: againTS, Repo: registry.Projects[0].Repos[0]})
+	s.Require().NoError(err)
+	posts := s.slack.Posts()
+	again := posts[len(posts)-1]
+	s.Require().Equal(againTS, again.ThreadTS)
+	tester := s.restartedTester(registry, newURL)
+
+	tester.Resume(s.Ctx, s.channels(registry))
+
+	card := s.lastUpdate(again.TS)
+	s.Contains(card.Blocks, `"url":"`+newURL+`"`)
+	s.Contains(card.Blocks, mainThreadTS+" "+prRepo, "Stop test stops the running test")
+	stopped, err := tester.StopMain(s.Ctx, statusChannelID, mainThreadTS, prRepo)
+	s.Require().NoError(err)
+	s.True(stopped)
+	s.NotContains(s.lastUpdate(again.TS).Blocks, "open-test-app")
+}
+
+// lateURLs knows no address until Await returns, as a tunnel that opens after the service started.
+type lateURLs struct {
+	mu   sync.Mutex
+	url  string
+	open bool
+}
+
+func (u *lateURLs) Get(string) (string, bool) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.url, u.open
+}
+
+func (u *lateURLs) Await(context.Context, string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.open = true
+}
+
+func (s *PRTestTestSuite) TestResume_ShowsTheTunnelThatOpensAfterTheServiceStarted() {
+	const newURL = "https://new-address.trycloudflare.com"
+	registry := s.registry(s.appTest())
+	first := s.newTester(registry)
+	s.testMain(first, registry)
+	old := s.storedCard()
+	first.Wait()
+	d := s.testerData("acme", registry)
+	d.AppURLs = &lateURLs{url: newURL}
+
+	usecase.NewPRTest(d).Resume(s.Ctx, s.channels(registry))
+
+	s.Contains(s.lastUpdate(old.CardTS).Blocks, `"url":"`+newURL+`"`)
+}
+
 func (s *PRTestTestSuite) TestResume_PostsANewCardForADefaultBranchTestWithAnUnknownCard() {
 	const newURL = "https://new-address.trycloudflare.com"
 	registry := s.registry(s.appTest())
