@@ -1070,7 +1070,7 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseBothSidesDoNotBuildStaysO
 	s.Equal(original, red.BaseSHA, "a both-sides merge that does not build falls back to the original red base")
 }
 
-func (s *GateTestSuite) TestRed_ReProofAfterAMergeThatBuildsOnNoBaseKeepsTheProofWhenTheTestsOnlyAdapt() {
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeKeepsTheProofOfTheTestsThatBuildOnNoBaseWhenTheTestsOnlyAdapt() {
 	s.commit("contract stubs", map[string]string{"src/core.txt": "core\ndeclare Repos []string\n"})
 	s.provenRed(nil)
 	original := s.git(s.checkout, "rev-parse", s.qaSHA+"^1")
@@ -1081,7 +1081,7 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeThatBuildsOnNoBaseKeepsTheProo
 	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
 	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
 	adapted := s.commit("qa adapts the tests to the merged main API", map[string]string{
-		addTestFile: qaTestsAdded + "acme.add TestUsesMainAPI builds-with:src/main-api.txt\n",
+		addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative builds-with:src/main-api.txt\n",
 	})
 
 	red, err := s.uc.Red(s.Ctx, gateKey, gateRepo, adapted)
@@ -1106,10 +1106,11 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeThatBuildsOnNoBaseRefusesANewR
 	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
 	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
 	reworked := s.commit("qa adds a test on the merged main API", map[string]string{
-		addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddZero needs:src/add.txt\nacme.add TestUsesMainAPI builds-with:src/main-api.txt\n",
+		addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative builds-with:src/main-api.txt\nacme.add TestAddZero builds-with:src/main-api.txt\n",
 	})
 	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
 		{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
+		{ID: "T2", Level: engine.LevelUnit, Kind: engine.KindNegative, File: addTestFile, JUnitName: testAddNeg},
 		{ID: "T3", Level: engine.LevelUnit, Kind: engine.KindNegative, File: addTestFile, JUnitName: "acme.add.TestAddZero"},
 	}}}})
 

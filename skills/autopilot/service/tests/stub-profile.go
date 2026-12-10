@@ -34,8 +34,8 @@ import (
 //   - .stub/probe-fails makes the tool probe fail, as a failed download does;
 //   - .stub/sleep makes the test run wait until its context ends;
 //   - a file that holds two lines "declare <name> …" of one name does not compile: the run reports no testcase;
-//   - a testcase rule builds-with:<path> passes when path exists, else the run reports no testcase, as a test
-//     package that needs an API the checkout lacks.
+//   - a testcase rule builds-with:<path> passes when path exists, else the run does not report that testcase, as
+//     a test package that needs an API the checkout lacks.
 type StubProfile struct {
 	mu            sync.Mutex
 	compareRefs   []string
@@ -221,7 +221,7 @@ func stubCases(repo string, again bool) ([]stubJUnitCase, error) {
 			rule := fields[2]
 			if need, ok := strings.CutPrefix(rule, "builds-with:"); ok {
 				if !stubExists(repo, need) {
-					return errStubNoBuild
+					continue
 				}
 				rule = "pass"
 			}
@@ -232,13 +232,8 @@ func stubCases(repo string, again bool) ([]stubJUnitCase, error) {
 		}
 		return scanner.Err()
 	})
-	if errors.Is(err, errStubNoBuild) {
-		return nil, nil
-	}
 	return cases, err
 }
-
-var errStubNoBuild = errors.New("the test package does not build")
 
 func stubCase(repo, classname, name, rule string) stubJUnitCase {
 	c := stubJUnitCase{Classname: classname, Name: name}

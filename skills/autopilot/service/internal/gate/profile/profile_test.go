@@ -498,7 +498,11 @@ func TestMutation_GoMutatesOnlyTheChangedLinesSinceTheBase(t *testing.T) {
 	repo := repoWith(t, "go.mod")
 	writeFile(t, filepath.Join(repo, "calc.go"), "package calc\n")
 	args := filepath.Join(t.TempDir(), "args")
-	fakePath(t, map[string]string{"go": fmt.Sprintf(`echo "$@ git:$GIT_CONFIG_KEY_0=$GIT_CONFIG_VALUE_0" > %s`, args)})
+	fakePath(t, map[string]string{
+		// go run puts its own folder first on PATH
+		"go":  fmt.Sprintf(`PATH=/go-run-bin:"$PATH"; echo "$@ env:$GIT_CONFIG_KEY_0 git:$(/usr/bin/timeout 3 git diff)" > %s`, args),
+		"git": `echo "$@"`,
+	})
 	p, err := profile.Detect(repo, nil)
 	require.NoError(t, err)
 	d := dirs(t, repo)
@@ -511,7 +515,9 @@ func TestMutation_GoMutatesOnlyTheChangedLinesSinceTheBase(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(call), "--diff abc123")
 	// gremlins reads `git diff` paths against the module folder, which can be a subfolder of the repo
-	assert.Contains(t, string(call), "git:diff.relative=true")
+	assert.Contains(t, string(call), "git:-c diff.relative=true diff")
+	// the tests that gremlins runs must not inherit diff.relative: a test of git paths fails on it
+	assert.NotContains(t, string(call), "env:diff.relative")
 }
 
 func TestMutation_KeepsChangedFilesGivenInAnyPathForm(t *testing.T) {

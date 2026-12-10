@@ -493,8 +493,13 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	if err := prMerge.RefreshCards(ctx); err != nil {
 		log.Warn().Err(err).Msg("cannot refresh the open PR cards")
 	}
-	// after the refresh, which draws a PR card without its running test
-	prTest.Resume(ctx, served)
+	// after the refresh, which draws a PR card without its running test; in the background, as it waits for a tunnel
+	resumed := make(chan struct{})
+	go func() {
+		defer close(resumed)
+		prTest.Resume(ctx, served)
+	}()
+	defer func() { <-resumed }()
 
 	board := usecase.NewBoard(usecase.BoardData{
 		Linear: linearClient,

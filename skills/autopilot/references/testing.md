@@ -86,10 +86,11 @@ parent of the commit you pass.
    commit plus the branch's work before QA's tests (the contract stubs), and proves the whole
    current criteria set red there; the PR body lists it. A conflicting line keeps the lines of
    both sides. When even that cannot merge, or the merge of both sides does not build (the
-   report holds none of the red tests), the original red base stays. When the tests build on
-   neither base (they use the merged API that the original base lacks) and the rework keeps
-   every test of the proof and adds no red test, the stored proof is kept for the reworked
-   commit, and the PR body lists that; a new red test then needs a base that builds.
+   report holds none of the red tests), the original red base stays. When some test packages
+   build on neither base (they use the merged API that the original base lacks), every test
+   that builds must still be red there, and the rework must keep every test of the proof and
+   add no red test: then the tests that do not build keep the stored proof, and the PR body
+   lists that. A new red test needs a base that builds.
 
 ## QA verify verdicts
 

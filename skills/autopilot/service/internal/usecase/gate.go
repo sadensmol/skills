@@ -90,7 +90,7 @@ func (g *Gate) Red(ctx context.Context, key domain.IssueKey, repo, sha string) (
 				repo, red.TestsSHA, red.BaseSHA, t.repo.DefaultBranch, previous.BaseSHA, previous.TestsSHA, changed)
 		}
 		if result.Kept {
-			reProof = fmt.Sprintf("%s: red proof of %s kept at %s: after the merge of %s no red base builds the tests, which only adapt to the merged API and add no red test; QA test files changed since %s: %s",
+			reProof = fmt.Sprintf("%s: red proof of %s kept at %s: after the merge of %s some test packages build on no red base: the tests that build are red again, the others only adapt to the merged API, add no red test and keep the proof; QA test files changed since %s: %s",
 				repo, previous.TestsSHA, red.TestsSHA, t.repo.DefaultBranch, previous.TestsSHA, changed)
 		}
 		red.ReProofs = append(append([]string(nil), previous.ReProofs...), reProof)

@@ -109,7 +109,7 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 	// a fallback to the original red base swaps trees
 	defer func() { trees.remove(ctx) }()
 	det, results, err := g.redRun(boxCtx, trees, redRunData{parent: parent, sha: sha, files: files, overrides: d.Overrides, out: out})
-	if err == nil && afterMerge && parent != d.Previous.BaseSHA && noneReported(ids, results) {
+	if err == nil && afterMerge && parent != d.Previous.BaseSHA && len(unbuilt(ids, results)) > 0 {
 		// the merged red base does not build, as a field that both sides of a conflict added: the proof stays on
 		// the original red base
 		log.Warn().Ctx(ctx).Msgf("the red base %s of %s reports none of the red tests: the proof runs on the original red base %s", parent, sha, d.Previous.BaseSHA)
@@ -136,10 +136,13 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 	if problems := engine.ValidateCriteria(criteria, det.Language); len(problems) > 0 {
 		return domain.RedBase{}, nil, false, fmt.Errorf("%w: run/criteria.json:\n  - %s", ErrRefused, strings.Join(problems, "\n  - "))
 	}
-	if afterMerge && noneReported(ids, results) && adaptsOnly(d.Previous, ids, files, tests) {
-		// no base builds: the merged one breaks and the original lacks the merged API that the tests now use. Tests
-		// that only adapt to that API, with no new red test, keep the stored proof; the gate proves them green
-		log.Warn().Ctx(ctx).Msgf("no red base of %s builds the tests; the tests only adapt to the merged API, so the proof at %s is kept", sha, d.Previous.TestsSHA)
+	if missing := unbuilt(ids, results); afterMerge && len(missing) > 0 && len(notRed(ids, results)) == len(missing) &&
+		adaptsOnly(d.Previous, ids, files, tests) {
+		// some test packages build on no base: the merged one breaks and the original lacks the merged API that they
+		// now use. Every test that builds is red again here; the others only adapt to that API, with no new red
+		// test, and keep the stored proof. The gate proves them all green
+		log.Warn().Ctx(ctx).Msgf("%d red tests of %s build on no red base; the tests only adapt to the merged API, so the proof at %s is kept for them: %s",
+			len(missing), sha, d.Previous.TestsSHA, strings.Join(missing, ", "))
 		return domain.RedBase{BaseSHA: d.Previous.BaseSHA, TestsSHA: sha, TestIDs: ids, QAFiles: files, CriteriaTests: tests}, changed, true, nil
 	}
 	if problems := notRed(ids, results); len(problems) > 0 {
@@ -376,14 +379,15 @@ func adaptsOnly(previous domain.RedBase, ids, files []string, tests []domain.Cri
 	return true
 }
 
-// noneReported tells whether the JUnit report holds none of ids, as when the tests do not build.
-func noneReported(ids []string, results junitResults) bool {
+// unbuilt lists the ids that the JUnit report does not hold, as the tests of a package that does not build.
+func unbuilt(ids []string, results junitResults) []string {
+	var missing []string
 	for _, id := range ids {
-		if _, ok := results.outcomeOf(id); ok {
-			return false
+		if _, ok := results.outcomeOf(id); !ok {
+			missing = append(missing, id)
 		}
 	}
-	return true
+	return missing
 }
 
 func notRed(ids []string, results junitResults) []string {

@@ -97,6 +97,8 @@ func (p TestPages) URL(run domain.Run, repo string) string {
 // IAppURLs gives the public address of the test app of a repo, such as its tunnel, once it is open.
 type IAppURLs interface {
 	Get(repo string) (string, bool)
+	// Await waits until the address of repo is known or ctx ends.
+	Await(ctx context.Context, repo string)
 }
 
 // StaticURLs is a fixed IAppURLs.
@@ -106,6 +108,8 @@ func (u StaticURLs) Get(repo string) (string, bool) {
 	url, ok := u[repo]
 	return url, ok
 }
+
+func (u StaticURLs) Await(context.Context, string) {}
 
 // ITestGit checks out a ref of origin, such as the head of a pull request or the default branch.
 type ITestGit interface {
@@ -480,7 +484,7 @@ func (t *PRTest) run(ctx context.Context, run domain.Run, repo config.Repo, d st
 	k := testKey(run.IssueKey, repo.Name)
 	logPath := fmt.Sprintf("%s.log", d.slot.Dir)
 	_, err := t.start(ctx, k, repo, d, logPath)
-	appURL := t.appURL(repo)
+	appURL := t.awaitAppURL(ctx, repo)
 	if t.closing(k) || (err == nil && !t.ready(k, appURL)) {
 		t.closeStart(ctx, k, d.slot, logPath)
 		return
@@ -594,14 +598,26 @@ func (t *PRTest) TestMain(ctx context.Context, m MainTest) (bool, error) {
 		// a redelivered command whose test already holds the slot
 		return true, nil
 	}
-	if !claimed && holder.Workspace == t.d.Workspace && holder.IssueKey == "" && holder.Repo == m.Repo.Name {
+	sameApp := !claimed && holder.Workspace == t.d.Workspace && holder.IssueKey == "" && holder.Repo == m.Repo.Name
+	if sameApp && t.dead(ctx, mainTestKey(holder.ThreadTS, holder.Repo), m.Repo) {
+		log.Warn().Ctx(ctx).Msgf("the app of the test of %s is dead: the test starts again in thread %s", holder.Label(), m.ThreadTS)
+		t.abort(ctx, holder, fmt.Sprintf("%s.log", holder.Dir))
+		t.closeDeadCards(ctx, holder)
+		if holder, claimed, err = t.d.Slots.Claim(slot); err != nil {
+			return false, fmt.Errorf("cannot claim the test slot for %s: %w", m.Repo.Name, err)
+		}
+		sameApp = false
+	}
+	if sameApp {
 		// the same app is under test already: its card again, here, so the owner need not look for the first thread
 		appURL := t.appURL(m.Repo)
-		text := fmt.Sprintf("🧪 The test of %s on %s already runs since %s: %s", m.Repo.Name, m.Repo.DefaultBranch,
-			holder.At.UTC().Format(time.RFC3339), appURL)
-		card := slackpost.TestCard{ThreadTS: m.ThreadTS, Repo: m.Repo.Name, AppURL: appURL, Text: text, TestThreadTS: holder.ThreadTS}
-		if _, err := t.d.Slack.TestCard(ctx, m.ChannelID, card); err != nil {
+		ts, err := t.d.Slack.TestCard(ctx, m.ChannelID, repeatCard(holder, m.ThreadTS, m.Repo, appURL))
+		if err != nil {
 			return false, fmt.Errorf("cannot post the running test of %s to thread %s: %w", m.Repo.Name, m.ThreadTS, err)
+		}
+		holder.Repeats = append(holder.Repeats, domain.TestCardRef{ChannelID: m.ChannelID, ThreadTS: m.ThreadTS, TS: ts})
+		if err := t.d.Slots.Save(holder); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot store the repeated card of the test of %s: a restarted service cannot redraw it", holder.Label())
 		}
 		return false, nil
 	}
@@ -631,7 +647,7 @@ func (t *PRTest) runMain(ctx context.Context, m MainTest, slot domain.TestSlot) 
 	k := mainTestKey(m.ThreadTS, m.Repo.Name)
 	logPath := fmt.Sprintf("%s.log", slot.Dir)
 	sha, err := t.start(ctx, k, m.Repo, startData{slot: slot, ref: m.Repo.DefaultBranch}, logPath)
-	appURL := t.appURL(m.Repo)
+	appURL := t.awaitAppURL(ctx, m.Repo)
 	if t.closing(k) || (err == nil && !t.ready(k, appURL)) {
 		t.closeStart(ctx, k, slot, logPath)
 		return
@@ -657,6 +673,10 @@ func (t *PRTest) runMain(ctx context.Context, m MainTest, slot domain.TestSlot) 
 	t.cards[k] = postedTestCard{channelID: m.ChannelID, ts: ts, card: card}
 	t.mu.Unlock()
 	slot.CardChannel, slot.CardTS, slot.SHA = m.ChannelID, ts, sha
+	// a repeated test command may have posted the card in another thread while the test started
+	if current, ok, err := t.d.Slots.Current(); err == nil && ok && current.SameTest(slot) {
+		slot.Repeats = current.Repeats
+	}
 	if err := t.d.Slots.Save(slot); err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot store the card of the test of %s: a restarted service cannot redraw it", slot.Label())
 	}
@@ -669,6 +689,86 @@ func mainTestCard(threadTS string, repo config.Repo, sha, appURL string) slackpo
 		text = fmt.Sprintf("🧪 Test of %s on %s (%s) is up: %s", repo.Name, repo.DefaultBranch, domain.ShortSHA(sha), appURL)
 	}
 	return slackpost.TestCard{ThreadTS: threadTS, Repo: repo.Name, AppURL: appURL, Text: text}
+}
+
+// repeatCard shows the running default branch test of slot again in the thread threadTS.
+func repeatCard(slot domain.TestSlot, threadTS string, repo config.Repo, appURL string) slackpost.TestCard {
+	text := fmt.Sprintf("🧪 The test of %s on %s already runs since %s: %s", repo.Name, repo.DefaultBranch,
+		slot.At.UTC().Format(time.RFC3339), appURL)
+	return slackpost.TestCard{ThreadTS: threadTS, Repo: repo.Name, AppURL: appURL, Text: text, TestThreadTS: slot.ThreadTS}
+}
+
+// deadProbes is how many probes in a row an app must miss before its test counts as dead.
+const deadProbes = 3
+
+// dead reports whether the app of the running test k answers no more, as after a restart of the device. A test that
+// still starts is not dead.
+func (t *PRTest) dead(ctx context.Context, k string, repo config.Repo) bool {
+	t.mu.Lock()
+	starting := t.starts[k] != nil
+	t.mu.Unlock()
+	if starting {
+		return false
+	}
+	for probe := 1; ; probe++ {
+		if t.answers(ctx, repo.Test.Probe()) {
+			return false
+		}
+		if probe == deadProbes {
+			return true
+		}
+		if err := t.d.Sleep(ctx, t.d.PollInterval); err != nil {
+			return false
+		}
+	}
+}
+
+// closeDeadCards takes the buttons off the cards of a default branch test whose app died.
+func (t *PRTest) closeDeadCards(ctx context.Context, slot domain.TestSlot) {
+	t.mu.Lock()
+	delete(t.cards, mainTestKey(slot.ThreadTS, slot.Repo))
+	t.mu.Unlock()
+	const state = "The app stopped. A new test starts."
+	if slot.CardTS != "" {
+		card := slackpost.TestCard{Repo: slot.Repo, Text: fmt.Sprintf("🧪 Test of %s", slot.Label()), State: state}
+		if err := t.d.Slack.UpdateTestCard(ctx, slot.CardChannel, slot.CardTS, card); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot redraw the card of the dead test of %s", slot.Label())
+		}
+	}
+	t.closeRepeats(ctx, slot, state)
+}
+
+// closeRepeats puts state in place of the buttons of the repeated cards of a default branch test.
+func (t *PRTest) closeRepeats(ctx context.Context, slot domain.TestSlot, state string) {
+	for _, ref := range slot.Repeats {
+		card := slackpost.TestCard{Repo: slot.Repo, Text: fmt.Sprintf("🧪 Test of %s", slot.Label()), State: state}
+		if err := t.d.Slack.UpdateTestCard(ctx, ref.ChannelID, ref.TS, card); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot redraw the repeated card of the test of %s", slot.Label())
+		}
+	}
+}
+
+// holds reports whether the device still runs the test of slot.
+func (t *PRTest) holds(ctx context.Context, slot domain.TestSlot) bool {
+	current, ok, err := t.d.Slots.Current()
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the test slot: the test of %s keeps its old card", slot.Label())
+		return false
+	}
+	return ok && current.SameTest(slot) && current.At.Equal(slot.At)
+}
+
+// appURLWait is how long a card waits for the tunnel of its app to open.
+const appURLWait = 2 * time.Minute
+
+// awaitAppURL is appURL once the tunnel of repo is open, so a card shows no address that only the device reaches.
+func (t *PRTest) awaitAppURL(ctx context.Context, repo config.Repo) string {
+	if t.d.AppURLs != nil {
+		waitCtx, cancel := context.WithTimeout(ctx, appURLWait)
+		defer cancel()
+		t.d.AppURLs.Await(waitCtx, repo.Name)
+	}
+	return t.appURL(repo)
 }
 
 // appURL is the address of the test app of repo: its tunnel, or its test URL.
@@ -685,7 +785,8 @@ func (t *PRTest) appURL(repo config.Repo) string {
 // Resume takes over the test that a former service of this workspace left running on the device. The test page
 // shows it as up, and its card gets this service's app address, because a quick tunnel gets a new address on each
 // start. A default branch test whose card is unknown gets a new card in its thread; channels maps each served
-// channel to its project. Every failure is logged: the test itself keeps running.
+// channel to its project. A test whose app died, as after a restart of the device, starts again. Resume waits for
+// the tunnel of the app. Every failure is logged: the test itself keeps running.
 func (t *PRTest) Resume(ctx context.Context, channels map[string]config.Project) {
 	slot, ok, err := t.d.Slots.Current()
 	if err != nil {
@@ -718,8 +819,6 @@ func (t *PRTest) resumePR(ctx context.Context, slot domain.TestSlot) {
 		log.Warn().Ctx(ctx).Msgf("repo %s is not in project %s: the test of %s keeps its old card", slot.Repo, run.Product, slot.Label())
 		return
 	}
-	appURL := t.appURL(repo)
-	t.setState(testKey(slot.IssueKey, slot.Repo), TestState{Phase: TestReady, Detail: "the app answers", URL: appURL})
 	repos, err := t.d.Runs.Repos(ctx, run.IssueKey)
 	if err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the repos of run %s: the test of %s keeps its old card", run.IssueKey, slot.Label())
@@ -729,6 +828,25 @@ func (t *PRTest) resumePR(ctx context.Context, slot domain.TestSlot) {
 	if i < 0 {
 		return
 	}
+	k := testKey(slot.IssueKey, slot.Repo)
+	if t.dead(ctx, k, repo) {
+		ref, err := gh.ParsePRURL(repos[i].PRURL)
+		if err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot start the dead test of %s again", slot.Label())
+			return
+		}
+		log.Warn().Ctx(ctx).Msgf("the app of the test of %s is dead: the test starts again", slot.Label())
+		t.setState(k, TestState{Phase: TestStarting, Detail: "checking out the PR"})
+		t.begin(k, func(testCtx context.Context) {
+			t.run(testCtx, run, repo, startData{slot: slot, ref: fmt.Sprintf("pull/%d/head", ref.Number), card: repos[i]})
+		})
+		return
+	}
+	appURL := t.awaitAppURL(ctx, repo)
+	if !t.holds(ctx, slot) {
+		return
+	}
+	t.setState(k, TestState{Phase: TestReady, Detail: "the app answers", URL: appURL})
 	prCards{slack: t.d.Slack, ownerID: t.d.OwnerID, testPages: t.d.TestPages}.redraw(ctx, run, repos[i], "", appURL)
 	log.Info().Ctx(ctx).Msgf("resumed the test of %s at %s", slot.Label(), appURL)
 }
@@ -751,7 +869,23 @@ func (t *PRTest) resumeMain(ctx context.Context, slot domain.TestSlot, channels 
 		return
 	}
 	k := mainTestKey(slot.ThreadTS, slot.Repo)
-	appURL := t.appURL(repo)
+	if t.dead(ctx, k, repo) {
+		log.Warn().Ctx(ctx).Msgf("the app of the test of %s is dead: the test starts again", slot.Label())
+		t.setState(k, TestState{Phase: TestStarting, Detail: "checking out the default branch"})
+		t.closeDeadCards(ctx, slot)
+		slot.CardChannel, slot.CardTS, slot.SHA, slot.Repeats = "", "", "", nil
+		if err := t.d.Slots.Save(slot); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot store the new start of the test of %s", slot.Label())
+		}
+		t.begin(k, func(testCtx context.Context) {
+			t.runMain(testCtx, MainTest{ChannelID: channelID, ThreadTS: slot.ThreadTS, Repo: repo}, slot)
+		})
+		return
+	}
+	appURL := t.awaitAppURL(ctx, repo)
+	if !t.holds(ctx, slot) {
+		return
+	}
 	t.setState(k, TestState{Phase: TestReady, Detail: "the app answers", URL: appURL})
 	card := mainTestCard(slot.ThreadTS, repo, slot.SHA, appURL)
 	ts := slot.CardTS
@@ -769,6 +903,11 @@ func (t *PRTest) resumeMain(ctx context.Context, slot domain.TestSlot, channels 
 		slot.CardChannel, slot.CardTS = channelID, ts
 		if err := t.d.Slots.Save(slot); err != nil {
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot store the card of the test of %s", slot.Label())
+		}
+	}
+	for _, ref := range slot.Repeats {
+		if err := t.d.Slack.UpdateTestCard(ctx, ref.ChannelID, ref.TS, repeatCard(slot, ref.ThreadTS, repo, appURL)); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot redraw the repeated card of the test of %s", slot.Label())
 		}
 	}
 	t.mu.Lock()
@@ -810,6 +949,7 @@ func (t *PRTest) StopMain(ctx context.Context, channelID, threadTS, repo string)
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot redraw the card of the stopped test of %s", slot.Label())
 		}
 	}
+	t.closeRepeats(ctx, slot, fmt.Sprintf("Stopped the test of %s.", repo))
 	return true, nil
 }
 
