@@ -18,7 +18,7 @@ and creates none. A key that does not exist gets one thread reply, and no run. A
 mention, gets the status board of the project (*Status board*). The control room verb `start <KEY>` does the same as a
 `start` message: the service posts a start line in the project's channel and runs the issue in its thread.
 
-The service types every other top-level message into `auto main`, and the control room decides what the owner
+The service hands every other top-level message to the inbox of `auto main`, and the control room decides what the owner
 wants (`control-room.md` → *Requests*). A question gets an answer in the thread and no issue. A wish to try the
 app starts a test and no issue. Only work that the owner clearly asks for creates issues. Each one starts a run
 at once, or waits until the issues it depends on are done. When the wish is not clear, the control room asks in the
@@ -104,7 +104,7 @@ same way as a PR test (*Test a PR*): the same `test.start`, check URL, device sl
 creates no issue and starts no run.
 
 The thread of the `test` message collects the owner's questions and bugs, files attached as needed. The service
-cannot tell a question from a bug, so it types each thread reply other than `fix` into `auto main`
+cannot tell a question from a bug, so it hands each thread reply other than `fix` to the inbox of `auto main`
 (`control-room.md` → *Test replies*). The control room answers a question in the thread, or files a bug and says
 why it is one. The first bug creates one Linear issue, `Bugs found testing <repo> on <default branch>`, in the
 project's Todo status. Each later bug is appended to its description as the next `## Bug <n>` section, so the run

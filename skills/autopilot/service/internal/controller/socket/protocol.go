@@ -46,6 +46,12 @@ const (
 	VerbProjectPriority = "project-priority"
 	// VerbRestart waits until no red proof or gate runs, then makes serve exit, so the supervisor starts it again.
 	VerbRestart = "restart"
+	// VerbInbox waits for the lines of the control room, or of one run session: the service never types into a session.
+	VerbInbox = "inbox"
+	// VerbFault hands a fault that only the service side can fix from a run to the control room.
+	VerbFault = "fault"
+	// VerbTell hands the control room's line to a run session.
+	VerbTell = "tell"
 )
 
 // Verbs lists every verb the service knows; a verb without a handler answers "not implemented yet".
@@ -53,6 +59,7 @@ var Verbs = []string{
 	VerbPing, VerbPost, VerbStatus, VerbAsk, VerbAskWait, VerbRed, VerbGate,
 	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFinish, VerbFix,
 	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbRequestIssues, VerbRequestReopen, VerbIssue, VerbStart, VerbPriority, VerbProjectPriority, VerbRestart,
+	VerbInbox, VerbFault, VerbTell,
 }
 
 // response codes; the CLI uses them as exit codes.

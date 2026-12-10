@@ -38,3 +38,44 @@ func DialogAnswer(screen string) (Dialog, []string, bool) {
 func Ready(screen string) bool {
 	return strings.Contains(screen, readyMarker)
 }
+
+const (
+	inputMark = "❯"
+	inputRule = "─"
+	// inputPlaceholder starts the dim example that Claude Code shows in an empty input box.
+	inputPlaceholder = `Try "`
+)
+
+// Draft returns the text in the input box of a Claude Code screen: what a person types there and has not sent yet.
+// It is empty for an empty box, and for a screen with no input box. The box is the last prompt line right below a
+// rule, up to the next rule; an earlier prompt in the history has no rule above it.
+func Draft(screen string) string {
+	lines := strings.Split(screen, "\n")
+	isRule := func(line string) bool {
+		line = strings.TrimSpace(line)
+		return line != "" && strings.Trim(line, inputRule) == ""
+	}
+	start := -1
+	for i := len(lines) - 1; i > 0; i-- {
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), inputMark) && isRule(lines[i-1]) {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return ""
+	}
+	var draft []string
+	for _, line := range lines[start:] {
+		if isRule(line) {
+			break
+		}
+		draft = append(draft, line)
+	}
+	text := strings.TrimPrefix(strings.TrimSpace(strings.Join(draft, "\n")), inputMark)
+	text = strings.TrimSpace(strings.ReplaceAll(text, " ", " "))
+	if strings.HasPrefix(text, inputPlaceholder) {
+		return ""
+	}
+	return text
+}

@@ -49,17 +49,17 @@ func (s *ResumeTestSuite) TestResumeRestoresThePreviousPhaseResetsLoopsAndPostsA
 	s.NoError(uc.Move(s.Ctx, statusRunKey, "qa"), "a resumed run moves again")
 }
 
-func (s *ResumeTestSuite) TestResumeWakesTheRunSessionByItsStoredID() {
+func (s *ResumeTestSuite) TestResumeWakesTheRunSessionThroughItsInbox() {
 	s.blockRun()
 
 	s.Require().NoError(s.newStatus(s.newAsk(), 1).Resume(s.Ctx, statusRunKey))
 
-	s.Contains(s.agtermLog(), "session\ttype\t--socket\t/tmp/ap-test.sock\t--target\tsess-1\tautopilot resumed ACM-9: continue the run")
+	s.Equal("autopilot resumed ACM-9: continue the run\n", s.inboxText())
 }
 
 func (s *ResumeTestSuite) TestResumeThatCannotWakeTheRunSessionNamesItAndStaysResumed() {
 	s.blockRun()
-	s.Require().NoError(os.WriteFile(filepath.Join(os.Getenv("FAKE_AGTERM_DIR"), "type-fails"), nil, 0o600))
+	s.Require().NoError(os.WriteFile(filepath.Join(s.base, "run"), nil, 0o600), "a file where the inbox folder goes")
 
 	err := s.newStatus(s.newAsk(), 1).Resume(s.Ctx, statusRunKey)
 

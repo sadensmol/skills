@@ -215,9 +215,9 @@ func (s *AskTestSuite) TestLanguage_RussianRunThreadMessage_AsksTheRunSessionToA
 
 	s.Require().NoError(s.uc.ThreadReply(s.Ctx, s.ownerReply(words)))
 
-	typed := s.agtermCalls("session type")
-	s.Require().Len(typed, 2)
-	line := typed[0][len(typed[0])-1]
+	lines := s.delivered()
+	s.Require().Len(lines, 1)
+	line := lines[0]
 	s.Contains(line, "autopilot owner message on ACM-7")
 	s.Contains(line, messageData+words)
 	s.Contains(line, answerInRussian)
@@ -226,9 +226,9 @@ func (s *AskTestSuite) TestLanguage_RussianRunThreadMessage_AsksTheRunSessionToA
 func (s *AskTestSuite) TestLanguage_RussianRunThreadMessageWithALink_AsksTheRunSessionToAnswerInRussian() {
 	s.Require().NoError(s.uc.ThreadReply(s.Ctx, s.ownerReply("Посмотри\n  https://linear.example/acme/issue/ACM-7/add-a-health-endpoint-to-the-api")))
 
-	typed := s.agtermCalls("session type")
-	s.Require().Len(typed, 2)
-	s.Contains(typed[0][len(typed[0])-1], answerInRussian)
+	lines := s.delivered()
+	s.Require().Len(lines, 1)
+	s.Contains(lines[0], answerInRussian)
 }
 
 func (s *AskTestSuite) TestLanguage_EnglishOwnerMessageLine_IsTheRussianLineWithoutTheNote() {
@@ -238,9 +238,9 @@ func (s *AskTestSuite) TestLanguage_EnglishOwnerMessageLine_IsTheRussianLineWith
 	second.TS = "1700001600.000100"
 	s.Require().NoError(s.uc.ThreadReply(s.Ctx, second))
 
-	typed := s.agtermCalls("session type")
-	s.Require().Len(typed, 4)
-	enLine, ruLine := typed[0][len(typed[0])-1], typed[2][len(typed[2])-1]
+	lines := s.delivered()
+	s.Require().Len(lines, 2)
+	enLine, ruLine := lines[0], lines[1]
 	note := s.insertedNote(enLine, ruLine, strings.NewReplacer(russian, english))
 	s.Contains(note, answerInRussian)
 	s.NotContains(enLine, noteMarker)
@@ -251,9 +251,9 @@ func (s *AskTestSuite) TestLanguage_RussianVoiceReplyInARunThread_CarriesTheVoic
 
 	s.Require().NoError(intake.ThreadReply(s.Ctx, s.voiceReply("1700001500.000100", "Когда будет готов PR?")))
 
-	typed := s.agtermCalls("session type")
-	s.Require().Len(typed, 2)
-	line := typed[0][len(typed[0])-1]
+	lines := s.delivered()
+	s.Require().Len(lines, 1)
+	line := lines[0]
 	s.Contains(line, "Когда будет готов PR?")
 	s.Contains(line, "voice message")
 	s.Contains(line, answerInRussian)

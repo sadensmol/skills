@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -150,8 +151,18 @@ func (s *statusBase) newWaker() *usecase.RunStarter {
 	return usecase.NewRunStarter(usecase.RunStarterData{
 		Runs:     s.runs,
 		Sessions: agterm.New(s.fakeAgterm(), "/tmp/ap-test.sock"),
+		Inbox:    usecase.NewRunInbox(usecase.RunInboxData{Runs: s.runs, Now: s.Clock.Now}),
 		Now:      s.Clock.Now,
 	})
+}
+
+// inboxText is what waits in the inbox of the run session, one line each.
+func (s *statusBase) inboxText() string {
+	lines := inboxLines(s.T(), s.base)
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(lines, "\n") + "\n"
 }
 
 func (s *statusBase) fakeAgterm() string {

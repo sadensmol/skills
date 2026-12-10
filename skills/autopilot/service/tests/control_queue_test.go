@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ type queuedRoom struct {
 	mu      sync.Mutex
 	missing bool
 	status  string
+	screen  string
 	typed   []string
 }
 
@@ -37,6 +39,12 @@ func (c *queuedRoom) State(context.Context, string) (agterm.SessionState, error)
 	return agterm.SessionState{Realized: true, Status: c.status}, nil
 }
 
+func (c *queuedRoom) Text(context.Context, string) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.screen, nil
+}
+
 func (c *queuedRoom) Type(_ context.Context, _ string, text string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -50,6 +58,12 @@ func (c *queuedRoom) set(status string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.status = status
+}
+
+func (c *queuedRoom) show(screen string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.screen = screen
 }
 
 func (c *queuedRoom) lines() []string {
@@ -95,71 +109,131 @@ func (f *queueFixture) later(d time.Duration) {
 	f.queue.Pump(context.Background())
 }
 
-func TestControlQueue_AnIdleControlRoomGetsTheLineAtOnce(t *testing.T) {
+// taken is what the control room's waiter takes now, with no line left: an empty string.
+func (f *queueFixture) taken(t *testing.T) []string {
+	t.Helper()
+	var lines []string
+	for {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		line, err := f.queue.Take(ctx)
+		cancel()
+		if err != nil {
+			return lines
+		}
+		lines = append(lines, line)
+	}
+}
+
+func TestControlQueue_TheWaiterTakesTheLineAndNothingIsTyped(t *testing.T) {
 	f := newQueueFixture()
 
 	require.NoError(t, f.queue.Send(context.Background(), "blog", "request 1"))
 
-	require.Equal(t, []string{"request 1"}, f.room.lines())
+	require.Equal(t, []string{"request 1"}, f.taken(t))
+	require.Empty(t, f.room.lines(), "the service never types a line into the control room")
+}
+
+func TestControlQueue_AWaitingWaiterGetsTheLineWhenItArrives(t *testing.T) {
+	f := newQueueFixture()
+	got := make(chan string, 1)
+	go func() {
+		line, err := f.queue.Take(context.Background())
+		if err == nil {
+			got <- line
+		}
+	}()
+
+	time.Sleep(50 * time.Millisecond) // let the waiter wait before the line arrives
+	require.NoError(t, f.queue.Send(context.Background(), "blog", "request 1"))
+
+	select {
+	case line := <-got:
+		require.Equal(t, "request 1", line)
+	case <-time.After(time.Second):
+		t.Fatal("the waiting waiter got no line")
+	}
 }
 
 func TestControlQueue_TheLineOfAHigherProjectGoesFirst(t *testing.T) {
 	f := newQueueFixture()
-	f.room.set("active")
 	ctx := context.Background()
 	require.NoError(t, f.queue.Send(ctx, "blog", "blog request"))
 	require.NoError(t, f.queue.Send(ctx, "shop", "shop request"))
 	require.NoError(t, f.queue.Send(ctx, "game", "game request"))
-	require.Empty(t, f.room.lines(), "a busy control room gets no line")
 
-	f.room.set("completed")
-	f.later(time.Second)
-	f.room.set("active")
-	f.later(controlSettleForTest)
-	f.room.set("completed")
-	f.later(time.Second)
-	f.later(controlSettleForTest)
-
-	require.Equal(t, []string{"game request", "blog request", "shop request"}, f.room.lines())
+	require.Equal(t, []string{"game request", "blog request", "shop request"}, f.taken(t))
 }
 
-func TestControlQueue_ANewLineWaitsUntilTheTypedOneSettles(t *testing.T) {
+func TestControlQueue_ThePriorityIsReadWhenTheLineIsTaken(t *testing.T) {
 	f := newQueueFixture()
-	ctx := context.Background()
-	require.NoError(t, f.queue.Send(ctx, "blog", "first"))
-
-	require.NoError(t, f.queue.Send(ctx, "game", "second"))
-	require.Equal(t, []string{"first"}, f.room.lines())
-
-	f.later(controlSettleForTest)
-	require.Equal(t, []string{"first", "second"}, f.room.lines())
-}
-
-func TestControlQueue_ThePriorityIsReadWhenTheLineIsPicked(t *testing.T) {
-	f := newQueueFixture()
-	f.room.set("active")
 	ctx := context.Background()
 	require.NoError(t, f.queue.Send(ctx, "game", "game request"))
 	require.NoError(t, f.queue.Send(ctx, "blog", "blog request"))
 
 	f.projects["blog"] = domain.ProjectHighest
 	f.projects["game"] = domain.ProjectLow
-	f.room.set("completed")
-	f.later(time.Second)
 
-	require.Equal(t, []string{"blog request"}, f.room.lines())
+	require.Equal(t, []string{"blog request", "game request"}, f.taken(t))
 }
 
-func TestControlQueue_ALineThatWaitedTooLongIsTypedIntoABusyControlRoom(t *testing.T) {
+func TestControlQueue_ALineWithNoWaiterTypesTheWakeLineOnceAfterAMinute(t *testing.T) {
+	f := newQueueFixture()
+	f.room.show(screenWithInput(""))
+	require.NoError(t, f.queue.Send(context.Background(), "blog", "request"))
+
+	f.later(50 * time.Second)
+	require.Empty(t, f.room.lines())
+	f.later(10 * time.Second)
+	require.Len(t, f.room.lines(), 1)
+	require.Contains(t, f.room.lines()[0], "autopilot inbox wait")
+	require.NotContains(t, f.room.lines()[0], "request", "the line itself waits for the waiter")
+
+	f.later(time.Minute)
+	require.Len(t, f.room.lines(), 1, "one wake line, not one per tick")
+	f.later(5 * time.Minute)
+	require.Len(t, f.room.lines(), 2, "a control room that still takes nothing is woken again")
+}
+
+func TestControlQueue_ABusyControlRoomGetsNoWakeLine(t *testing.T) {
 	f := newQueueFixture()
 	f.room.set("active")
 	require.NoError(t, f.queue.Send(context.Background(), "blog", "request"))
 
-	f.later(time.Minute)
+	f.later(2 * time.Minute)
+
 	require.Empty(t, f.room.lines())
+}
+
+func TestControlQueue_TheOwnersDraftInTheInputHoldsTheWakeLine(t *testing.T) {
+	f := newQueueFixture()
+	f.room.show(screenWithInput("kill tech-95. i just asked 2 tasks for game_"))
+	require.NoError(t, f.queue.Send(context.Background(), "game", "request"))
+
+	f.later(time.Minute)
+	f.later(time.Minute)
+	f.later(time.Minute)
+	require.Empty(t, f.room.lines(), "nothing joins the text the owner is typing")
+
+	f.room.show(screenWithInput(""))
+	f.later(time.Second)
+	require.Len(t, f.room.lines(), 1)
+}
+
+func TestControlQueue_AnEmptyInputBoxUnderAnEarlierPromptTakesTheWakeLine(t *testing.T) {
+	f := newQueueFixture()
+	f.room.show("❯ earlier request\n  ⎿ done\n" + screenWithInput(""))
+	require.NoError(t, f.queue.Send(context.Background(), "game", "request"))
+
 	f.later(time.Minute)
 
-	require.Equal(t, []string{"request"}, f.room.lines())
+	require.Len(t, f.room.lines(), 1)
+}
+
+// screenWithInput is the bottom of a Claude Code screen whose input box holds the text; agterm shows the space after
+// the prompt mark as a no-break space.
+func screenWithInput(text string) string {
+	rule := strings.Repeat("─", 60)
+	return rule + "\n❯\u00a0" + text + "\n" + rule + "\n  Main · Opus · 66%\n  ⏵⏵ auto mode on\n"
 }
 
 func TestControlQueue_NoControlRoomRefusesTheLine(t *testing.T) {
@@ -169,5 +243,3 @@ func TestControlQueue_NoControlRoomRefusesTheLine(t *testing.T) {
 	require.Error(t, f.queue.Send(context.Background(), "blog", "request"))
 }
 
-// controlSettleForTest is the settle time of the control queue: a typed line keeps the next one back this long.
-const controlSettleForTest = 10 * time.Second

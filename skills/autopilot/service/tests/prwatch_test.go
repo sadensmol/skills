@@ -29,7 +29,6 @@ const (
 	prURL     = "https://github.com/acme/acme-api/pull/7"
 	prRepo    = "acme-api"
 	pointer   = "PR feedback on " + prURL + ": run the follow-up loop"
-	typeVerb  = "session\ttype"
 	closeVerb = "session\tclose"
 
 	prBranch     = "acm-9-health"
@@ -178,8 +177,8 @@ func (s *PRWatchTestSuite) TestReviewCommentTypesOnePointerLineWhenSessionIsNotA
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.Require().NoError(watch.Tick(s.Ctx))
 
-	s.Equal(1, strings.Count(s.agtermLog(), pointer), "the same feedback is pointed at once")
-	s.Contains(s.agtermLog(), "--target\tsess-1\t"+pointer+"; new reviews or comments: 1\n")
+	s.Equal(1, strings.Count(s.inboxText(), pointer), "the same feedback is pointed at once")
+	s.Contains(s.inboxText(), pointer+"; new reviews or comments: 1\n")
 	s.NotContains(s.agtermLog(), closeVerb)
 	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
 	s.Require().NoError(err)
@@ -196,7 +195,7 @@ func (s *PRWatchTestSuite) TestNewerFeedbackPointsAgain() {
 	s.view("OPEN", `"reviews":[{"state":"COMMENTED","submittedAt":"`+laterThanOpen+`"}],"comments":[{"createdAt":"`+muchLater+`"}],"statusCheckRollup":[]`)
 	s.Require().NoError(watch.Tick(s.Ctx))
 
-	s.Equal(2, strings.Count(s.agtermLog(), pointer))
+	s.Equal(2, strings.Count(s.inboxText(), pointer))
 }
 
 func (s *PRWatchTestSuite) TestActiveSessionIsNotTypedIntoAndTheFeedbackWaits() {
@@ -207,11 +206,11 @@ func (s *PRWatchTestSuite) TestActiveSessionIsNotTypedIntoAndTheFeedbackWaits() 
 	s.writeAgterm("tree.json", treeActive)
 
 	s.Require().NoError(watch.Tick(s.Ctx))
-	s.NotContains(s.agtermLog(), typeVerb)
+	s.NotContains(s.inboxText(), pointer)
 
 	s.writeAgterm("tree.json", treeIdle)
 	s.Require().NoError(watch.Tick(s.Ctx))
-	s.Equal(1, strings.Count(s.agtermLog(), pointer))
+	s.Equal(1, strings.Count(s.inboxText(), pointer))
 }
 
 func (s *PRWatchTestSuite) TestUnrealizedSessionIsNotTypedInto() {
@@ -223,7 +222,7 @@ func (s *PRWatchTestSuite) TestUnrealizedSessionIsNotTypedInto() {
 
 	s.Require().NoError(watch.Tick(s.Ctx))
 
-	s.NotContains(s.agtermLog(), typeVerb)
+	s.NotContains(s.inboxText(), pointer)
 }
 
 // recordedLines is a waker that records what it was asked to deliver.
@@ -260,7 +259,7 @@ func (s *PRWatchTestSuite) TestInlineReviewCommentFromTheApiTypesPointer() {
 
 	s.Require().NoError(watch.Tick(s.Ctx))
 
-	s.Equal(1, strings.Count(s.agtermLog(), pointer))
+	s.Equal(1, strings.Count(s.inboxText(), pointer))
 	s.Contains(s.ghLog(), "api\t--paginate\trepos/acme/acme-api/pulls/7/comments")
 }
 
@@ -277,12 +276,12 @@ func (s *PRWatchTestSuite) TestFailedCheckTypesPointerButPassingAndOldOnesDoNot(
 	s.view("OPEN", `"reviews":[{"state":"APPROVED","submittedAt":"`+laterThanOpen+`"}],"comments":[],"statusCheckRollup":[`+
 		`{"conclusion":"SUCCESS","completedAt":"`+laterThanOpen+`"},{"conclusion":"FAILURE","completedAt":"`+beforeOpen+`"}]`)
 	s.Require().NoError(watch.Tick(s.Ctx))
-	s.NotContains(s.agtermLog(), typeVerb)
+	s.NotContains(s.inboxText(), pointer)
 
 	s.view("OPEN", `"reviews":[],"comments":[],"statusCheckRollup":[{"name":"lint","conclusion":"FAILURE","completedAt":"`+laterThanOpen+`"}]`)
 	s.Require().NoError(watch.Tick(s.Ctx))
-	s.Equal(1, strings.Count(s.agtermLog(), pointer))
-	s.Contains(s.agtermLog(), pointer+"; failed checks: lint\n")
+	s.Equal(1, strings.Count(s.inboxText(), pointer))
+	s.Contains(s.inboxText(), pointer+"; failed checks: lint\n")
 }
 
 func (s *PRWatchTestSuite) TestMergedMovesIssueToDoneNotesThreadClosesSessionsAndEndsRun() {
@@ -494,7 +493,7 @@ func (s *PRWatchTestSuite) TestOnlyTheCanonicalUrlIsStoredTypedAndPosted() {
 	s.Contains(s.lastPost(), prURL)
 	s.view("OPEN", `"reviews":[],"comments":[{"createdAt":"`+laterThanOpen+`"}],"statusCheckRollup":[]`)
 	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
-	s.Contains(s.agtermLog(), "--target\tsess-1\t"+pointer+"; new reviews or comments: 1\n")
+	s.Contains(s.inboxText(), pointer+"; new reviews or comments: 1\n")
 	s.Contains(s.ghLog(), "pr\tview\t"+prURL+"\t")
 }
 
@@ -505,7 +504,7 @@ func (s *PRWatchTestSuite) TestACheckThatFailedBeforeThePRWasRegisteredStillPoin
 
 	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
 
-	s.Equal(1, strings.Count(s.agtermLog(), pointer))
+	s.Equal(1, strings.Count(s.inboxText(), pointer))
 }
 
 func (s *PRWatchTestSuite) TestAHungGHTimesOutAndTheOtherRunsAreStillWatched() {
@@ -543,7 +542,7 @@ func (s *PRWatchTestSuite) TestInlineCommentsArePaginated() {
 
 	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
 
-	s.Equal(1, strings.Count(s.agtermLog(), pointer), "a comment on the second page counts")
+	s.Equal(1, strings.Count(s.inboxText(), pointer), "a comment on the second page counts")
 	s.Contains(s.ghLog(), "api\t--paginate\trepos/acme/acme-api/pulls/7/comments")
 }
 
@@ -819,12 +818,12 @@ func (s *PRWatchTestSuite) TestPRWatch_ConflictPointsOncePerHeadCommit() {
 
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.Require().NoError(watch.Tick(s.Ctx))
-	s.Equal(1, strings.Count(s.agtermLog(), pointer), "the same conflict is pointed at once")
-	s.Contains(s.agtermLog(), pointer+"; conflict: the PR conflicts with main, merge origin/main and resolve\n")
+	s.Equal(1, strings.Count(s.inboxText(), pointer), "the same conflict is pointed at once")
+	s.Contains(s.inboxText(), pointer+"; conflict: the PR conflicts with main, merge origin/main and resolve\n")
 
 	s.view("OPEN", `"headRefOid":"def","mergeable":"CONFLICTING","reviews":[],"comments":[],"statusCheckRollup":[]`)
 	s.Require().NoError(watch.Tick(s.Ctx))
-	s.Equal(2, strings.Count(s.agtermLog(), pointer), "a new head that still conflicts points again")
+	s.Equal(2, strings.Count(s.inboxText(), pointer), "a new head that still conflicts points again")
 }
 
 func (s *PRWatchTestSuite) TestPRWatch_ConflictWaitsForAnActiveSession() {
@@ -835,11 +834,11 @@ func (s *PRWatchTestSuite) TestPRWatch_ConflictWaitsForAnActiveSession() {
 	s.writeAgterm("tree.json", treeActive)
 
 	s.Require().NoError(watch.Tick(s.Ctx))
-	s.NotContains(s.agtermLog(), typeVerb)
+	s.NotContains(s.inboxText(), pointer)
 
 	s.writeAgterm("tree.json", treeIdle)
 	s.Require().NoError(watch.Tick(s.Ctx))
-	s.Equal(1, strings.Count(s.agtermLog(), pointer))
+	s.Equal(1, strings.Count(s.inboxText(), pointer))
 }
 
 func (s *PRWatchTestSuite) TestPRWatch_WantedMergeHappensOnceThePRIsCleanAndGreen() {

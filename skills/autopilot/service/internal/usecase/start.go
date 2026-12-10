@@ -75,7 +75,7 @@ func StartChecks(ctx context.Context, lin ICheckLinear, slack IChannels, registr
 const (
 	runFolder       = "run"
 	issueFile       = "issue.md"
-	// inboxFile holds the lines that wait for a run session that starts again.
+	// inboxFile holds the lines that wait for the run session's inbox waiter.
 	inboxFile = "inbox.md"
 	maxSessionTitle = 50
 	// controlSession is the name of the control room session; run sessions sit right after it, at the top.
@@ -119,6 +119,11 @@ type IWorktrees interface {
 	RemoveWorktree(ctx context.Context, repo, dir, branch string, deleteBranch bool) error
 }
 
+// IRunLines puts a line into the inbox of a run session.
+type IRunLines interface {
+	Put(run domain.Run, line string) error
+}
+
 // ISessions drives the agterm sessions.
 type ISessions interface {
 	NewSession(ctx context.Context, d agterm.NewSessionData) (string, error)
@@ -145,7 +150,9 @@ type RunStarterData struct {
 	Requests        IStartRequests
 	Worktrees       IWorktrees
 	Sessions        ISessions
-	Now             func() time.Time
+	// Inbox holds the lines for the run sessions: the service never types a line into a run session.
+	Inbox IRunLines
+	Now   func() time.Time
 	// Background is the service context: the watch of a started session stops when it ends.
 	Background context.Context
 	// PollInterval is the pause between two polls of a session.
@@ -297,8 +304,8 @@ func (s *RunStarter) hasTranscript(ctx context.Context, agentSession string) boo
 	return len(found) > 0
 }
 
-// wake types the restart line into a living run session that shows its prompt, so a session that ended its turn
-// while the service was down goes on. An open dialog gets nothing: a key of the line could answer it.
+// wake puts the restart line into the inbox of a living run session that shows its prompt, so a session that ended its
+// turn while the service was down goes on. An open dialog gets nothing: the session waits for a person there.
 func (s *RunStarter) wake(ctx context.Context, run domain.Run) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -315,11 +322,8 @@ func (s *RunStarter) wake(ctx context.Context, run domain.Run) (bool, error) {
 			return false, nil
 		}
 	}
-	if err := s.d.Sessions.Type(ctx, run.SessionID, fmt.Sprintf(restartLine, run.IssueKey)); err != nil {
-		return false, fmt.Errorf("cannot type into session %s of run %s: %w", run.SessionID, run.IssueKey, err)
-	}
-	if err := s.d.Sessions.Type(ctx, run.SessionID, "\r"); err != nil {
-		return false, fmt.Errorf("cannot submit the line in session %s of run %s: %w", run.SessionID, run.IssueKey, err)
+	if err := s.d.Inbox.Put(run, fmt.Sprintf(restartLine, run.IssueKey)); err != nil {
+		return false, err
 	}
 	return true, nil
 }
@@ -358,8 +362,8 @@ func (s *RunStarter) revive(ctx context.Context, run domain.Run, product config.
 	return true, nil
 }
 
-// Deliver types one line into the run session and submits it. A session that is gone is started again: the line waits
-// in the run's inbox file, which the new session reads first.
+// Deliver puts one line into the run's inbox, which the session's waiter takes. A session that is gone is started
+// again, and the new session takes the line first.
 func (s *RunStarter) Deliver(ctx context.Context, key domain.IssueKey, line string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -370,32 +374,22 @@ func (s *RunStarter) Deliver(ctx context.Context, key domain.IssueKey, line stri
 	if run.SessionID == "" {
 		return fmt.Errorf("run %s has no session yet", key)
 	}
+	if err := s.d.Inbox.Put(run, line); err != nil {
+		return err
+	}
 	_, err = s.d.Sessions.Realized(ctx, run.SessionID)
 	if errors.Is(err, agterm.ErrNoSession) {
-		return s.deliverToNewSession(ctx, run, line)
+		product, err := runProject(s.d.Registry, run)
+		if err != nil {
+			return err
+		}
+		if _, err := s.revive(ctx, run, product); err != nil {
+			return err
+		}
+		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("cannot check session %s of run %s: %w", run.SessionID, key, err)
-	}
-	if err := s.d.Sessions.Type(ctx, run.SessionID, line); err != nil {
-		return fmt.Errorf("cannot type into session %s of run %s: %w", run.SessionID, key, err)
-	}
-	if err := s.d.Sessions.Type(ctx, run.SessionID, "\r"); err != nil {
-		return fmt.Errorf("cannot submit the line in session %s of run %s: %w", run.SessionID, key, err)
-	}
-	return nil
-}
-
-func (s *RunStarter) deliverToNewSession(ctx context.Context, run domain.Run, line string) error {
-	product, err := runProject(s.d.Registry, run)
-	if err != nil {
-		return err
-	}
-	if err := appendLine(filepath.Join(run.WorktreeBase, runFolder, inboxFile), line); err != nil {
-		return fmt.Errorf("cannot write the inbox of run %s: %w", run.IssueKey, err)
-	}
-	if _, err := s.revive(ctx, run, product); err != nil {
-		return err
 	}
 	return nil
 }
