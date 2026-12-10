@@ -2,7 +2,8 @@
 # fingerprint. The image keeps the fingerprint it was built from in /etc/autopilot-remote-image, so
 # `remote` sees a box whose image is older than this skill's remote/ folder and rebuilds it.
 box_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../remote" && pwd -P)"
-box_files=(Dockerfile autopilot-disk autopilot-lock autopilot-ssh-keys.service autopilot-disk-close.service)
+box_files=(Dockerfile autopilot-disk autopilot-lock autopilot-ssh-keys.service autopilot-disk-close.service
+  autopilot-oom-guard autopilot-oom-guard.service autopilot-oom.conf)
 box_image_file=/etc/autopilot-remote-image
 
 # box_image_hash prints the sha256 of the names and contents of the build context, in a fixed order.

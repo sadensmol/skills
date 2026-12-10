@@ -87,6 +87,14 @@ COPY autopilot-ssh-keys.service autopilot-disk-close.service /etc/systemd/system
 RUN chmod 0755 /usr/local/sbin/autopilot-disk /usr/local/bin/autopilot-lock \
  && systemctl enable autopilot-ssh-keys.service autopilot-disk-close.service ssh.service >/dev/null 2>&1
 
+# Out of memory, the kernel ends a task, never a control room: the guard keeps `auto main` and the service at
+# oom_score_adj -1000, and a killed process takes only itself down, not the rest of its agterm session.
+COPY autopilot-oom-guard /usr/local/sbin/autopilot-oom-guard
+COPY autopilot-oom-guard.service /etc/systemd/system/
+COPY autopilot-oom.conf /etc/systemd/user.conf.d/autopilot-oom.conf
+RUN chmod 0755 /usr/local/sbin/autopilot-oom-guard \
+ && systemctl enable autopilot-oom-guard.service >/dev/null 2>&1
+
 # The fingerprint of the build context (scripts/box-image.sh): `remote` rebuilds a box whose image is older.
 ARG IMAGE_HASH=unknown
 RUN printf '%s\n' "$IMAGE_HASH" > /etc/autopilot-remote-image

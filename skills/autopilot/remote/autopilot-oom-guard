@@ -1,0 +1,91 @@
+#!/usr/bin/python3 -I
+# autopilot-oom-guard — the kernel's out-of-memory killer never picks a control room (root, a system service).
+# Protected: the `auto main` harness (`claude /autopilot`, `opencode --prompt /autopilot`) and the service
+# (`autopilot supervise`, `autopilot serve`). They get oom_score_adj -1000. A child inherits that value, so
+# every other descendant (git, gates, tunnels, test apps, shell commands) gets back the value of the
+# nearest unprotected ancestor: the kernel kills such a task, never the control room. Run sessions start
+# from agterm-server, not from a protected process, and keep their own value.
+import os
+import time
+
+PROTECTED = -1000
+INTERVAL = 1.0
+
+
+def read(pid, name):
+    try:
+        with open(f"/proc/{pid}/{name}", "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def processes():
+    table = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        status = read(entry, "status")
+        cmdline = read(entry, "cmdline")
+        if status is None or cmdline is None:
+            continue
+        ppid = uid = None
+        for line in status.decode(errors="replace").splitlines():
+            if line.startswith("PPid:"):
+                ppid = int(line.split()[1])
+            elif line.startswith("Uid:"):
+                uid = int(line.split()[1])
+        if ppid is None or uid is None:
+            continue
+        args = [a.decode(errors="replace") for a in cmdline.split(b"\0") if a]
+        table[int(entry)] = (ppid, uid, args)
+    return table
+
+
+def is_control_room(args):
+    if not args:
+        return False
+    names = [os.path.basename(a) for a in args[:2]]
+    if args[-1] == "/autopilot" and ("claude" in names or "opencode" in names):
+        return True
+    return os.path.basename(args[0]) == "autopilot" and len(args) > 1 and args[1] in ("serve", "supervise")
+
+
+def adj(pid):
+    value = read(pid, "oom_score_adj")
+    return None if value is None else int(value)
+
+
+def write(pid, value):
+    try:
+        with open(f"/proc/{pid}/oom_score_adj", "w") as f:
+            f.write(str(value))
+    except OSError:
+        pass
+
+
+def guard():
+    table = processes()
+    protected = {pid for pid, (_, uid, args) in table.items() if uid != 0 and is_control_room(args)}
+    for pid in protected:
+        if adj(pid) != PROTECTED:
+            write(pid, PROTECTED)
+    for pid, (ppid, uid, _) in table.items():
+        if uid == 0 or pid in protected:
+            continue
+        chain, up = [], ppid
+        while up in table and up not in chain:
+            chain.append(up)
+            up = table[up][0]
+        if not any(p in protected for p in chain):
+            continue
+        normal = next((adj(p) for p in chain if p not in protected and adj(p) is not None), 0)
+        if normal == PROTECTED:
+            normal = 0
+        if adj(pid) == PROTECTED:
+            write(pid, normal)
+
+
+while True:
+    guard()
+    time.sleep(INTERVAL)
