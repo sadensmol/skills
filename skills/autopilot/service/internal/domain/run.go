@@ -242,6 +242,8 @@ type RunRepo struct {
 	// MergeWanted is set when the owner's Merge click met a conflict: the PR watch merges the PR once the run has
 	// resolved it.
 	MergeWanted bool
+	// MergeWantedSHA is the one head commit that an auto merge may merge; "" when the owner wanted the merge.
+	MergeWantedSHA string
 	Merge       Merge
 }
 

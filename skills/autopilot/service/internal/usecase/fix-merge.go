@@ -23,7 +23,7 @@ const (
 type IFixMergeGit interface {
 	View(ctx context.Context, prURL string) (gh.PullRequest, error)
 	MergeMethod(ctx context.Context, ref gh.PRRef) (string, error)
-	Merge(ctx context.Context, prURL, method string) error
+	Merge(ctx context.Context, prURL, method, headSHA string) error
 }
 
 type FixMergeData struct {
@@ -70,7 +70,7 @@ func (m *FixMerge) Merge(ctx context.Context, key domain.IssueKey, prURL string)
 	if err != nil {
 		return fmt.Errorf("cannot pick the merge method of %s: %w", ref.URL(), err)
 	}
-	if err := m.d.GH.Merge(ctx, ref.URL(), method); err != nil {
+	if err := m.d.GH.Merge(ctx, ref.URL(), method, ""); err != nil {
 		return fmt.Errorf("cannot merge %s: %w", ref.URL(), err)
 	}
 	log.Info().Ctx(ctx).Msgf("merged the fix %s of the default branch %s for run %s", ref.URL(), branch, run.IssueKey)
