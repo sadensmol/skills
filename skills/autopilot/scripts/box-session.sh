@@ -350,10 +350,11 @@ if [ "$mode" != sync ] && [ "$old_harness" != "$harness" ]; then
   echo "== stopping the service that runs on the other harness"
   # first, so the watchdog brings everything back on the new harness
   printf '%s\n' "$harness" > "$harness_file"
-  pid="$(cat "$dest/.workspace/autopilot/supervise.pid" 2>/dev/null || true)"
-  runs_supervisor() { [ -n "$pid" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'autopilot supervise'; }
+  # by its command line: supervise.pid can be stale
+  supervisor() { pgrep -f "^autopilot supervise --settings [^ ]*/workspaces/$ws/"; }
+  runs_supervisor() { supervisor >/dev/null; }
   if runs_supervisor; then
-    kill -TERM "$pid" 2>/dev/null || true
+    supervisor | xargs -r kill -TERM
     for _ in $(seq 60); do runs_supervisor || break; sleep 1; done
     if runs_supervisor; then printf '%s\n' "$old_harness" > "$harness_file"; die "the service of the old control room did not stop"; fi
   fi

@@ -44,7 +44,7 @@ start_session() { # <dir> <agterm workspace> <harness>
 
 # The supervisor gets its own unit, so neither a restart of this watchdog nor the end of a session takes it down.
 start_supervisor() { # <dir> <settings> <agterm workspace> <harness> <session>
-  systemd-run --user --quiet --collect --unit "autopilot-supervise-$3" --working-directory "$1" \
+  systemd-run --user --quiet --collect --expand-environment=no --unit "autopilot-supervise-$3" --working-directory "$1" \
     zsh -lc 'echo $$ > "$1/supervise.pid"; exec env AUTOPILOT_HARNESS="$3" AUTOPILOT_CALLER_SESSION="$4" autopilot supervise --settings "$1" --agterm-socket "$2" >> "$1/supervise.log" 2>&1' \
     zsh "$2" "$socket" "$4" "$5" && log "$3: started the supervisor again"
 }
