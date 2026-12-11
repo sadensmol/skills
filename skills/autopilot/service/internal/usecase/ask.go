@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +44,7 @@ type IAskLinear interface {
 type IAskSlack interface {
 	Mention(ctx context.Context, channelID, threadTS, userID, text string) error
 	React(ctx context.Context, channelID, ts, name string) error
+	Download(ctx context.Context, url string) ([]byte, error)
 }
 
 // IAskRuns is the part of the run store that asks use.
@@ -252,8 +256,9 @@ const ownerMessageLine = "autopilot owner message on %[1]s: answer it in at most
 // reaction. It answers the open ask, when there is one; else it goes to the run session, which answers it in the thread.
 func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error {
 	text := strings.TrimSpace(m.Text)
+	files := ownerFiles(m)
 	// any person in the channel may answer: only people with access to the channel can write there
-	if m.UserID == "" || text == "" {
+	if m.UserID == "" || (text == "" && len(files) == 0) {
 		return nil
 	}
 	run, err := a.d.Runs.FindByRequest(ctx, m.ChannelID, m.ThreadTS)
@@ -270,10 +275,11 @@ func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error 
 	if err := a.d.Slack.React(ctx, m.ChannelID, m.TS, slackpost.ReactionSeen); err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot mark thread reply %s of run %s as seen", m.TS, run.IssueKey)
 	}
+	attached := a.saveRunFiles(ctx, run, m.TS, files)
 	defer a.lockRun(run.IssueKey)()
 	ask, err := a.d.Asks.FindOpen(ctx, run.IssueKey)
 	if errors.Is(err, domain.ErrNotFound) {
-		line := fmt.Sprintf(ownerMessageLine, run.IssueKey, strings.Join(strings.Fields(text), " "), spokenNote(m)+languageNote(m))
+		line := fmt.Sprintf(ownerMessageLine, run.IssueKey, strings.Join(strings.Fields(text), " "), fmt.Sprintf("%s%s%s", spokenNote(m), languageNote(m), attached))
 		if err := a.d.Waker.Deliver(ctx, run.IssueKey, line); err != nil {
 			return fmt.Errorf("cannot send the owner's message to run %s: %w", run.IssueKey, err)
 		}
@@ -285,7 +291,60 @@ func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error 
 	if err != nil {
 		return err
 	}
-	return a.closeLocked(ctx, ask, closeData{answer: optionIDFor(ask.Options, text), by: domain.AnsweredBySlack})
+	answer := strings.TrimSpace(fmt.Sprintf("%s\n%s", optionIDFor(ask.Options, text), attached))
+	return a.closeLocked(ctx, ask, closeData{answer: answer, by: domain.AnsweredBySlack})
+}
+
+// ownerFiles are the files of a message, without its voice clips: their words are in the text already.
+func ownerFiles(m controllerslack.Message) []controllerslack.File {
+	return slices.DeleteFunc(slices.Clone(m.Files), func(f controllerslack.File) bool {
+		return strings.HasPrefix(f.Mimetype, "audio/")
+	})
+}
+
+// saveRunFiles copies the files of the owner's message at ts into the run base and returns the sentence that names
+// them to the run session, "" for no file. A file that cannot be copied is named too, so it is never lost in silence.
+func (a *Ask) saveRunFiles(ctx context.Context, run domain.Run, ts string, files []controllerslack.File) string {
+	if len(files) == 0 {
+		return ""
+	}
+	var saved, lost []string
+	for n, f := range files {
+		path, err := a.saveRunFile(ctx, run, f, fmt.Sprintf("owner-%s-%d-%s", ts, n+1, attachmentName(f.Name, f.URL)))
+		if err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot hand file %s of message %s to run %s", f.Name, ts, run.IssueKey)
+			lost = append(lost, f.Name)
+			continue
+		}
+		saved = append(saved, path)
+	}
+	var b strings.Builder
+	if len(saved) > 0 {
+		fmt.Fprintf(&b, "The message has attached files, read each one before you answer: %s. ", strings.Join(saved, ", "))
+	}
+	if len(lost) > 0 {
+		fmt.Fprintf(&b, "These attached files could not be copied from Slack, so report them with autopilot fault: %s. ", strings.Join(lost, ", "))
+	}
+	return b.String()
+}
+
+func (a *Ask) saveRunFile(ctx context.Context, run domain.Run, f controllerslack.File, name string) (string, error) {
+	if run.WorktreeBase == "" {
+		return "", errors.New("the run has no run base yet")
+	}
+	content, err := a.d.Slack.Download(ctx, f.URL)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Join(run.WorktreeBase, "run", attachmentsFolder)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", fmt.Errorf("cannot create the attachments folder: %w", err)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, content, 0o600); err != nil {
+		return "", fmt.Errorf("cannot save the file: %w", err)
+	}
+	return path, nil
 }
 
 // optionIDFor gives the option id when the reply names an option by id or label; any other text stays as it is.

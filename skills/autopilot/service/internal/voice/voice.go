@@ -23,7 +23,7 @@ const (
 	// LanguageEnv tells the speak command the language of the text: en or ru.
 	LanguageEnv = "AUTOPILOT_VOICE_LANGUAGE"
 
-	transcribeTimeout = 5 * time.Minute
+	transcribeTimeout = 10 * time.Minute
 	speakTimeout      = 2 * time.Minute
 	// stderrLines is how much of the stderr of a failed command its error carries.
 	stderrLines = 5

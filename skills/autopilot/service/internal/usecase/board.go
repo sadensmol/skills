@@ -32,6 +32,12 @@ type IBoardRuns interface {
 	ListActive(ctx context.Context) ([]domain.Run, error)
 	Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error)
 	Loops(ctx context.Context, key domain.IssueKey) (map[domain.Loop]int, error)
+	PhaseMoves(ctx context.Context, product string) ([]domain.PhaseMove, error)
+}
+
+// IBoardWaits lists the issues that wait for other issues.
+type IBoardWaits interface {
+	ListOpen(ctx context.Context) ([]domain.Wait, error)
 }
 
 // IBoardSlack posts a status board, closes its clicked rows and links the threads of the runs.
@@ -63,6 +69,7 @@ type BoardData struct {
 	Linear IBoardLinear
 	Slack  IBoardSlack
 	Runs   IBoardRuns
+	Waits  IBoardWaits
 	Asks   IOpenAsks
 	Tests  IBoardTests
 	Merger IBoardMerger
@@ -70,7 +77,8 @@ type BoardData struct {
 }
 
 // Board answers the owner's status command in a project channel with one message: the test that runs on the device
-// with a Stop test button, each open PR with a Merge button, and each other active run with what it does now.
+// with a Stop test button, each open PR with a Merge button, each other active run with what it does now, and each issue
+// that waits. Every task shows about how long it still takes.
 type Board struct {
 	d BoardData
 }
@@ -105,7 +113,15 @@ func (b *Board) read(ctx context.Context, channelID string, product config.Proje
 	if board.Test, err = b.runningTest(runs, product); err != nil {
 		return slackpost.Board{}, err
 	}
+	moves, err := b.d.Runs.PhaseMoves(ctx, product.SlackChannel)
+	if err != nil {
+		return slackpost.Board{}, err
+	}
+	times := newForecast(moves, b.d.Now())
+	lefts := map[domain.IssueKey]time.Duration{}
 	for _, run := range runs {
+		left := times.remaining(run)
+		lefts[run.IssueKey] = left
 		repos, err := b.d.Runs.Repos(ctx, run.IssueKey)
 		if err != nil {
 			return slackpost.Board{}, fmt.Errorf("cannot read the repos of run %s: %w", run.IssueKey, err)
@@ -116,7 +132,7 @@ func (b *Board) read(ctx context.Context, channelID string, product config.Proje
 			return r.PRURL == "" || (r.Watch.State != "" && r.Watch.State != prOpen) || (run.Phase != prPhase && !r.MergeWanted)
 		})
 		if len(open) == 0 {
-			detail, err := b.workDetail(ctx, run)
+			detail, err := b.workDetail(ctx, run, left)
 			if err != nil {
 				return slackpost.Board{}, err
 			}
@@ -125,11 +141,35 @@ func (b *Board) read(ctx context.Context, channelID string, product config.Proje
 		}
 		for _, repo := range open {
 			pr := slackpost.BoardPR{IssueKey: string(run.IssueKey), Title: title, PRURL: repo.PRURL, Repo: repo.Repo, ThreadURL: thread}
+			pr.Left = fmt.Sprintf("about %s after the merge", roughly(left))
+			if repo.MergeWanted || product.AutoMerge {
+				pr.Left = fmt.Sprintf("about %s left", roughly(left))
+			}
 			if repo.MergeWanted {
 				pr.State = prCardConflict
 			}
 			board.PRs = append(board.PRs, pr)
 		}
+	}
+	waits, err := b.d.Waits.ListOpen(ctx)
+	if err != nil {
+		return slackpost.Board{}, err
+	}
+	for _, w := range waits {
+		if w.ChannelID != channelID {
+			continue
+		}
+		var blockers []string
+		var before time.Duration
+		for _, key := range w.After {
+			blockers = append(blockers, string(key))
+			before = max(before, lefts[key])
+		}
+		// the waits come oldest first, so a wait for a waiting issue finds its time here
+		lefts[w.IssueKey] = before + times.whole()
+		detail := fmt.Sprintf("waits for %s · about %s left", strings.Join(blockers, ", "), roughly(lefts[w.IssueKey]))
+		board.Work = append(board.Work, slackpost.BoardWork{IssueKey: string(w.IssueKey), Title: b.title(ctx, w.IssueKey),
+			ThreadURL: b.threadURL(ctx, domain.Run{IssueKey: w.IssueKey, ChannelID: w.ChannelID, ThreadTS: w.ThreadTS}), Detail: detail})
 	}
 	return board, nil
 }
@@ -159,8 +199,9 @@ func (b *Board) runningTest(runs []domain.Run, product config.Project) (slackpos
 		Detail: detail, AppURL: running.State.URL}, nil
 }
 
-// workDetail says what a run without an open PR does now: its phase, and what it waits for.
-func (b *Board) workDetail(ctx context.Context, run domain.Run) (string, error) {
+// workDetail says what a run without an open PR does now: its phase, what it waits for, and about how long it
+// still takes.
+func (b *Board) workDetail(ctx context.Context, run domain.Run, left time.Duration) (string, error) {
 	parts := []string{string(run.Phase)}
 	_, err := b.d.Asks.FindOpen(ctx, run.IssueKey)
 	switch {
@@ -173,6 +214,12 @@ func (b *Board) workDetail(ctx context.Context, run domain.Run) (string, error) 
 	}
 	if note := pauseNote(run.Pause); note != "" {
 		parts = append(parts, note)
+	}
+	// a run that waits goes on for that long only after the wait
+	if len(parts) > 1 {
+		parts = append(parts, fmt.Sprintf("then about %s", roughly(left)))
+	} else {
+		parts = append(parts, fmt.Sprintf("about %s left", roughly(left)))
 	}
 	loops, err := b.d.Runs.Loops(ctx, run.IssueKey)
 	if err != nil {

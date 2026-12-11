@@ -390,7 +390,7 @@ func (s *IntakeTestSuite) TestVoice_SpokenFix_StopsTheTestAndStartsTheRunOnTheBu
 	s.onBugIssue()
 	s.send(ownerMessage(testThreadTS, "test"))
 	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
-	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], "Login button does nothing", "the button has no click handler"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], usecase.TestBugDecision{Summary: "Login button does nothing", Why: "the button has no click handler"}))
 
 	s.send(voiceThreadReply("1700003000.000300", testThreadTS, s.voiceClip("clip-1.webm", webmClip, "Fix.")))
 
@@ -430,7 +430,7 @@ func (s *IntakeTestSuite) TestVoice_SpokenFixFollowedByWords_GoesToTheControlRoo
 	s.onBugIssue()
 	s.send(ownerMessage(testThreadTS, "test"))
 	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
-	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], "Login button does nothing", "the button has no click handler"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], usecase.TestBugDecision{Summary: "Login button does nothing", Why: "the button has no click handler"}))
 
 	s.send(voiceThreadReply("1700003000.000300", testThreadTS, s.voiceClip("clip-1.webm", webmClip, "Fix the login, please.")))
 
@@ -644,7 +644,7 @@ func (s *IntakeTestSuite) TestVoice_IssueFromAVoiceMessage_PostsAndSpeaksTheAnsw
 	s.Require().NoError(s.decideIssue(ids[0], usecase.IssueDecision{Title: "Add a health endpoint", Say: say}))
 
 	s.Require().Len(s.created, 1)
-	s.Contains(postTexts(s.plainPosts()), say)
+	s.Contains(strings.Join(postTexts(s.plainPosts()), "\n"), say+"\nhttps://")
 	s.Eventually(func() bool {
 		up := s.slack.Uploads()
 		return len(up) == 1 && strings.HasSuffix(string(up[0].Content), say)
@@ -660,7 +660,7 @@ func (s *IntakeTestSuite) TestIntake_IssueFromATypedMessage_PostsTheAnswerAsText
 
 	s.Require().NoError(s.decideIssue(ids[0], usecase.IssueDecision{Title: "Add a health endpoint", Say: say}))
 
-	s.Contains(postTexts(s.plainPosts()), say)
+	s.Contains(strings.Join(postTexts(s.plainPosts()), "\n"), say+"\nhttps://")
 	s.Never(func() bool { return len(s.slack.Uploads()) > 0 }, 300*time.Millisecond, 20*time.Millisecond)
 }
 

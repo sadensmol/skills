@@ -215,9 +215,9 @@ printed lines, in the same mission, then check again.
 
 - **A report that lacks a part** → ask the same subagent for that part only. Never run a
   mission again for a missing section.
-- **Cap.** The same failure comes back 3 times from one subagent → ask the owner
-  (*Ask the owner*) and act on the answer.
-- **`HEAD moved`** → ask the owner. Never rewrite the history by yourself.
+- **Cap.** The same failure comes back 3 times from one subagent → never ask the owner. Find the root cause
+  yourself and give the subagent another way. Still no way → `autopilot fault`: the control room fixes it.
+- **`HEAD moved`** → `autopilot fault`. Never rewrite the history by yourself, and never ask the owner.
 - **`blocked: <question>`** → decide or ask (*Ask the owner*), then continue the same subagent
   with the answer.
 
@@ -243,10 +243,9 @@ Only the run session commits. Subagents never commit.
    build order). Check every repo with `--role reader`.
 3. Comment the plan summary on the issue (`linear-protocol.md` → *Comments*). The builder's
    final message gives it.
-   Then post the estimate in the thread (MUST FOLLOW): `autopilot post <KEY> "<one line>"`, in the language of the
-   owner's message (SKILL.md → *Answer a person in their language*): the plan in a few words and "about X minutes
-   to the PR" (`control-room.md` → *Estimates*), from the plan's size. A run of a test thread's bugs (the owner
-   replied `fix`) names the bugs it fixes.
+   Post nothing in the thread: no plan, no estimate, no progress (`feed.md`). One exception: the owner reopened the
+   task with a bug (the issue has a newer `## Bug <n>` section than `run/run-log.md` knows). Then post
+   the new task once, as *Owner message* step 3 says.
 4. **No code change** (the issue asks only for child issues, such as a story split, or for a
    written answer): `plan.json` lists no repo. Create the child issues
    (`linear-protocol.md` → *Child issues*), post the result in the thread, then run
@@ -428,6 +427,10 @@ also speaks your next `autopilot post` into the thread: keep it plain, with no l
 A line that says `The owner writes in <language>: answer in <language>` names the language of the
 message; without that note the message is English.
 
+0. **Read every attached file first (MUST FOLLOW).** The line names their paths in `<base>/run/attachments/`. A
+   screenshot is often the whole message: open it, say in the answer what it shows, and hand its path to the
+   subagent that does the work. Never answer that a screenshot did not arrive while a path stands in the line. When
+   the line says that a file could not be copied, send `autopilot fault` with it and go on; the control room gets it.
 1. Find the answer in this session's context, the run log and the run state. Never start a
    subagent for an answer. When only the code can answer, read the one place that does.
 2. Post the answer once: `autopilot post <KEY> "<answer>"`. At most 3 short lines, plain,
@@ -447,7 +450,8 @@ message; without that note the message is English.
      message adds to the task now. Never hold it until the PR opens.
      1. Add it to the issue: `autopilot comment <KEY> --file <md>` with the message verbatim,
         under the heading `Owner addition`. Write it in the run log under `## Owner requests`.
-     2. Say in the answer that the run takes it now, and name the change in one line.
+     2. Replan at once (step 3). Your one answer is the new task in short: what the task now does, the addition
+        included, in at most 3 short lines. Post it as soon as you know it: never wait for a mission to end.
      3. Evaluate it against PLAN.md and `run/criteria.json`. A mission that runs goes on; take
         the addition when it ends.
         - **Phase `planning`, no tests yet:** the builder's next `plan` mission (or a new one,
@@ -483,8 +487,8 @@ thread: fix and push. The service watches the PR.
    `conflict` → add a conflict item: the builder
    fetches and merges `origin/<baseRefName>` into the branch (never a rebase: the push stays
    a fast-forward), resolves every conflict so both sides keep their intent, and commits the
-   merge. A conflict is always in scope: never ask the owner about it. A request beyond the issue's scope → ask the owner, unless the
-   owner made it in the thread.
+   merge. A conflict is always in scope: never ask the owner about it. A request beyond the issue's scope that the
+   owner did not make in the thread → leave it out and name it in the PR.
 3. Nothing to change (only approvals or questions answered by the PR) → write it in the
    run log and end the turn.
 4. `autopilot status <KEY> implementing` (or `qa` when every item is a test item), then
@@ -535,14 +539,15 @@ autopilot ask <KEY> "<question>" [--option <id>=<label> ...]
   the run: post the question and the error to the thread with `autopilot post` (a stop note,
   `feed.md`), write the next step in the run log, then end the turn.
 
-**Decide yourself by default (MUST FOLLOW).** The run is unattended: an ask stops it until a
-person looks. Ask only when no safe choice exists:
+**Never ask, except for one thing (MUST FOLLOW).** The owner wants full autonomy: an ask stops the run until a
+person looks. Ask only a **critical question about business logic**: what the product must do, where no source
+answers (the issue, the thread, the repo, its docs) and a wrong guess makes the result useless. A small unclear
+point is not critical: take the likely choice and name it in the PR.
 
-- it deletes data or touches production;
-- it changes what the issue asks for (the scope);
-- it weakens a guard: lowers a gate floor, skips or disables a check, lets the builder
-  write a QA test, or lets QA write product code;
-- it needs a fact that no source gives (the issue, the thread, the repo, its docs).
+Never ask about anything technical: a command, a permission, a file removal, a tool, a failed check, a retry, a
+test, a design. Two limits stay, and they are not questions: never weaken a guard (a gate floor, a check, who
+writes the tests), and never delete data of users or production. When the work seems to need one of them, take the
+way that does not, or send `autopilot fault`.
 
 Everything else is yours, also when it is a choice between options. Pick the option that
 keeps every guard, write the decision and the reason in the run log, and go on. Examples

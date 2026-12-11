@@ -53,3 +53,12 @@ type IntakeRequest struct {
 	// TestRepo, when set, makes the message a test command of this repo: its thread collects bugs in Issue.
 	TestRepo string
 }
+
+// CollectsBugs reports whether an owner reply in the thread is a test reply: the message is a test command and no run
+// fixes its bugs yet. A command that found the device busy counts too: the owner may test the app that runs already.
+func (r IntakeRequest) CollectsBugs() bool {
+	if r.TestRepo == "" {
+		return false
+	}
+	return !r.State.Terminal() || (r.State == IntakeRefused && r.Issue.Key == "")
+}

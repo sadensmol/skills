@@ -40,6 +40,8 @@ const (
 	ReactionDone    = "white_check_mark"
 	ReactionSeen    = "eyes"
 	ReactionStuck   = "x"
+	// ReactionTesting is on the first message of a thread while its test is open.
+	ReactionTesting = "test_tube"
 
 	cancelButtonText = "Cancel"
 	reviewAction     = "review-pr"
@@ -358,7 +360,22 @@ func (p *Poster) Message(ctx context.Context, channelID, ts string) (Message, er
 	if err != nil {
 		return Message{}, fmt.Errorf("cannot read slack message %s in %s: %w", ts, channelID, err)
 	}
-	for _, m := range resp.Messages {
+	return findMessage(resp.Messages, channelID, ts)
+}
+
+// Reply returns the text and the author of one reply in a thread.
+func (p *Poster) Reply(ctx context.Context, channelID, threadTS, ts string) (Message, error) {
+	found, _, _, err := p.api.GetConversationRepliesContext(ctx, &slack.GetConversationRepliesParameters{
+		ChannelID: channelID, Timestamp: threadTS, Latest: ts, Oldest: ts, Inclusive: true,
+	})
+	if err != nil {
+		return Message{}, fmt.Errorf("cannot read slack reply %s in thread %s of %s: %w", ts, threadTS, channelID, err)
+	}
+	return findMessage(found, channelID, ts)
+}
+
+func findMessage(messages []slack.Message, channelID, ts string) (Message, error) {
+	for _, m := range messages {
 		if m.Timestamp == ts {
 			out := Message{Text: m.Text, UserID: m.User}
 			for _, f := range m.Files {
@@ -495,9 +512,19 @@ func cardBlocks(c Card) []slack.Block {
 	if c.State == "" {
 		blocks = append(blocks, slack.NewActionBlock("card-actions",
 			slack.NewButtonBlockElement(CancelAction, c.IssueKey,
-				slack.NewTextBlockObject(slack.PlainTextType, cancelButtonText, false, false))))
+				slack.NewTextBlockObject(slack.PlainTextType, cancelButtonText, false, false)).WithConfirm(cancelConfirm(c.IssueKey))))
 	}
 	return blocks
+}
+
+// cancelConfirm makes Slack ask before a Cancel click counts: one wrong tap must not end a task.
+func cancelConfirm(issueKey string) *slack.ConfirmationBlockObject {
+	plain := func(text string) *slack.TextBlockObject {
+		return slack.NewTextBlockObject(slack.PlainTextType, text, false, false)
+	}
+	confirm := slack.NewConfirmationBlockObject(plain("Cancel the task?"),
+		plain(fmt.Sprintf("%s stops and its Linear issue is canceled.", issueKey)), plain("Cancel the task"), plain("Keep it"))
+	return confirm.WithStyle(slack.StyleDanger)
 }
 
 // BugCard is the message that shows one bug of a test thread, with the Fix and Cancel buttons of its bug issue.
@@ -557,7 +584,7 @@ func bugCardBlocks(c BugCard) []slack.Block {
 		slack.NewButtonBlockElement(FixBugsAction, value,
 			slack.NewTextBlockObject(slack.PlainTextType, fixButtonText, false, false)).WithStyle(slack.StylePrimary),
 		slack.NewButtonBlockElement(CancelBugsAction, value,
-			slack.NewTextBlockObject(slack.PlainTextType, cancelButtonText, false, false)).WithStyle(slack.StyleDanger),
+			slack.NewTextBlockObject(slack.PlainTextType, cancelButtonText, false, false)).WithStyle(slack.StyleDanger).WithConfirm(cancelConfirm(c.IssueKey)),
 	)}
 }
 
@@ -605,7 +632,9 @@ type BoardPR struct {
 	PRURL     string
 	Repo      string
 	ThreadURL string
-	State     string
+	// Left is about how long the task still takes.
+	Left  string
+	State string
 }
 
 // BoardWork is one run that has no open PR.
@@ -694,7 +723,7 @@ func boardBlocks(b Board) []slack.Block {
 	}
 	for i, pr := range b.PRs {
 		parts := []string{fmt.Sprintf("*%s*", webLink(pr.PRURL, pr.IssueKey))}
-		parts = appendSet(parts, Escape(pr.Title), Escape(pr.Repo))
+		parts = appendSet(parts, Escape(pr.Title), Escape(pr.Repo), Escape(pr.Left))
 		if isWebURL(pr.ThreadURL) {
 			parts = append(parts, webLink(pr.ThreadURL, "thread"))
 		}

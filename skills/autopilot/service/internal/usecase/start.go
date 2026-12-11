@@ -460,14 +460,18 @@ func (s *RunStarter) watchSession(w watch) {
 	defer s.wg.Done()
 	ctx := s.d.Background
 	realized, err := s.waitRealized(ctx, w)
-	if err == nil && !realized {
-		s.stuck(ctx, w.run, "the run session never got a terminal")
-		return
-	}
-	if err == nil && w.harness == "claude" {
+	if err == nil && realized && w.harness == "claude" {
 		err = s.answerDialog(ctx, w.sessionID)
 	}
-	if err == nil || ctx.Err() != nil {
+	if (err == nil && realized) || ctx.Err() != nil {
+		return
+	}
+	if run, findErr := s.d.Runs.FindByKey(ctx, w.run.IssueKey); findErr == nil && !run.EndedAt.IsZero() {
+		// a canceled run closes its session, which is no fault
+		return
+	}
+	if err == nil {
+		s.stuck(ctx, w.run, "the run session never got a terminal")
 		return
 	}
 	if errors.Is(err, agterm.ErrNoSession) {
@@ -475,13 +479,6 @@ func (s *RunStarter) watchSession(w watch) {
 		return
 	}
 	log.Error().Ctx(ctx).Err(err).Msgf("cannot watch the run session of %s", w.run.IssueKey)
-	s.say(ctx, w.run, fmt.Sprintf("the run session of %s could not be watched: %s", w.run.IssueKey, slackpost.Escape(err.Error())))
-}
-
-func (s *RunStarter) say(ctx context.Context, run domain.Run, text string) {
-	if err := s.d.Slack.Thread(context.WithoutCancel(ctx), run.ChannelID, run.ThreadTS, text); err != nil {
-		log.Warn().Ctx(ctx).Err(err).Msgf("cannot post to the thread of %s", run.IssueKey)
-	}
 }
 
 // waitRealized polls until the session has a terminal; it logs the wait once when it has not.

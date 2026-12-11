@@ -162,7 +162,20 @@ var specs = map[string]verbSpec{
 		},
 	},
 	socket.VerbTestAnswer: testReplySpec(socket.VerbTestAnswer, "answer"),
-	socket.VerbTestBug:    testReplySpec(socket.VerbTestBug, "one-line summary", "why it is a bug"),
+	socket.VerbTestBug: {
+		usage:      `autopilot test-bug <reply id> "<one-line summary>" "<why it is a bug>" [--say "<answer>"]`,
+		valueFlags: []string{"say"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			req, err := testReplySpec(socket.VerbTestBug, "one-line summary", "why it is a bug").build(pos, nil)
+			if err != nil {
+				return socket.Request{}, err
+			}
+			if says := flags["say"]; len(says) > 0 {
+				req.Say = says[len(says)-1]
+			}
+			return req, nil
+		},
+	},
 	socket.VerbRequestAnswer: testReplySpec(socket.VerbRequestAnswer, "answer or question"),
 	socket.VerbRequestIssue: {
 		usage:      `autopilot request-issue <reply id> "<issue title>" [--after <KEY> ...] [--more] [--say "<answer>"]`,
@@ -187,7 +200,7 @@ var specs = map[string]verbSpec{
 		},
 	},
 	socket.VerbRequestReopen: {
-		usage: "autopilot request-reopen <slack message link>",
+		usage: "autopilot request-reopen <slack link of a message or a thread reply>",
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
 			if err := exactly(1)(pos); err != nil {
 				return socket.Request{}, err
@@ -263,6 +276,15 @@ var specs = map[string]verbSpec{
 				return socket.Request{}, err
 			}
 			return socket.Request{Verb: socket.VerbPriority, Key: pos[0], Text: pos[1]}, nil
+		},
+	},
+	socket.VerbRelate: {
+		usage: "autopilot relate <KEY> <blocked-by|related> <KEY>",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if err := exactly(3)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbRelate, Key: pos[0], Text: pos[1], After: []string{pos[2]}}, nil
 		},
 	},
 	socket.VerbProjectPriority: {

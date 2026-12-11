@@ -98,6 +98,7 @@ type ISlack interface {
 	IAudioSlack
 	Permalink(ctx context.Context, channelID, ts string) (string, error)
 	Message(ctx context.Context, channelID, ts string) (slackpost.Message, error)
+	Reply(ctx context.Context, channelID, threadTS, ts string) (slackpost.Message, error)
 	Download(ctx context.Context, url string) ([]byte, error)
 	Thread(ctx context.Context, channelID, threadTS, text string) error
 	Post(ctx context.Context, channelID, text string) (string, error)
@@ -191,6 +192,8 @@ type IntakeData struct {
 	FilesDir string
 	// Voice transcribes the owner's voice messages and speaks the answers to them; it may be off.
 	Voice IVoice
+	// VoiceReplies gets the run that a voice message reopened: its first post is spoken.
+	VoiceReplies *VoiceReplies
 	Now   func() time.Time
 }
 
@@ -231,6 +234,8 @@ type openRequest struct {
 	dir string
 	// issued counts the issues made of the message so far; the control room asked for more after each of them.
 	issued int
+	// links are the Linear links of the issues made of the message so far.
+	links []string
 }
 
 func NewIntake(d IntakeData) *Intake {
@@ -415,8 +420,8 @@ func (i *Intake) StartWaiting(ctx context.Context, wait domain.Wait, blockers []
 	return i.startInChannel(ctx, issue, line, controllerslack.Message{ChannelID: wait.ChannelID, TS: wait.ThreadTS})
 }
 
-// startInChannel posts line and runs the issue in the thread that asked for it, when that thread is in the channel of
-// the issue's project and holds no run yet. Else it posts line as a top-level line of that channel and runs the issue
+// startInChannel runs the issue in the thread that asked for it, when that thread is in the channel of
+// the issue's project and holds no run yet: the run's card there is the only line. Else it posts line as a top-level line of that channel and runs the issue
 // in that line's thread, as a start message of the owner does. It ends the issue's wait: a start does not wait any more.
 func (i *Intake) startInChannel(ctx context.Context, issue linear.Issue, line string, asked controllerslack.Message) error {
 	key := domain.IssueKey(issue.Key)
@@ -450,11 +455,7 @@ func (i *Intake) startInChannel(ctx context.Context, issue linear.Issue, line st
 			m.TS = asked.TS
 		}
 	}
-	if m.TS != "" {
-		if err := i.d.Slack.Thread(ctx, channelID, m.TS, line); err != nil {
-			return fmt.Errorf("cannot post the start line of %s: %w", key, err)
-		}
-	} else {
+	if m.TS == "" {
 		ts, err := i.d.Slack.Post(ctx, channelID, line)
 		if err != nil {
 			return fmt.Errorf("cannot post the start line of %s: %w", key, err)
@@ -643,6 +644,9 @@ func (i *Intake) endedRunReply(ctx context.Context, m controllerslack.Message) (
 		log.Ctx(ctx).Warn().Err(err).Msgf("cannot move reopened issue %s back to its start status", run.IssueKey)
 	}
 	i.tell(ctx, thread, fmt.Sprintf("🐞 Bug added to %s as bug %d. The task is reopened, and its run starts again.", run.IssueKey, number))
+	if m.Voice && i.d.VoiceReplies != nil {
+		i.d.VoiceReplies.Mark(run.IssueKey)
+	}
 	request := controllerslack.Message{ChannelID: m.ChannelID, TS: run.RequestTS}
 	return true, i.openRun(ctx, request, product, domain.IntakeIssue{ID: issue.ID, Key: issue.Key, Title: issue.Title, URL: issue.URL})
 }
@@ -721,14 +725,15 @@ func (i *Intake) answerRequest(ctx context.Context, id int64, answer string) (op
 	return open, nil
 }
 
-// sayAfterIssue posts the control room's answer to a message that became an issue, and speaks it in the background
-// when the message was a voice message: the speech can take minutes and the caller holds requestMu.
+// sayAfterIssue posts the control room's answer to a message that became an issue, with the links of its issues, and
+// speaks it in the background when the message was a voice message: the speech can take minutes and the caller holds
+// requestMu.
 func (i *Intake) sayAfterIssue(ctx context.Context, open openRequest, say string) {
 	say = strings.TrimSpace(say)
 	if say == "" {
 		return
 	}
-	if err := i.d.Slack.Thread(ctx, open.request.ChannelID, open.request.TS, say); err != nil {
+	if err := i.d.Slack.Thread(ctx, open.request.ChannelID, open.request.TS, strings.Join(append([]string{say}, open.links...), "\n")); err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot post the answer to message %s", open.request.TS)
 		return
 	}
@@ -871,6 +876,7 @@ func (i *Intake) DecideIssue(ctx context.Context, id int64, d IssueDecision) (do
 		}
 	}
 	intakeIssue := domain.IntakeIssue{ID: issue.ID, Key: issue.Key, Title: issue.Title, URL: issue.URL}
+	open.links = append(open.links, issue.URL)
 	i.sayAfterIssue(ctx, open, d.Say)
 	if d.More {
 		open.issued++
@@ -879,7 +885,7 @@ func (i *Intake) DecideIssue(ctx context.Context, id int64, d IssueDecision) (do
 		i.closeRequest(ctx, id)
 	}
 	if len(blockers) > 0 {
-		return intakeIssue, i.wait(ctx, m, intakeIssue, blockers)
+		return intakeIssue, i.wait(ctx, m, issueWait{issue: intakeIssue, blockers: blockers, quiet: d.More || d.Say != ""})
 	}
 	thread, err := i.threadIsFree(ctx, m)
 	if err != nil {
@@ -973,9 +979,17 @@ func (i *Intake) threadIsFree(ctx context.Context, m controllerslack.Message) (b
 	return false, nil
 }
 
+// issueWait is an issue that waits for its blockers; quiet when the control room's answer tells the owner of it.
+type issueWait struct {
+	issue    domain.IntakeIssue
+	blockers []linear.Issue
+	quiet    bool
+}
+
 // wait makes the blockers block the issue in Linear, records the wait and tells the thread. The recorded wait keeps the
 // issue from starting even when a relation could not be made.
-func (i *Intake) wait(ctx context.Context, m controllerslack.Message, issue domain.IntakeIssue, blockers []linear.Issue) error {
+func (i *Intake) wait(ctx context.Context, m controllerslack.Message, w issueWait) error {
+	issue, blockers := w.issue, w.blockers
 	keys := make([]domain.IssueKey, 0, len(blockers))
 	names := make([]string, 0, len(blockers))
 	for _, b := range blockers {
@@ -993,17 +1007,23 @@ func (i *Intake) wait(ctx context.Context, m controllerslack.Message, issue doma
 			log.Ctx(ctx).Warn().Err(err).Msgf("cannot mark %s as blocked by %s in linear; the recorded wait still holds it", issue.Key, b.Key)
 		}
 	}
+	if w.quiet {
+		return nil
+	}
 	i.tell(ctx, m, fmt.Sprintf("⏸ %s %s: waits for %s. It starts when they are done.", issue.Key, issue.Title, strings.Join(names, ", ")))
 	return nil
 }
 
 // messageLink reads the channel and the ts of a Slack message link, such as
 // https://acme.slack.com/archives/C123/p1700000000123456.
-var messageLink = regexp.MustCompile(`/archives/([A-Z0-9]+)/p(\d{10})(\d{6})`)
+var (
+	messageLink = regexp.MustCompile(`/archives/([A-Z0-9]+)/p(\d{10})(\d{6})`)
+	threadParam = regexp.MustCompile(`[?&]thread_ts=(\d{10}\.\d{6})`)
+)
 
 // ReopenRequest hands an owner message that still waits for a decision to the control room again, after the control
 // room closed it by mistake, for example with an answer where the owner asked for work. A message the service forgot
-// at a restart is read from Slack again, without its files.
+// at a restart is read from Slack again. The link of a thread reply hands that reply over as if it was just sent.
 func (i *Intake) ReopenRequest(ctx context.Context, link string) error {
 	found := messageLink.FindStringSubmatch(link)
 	if found == nil {
@@ -1012,6 +1032,15 @@ func (i *Intake) ReopenRequest(ctx context.Context, link string) error {
 	channelID, ts := found[1], found[2]+"."+found[3]
 	if _, ok := i.d.ChannelProducts[channelID]; !ok {
 		return fmt.Errorf("channel %s is not served", channelID)
+	}
+	if thread := threadParam.FindStringSubmatch(link); thread != nil && thread[1] != ts {
+		read, err := i.d.Slack.Reply(ctx, channelID, thread[1], ts)
+		if err != nil {
+			return err
+		}
+		reply := readMessage(channelID, ts, read)
+		reply.ThreadTS = thread[1]
+		return i.ThreadReply(ctx, reply)
 	}
 	req, err := i.d.Requests.Find(ctx, channelID, ts)
 	dropped := errors.Is(err, domain.ErrNotFound)
@@ -1029,16 +1058,21 @@ func (i *Intake) ReopenRequest(ctx context.Context, link string) error {
 		if err != nil {
 			return err
 		}
-		m = controllerslack.Message{ChannelID: channelID, UserID: read.UserID, Text: read.Text, TS: ts}
-		for _, f := range read.Files {
-			m.Files = append(m.Files, controllerslack.File{Name: f.Name, Mimetype: f.Mimetype, URL: f.URL})
-		}
+		m = readMessage(channelID, ts, read)
 	}
 	if dropped {
 		// the service never took the message in: it starts as a new request
 		return i.NewRequest(ctx, m)
 	}
 	return i.handOverRequest(ctx, m, controllerslack.Message{})
+}
+
+func readMessage(channelID, ts string, read slackpost.Message) controllerslack.Message {
+	m := controllerslack.Message{ChannelID: channelID, UserID: read.UserID, Text: read.Text, TS: ts}
+	for _, f := range read.Files {
+		m.Files = append(m.Files, controllerslack.File{Name: f.Name, Mimetype: f.Mimetype, URL: f.URL})
+	}
+	return m
 }
 
 // recoverWindow is how old an undecided message may be for a restart to hand it to the control room again.
@@ -1061,10 +1095,7 @@ func (i *Intake) RecoverRequests(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("cannot read waiting message %s: %w", req.RequestTS, err))
 			continue
 		}
-		m := controllerslack.Message{ChannelID: req.ChannelID, UserID: read.UserID, Text: read.Text, TS: req.RequestTS}
-		for _, f := range read.Files {
-			m.Files = append(m.Files, controllerslack.File{Name: f.Name, Mimetype: f.Mimetype, URL: f.URL})
-		}
+		m := readMessage(req.ChannelID, req.RequestTS, read)
 		m, heard, err := i.hear(ctx, m)
 		if err != nil || !heard {
 			errs = append(errs, err)
@@ -1353,7 +1384,7 @@ func (i *Intake) testReply(ctx context.Context, m controllerslack.Message) (bool
 	if err != nil {
 		return false, fmt.Errorf("cannot find the request of thread %s: %w", m.ThreadTS, err)
 	}
-	if req.TestRepo == "" || req.State.Terminal() {
+	if !req.CollectsBugs() {
 		return false, nil
 	}
 	if strings.EqualFold(replyWord(m), fixReply) {
@@ -1465,11 +1496,20 @@ func (i *Intake) answerTestReply(ctx context.Context, id int64, answer string) (
 	return reply, nil
 }
 
+// TestBugDecision is the control room's decision that a test thread reply is a bug.
+type TestBugDecision struct {
+	Summary string
+	// Why is the reason that it is a bug.
+	Why string
+	// Say is the short answer to the owner, in the language of the reply.
+	Say string
+}
+
 // FileTestBug adds a test thread reply that the control room found to be a bug to the thread's bug issue, and says
 // in the thread why it is a bug.
-func (i *Intake) FileTestBug(ctx context.Context, id int64, summary, why string) error {
-	summary = strings.TrimRight(strings.TrimSpace(summary), ". ")
-	why = strings.TrimRight(strings.TrimSpace(why), ". ")
+func (i *Intake) FileTestBug(ctx context.Context, id int64, d TestBugDecision) error {
+	summary := strings.TrimRight(strings.TrimSpace(d.Summary), ". ")
+	why := strings.TrimRight(strings.TrimSpace(d.Why), ". ")
 	if summary == "" || why == "" {
 		return errors.New("the summary or the reason is empty")
 	}
@@ -1487,7 +1527,7 @@ func (i *Intake) FileTestBug(ctx context.Context, id int64, summary, why string)
 	if err != nil {
 		return fmt.Errorf("cannot find the request of test reply %d: %w", id, err)
 	}
-	if req.State.Terminal() {
+	if !req.CollectsBugs() {
 		return fmt.Errorf("the bugs of the thread of test reply %d are in work already, so no bug can be added: answer it instead", id)
 	}
 	card, cardTS, err := i.addBug(ctx, reply.msg, product, req, slackpost.BugCard{Summary: summary, Why: why})
@@ -1495,10 +1535,27 @@ func (i *Intake) FileTestBug(ctx context.Context, id int64, summary, why string)
 		return err
 	}
 	i.closeReply(ctx, id)
+	i.sayAfterBug(ctx, reply.msg, d.Say)
 	if !product.AutoFix {
 		return nil
 	}
 	return i.autoFix(ctx, reply.msg, product, card, cardTS)
+}
+
+// sayAfterBug tells the owner in their own language that the bug is accepted, and speaks it in the background when
+// the reply was a voice message: the speech can take minutes and the caller holds testMu.
+func (i *Intake) sayAfterBug(ctx context.Context, m controllerslack.Message, say string) {
+	say = strings.TrimSpace(say)
+	if say == "" {
+		return
+	}
+	if err := i.d.Slack.Thread(ctx, m.ChannelID, m.ThreadTS, say); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot post the answer to bug %s", m.TS)
+		return
+	}
+	if m.Voice {
+		go i.voiceAnswer().post(context.WithoutCancel(ctx), m.ChannelID, m.ThreadTS, say)
+	}
 }
 
 // autoFix starts the fix of a bug that was just filed, as a click on Fix of its card does, for a project whose owner

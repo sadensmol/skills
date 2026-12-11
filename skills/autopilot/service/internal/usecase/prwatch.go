@@ -2,7 +2,6 @@ package usecase
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -10,7 +9,6 @@ import (
 
 	"github.com/rs/zerolog/log"
 
-	"github.com/sadensmol/autopilot/internal/agterm"
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/engine"
@@ -63,7 +61,6 @@ type IPRGit interface {
 
 // IPRSessions is the part of the agterm client that the PR watch uses.
 type IPRSessions interface {
-	State(ctx context.Context, sessionID string) (agterm.SessionState, error)
 	Close(ctx context.Context, sessionID string) error
 }
 
@@ -234,8 +231,8 @@ func (w *PRWatch) pollPR(ctx context.Context, run domain.Run, repo domain.RunRep
 
 // followUp sends the pointer line when the PR has feedback newer than the last one pointed at, or conflicts with its
 // base branch at a head commit not pointed at yet. A PR whose merge the owner wants is merged once it merges cleanly
-// and its checks passed. Both wait for the next poll while the session works or has no terminal yet; a session that
-// is gone is started again for the pointer.
+// and its checks passed. Both wait for the next poll while the run reworks the PR. The status of the session does not
+// count: the inbox waiter of a run keeps it active, and the pointer goes to the inbox.
 func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunRepo, ref gh.PRRef, pr gh.PullRequest) error {
 	inline, err := w.d.GH.ReviewComments(ctx, ref)
 	if err != nil {
@@ -247,13 +244,7 @@ func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunR
 	merge := repo.MergeWanted && pr.ReadyToMerge()
 	watch := domain.PRWatch{State: prOpen, LastCommentID: repo.Watch.LastCommentID, ConflictSHA: repo.Watch.ConflictSHA, CheckedAt: w.d.Now()}
 	if !newest.IsZero() || conflict || merge {
-		state, err := w.d.Sessions.State(ctx, run.SessionID)
-		gone := errors.Is(err, agterm.ErrNoSession)
-		if err != nil && !gone {
-			log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the session of run %s: PR feedback waits", run.IssueKey)
-			return nil
-		}
-		if !gone && (!state.Realized || state.Status == statusActive) {
+		if run.Phase != prPhase {
 			return nil
 		}
 		if merge {

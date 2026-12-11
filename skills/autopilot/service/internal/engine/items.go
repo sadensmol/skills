@@ -100,11 +100,15 @@ func changeItems(base string, change func([]Item) ([]Item, error)) error {
 	if err != nil {
 		return err
 	}
+	return writeItems(base, items)
+}
+
+func writeItems(base string, items []Item) error {
 	raw, err := json.MarshalIndent(items, "", "  ")
 	if err != nil {
 		return fmt.Errorf("cannot encode the items: %w", err)
 	}
-	path := filepath.Join(dir, itemsFile)
+	path := filepath.Join(RunFolder(base), itemsFile)
 	tmp := fmt.Sprintf("%s.tmp", path)
 	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
 		return fmt.Errorf("cannot write the items: %w", err)
@@ -168,7 +172,14 @@ func (r *Rows) Open(ctx context.Context, base string, open []OpenItem) (warnings
 			}
 			item := &items[i]
 			item.Label, item.ClaudeSession = shortLabel(o.Label), r.d.ClaudeSession
-			warnings = append(warnings, r.show(ctx, base, item)...)
+		}
+		// the viewer of a new row ends when the file does not hold its item yet
+		if err := writeItems(base, items); err != nil {
+			return nil, err
+		}
+		for _, o := range open {
+			i := slices.IndexFunc(items, func(item Item) bool { return item.ID == o.ID })
+			warnings = append(warnings, r.show(ctx, base, &items[i])...)
 		}
 		return items, nil
 	})

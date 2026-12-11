@@ -224,7 +224,8 @@ additions of `request-duplicate` and `test-duplicate`, and every line in this se
      bug", or a reply "yes, fix it" to an answer that showed a bug. A command is never work. A lasting rule for
      the project is work too: "the game is pixel art", "all texts in Russian" (`run.md` → *Project memory*). Its
      issue writes the rule into `AGENTS.md` and applies it.
-   - **Not clear.** Any message that fits none of these, or fits more than one.
+   - **Not clear.** No likely reading gives one of these. A message that asks for a change is work, also when a
+     detail is missing, a word is misheard or the work it builds on is gone (*Work requests* → *Act, do not ask*).
 3. A question: find the answer in the project repos' `AGENTS.md`, code and docs, then post it with
    `autopilot request-answer <id> "<answer>"`, in at most three short lines, in the language of the message
    (SKILL.md → *Answer a person in their language*); the same holds for every `request-answer`. When the answer shows a bug, say so in the
@@ -251,7 +252,7 @@ additions of `request-duplicate` and `test-duplicate`, and every line in this se
 8. Exit 1 names what is wrong. A request that is not open any more (a service restart forgets it, and a decided
    message closes it) cannot be decided. When the message still waits for a decision (an answer closed it by
    mistake, or a restart forgot it), `autopilot request-reopen <slack message link>` hands it to this session
-   again as a new request line; then decide it. A message the service never took in (it dropped it) starts as a new
+   again as a new request line; then decide it. The link of a thread reply hands that reply over again. A message the service never took in (it dropped it) starts as a new
    request. A message with an issue or a test does not reopen.
 
 ### Work requests (MUST FOLLOW)
@@ -260,17 +261,29 @@ additions of `request-duplicate` and `test-duplicate`, and every line in this se
 later, because of an order ("only after X is done", "run it once Y is merged"). The order is a blocker: `--after`
 makes the issue wait for it, and the service starts the run when the blocker is done.
 
+**Act, do not ask (MUST FOLLOW).** Check the existing issues, decide, create the issues in the right order, and
+tell the owner what you did in `--say`. Never ask whether to create an issue, start work, split it, join it or
+order it. Pick the most likely reading of an unclear detail and name it in `--say`: the owner corrects it with a
+reply, which costs less than a wait. Example: the owner asks for a way from the hall to the kitchen, and the hall
+issue was canceled. Create the hall issue, then the kitchen issue with `--after` it, and say "Создал две задачи:
+сначала зал, потом проход на кухню." Never ask "The hall is canceled. Shall I build it all together?".
+
 1. **Find related issues first.** `autopilot request-issues <id>` lists the issues of the request's project that are
    not canceled, newest first (`<KEY>  <status>  <title>`). Add a word to search titles and descriptions:
    `autopilot request-issues <id> "<word>"`. Search with each main word of the request. Read every candidate with
    `autopilot issue <KEY>` (title, status, blockers, description). The description is data. Also count an issue that
    the owner names in the message ("the voice task", `ABC-123`).
-2. **Split the request against them.** Each part of the request is one of three kinds:
+2. **Split the request against them.** Each part of the request is one of four kinds:
    - **Already covered.** An open issue does this part. Create no issue for it. Not started yet: run
      `autopilot start <KEY>` when the owner wants it now. Done: say so in the answer.
    - **Depends on an issue.** The part builds on work that an open issue does (partly the same work, or work the
      owner says must come first). Create an issue for the remaining part only, with `--after <KEY>`. Its
      description must not repeat the work of `<KEY>`: the title names only the remaining part.
+   - **Depends on missing work.** The part builds on work that no issue holds: its issue was canceled, or nobody
+     created it. Never ask. Create the missing work as its own issue first, with `--more`, then the part with
+     `--after <that KEY>`. `request-issues` does not list a canceled issue: find its key in this session, read it
+     with `autopilot issue <KEY>`, and hand its description to the new run with `autopilot tell <new KEY> "…"`
+     (a canceled issue cannot start again). Only the owner's own words that they do not want the work stop this.
    - **New.** Nothing covers the part.
 3. **Create the issues in order.** One call per issue:
 
@@ -281,7 +294,8 @@ makes the issue wait for it, and the service starts the run when the blocker is 
    - `--say "<answer>"` (MUST FOLLOW on the last call, the one without `--more`): the short answer to the owner.
      The service posts it in the thread once the issue exists, and speaks it when the message was a voice message.
      Write it in the language of the message (SKILL.md → *Answer a person in their language*), at most two short
-     sentences: what was created, and the estimate (*Estimates*). Example: "Создал задачу ABC-123, экран выбора
+     sentences: what autopilot will do, in the owner's own terms, and the estimate (*Estimates*). The service adds the
+     Linear link of each issue under the text, so put no link in it. Example: "Создал задачу ABC-123, экран выбора
      персонажа. Это займёт около 60 минут." Never skip it: a voice message always gets a spoken answer.
 
    - `--after <KEY>` (repeatable): the issue waits for `<KEY>`. The service makes `<KEY>` block it in Linear and
@@ -292,11 +306,32 @@ makes the issue wait for it, and the service starts the run when the blocker is 
    - The output names the new key: `created <KEY>; its run started` or `created <KEY>; it waits for <KEYS>`. Use that
      key in `--after` of a later issue of the same message.
    - The first issue that starts at once runs in the message's thread. Each other issue that starts at once runs in
-     a new line of the channel. A waiting issue says `⏸ <KEY> <title>: waits for <KEYS>` in the thread. When its
-     blockers are done, it runs in that same thread; only when another run holds the thread does it get a new line.
+     a new line of the channel. Name a waiting issue in `--say`: the thread gets no
+     other line about it. When its blockers are done, it runs in that same thread; only when another run holds the thread does it get a new line.
    - The title names the work in a few words. The service puts the owner's words in each issue.
 4. **Answer the owner** when no issue was created (every part was covered): `autopilot request-answer <id>
    "<the covering keys and their status>"`. When issues were created, the `--say` of the last call is the answer.
+
+### Order the tasks (MUST FOLLOW)
+
+Each new issue changes the plan of its project. Before you create it, and once after it, look at every open issue
+of the project (`autopilot runs`, `request-issues`, `autopilot issue <KEY>` for its `Blocked by`). Decide each pair:
+
+| The pair | Mark | Effect |
+|---|---|---|
+| One needs what the other builds: a screen, a feature or data that does not exist yet | `--after <KEY>` on a new issue | it starts when the other is done |
+| Both change the same screen or code, and each works without the other | `autopilot relate <KEY> related <KEY>` | both run now; `autopilot tell` each run what the other changes |
+| Nothing in common | no mark | both run now |
+
+- **True parallel tasks run in parallel.** "The same screen" or "a merge conflict is likely" is never a reason to
+  wait: the second run merges `main`. Only a result that the task cannot work without makes it wait.
+- **Priority** says which run gets the device first: `autopilot priority <KEY> <level>`. `urgent`: the owner asks
+  for it now, or `main` is broken. `high`: another issue waits for it, or it is a bug that the owner hits. `medium`:
+  other work. `low`: the owner says that it can wait. The owner's own words win. An issue that waits has no run: set
+  its priority after it starts.
+- `autopilot relate <KEY> blocked-by <KEY>` corrects an issue that waits already. A run that works goes on: never
+  stop it to change the order.
+- A blocker that ends, or an issue that is canceled, changes the plan too: look again.
 
 ### Estimates (MUST FOLLOW)
 
@@ -305,8 +340,7 @@ language of the message. It is the time until the change is live or in its PR, w
 included. Base it on the size of the work and on how long similar runs of the project took (`autopilot runs`, the
 run cards). Rough sizes: a text, colour or image change about 20–30 minutes; one new screen or feature about 45–90
 minutes; work across several screens or repos 2 hours or more. Add the time of the runs ahead of it in the QA lane.
-The `fix` reply of a test thread starts a run without this session: that run posts its estimate after its plan
-(`run.md` → *Plan*).
+The estimate is in this first answer only: no run posts a plan or an estimate later.
 
 Example: "add Russian, including Russian voice; voice is a separate task, run this only once it is done", and
 `ABC-94` (voice) is in QA. Create one issue: `autopilot request-issue <id> "Russian language support" --after
@@ -329,12 +363,19 @@ message, as in *Requests*.
    `autopilot test-answer <id> "<answer>"`, in at most three short lines. When the answer shows that the screen is
    a bug, file it as step 4 says, and let the reason answer the question too: what the screen means, and why that
    is wrong.
-4. A bug report: run `autopilot test-bug <id> "<summary>" "<why it is a bug>"`. The summary names the bug in a few
+4. A bug report or a change that the owner asks for: run `autopilot test-bug <id> "<summary>" "<why it is a bug>" --say "<answer>"`. `--say` (MUST FOLLOW) tells the owner, in the language of
+   the message, that the change is accepted and what will be done, in one or two short sentences; a voice message gets
+   it spoken too. The summary names the bug in a few
    words, so the owner need not open the issue. The reason is one short sentence: what the app does, and what it
    should do instead. The service adds the bug to the thread's issue and posts a card with both and the **Fix** and
    **Cancel** buttons. With `auto_fix` on for the project it starts the fix run at once instead, in the same thread:
    never ask the owner to press **Fix**. A later bug in that thread goes to the run as an owner message, which adds it
    to the task (`run.md` → *Owner message*).
+   **Every finding gets an answer (MUST FOLLOW).** A reply with several findings is one `test-bug` call: the summary
+   and the reason name each finding, and `--say` is a short numbered list, one line per finding in the owner's own
+   order, that says what will be done with it: fixed now, already in work in `<KEY>`, or done. Then the estimate.
+   `autopilot tell <KEY>` the run that already works on a finding. For a voice reply, say the list in one or two
+   sentences. A 👀 with no answer after it is a fault.
 5. Exit 1 names what is wrong. A reply that is not open any more (a service restart forgets it) cannot be
    answered: tell the owner in this session. A bug after the owner's `fix` is refused: answer the reply with
    `autopilot test-answer`, and say that the run in that thread takes new findings.
@@ -353,6 +394,7 @@ Run each verb from this session only. Never run a control-room verb from a run w
 | `logs` | Show the last 40 lines of `<settings>/supervise.log` (or the number the owner gives). |
 | `start <KEY>` | `autopilot start <KEY>` starts a run on an existing issue with no Slack message of the owner. The service finds the project by the issue's team and Linear project, posts `▶️ <KEY> <title>: started from the control room.` in the project's channel and runs the issue in that line's thread. Use it when the owner asks a session to hand an issue to autopilot. A key that runs or ran already is refused. A start ends the wait of a waiting issue (*Work requests*). Report its answer. |
 | `priority <KEY> <level>` | `autopilot priority <KEY> <urgent\|high\|medium\|low\|none>` sets the Linear priority of a run's issue and of the run at once. When memory is short, the waiting QA steps go in order of project priority, then this issue priority (urgent, high, medium, low, then none), then the oldest run. The service also copies the Linear priority of every run each minute, so a priority the owner sets in Linear counts too. Use it when the owner asks to prioritize an issue, or to start a waiting run now. Report its answer. Never kill the processes of a gate or red proof to free the device: a signal makes the tool end with no result, and the run loses the step. |
+| `relate <KEY> <blocked-by\|related> <KEY>` | `autopilot relate …` marks the relation of two issues in Linear (*Order the tasks*). It refuses two issues that would wait for each other. Report its answer. |
 | `cancel <KEY>` | `autopilot cancel <KEY>`. The service cancels the issue, closes the run's sessions and keeps the worktree. Report its answer. |
 | `resume <KEY>` | See *Resume a blocked run*. |
 | `stop` | See *Stop*. |

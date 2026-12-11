@@ -151,6 +151,7 @@ func (s *PRWatchTestSuite) newOpenWith(ask *usecase.Ask, registry config.Registr
 
 func (s *PRWatchTestSuite) openPR(ask *usecase.Ask) {
 	s.Require().NoError(s.newOpen(ask).Open(s.Ctx, statusRunKey, prURL))
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "pr", s.Clock.Now()))
 }
 
 func (s *PRWatchTestSuite) agtermLog() string {
@@ -198,22 +199,23 @@ func (s *PRWatchTestSuite) TestNewerFeedbackPointsAgain() {
 	s.Equal(2, strings.Count(s.inboxText(), pointer))
 }
 
-func (s *PRWatchTestSuite) TestActiveSessionIsNotTypedIntoAndTheFeedbackWaits() {
+func (s *PRWatchTestSuite) TestFeedbackWaitsWhileTheRunReworksAndNotForAnActiveSession() {
 	ask := s.newAsk()
 	s.openPR(ask)
 	watch := s.newWatch(ask)
 	s.view("OPEN", `"reviews":[],"comments":[{"createdAt":"`+laterThanOpen+`"}],"statusCheckRollup":[]`)
 	s.writeAgterm("tree.json", treeActive)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "implementing", s.Clock.Now()))
 
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.NotContains(s.inboxText(), pointer)
 
-	s.writeAgterm("tree.json", treeIdle)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "pr", s.Clock.Now()))
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.Equal(1, strings.Count(s.inboxText(), pointer))
 }
 
-func (s *PRWatchTestSuite) TestUnrealizedSessionIsNotTypedInto() {
+func (s *PRWatchTestSuite) TestFeedbackReachesTheInboxOfASessionWithNoTerminal() {
 	ask := s.newAsk()
 	s.openPR(ask)
 	watch := s.newWatch(ask)
@@ -222,7 +224,7 @@ func (s *PRWatchTestSuite) TestUnrealizedSessionIsNotTypedInto() {
 
 	s.Require().NoError(watch.Tick(s.Ctx))
 
-	s.NotContains(s.inboxText(), pointer)
+	s.Contains(s.inboxText(), pointer)
 }
 
 // recordedLines is a waker that records what it was asked to deliver.
@@ -345,7 +347,7 @@ func (s *PRWatchTestSuite) TestClosedEndsRunWithANoteAndLeavesLinearAlone() {
 	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
 	s.Require().NoError(err)
 	s.False(run.EndedAt.IsZero())
-	s.Equal(domain.Phase("implementing"), run.Phase)
+	s.Equal(domain.Phase("pr"), run.Phase)
 }
 
 func (s *PRWatchTestSuite) TestFailedGHCallLeavesTheRunWatched() {
@@ -485,6 +487,7 @@ func (s *PRWatchTestSuite) TestPROpenRefusesUrlsThatAreNotAPlainPullRequestOfThe
 func (s *PRWatchTestSuite) TestOnlyTheCanonicalUrlIsStoredTypedAndPosted() {
 	ask := s.newAsk()
 	s.Require().NoError(s.newOpen(ask).Open(s.Ctx, statusRunKey, "https://GitHub.com/acme/acme-api/pull/7/"))
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "pr", s.Clock.Now()))
 
 	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
 	s.Require().NoError(err)
@@ -826,17 +829,18 @@ func (s *PRWatchTestSuite) TestPRWatch_ConflictPointsOncePerHeadCommit() {
 	s.Equal(2, strings.Count(s.inboxText(), pointer), "a new head that still conflicts points again")
 }
 
-func (s *PRWatchTestSuite) TestPRWatch_ConflictWaitsForAnActiveSession() {
+func (s *PRWatchTestSuite) TestPRWatch_ConflictWaitsWhileTheRunReworks() {
 	ask := s.newAsk()
 	s.openPR(ask)
 	watch := s.newWatch(ask)
 	s.view("OPEN", `"mergeable":"CONFLICTING","reviews":[],"comments":[],"statusCheckRollup":[]`)
 	s.writeAgterm("tree.json", treeActive)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "implementing", s.Clock.Now()))
 
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.NotContains(s.inboxText(), pointer)
 
-	s.writeAgterm("tree.json", treeIdle)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "pr", s.Clock.Now()))
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.Equal(1, strings.Count(s.inboxText(), pointer))
 }
@@ -890,11 +894,14 @@ func (s *PRWatchTestSuite) TestPRWatch_FailedWantedMergeDropsTheWishAndTellsTheT
 }
 
 // openAutoMerge opens the PR of a project whose auto merge is on, with the merge of the service.
-func (s *PRWatchTestSuite) openAutoMerge() {
+func (s *PRWatchTestSuite) openAutoMerge(change ...func(*config.Project)) {
 	s.T().Setenv("FAKE_GH_DIR", s.ghDir)
 	s.writeGH("repo.json", `{"allow_merge_commit":false,"allow_squash_merge":true,"allow_rebase_merge":true}`)
 	registry := testRegistry()
 	registry.Projects[0].AutoMerge = true
+	for _, c := range change {
+		c(&registry.Projects[0])
+	}
 	ask := s.newAsk()
 	poster := slackpost.NewPoster(s.slack.API())
 	open := usecase.NewPROpen(usecase.PROpenData{
@@ -925,6 +932,21 @@ func (s *PRWatchTestSuite) TestPROpen_AutoMergeMergesAtOnceWithNoButtons() {
 	s.NotContains(post.Blocks, `"action_id":"review-pr"`)
 }
 
+func (s *PRWatchTestSuite) TestPROpen_AutoMergeWithAutoTestMergesWithNoLine() {
+	s.view("OPEN", `"mergeable":"MERGEABLE"`)
+	before := len(s.slack.Posts())
+
+	s.openAutoMerge(func(p *config.Project) {
+		p.AutoTest = true
+		for i := range p.Repos {
+			p.Repos[i].Test = config.RepoTest{Start: "make up", Stop: "make down", URL: "http://box.example:18000"}
+		}
+	})
+
+	s.Contains(s.ghLog(), "pr\tmerge\t"+prURL)
+	s.Len(s.slack.Posts(), before)
+}
+
 func (s *PRWatchTestSuite) TestPROpen_AutoMergeThatFailsTellsTheThread() {
 	s.view("OPEN", `"mergeable":"MERGEABLE"`)
 	s.writeGH("merge-fails", "Pull request is not mergeable")
@@ -932,4 +954,7 @@ func (s *PRWatchTestSuite) TestPROpen_AutoMergeThatFailsTellsTheThread() {
 	s.openAutoMerge()
 
 	s.Contains(s.lastPost(), "could not merge "+prURL+": ")
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.True(repos[0].MergeWanted, "the PR watch tries the merge once more")
 }

@@ -2,7 +2,6 @@ package linear
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/sadensmol/autopilot/internal/domain"
@@ -13,8 +12,10 @@ const (
 	StateCompleted = "completed"
 	StateCanceled  = "canceled"
 	relationBlocks = "blocks"
-	relationsPage  = 50
-	searchPage     = 50
+	// relationRelated links two issues with no order between them.
+	relationRelated = "related"
+	relationsPage   = 50
+	searchPage      = 50
 )
 
 // IssueRef is a short view of an issue: enough to list it or to decide whether it still blocks another.
@@ -50,18 +51,26 @@ func (n refNode) toRef() IssueRef {
 
 // Block makes the issue blockerID block the issue blockedID: Linear shows the second one as blocked by the first.
 func (c *Client) Block(ctx context.Context, blockerID, blockedID string) error {
+	return c.createRelation(ctx, "Block", map[string]any{"issueId": blockerID, "relatedIssueId": blockedID, "type": relationBlocks})
+}
+
+// Relate marks two issues as related, with no order between them.
+func (c *Client) Relate(ctx context.Context, issueID, otherID string) error {
+	return c.createRelation(ctx, "Relate", map[string]any{"issueId": issueID, "relatedIssueId": otherID, "type": relationRelated})
+}
+
+func (c *Client) createRelation(ctx context.Context, operation string, input map[string]any) error {
 	var data struct {
 		IssueRelationCreate struct {
 			Success bool `json:"success"`
 		} `json:"issueRelationCreate"`
 	}
-	q := `mutation Block($input: IssueRelationCreateInput!) { issueRelationCreate(input: $input) { success } }`
-	input := map[string]any{"issueId": blockerID, "relatedIssueId": blockedID, "type": relationBlocks}
-	if err := c.do(ctx, "Block", q, map[string]any{"input": input}, &data); err != nil {
+	q := fmt.Sprintf(`mutation %s($input: IssueRelationCreateInput!) { issueRelationCreate(input: $input) { success } }`, operation)
+	if err := c.do(ctx, operation, q, map[string]any{"input": input}, &data); err != nil {
 		return err
 	}
 	if !data.IssueRelationCreate.Success {
-		return errors.New("linear Block: not successful")
+		return fmt.Errorf("linear %s: not successful", operation)
 	}
 	return nil
 }

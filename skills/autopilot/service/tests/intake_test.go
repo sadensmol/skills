@@ -1213,6 +1213,35 @@ func (s *IntakeTestSuite) TestIntake_TestThreadReply_GoesToTheControlRoomAndFile
 	s.Zero(s.replies.Count())
 }
 
+func (s *IntakeTestSuite) TestIntake_ReplyInTheThreadOfATestThatRanAlready_IsATestReply() {
+	s.testable("web")
+	s.onBugIssue()
+	s.tests.busy = true
+	s.send(ownerMessage(testThreadTS, "test"))
+
+	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
+
+	ids := s.handedReplies()
+	s.Require().Len(ids, 1)
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[0], usecase.TestBugDecision{Summary: "Login button does nothing", Why: "it has no click handler"}))
+	s.Len(s.created, 1)
+	s.Require().Len(s.bugCards(), 1)
+	s.Equal(testThreadTS, s.bugCards()[0].ThreadTS)
+}
+
+func (s *IntakeTestSuite) TestIntake_ReopenOfAThreadReply_HandsItOverAgain() {
+	s.testable("web")
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.slack.Messages = map[string]string{channelID + "|1700003000.000200": "The login button does nothing"}
+
+	s.Require().NoError(s.intake.ReopenRequest(s.Ctx, "https://acme.slack.com/archives/"+channelID+"/p1700003000000200?thread_ts="+testThreadTS+"&cid="+channelID))
+
+	s.Require().Len(s.handedReplies(), 1)
+	s.Empty(s.handedRequests())
+	typed := s.control.Typed()
+	s.True(strings.HasSuffix(typed[len(typed)-2], "Message (data): The login button does nothing"), typed[len(typed)-2])
+}
+
 func (s *IntakeTestSuite) TestIntake_AnsweredTestReply_PostsTheAnswerInTheThreadAndFilesNoBug() {
 	s.testable("web")
 	s.send(ownerMessage(testThreadTS, "test"))
@@ -1228,7 +1257,7 @@ func (s *IntakeTestSuite) TestIntake_AnsweredTestReply_PostsTheAnswerInTheThread
 	s.Equal("This device has no voice model.", posts[0].Text)
 	s.Empty(s.created)
 	s.ErrorIs(s.intake.AnswerTestReply(s.Ctx, ids[0], "again"), domain.ErrNotFound)
-	s.ErrorIs(s.intake.FileTestBug(s.Ctx, ids[0], "a bug", "a reason"), domain.ErrNotFound)
+	s.ErrorIs(s.intake.FileTestBug(s.Ctx, ids[0], usecase.TestBugDecision{Summary: "a bug", Why: "a reason"}), domain.ErrNotFound)
 }
 
 func (s *IntakeTestSuite) TestIntake_BugReplies_MakeOneIssueThatHoldsEveryBugAndSayWhy() {
@@ -1240,8 +1269,8 @@ func (s *IntakeTestSuite) TestIntake_BugReplies_MakeOneIssueThatHoldsEveryBugAnd
 	ids := s.handedReplies()
 	s.Require().Len(ids, 2)
 
-	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[0], "Login button does nothing", "the button has no click handler."))
-	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[1], "Footer covers the form", "the footer is fixed over the form"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[0], usecase.TestBugDecision{Summary: "Login button does nothing", Why: "the button has no click handler."}))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[1], usecase.TestBugDecision{Summary: "Footer covers the form", Why: "the footer is fixed over the form"}))
 
 	s.Require().Len(s.created, 1)
 	s.Equal("Bugs found testing web on main", s.created[0]["title"])
@@ -1278,7 +1307,7 @@ func (s *IntakeTestSuite) TestIntake_TestReplyWithoutAControlRoom_TellsTheThread
 	s.Require().Len(posts, 1)
 	s.Contains(posts[0].Text, "Could not pass this reply to the control room")
 	s.Empty(s.created)
-	s.ErrorIs(s.intake.FileTestBug(s.Ctx, s.Clock.Now().UnixMilli(), "a bug", "a reason"), domain.ErrNotFound)
+	s.ErrorIs(s.intake.FileTestBug(s.Ctx, s.Clock.Now().UnixMilli(), usecase.TestBugDecision{Summary: "a bug", Why: "a reason"}), domain.ErrNotFound)
 }
 
 func (s *IntakeTestSuite) TestIntake_TestReplyWithAFile_GivesTheControlRoomTheFile() {
@@ -1307,7 +1336,7 @@ func (s *IntakeTestSuite) TestIntake_FixReply_StopsTheTestAndStartsARunOnTheBugI
 	s.onBugIssue()
 	s.send(ownerMessage(testThreadTS, "test"))
 	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
-	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], "Login button does nothing", "the button has no click handler"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], usecase.TestBugDecision{Summary: "Login button does nothing", Why: "the button has no click handler"}))
 
 	s.send(threadReply("1700003000.000300", testThreadTS, " Fix "))
 
@@ -1333,7 +1362,7 @@ func (s *IntakeTestSuite) TestIntake_BugOfAnAutoFixProject_StartsTheRunWithNoFix
 	s.send(ownerMessage(testThreadTS, "test"))
 	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
 
-	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], "Login button does nothing", "the button has no click handler"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], usecase.TestBugDecision{Summary: "Login button does nothing", Why: "the button has no click handler"}))
 
 	s.Equal([]string{testThreadTS + " web"}, s.tests.Stopped())
 	started := s.starter.Started()
@@ -1366,10 +1395,10 @@ func (s *IntakeTestSuite) TestIntake_BugFiledAfterFix_IsRefusedAndTheReplyStaysO
 	s.send(threadReply("1700003000.000300", testThreadTS, "The footer overlaps the form"))
 	ids := s.handedReplies()
 	s.Require().Len(ids, 2)
-	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[0], "Login button does nothing", "the button has no click handler"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[0], usecase.TestBugDecision{Summary: "Login button does nothing", Why: "the button has no click handler"}))
 	s.send(threadReply("1700003000.000400", testThreadTS, "fix"))
 
-	err := s.intake.FileTestBug(s.Ctx, ids[1], "Footer covers the form", "the footer is fixed over the form")
+	err := s.intake.FileTestBug(s.Ctx, ids[1], usecase.TestBugDecision{Summary: "Footer covers the form", Why: "the footer is fixed over the form"})
 
 	s.Require().Error(err)
 	s.NotErrorIs(err, domain.ErrNotFound)
@@ -1393,7 +1422,7 @@ func (s *IntakeTestSuite) fileOneBug() controllerslack.BugClick {
 	s.onBugIssue()
 	s.send(ownerMessage(testThreadTS, "test"))
 	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
-	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], "Login button does nothing", "the button has no click handler"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], usecase.TestBugDecision{Summary: "Login button does nothing", Why: "the button has no click handler"}))
 	card := s.bugCards()[0]
 	return controllerslack.BugClick{ThreadTS: testThreadTS, IssueKey: "ACM-7", ChannelID: channelID, MessageTS: card.TS, CardText: card.Text}
 }
@@ -1445,7 +1474,7 @@ func (s *IntakeTestSuite) TestIntake_CancelButton_CancelsTheIssueAndTheNextBugSt
 		}}}}
 	})
 	s.send(threadReply("1700003000.000300", testThreadTS, "The footer overlaps the form"))
-	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[1], "Footer covers the form", "the footer is fixed over the form"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[1], usecase.TestBugDecision{Summary: "Footer covers the form", Why: "the footer is fixed over the form"}))
 
 	s.Len(s.created, 2)
 	s.Equal("ACM-8", s.requestRow(testThreadTS).Issue.Key)
@@ -1936,6 +1965,19 @@ func (s *IntakeTestSuite) TestIntake_IssueAfterABlocker_IsBlockedInLinearWaitsAn
 	s.Contains(posts[0].Text, "ACM-7 Russian language: waits for ACM-3")
 }
 
+func (s *IntakeTestSuite) TestIntake_IssueAfterABlocker_WithAnAnswerPostsOnlyTheAnswer() {
+	state := "started"
+	s.onIssues(&state)
+	s.send(ownerMessage(waitTS, "add russian, but only once the voice task is done"))
+
+	_, err := s.intake.DecideIssue(s.Ctx, s.handedRequests()[0], usecase.IssueDecision{Title: waitingTitle, After: []domain.IssueKey{"ACM-3"}, Say: "It starts after the voice task."})
+
+	s.Require().NoError(err)
+	posts := s.plainPosts()
+	s.Require().Len(posts, 1)
+	s.Contains(posts[0].Text, "It starts after the voice task.\nhttps://")
+}
+
 func (s *IntakeTestSuite) TestIntake_IssueAfterAnUnknownIssue_CreatesNothing() {
 	state := "started"
 	s.onIssues(&state)
@@ -1976,11 +2018,9 @@ func (s *IntakeTestSuite) TestWaits_BlockerDone_StartsTheIssueOnceInTheThreadTha
 	s.Equal(waitTS, started[0].Run.ThreadTS)
 	s.Equal(waitTS, started[0].Run.RequestTS)
 	posts := s.slack.Posts()
-	s.Require().Len(posts, 3)
+	s.Require().Len(posts, 2, "the waiting line and the run's card")
 	s.Equal(waitTS, posts[1].ThreadTS)
-	s.Contains(posts[1].Text, "ACM-7 Russian language: started, because ACM-3 is done.")
-	s.Equal(waitTS, posts[2].ThreadTS)
-	s.Contains(posts[2].Blocks, `"value":"ACM-7"`)
+	s.Contains(posts[1].Blocks, `"value":"ACM-7"`)
 }
 
 func (s *IntakeTestSuite) TestWaits_BlockerDoneWhileAnotherRunHoldsTheThread_StartsTheIssueInANewChannelLine() {

@@ -3,8 +3,11 @@
 Each run has one Slack thread: the thread of the owner's request. The thread is a feed,
 not a chat. The service writes every line in it. The run session only asks the service to.
 
-The thread is quiet. The owner gets a line only when the run needs a person, when the PR
-is ready, when a rework of it is done, and when the run ends. A new run session for the same run (a `retry`, a
+The thread is quiet (MUST FOLLOW). The owner gets: the first answer (what autopilot will do, with the Linear
+link, spoken too for a voice message), the answer to each later message, a line when the run needs a person, and the
+test when the work is done. Never a plan, an estimate after the first answer, or progress. With `auto_merge` and
+`auto_test` both on, and a repo with a `test` key, the test card is the only news of the finished work: the ready PR,
+its merge and the live merge post nothing. With one of them off, both steps show: the ready PR and the live line. A new run session for the same run (a `retry`, a
 service start, a dead session) and a session that waits for the Mac to wake post nothing: they go to the log. A merged run ends only when its merge is live where the
 project is deployed (each repo's `deploy` in the registry, `sadensmol-project` → *Registry*). Everything else is silent: phase moves, the red proof,
 the gate, the missions, the PR watch, the owner's resume of a blocked run, and the resource pauses and QA lane
@@ -34,8 +37,8 @@ thread. A later reply goes to that new run, as any reply to an active run does.
 | The answer to the owner's question, or the control room's question when the wish is not clear | the control room | `autopilot request-answer <id> "<text>"` (`control-room.md` → *Requests*) |
 | Request card with the issue link and **Cancel** | the service, when the control room creates the issue | `autopilot request-issue <id> "<title>"` |
 | `▶️ <KEY> <title>: started from <message link>.`, a new channel line with its card, for a second issue of one message that starts at once | the service | `autopilot request-issue <id> "<title>"` after an earlier `--more` call (`control-room.md` → *Work requests*) |
-| `⏸ <KEY> <title>: waits for <KEYS>. It starts when they are done.` in the message's thread | the service | `autopilot request-issue <id> "<title>" --after <KEY>` |
-| `▶️ <KEY> <title>: started, because <KEYS> is done.`, a new channel line with its card | the service | every blocker of a waiting issue is done in Linear |
+| `⏸ <KEY> <title>: waits for <KEYS>. It starts when they are done.` in the message's thread, only when no `--say` tells the owner | the service | `autopilot request-issue <id> "<title>" --after <KEY>` |
+| `▶️ <KEY> <title>: started, because <KEYS> is done.`, a new channel line with its card; in the thread of the request only the card | the service | every blocker of a waiting issue is done in Linear |
 | `<KEY> does not start: its blocker <KEY> was canceled. …` in the waiting issue's thread | the service | a blocker of a waiting issue is canceled in Linear |
 | `Could not pass this message to the control room, so nothing was done: <error>. …` | the service | a top-level message, or a reply in its thread, while `auto main` is not there |
 | `⛔ <KEY> is stuck: <reason>. Resume it from the control room when it is fixed.` | the service | a loop passes its cap, or `autopilot status <KEY> blocked` (no reason then) |
@@ -61,7 +64,7 @@ thread. A later reply goes to that new run, as any reply to an active run does.
 | `🧪 Starting the test of <repo> on <default branch>. …` in the thread of the owner's `test` message, then `🧪 Test of <repo> on <default branch> (<short SHA>) is up: <url>` with **Open app** and **Stop test** | the service | the owner's `test` or `test <repo>` message (*Test the default branch*) |
 | `no test started: <reason>` | the service | a `test` message that names no repo with a `test` key, or several |
 | The answer to the owner's question in a `test` thread | the control room | `autopilot test-answer <reply id> "<answer>"` (`control-room.md` → *Test replies*) |
-| A bug card: `🐞 Bug <n> added to <KEY>: <summary>` and `Why it is a bug: <reason>`, with the buttons **Fix** and **Cancel**; an 👀 reaction on the bug reply | the service | `autopilot test-bug <reply id> "<summary>" "<reason>"` (`control-room.md` → *Test replies*) |
+| A bug card: `🐞 Bug <n> added to <KEY>: <summary>` and `Why it is a bug: <reason>`, with the buttons **Fix** and **Cancel**; an 👀 reaction on the bug reply | the service | `autopilot test-bug <reply id> "<summary>" "<reason>" --say "<answer>"` (`control-room.md` → *Test replies*); the `--say` answer follows the card |
 | A clicked bug card, redrawn without its buttons: `Fix started: …`, `Canceled <KEY>. The next bug starts a new issue.`, or why the click did nothing | the service | the owner's **Fix** or **Cancel** click |
 | `Could not pass this reply to the control room, so nothing was filed: <error>. …` | the service | a `test` thread reply while `auto main` is not there |
 | `🔧 <KEY>: merged a fix for the default branch: <url>`, when the checks of the control room's fix PR passed and the service merged it | the service | `autopilot merge-fix <KEY> <url>` (`control-room.md` → *Faults*) |
@@ -117,7 +120,7 @@ canceled, or whose fix runs already, does nothing and says so on the card. From 
 ## Status board
 
 An owner's top-level message `status` (or `@autopilot status`) in `#<project>` gets one reply in its thread: the
-status board of that project. It goes to no control room and changes no run. The board has three parts:
+status board of that project. It goes to no control room and changes no run. The board has these parts:
 
 - **Test running**: the test of this workspace that holds the device, when it is a PR test of the project's run or
   the default branch test of one of its repos. It shows how long the test runs, an **Open app** link and a
@@ -128,6 +131,12 @@ status board of that project. It goes to no control room and changes no run. The
 - **In progress**: each other active run, with the issue title, its phase, a link to its thread, and what it waits
   for: an open ask, a resume of a blocked run, a resource pause or the QA lane. Gate, review and PR loops above zero
   and an urgent or high priority are shown too.
+
+- **Waiting issues** stand under **In progress** too, with the issues they wait for.
+
+Every task shows about how long it still takes until it is live, such as `about 40m left`. The service takes it from
+the latest finished runs of the project: how long they took from the same phase to the end. A run that waits shows the
+time after the wait, a PR that the owner merges the time after the merge.
 
 A board button does what the card button does: **Merge** merges the PR, and the PR card shows `Merging…` and the
 result. **Stop test** stops the test and redraws its card. The clicked row of the board shows a short line in place
@@ -158,6 +167,9 @@ The service marks the owner's request message. It carries ⏳ (`hourglass_flowin
 while the run works, and while a merged run waits for its deploy. Every end of the run removes
 it: a done or live line, a stuck deploy, a PR closed without a merge, a cancel and a failed
 start. A done or live run gets ✅ (`white_check_mark`); a stuck deploy gets ❌ (`x`).
+
+The first message of a thread carries 🧪 (`test_tube`) while a test is open in that thread, so the owner finds it from
+the channel. The service removes it when the test ends, whatever ended it.
 
 The service adds 👀 (`eyes`) to each owner message in a project channel, top-level or in a thread,
 as its first step, before any slow work such as a voice transcript or the control room's decision. It shows

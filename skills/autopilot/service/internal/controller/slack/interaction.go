@@ -21,6 +21,7 @@ func (h *Handler) BlockActions(ctx context.Context, cb slack.InteractionCallback
 		if action == nil || action.Value == "" {
 			continue
 		}
+		log.Ctx(ctx).Info().Msgf("user %s clicked %s on %q in %s", cb.User.ID, action.ActionID, action.Value, cb.Channel.ID)
 		switch action.ActionID {
 		case slackpost.CancelAction:
 			click := CancelClick{IssueKey: action.Value, ChannelID: cb.Channel.ID, MessageTS: cb.Message.Timestamp}

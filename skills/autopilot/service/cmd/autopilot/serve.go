@@ -423,6 +423,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Runs:   repository.NewRun(db),
 		Now:    timeNow,
 	})))
+	mux.Register(socket.VerbRelate, socket.NewRelateHandler(usecase.NewRelation(linearClient)))
 	mux.Register(socket.VerbFix, socket.NewFixHandler(usecase.NewFixMerge(usecase.FixMergeData{
 		Registry: registry,
 		GH:       ghClient,
@@ -505,6 +506,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Linear: linearClient,
 		Slack:  poster,
 		Runs:   repository.NewRun(db),
+		Waits:  repository.NewWait(db),
 		Asks:   repository.NewAsk(db),
 		Tests:  prTest,
 		Merger: prMerge,
@@ -530,6 +532,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Control:         controlQueue,
 		FilesDir:        filepath.Join(settingsDir, testReplyFolder),
 		Voice:           speech,
+		VoiceReplies:    voiceReplies,
 		Now:             timeNow,
 	})
 	testReplies.intake.Store(intake)
@@ -549,6 +552,24 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		stopWaits()
 		if err := <-waitsDone; err != nil && !errors.Is(err, context.Canceled) {
 			log.Error().Err(err).Msg("the wait check stopped with an error")
+		}
+	}()
+	marks := usecase.NewTestMarks(usecase.TestMarksData{
+		Workspace: registry.AgtermWorkspace,
+		Slots:     testSlots,
+		Runs:      repository.NewRun(db),
+		Slack:     poster,
+		File:      filepath.Join(settingsDir, testMarksFile),
+		Tick:      testMarksTick,
+		Sleep:     sleepContext,
+	})
+	marksCtx, stopMarks := context.WithCancel(ctx)
+	marksDone := make(chan error, 1)
+	go func() { marksDone <- marks.Run(marksCtx) }()
+	defer func() {
+		stopMarks()
+		if err := <-marksDone; err != nil && !errors.Is(err, context.Canceled) {
+			log.Error().Err(err).Msg("the test marks stopped with an error")
 		}
 	}()
 	channelIDs := make([]string, 0, len(served))
@@ -638,12 +659,12 @@ func (s *startingIntake) AnswerTestReply(ctx context.Context, id int64, answer s
 	return intake.AnswerTestReply(ctx, id, answer)
 }
 
-func (s *startingIntake) FileTestBug(ctx context.Context, id int64, summary, why string) error {
+func (s *startingIntake) FileTestBug(ctx context.Context, id int64, d usecase.TestBugDecision) error {
 	intake := s.intake.Load()
 	if intake == nil {
 		return errIntakeStarting
 	}
-	return intake.FileTestBug(ctx, id, summary, why)
+	return intake.FileTestBug(ctx, id, d)
 }
 
 func (s *startingIntake) StartMainTest(ctx context.Context, c controllerslack.ReplaceMainTestClick) error {
@@ -717,6 +738,10 @@ const (
 	heartbeatTick     = time.Minute
 	// waitTick is the pause between two checks of the issues that wait for their blockers.
 	waitTick = time.Minute
+	// testMarksFile keeps, in the settings folder, the threads that carry the reaction of an open test.
+	testMarksFile = "test-marks.json"
+	// testMarksTick is the pause between two checks of the open test.
+	testMarksTick = 5 * time.Second
 	// stallTick is the pause between two looks for run sessions that make no progress.
 	stallTick = time.Minute
 	// stallQuiet is how long a working run may show no change of its screen, its files and its cpu time before its
