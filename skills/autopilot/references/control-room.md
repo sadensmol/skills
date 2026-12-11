@@ -85,15 +85,15 @@ First do *Find the local data* in `SKILL.md`. It gives `<workspace>`, `<settings
    workspace registry, and prints `OK`, or the error that names the key, the file or the
    mode. Anything but `OK` → stop and show that line.
 8. **No second service.** Run `autopilot ping`. `pong` means a service already serves this
-   workspace folder. When this session started it (*Verbs* → `status` finds its
-   supervisor), report the status and stop. Else stop and say that a service outside this
-   session holds the folder.
+   workspace folder. When the process of `<settings>/supervise.pid` is `autopilot supervise` (an earlier
+   conversation of this session or the watchdog started it), skip steps 9 and 10 and go on with step 11: the
+   inbox needs its waiter. Else stop and say that a service outside this session holds the folder.
 9. **Start the supervisor in a `background-subagent` when available, else a `run-background-shell`.** The supervisor restarts `serve`
    when it dies. The subagent's brief: run the command below as a `run-background-shell`,
    wait until it exits, never poll it with a sleep, never restart it, then report the exit
    code and the last 40 lines of `<settings>/supervise.log`. The command passes the agterm
    socket as a flag and removes every `AGTERM_*` variable, so the service never reports to
-   this session:
+   this session. First remove `<settings>/stopped`, so the watchdog watches again (*Watchdog*):
 
    ```bash
     sh -c 'echo $$ > "$1/supervise.pid"; exec env -u AGTERM_ENABLED -u AGTERM_PANE -u AGTERM_PANE_ID -u AGTERM_SESSION_ID -u AGTERM_SOCKET -u AGTERM_WINDOW_ID -u AGTERM_WORKSPACE_ID AUTOPILOT_HARNESS="$3" AUTOPILOT_CALLER_SESSION="$4" autopilot supervise --settings "$1" --agterm-socket "$2"' \
@@ -114,20 +114,29 @@ First do *Find the local data* in `SKILL.md`. It gives `<workspace>`, `<settings
 
 After the start, the session stays the control room. When the subagent reports that the
 supervisor exited and the owner did not ask for `stop`, tell the owner in one line and show
-the last 20 log lines. The supervisor already restarted `serve` up to 5 times. Do not
-restart it again unless the owner says `restart`.
+the last 20 log lines. The supervisor already restarted `serve` up to 5 times. On the box
+the watchdog starts it again; elsewhere do not restart it unless the owner says `restart`.
 
 At each start, `serve` checks every working run. A run whose session died or never got a
-terminal gets a new run session in its run base, with no step by the control room. In Claude Code
-the new session resumes the old conversation (the `agent_session` of the run) when its transcript
-exists. A working run whose session lives and shows its prompt gets the line `autopilot restarted
+terminal gets a new run session in its run base, with no step by the control room. The new
+session resumes the old conversation of its harness: in Claude Code the `agent_session` of the
+run, in OpenCode the newest session of the run base. A run session of another harness than this
+control room is closed first, and its run goes on in this one. A working run whose session lives and shows its prompt gets the line `autopilot restarted
 <KEY>: continue the run` in its inbox. A session that shows a dialog gets nothing. A run that
 waits for a person (phase `pr` or `blocked`) gets its session only when a line for it arrives:
 an owner message, PR feedback or a resume. The line waits in `run/inbox.md` of its run base. When a
 run session cannot start, the service asks the owner in the run's thread and keeps the run.
 The owner fixes the cause and replies `retry` in that thread.
 
-The supervisor stops `serve` when this session ends.
+The supervisor stops `serve` when this session ends; one that the watchdog started lives on.
+
+### Watchdog
+
+On the remote box the systemd user service `autopilot-watch` (`scripts/watch.sh`) looks every 30 seconds and brings
+back what is gone: the `auto main` session, the supervisor, and a service that does not answer for 5 minutes. At
+the start, run `bash <this-skill-dir>/scripts/watch.sh install` when `autopilot-disk` is on `PATH` and
+`systemctl --user is-active autopilot-watch` does not print `active`. Its log: `journalctl --user -u autopilot-watch`.
+Only `<settings>/stopped` holds it, so *Stop* writes that file.
 
 ## Inbox (MUST FOLLOW)
 
@@ -144,10 +153,31 @@ fault …`) waits in the service's inbox until this session takes it:
 3. Start `autopilot inbox wait` again at once, also while you still work on the line: a
    line that arrives meanwhile waits for your turn to end.
 
+**A `/clear`, a compaction or other work never ends this duty (MUST FOLLOW).** The session named `auto main` is the
+control room whatever else the owner asks of it. Answer a waiting line before you go on with other work. The end of a
+waiter is not a user message, but the line it printed is yours to handle at once.
+
+- **Never block the session.** A command that can take more than 2 minutes (a test suite, a build, a wait) runs in the
+  background: during a foreground command no line reaches you.
+- **The guard hook.** `autopilot-inbox-guard.py` sees when this session has no waiter. It tells you so on each prompt
+  and tool call, and it refuses to end the turn once. Do what it says first.
+- **A line that comes again is still undecided.** The service sends the line of a message that you took and did not
+  decide again every 5 minutes, and after 10 minutes it tells the owner in the thread that the message waits. Decide
+  it now.
+
 Only one waiter runs at a time. A line `autopilot inbox: lines wait for the control
 room …` means this session has no waiter (it started before the inbox, or a waiter was not
-started again): start it. The service types that wake line only when the control room is
-idle and its input box is empty, at most once in 5 minutes.
+started again): start it. The service types that wake line only when its
+input box is empty and the control room is idle, or busy for 3 minutes, at most once in 5 minutes. The only other
+thing it types is `/compact` (*A small session*).
+
+## A small session (MUST FOLLOW)
+
+A finished request or fault never stays in this session for the next one. When this session waits
+for a line, is idle for 5 minutes and holds 100 000 tokens or more, the service types `/compact`
+into it, at most once in 30 minutes. The owner's draft holds it. After a compaction, read the
+references that the next line needs again. Keep the work small too: investigate a fault in a
+subagent, and keep only its result here.
 
 ## Faults (MUST FOLLOW)
 
@@ -398,7 +428,7 @@ Run each verb from this session only. Never run a control-room verb from a run w
 | `cancel <KEY>` | `autopilot cancel <KEY>`. The service cancels the issue, closes the run's sessions and keeps the worktree. Report its answer. |
 | `resume <KEY>` | See *Resume a blocked run*. |
 | `stop` | See *Stop*. |
-| `restart` | Rebuild the binary when it is old (`make build`), then `autopilot restart`. It refuses while the owner tests an app of this workspace on the device, since `serve` would stop the test: report it and restart after the test ends. It waits until no red proof or gate runs and starts none meanwhile, then `serve` exits and the supervisor starts the new binary at once. Wait for `autopilot ping`, then report. A `serve` that answers `unknown verb "restart"` predates the verb: use *Stop*, then *Start* from step 5. |
+| `restart` | Rebuild the binary when it is old (`make build`), then `autopilot restart`. It refuses while the owner tests an app of this workspace on the device, since `serve` would stop the test: report it and restart after the test ends. It waits until each owner message that is read now and each open test reply has its answer, because a restart loses them: answer them first. It also waits until no red proof or gate runs and starts none meanwhile, then `serve` exits and the supervisor starts the new binary at once. Wait for `autopilot ping`, then report. A `serve` that answers `unknown verb "restart"` predates the verb: use *Stop*, then *Start* from step 5. |
 
 ### Resume a blocked run
 
@@ -421,7 +451,8 @@ only from this session.
    `autopilot runs` and `ps -eo pid,args | grep -E 'autopilot (gate|red) ' | grep -v grep`.
    One runs: wait and check again. Never chain the check and the stop with `;`. A wait loop
    that times out exits 1, never 0, and you read its output before you act on its end.
-1. Send `SIGTERM` to the supervisor: `kill -TERM "$(cat <settings>/supervise.pid)"`. It
+1. `touch <settings>/stopped`: without it the watchdog starts the service again. Then send
+   `SIGTERM` to the supervisor: `kill -TERM "$(cat <settings>/supervise.pid)"`. It
    forwards the signal to `serve` and waits for it.
 2. Wait for the subagent's exit report. Then `autopilot ping` must exit 3.
 3. Report in one line. The session keeps the name `auto main`. A later `/autopilot` in

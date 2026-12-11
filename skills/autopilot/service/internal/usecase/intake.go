@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -127,6 +128,9 @@ type IRequestStore interface {
 	SetState(ctx context.Context, channelID, requestTS string, state domain.IntakeState, now time.Time) error
 	SetTestRepo(ctx context.Context, channelID, requestTS, repo string, now time.Time) error
 	Deciding(ctx context.Context, since time.Time) ([]domain.IntakeRequest, error)
+	Keep(ctx context.Context, m domain.TakenMessage, now time.Time) (bool, error)
+	Forget(ctx context.Context, channelID, ts string) error
+	Kept(ctx context.Context, since time.Time) ([]domain.TakenMessage, error)
 }
 
 // IRunStarter starts a stored run: worktrees and the run session.
@@ -204,7 +208,9 @@ type IntakeData struct {
 type Intake struct {
 	d IntakeData
 
-	mu      sync.Mutex
+	// handling counts the owner messages that are on their way to the control room or to a run.
+	handling atomic.Int32
+	mu       sync.Mutex
 	claimed map[string]bool
 	// testMu takes the replies of test threads one at a time, so two quick bugs make one issue.
 	testMu sync.Mutex
@@ -220,12 +226,24 @@ type Intake struct {
 }
 
 type openReply struct {
+	handedLine
 	msg controllerslack.Message
 	// dir holds the files of the reply; it is empty when the reply has none.
 	dir string
 }
 
+// handedLine is the line that hands an open message to the control room, and when it was last sent.
+type handedLine struct {
+	product config.Project
+	line    string
+	sentAt  time.Time
+	// takenAt is when the message reached the control room first; warned is true once the owner knows that it waits.
+	takenAt time.Time
+	warned  bool
+}
+
 type openRequest struct {
+	handedLine
 	// request is the top-level message; its text is empty when a restart forgot it.
 	request controllerslack.Message
 	// reply is the owner's reply in the request's thread; its TS is empty when the request itself is handed over.
@@ -251,9 +269,16 @@ func NewIntake(d IntakeData) *Intake {
 // ThreadReply takes an owner's thread reply. A retry reply revives an active run whose session is not live; any
 // other reply, and a retry while the session lives, goes to the asks.
 func (i *Intake) ThreadReply(ctx context.Context, m controllerslack.Message) error {
-	if _, ok := i.d.ChannelProducts[m.ChannelID]; ok {
-		i.markSeen(ctx, m)
+	if _, ok := i.d.ChannelProducts[m.ChannelID]; !ok {
+		return i.threadReply(ctx, m)
 	}
+	return i.keeping(ctx, m, func() error {
+		i.markSeen(ctx, m)
+		return i.threadReply(ctx, m)
+	})
+}
+
+func (i *Intake) threadReply(ctx context.Context, m controllerslack.Message) error {
 	m, heard, err := i.hear(ctx, m)
 	if err != nil || !heard {
 		return err
@@ -304,6 +329,10 @@ func (i *Intake) NewRequest(ctx context.Context, m controllerslack.Message) erro
 	if !ok || m.ThreadTS != "" || mentionsSomeoneElse(m.Text, i.d.BotUserID) {
 		return nil
 	}
+	return i.keeping(ctx, m, func() error { return i.newRequest(ctx, m, product) })
+}
+
+func (i *Intake) newRequest(ctx context.Context, m controllerslack.Message, product config.Project) error {
 	i.markSeen(ctx, m)
 	m, heard, err := i.hear(ctx, m)
 	if err != nil || !heard {
@@ -576,6 +605,9 @@ func (i *Intake) handOverRequest(ctx context.Context, request, reply controllers
 		i.tell(ctx, request, fmt.Sprintf("Could not pass this message to the control room, so nothing was done: %s. Send it again when auto main runs.", err))
 		return fmt.Errorf("cannot hand message %s of thread %s to the control room: %w", handed.TS, request.TS, err)
 	}
+	open := i.openRequests[id]
+	open.handedLine = handedLine{product: product, line: line, sentAt: i.d.Now(), takenAt: i.d.Now()}
+	i.openRequests[id] = open
 	return i.setState(ctx, request, domain.IntakeDeciding)
 }
 
@@ -1081,6 +1113,9 @@ const recoverWindow = time.Hour
 // RecoverRequests hands every message that waits for a decision, taken in within the last recoverWindow, to the
 // control room again: the open requests live in memory, so a restart forgets them. An older one stays alone.
 func (i *Intake) RecoverRequests(ctx context.Context) error {
+	if err := i.recoverKept(ctx); err != nil {
+		log.Error().Ctx(ctx).Err(err).Msg("cannot take in every message that the last service left")
+	}
 	waiting, err := i.d.Requests.Deciding(ctx, i.d.Now().Add(-recoverWindow))
 	if err != nil {
 		return err
@@ -1124,6 +1159,7 @@ func (i *Intake) threadOpen(request controllerslack.Message) bool {
 func (i *Intake) closeRequest(ctx context.Context, id int64) {
 	open := i.openRequests[id]
 	delete(i.openRequests, id)
+	i.forget(ctx, open.handed())
 	if open.dir == "" {
 		return
 	}
@@ -1422,7 +1458,76 @@ func (i *Intake) handOver(ctx context.Context, m controllerslack.Message, req do
 			fmt.Sprintf("Could not pass this reply to the control room, so nothing was filed: %s. Reply again when auto main runs.", err))
 		return fmt.Errorf("cannot hand reply %s of test thread %s to the control room: %w", m.TS, m.ThreadTS, err)
 	}
+	open := i.openReplies[id]
+	open.handedLine = handedLine{product: product, line: line, sentAt: i.d.Now(), takenAt: i.d.Now()}
+	i.openReplies[id] = open
 	return nil
+}
+
+// remindAfter is how long the control room may leave a message undecided before its line comes again.
+const remindAfter = 5 * time.Minute
+
+const (
+	// warnAfter is how long a message waits for an answer before its thread says so: a silent wait looks like a loss.
+	warnAfter = 10 * time.Minute
+	waitsText = "I have your message. The control room is busy and did not answer yet; I ask it again every 5 minutes."
+)
+
+// Remind hands every message that the control room took and did not decide to it again: a cleared session forgets it.
+func (i *Intake) Remind(ctx context.Context) {
+	i.testMu.Lock()
+	for id, open := range i.openReplies {
+		if i.remind(ctx, &open.handedLine, controllerslack.Message{ChannelID: open.msg.ChannelID, TS: open.msg.ThreadTS}) {
+			i.openReplies[id] = open
+		}
+	}
+	i.testMu.Unlock()
+	i.requestMu.Lock()
+	defer i.requestMu.Unlock()
+	for id, open := range i.openRequests {
+		if i.remind(ctx, &open.handedLine, open.request) {
+			i.openRequests[id] = open
+		}
+	}
+}
+
+func (i *Intake) remind(ctx context.Context, h *handedLine, thread controllerslack.Message) bool {
+	if h.line == "" || i.d.Now().Sub(h.sentAt) < remindAfter {
+		return false
+	}
+	if err := i.toControl(ctx, h.product, h.line); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msg("cannot remind the control room of an undecided message")
+		return false
+	}
+	log.Warn().Ctx(ctx).Msgf("the control room left a message undecided for %s: handed it over again", remindAfter)
+	h.sentAt = i.d.Now()
+	if !h.warned && h.sentAt.Sub(h.takenAt) >= warnAfter {
+		h.warned = true
+		i.tell(ctx, thread, waitsText)
+	}
+	return true
+}
+
+// RunReminders reminds the control room every tick until the context ends.
+func (i *Intake) RunReminders(ctx context.Context, tick time.Duration) {
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			i.Remind(ctx)
+		}
+	}
+}
+
+// Unanswered counts the owner messages that a restart would lose: the ones that are handled now, such as a voice
+// message that is transcribed, and the test thread replies with no decision. A restart recovers open requests.
+func (i *Intake) Unanswered() int {
+	i.testMu.Lock()
+	defer i.testMu.Unlock()
+	return int(i.handling.Load()) + len(i.openReplies)
 }
 
 // saveFiles copies the files of a message into its own folder, so the control room can read them. A file that cannot
@@ -1457,6 +1562,7 @@ func (i *Intake) saveFiles(ctx context.Context, folder string, m controllerslack
 func (i *Intake) closeReply(ctx context.Context, id int64) {
 	reply := i.openReplies[id]
 	delete(i.openReplies, id)
+	i.forget(ctx, reply.msg)
 	if reply.dir == "" {
 		return
 	}

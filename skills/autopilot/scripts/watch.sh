@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# watch.sh [run|once|install] — the watchdog of autopilot on the box, a systemd user service. It brings back what
+# the owner's messages need: the `auto main` session, the supervisor of the service, and a service that hangs.
+# The control room inside `auto main` is watched by the service and by plugin/hooks/autopilot-inbox-guard.py.
+#
+# `<settings>/stopped` (the Stop steps write it) holds it. Each fault must show in several looks in a row, so a
+# restart or a lock of the disk that goes on now is not a fault.
+set -uo pipefail
+
+root="${AUTOPILOT_WATCH_ROOT:-$HOME/workspaces}"
+socket="${AUTOPILOT_WATCH_SOCKET:-$HOME/.local/state/agterm/agterm.sock}"
+tick="${AUTOPILOT_WATCH_TICK:-30}"
+need_session=3 need_supervisor=3 need_ping=10 start_grace=20
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+declare -A misses grace
+
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
+
+# miss <what> <limit>: counts one look that found the fault; true when the fault showed <limit> times in a row.
+miss() {
+  misses[$1]=$((${misses[$1]:-0} + 1))
+  [ "${misses[$1]}" -ge "$2" ] || return 1
+  misses[$1]=0
+}
+
+sessions() { # <agterm workspace> <live|ended>: the ids of its `auto main` sessions
+  jq -r --arg ws "$1" --argjson ended "$([ "$2" = ended ] && echo true || echo false)" \
+    '.result.tree.workspaces[]? | select(.name == $ws) | .sessions[]?
+     | select(.name == "auto main" and (.ended // false) == $ended) | .id' <<<"$tree"
+}
+
+start_session() { # <dir> <agterm workspace> <harness>
+  local command id
+  case "$3" in
+    claude) command="AUTOPILOT_HARNESS=claude claude /autopilot" ;;
+    # no permissions mode, as scripts/box-session.sh starts it
+    opencode) command="AUTOPILOT_HARNESS=opencode OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true OPENCODE_PERMISSION='\\''{\"*\":\"allow\"}'\\'' opencode --auto --prompt /autopilot" ;;
+    *) log "$2: unknown harness $3"; return ;;
+  esac
+  sessions "$2" ended | while read -r id; do agtermctl session close --target "$id" >/dev/null; done
+  agtermctl session new --workspace-name "$2" --create-workspace --cwd "$1" --name "auto main" --no-select \
+    --command "zsh -lc '$command'" >/dev/null && log "$2: started auto main again"
+}
+
+# The supervisor gets its own unit, so neither a restart of this watchdog nor the end of a session takes it down.
+start_supervisor() { # <dir> <settings> <agterm workspace> <harness> <session>
+  systemd-run --user --quiet --collect --unit "autopilot-supervise-$3" --working-directory "$1" \
+    zsh -lc 'echo $$ > "$1/supervise.pid"; exec env AUTOPILOT_HARNESS="$3" AUTOPILOT_CALLER_SESSION="$4" autopilot supervise --settings "$1" --agterm-socket "$2" >> "$1/supervise.log" 2>&1' \
+    zsh "$2" "$socket" "$4" "$5" && log "$3: started the supervisor again"
+}
+
+check() { # <dir>
+  local dir="$1" settings="$1/.workspace/autopilot" ws harness session pid serve args
+  [ -f "$settings/config.yaml" ] || return
+  ws="$(jq -r '.agterm_workspace // empty' "$dir/.workspace/settings.json" 2>/dev/null)"
+  ws="${ws:-$(basename "$dir")}"
+  if [ -e "$settings/stopped" ]; then
+    misses["$ws session"]=0 misses["$ws supervisor"]=0 misses["$ws ping"]=0 grace[$ws]=0
+    return
+  fi
+  harness="$(cat "$settings/harness" 2>/dev/null || echo claude)"
+
+  session="$(sessions "$ws" live | head -n 1)"
+  if [ -z "$session" ]; then
+    if miss "$ws session" "$need_session"; then
+      start_session "$dir" "$ws" "$harness"
+      # the new session starts the supervisor itself
+      grace[$ws]="$start_grace"
+    fi
+    return
+  fi
+  misses["$ws session"]=0
+
+  if (cd "$dir" && timeout 10 autopilot ping >/dev/null 2>&1); then
+    misses["$ws supervisor"]=0 misses["$ws ping"]=0 grace[$ws]=0
+    return
+  fi
+  pid="$(cat "$settings/supervise.pid" 2>/dev/null)"
+  args=""
+  [[ "$pid" =~ ^[0-9]+$ ]] && args="$(ps -p "$pid" -o args= 2>/dev/null)"
+  if [[ "$args" != *"autopilot supervise"* ]]; then
+    misses["$ws ping"]=0
+    if [ "${grace[$ws]:-0}" -gt 0 ]; then
+      grace[$ws]=$((grace[$ws] - 1))
+    elif miss "$ws supervisor" "$need_supervisor"; then
+      start_supervisor "$dir" "$settings" "$ws" "$harness" "$session"
+    fi
+    return
+  fi
+  misses["$ws supervisor"]=0
+  # the supervisor lives and the service does not answer: it starts, or it hangs
+  if miss "$ws ping" "$need_ping"; then
+    serve="$(pgrep -P "$pid" -f 'autopilot serve')" || return
+    log "$ws: the service does not answer: ending it, the supervisor starts it again"
+    kill -KILL $serve
+  fi
+}
+
+look() {
+  local dir
+  # a closed disk, or one that closes now, has nothing to watch
+  [ "${AUTOPILOT_WATCH_ROOT:-}" ] || mountpoint -q /secure || return
+  pgrep -f autopilot-lock >/dev/null && return
+  tree="$(timeout 10 agtermctl tree --json 2>/dev/null)" || return
+  jq -e '.result.tree.workspaces' <<<"$tree" >/dev/null 2>&1 || return
+  for dir in "$root"/*/; do check "$(realpath "$dir")"; done
+}
+
+install() {
+  local unit="$HOME/.config/systemd/user/autopilot-watch.service"
+  mkdir -p "$(dirname "$unit")"
+  # the script is on the encrypted disk: until it opens, systemd tries again
+  cat > "$unit" <<UNIT
+[Unit]
+Description=autopilot watchdog: auto main, the supervisor and the service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/bin/bash $(realpath "${BASH_SOURCE[0]}") run
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+UNIT
+  systemctl --user daemon-reload && systemctl --user enable --quiet autopilot-watch.service \
+    && systemctl --user restart autopilot-watch.service && echo "autopilot-watch runs"
+}
+
+case "${1:-run}" in
+  install) install ;;
+  once) look ;;
+  run) log "the watchdog runs"; while :; do look; sleep "$tick"; done ;;
+  source) ;;
+  *) echo "usage: watch.sh [run|once|install]" >&2; exit 2 ;;
+esac

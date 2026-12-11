@@ -10,9 +10,11 @@ the PR. The `autopilot` service (Go) owns Slack, Linear, the run state, the red 
 the hard gate. This skill tells a Claude Code or OpenCode session what to do in each mode.
 
 **Keep the caller's harness (MUST FOLLOW).** Autopilot started in OpenCode uses OpenCode
-for its control room and its runs, including the remote box. Claude Code starts
+for its control room and its runs, here and in the remote box. Claude Code starts
 Claude Code. Read the calling session, never the GUI-selected session. The service reads
-`auto main`.
+`auto main`: at its start it closes each run session that runs another harness, and the run
+goes on in the harness of `auto main`. `remote --harness opencode` (or `claude`) picks the
+harness of the box from either caller; a box on OpenCode stays there until `--harness claude`.
 `scripts/harness.sh` detects the caller's pane. Remote startup transports that result as
 `AUTOPILOT_HARNESS`, because agterm-server may omit foreground argv. An older server
 without that marker keeps the existing Claude Code default. An unsupported program fails.
@@ -50,7 +52,7 @@ worktree." Then stop and do nothing else.
 |---|---|---|
 | empty | control room: start | `references/control-room.md` → *Start* |
 | `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `priority <KEY> <level>`, `relate <KEY> <blocked-by\|related> <KEY>`, `project-priority [<project> <level>]`, `cancel <KEY>`, `resume <KEY>` | control room: verb | `references/control-room.md` → *Verbs* |
-| `remote [--size SIZE]` | remote box: check every step, fix what is missing, show `auto main` | `references/remote.md` → *Remote* |
+| `remote [--harness claude\|opencode] [--size SIZE]`, or "start the remote on OpenCode" | remote box: check every step, fix what is missing, show `auto main` | `references/remote.md` → *Remote* |
 | `remote setup <ssh-host> [--port N] [--alias NAME]` | remote box: install or upgrade | `references/remote.md` → *Setup* |
 | `remote migrate [--force]` | remote box: move `.workspace/` in again | `references/remote.md` → *Migrate* |
 | `remote sync-skills [--to-box]`, or "update / sync the remote skills" | remote box: sync the git skill repos both ways (box -> Mac uncommitted, then Mac -> box) | `references/remote.md` → *Sync skills* |

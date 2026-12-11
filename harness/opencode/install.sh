@@ -4,7 +4,8 @@
 # OpenCode has no hook, so the router and this harness's runtime file arrive
 # through the `instructions` list in the global config. This script owns exactly
 # those two keys — `instructions` and `skills.paths` — the same ground the Claude
-# Code plugin covers with its UserPromptSubmit hook. Everything else in the
+# Code plugin covers with its UserPromptSubmit hook — and its own entry in `plugin`
+# (plugin/background-shell: the run-background-shell capability). Everything else in the
 # config (models, agents, permissions, mcp) is yours and is left untouched unless
 # --workspace-mcp explicitly registers a workspace-selected server; it
 # only migrates the known legacy task planner id and warns about missing task agents.
@@ -63,6 +64,8 @@ done
 CONFIG="${CONFIG:-$CONFIG_DIR/opencode.json}"
 TUI="$CONFIG_DIR/tui.json"
 PLUGIN="$REPO/harness/opencode/tui/codex-resets"
+SHELL_PLUGIN="$REPO/harness/opencode/plugin/background-shell/index.js"
+[ -f "$SHELL_PLUGIN" ] || SHELL_PLUGIN=""
 
 if [ -f "$CONFIG" ]; then
   jq empty "$CONFIG" >/dev/null 2>&1 || {
@@ -84,6 +87,7 @@ MERGED="$(jq \
   --arg router "$ROUTER" \
   --arg runtime "$RUNTIME" \
   --arg repo "$REPO" \
+  --arg shell "$SHELL_PLUGIN" \
   --argjson servers "$WORKSPACE_MCPS" \
   '(.["$schema"] //= $schema)
     | if .agent.planner.mode == "subagent"
@@ -97,6 +101,10 @@ MERGED="$(jq \
          | map(select(startswith($harness) | not))
          | map(select(. != $router)))
         + [$router, $runtime])
+   | if $shell == "" then . else .plugin = (
+       ((.plugin // [])
+         | map(select((type == "string" and startswith("file://" + $harness)) | not)))
+        + ["file://" + $shell]) end
    | reduce $servers[] as $name (.; .mcp[$name] = {
        type: "local", command: ["python3", ($repo + "/harness/opencode/workspace-mcp.py"), $name], enabled: true
      })' \

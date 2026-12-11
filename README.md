@@ -47,6 +47,7 @@ body. All three harnesses read that format, so the same folder serves all of the
 │       ├── install.sh                writes that entry into the config, and the
 │       │                             TUI plugin into tui.json
 │       ├── install.test.sh           its checks; hermetic, no OpenCode needed
+│       ├── plugin/background-shell/  plugin: background commands that report their exit
 │       └── tui/codex-resets/         TUI plugin: Codex limit reset countdown and context use
 │                                     on the prompt's model line, its bottom row hidden;
 │                                     index.js is built from the .tsx (npm run build)
@@ -151,7 +152,7 @@ an installer for its own side:
 
 ```bash
 harness/codex/install.sh       # hook, AGENTS.md, commands, agents
-harness/opencode/install.sh    # instructions, skills.paths, the TUI plugin in tui.json
+harness/opencode/install.sh    # instructions, skills.paths, the background shell plugin, the TUI plugin in tui.json
 harness/claude-code/install.sh # statusLine, subagentStatusLine, awaySummaryEnabled
 ln -s "$PWD/agents" ~/.config/opencode/agents            # OpenCode reads the markdown ones
 rm -f ~/.config/opencode/AGENTS.md
@@ -249,7 +250,8 @@ harness/claude-code/install.test.sh    # the status line merge and both status l
 ```
 
 It owns two keys of the config — `instructions` and `skills.paths` — the same ground the
-plugin's hook covers on the Claude Code side. Your `agent`, `permission`, `model` and `mcp`
+plugin's hook covers on the Claude Code side, and one entry of `plugin`: the background shell
+(`plugin/background-shell`), which tells a session when a background command exits. Your `agent`, `permission`, `model` and `mcp`
 blocks are left alone, other namespaces' routers already in `instructions` are kept, and an
 entry from an earlier location of the runtime file is replaced rather than duplicated. It
 edits whichever of `opencode.jsonc` / `opencode.json` already exists, keeps a `.bak`, and

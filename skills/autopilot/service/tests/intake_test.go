@@ -2215,3 +2215,85 @@ func (s *IntakeTestSuite) TestIntake_RequestIssues_SearchesTheProjectIssuesWithT
 		},
 	}, filter)
 }
+
+func (s *IntakeTestSuite) TestIntake_AnUndecidedRequestComesBackToTheControlRoomUntilItIsDecided() {
+	s.send(ownerMessage(questionTS, "why only 39 photos?"))
+	line := s.control.Typed()[0]
+	typed := len(s.control.Typed())
+
+	s.Clock.Advance(4 * time.Minute)
+	s.intake.Remind(s.Ctx)
+	s.Len(s.control.Typed(), typed, "the control room still has time")
+
+	s.Clock.Advance(2 * time.Minute)
+	s.intake.Remind(s.Ctx)
+	s.Equal(line, s.control.Typed()[typed], "the same line comes again")
+
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, s.handedRequests()[0], "The limit is 39."))
+	typed = len(s.control.Typed())
+	s.Clock.Advance(time.Hour)
+	s.intake.Remind(s.Ctx)
+	s.Len(s.control.Typed(), typed)
+}
+
+func (s *IntakeTestSuite) TestIntake_AnUnansweredTestReplyComesBackAndHoldsARestart() {
+	s.testable("web")
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.Zero(s.intake.Unanswered())
+	s.send(threadReply("1700003000.000200", testThreadTS, "the login button does nothing"))
+	typed := len(s.control.Typed())
+
+	s.Equal(1, s.intake.Unanswered())
+	s.Clock.Advance(6 * time.Minute)
+	s.intake.Remind(s.Ctx)
+	s.Contains(s.control.Typed()[typed], "the login button does nothing")
+
+	s.Require().NoError(s.intake.AnswerTestReply(s.Ctx, s.handedReplies()[0], "It needs a name first."))
+	s.Zero(s.intake.Unanswered())
+}
+
+func (s *IntakeTestSuite) TestIntake_ARestart_BringsBackAnOpenTestReply() {
+	const replyTS = "1700003000.000200"
+	s.testable("web")
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.send(threadReply(replyTS, testThreadTS, "the login button does nothing"))
+	s.slack.Messages = map[string]string{channelID + "|" + replyTS: "the login button does nothing"}
+	s.handler = s.newHandler()
+
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+
+	ids := s.handedReplies()
+	s.Require().Len(ids, 2, "the reply comes to the control room again")
+	s.Require().NoError(s.intake.AnswerTestReply(s.Ctx, ids[1], "It needs a name first."))
+	s.handler = s.newHandler()
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+	s.Len(s.handedReplies(), 2, "an answered reply does not come back")
+}
+
+func (s *IntakeTestSuite) TestIntake_AMessageThatAStoppedServiceWasReading_ComesBackAfterTheRestart() {
+	stopped, stop := context.WithCancel(s.Ctx)
+	stop()
+	m := controllerslack.Message{ChannelID: channelID, UserID: ownerID, TS: questionTS, Text: "why only 39 photos?"}
+	s.Require().NoError(s.intake.Keep(s.Ctx, m))
+	s.Require().Error(s.intake.NewRequest(stopped, m))
+	s.Empty(s.handedRequests())
+	s.slack.Messages = map[string]string{channelID + "|" + questionTS: m.Text}
+	s.handler = s.newHandler()
+
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+
+	s.Len(s.handedRequests(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_AMessageThatStaysUndecided_TellsTheOwnerOnceThatItWaits() {
+	s.send(ownerMessage(questionTS, "why only 39 photos?"))
+	for range 4 {
+		s.Clock.Advance(5 * time.Minute)
+		s.intake.Remind(s.Ctx)
+	}
+
+	posts := s.plainPosts()
+	s.Require().Len(posts, 1)
+	s.Equal(questionTS, posts[0].ThreadTS)
+	s.Contains(posts[0].Text, "I have your message")
+}

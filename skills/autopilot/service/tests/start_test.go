@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -168,6 +169,8 @@ const (
 const startOwnerID = "U-OWNER"
 
 type StartRunTestSuite struct {
+	// openCode is the OpenCode session that the run base has.
+	openCode string
 	Suite
 	root    string
 	origins map[string]string
@@ -229,6 +232,7 @@ func (s *StartRunTestSuite) SetupTest() {
 	s.projects = s.T().TempDir()
 	s.ids = 0
 	s.writeFake("tree.json", treeRealized)
+	s.openCode = ""
 	s.T().Setenv("FAKE_AGTERM_DIR", s.fake)
 	s.T().Setenv("AGTERM_SESSION_ID", "outer")
 	s.T().Setenv("AGTERM_SOCKET", "/wrong/socket")
@@ -299,6 +303,7 @@ func (s *StartRunTestSuite) buildStarter(change func(*usecase.RunStarterData)) *
 			s.ids++
 			return fmt.Sprintf("00000000-0000-4000-8000-%012d", s.ids)
 		},
+		OpenCodeSession: func(context.Context, string) (string, error) { return s.openCode, nil },
 	}
 	if change != nil {
 		change(&d)
@@ -878,6 +883,62 @@ func (s *StartRunTestSuite) TestRevive_OpenCodeRun_StartsAFreshSessionWithoutACl
 	s.Require().Len(news, 2)
 	s.Contains(news[1][len(news[1])-1], "opencode --auto --prompt '\\''/autopilot run ACM-7'\\''")
 	s.Empty(s.stored().AgentSession)
+}
+
+func (s *StartRunTestSuite) TestRevive_OpenCodeRunWithASession_ResumesItAndPutsTheRestartLineIntoTheInbox() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+	s.writeFake("tree.json", treeServerLive)
+	s.openCode = "ses_old"
+	s.Require().NoError(s.start())
+	s.writeFake("tree.json", strings.Replace(treeServerLive, `"id":"sess-1"`, `"id":"sess-2"`, 1))
+
+	revived, err := s.revive()
+
+	s.Require().NoError(err)
+	s.True(revived)
+	news := s.callsOf("session", "new")
+	s.Require().Len(news, 2)
+	s.Contains(news[0][len(news[0])-1], "opencode --auto --prompt '\\''/autopilot run ACM-7'\\''")
+	s.Contains(news[1][len(news[1])-1], "opencode --auto --session ses_old")
+	for _, command := range []string{news[0][len(news[0])-1], news[1][len(news[1])-1]} {
+		s.Contains(command, `OPENCODE_PERMISSION='\''{"*":"allow"}'\''`)
+	}
+	s.Equal([]string{restartLine}, inboxLines(s.T(), s.base()))
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_RunOfAnotherHarness_StartsAgainInTheHarnessOfTheControlRoom() {
+	s.Require().NoError(s.start())
+	mixed := strings.Replace(treeRealized, `"id":"ctl-1"`, `"id":"ctl-1","foreground":["opencode"]`, 1)
+	s.writeFake("tree.json", strings.Replace(mixed, `"id":"sess-1"`, `"id":"sess-1","foreground":["claude"]`, 1))
+	// the fourth read, after the close, shows the run session gone
+	before := len(s.callsOf("tree"))
+	for n := 4; n <= 40; n++ {
+		s.writeFake(fmt.Sprintf("tree-%d.json", before+n), strings.Replace(treeRevived, `"id":"ctl-1"`, `"id":"ctl-1","foreground":["opencode"]`, 1))
+	}
+
+	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+	s.starter.Wait()
+
+	closed := s.callsOf("session", "close")
+	s.Require().NotEmpty(closed)
+	s.Contains(closed[0], "sess-1")
+	news := s.callsOf("session", "new")
+	s.Require().Len(news, 2)
+	s.Contains(news[1][len(news[1])-1], "opencode --auto")
+	s.Equal("sess-2", s.stored().SessionID)
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_RunOfAnotherHarnessThatWaitsForAPerson_IsOnlyClosed() {
+	s.Require().NoError(s.start())
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, "ACM-7", "pr", s.Clock.Now()))
+	mixed := strings.Replace(treeRealized, `"id":"ctl-1"`, `"id":"ctl-1","foreground":["opencode"]`, 1)
+	s.writeFake("tree.json", strings.Replace(mixed, `"id":"sess-1"`, `"id":"sess-1","foreground":["claude"]`, 1))
+
+	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+	s.starter.Wait()
+
+	s.Len(s.callsOf("session", "close"), 1)
+	s.Len(s.callsOf("session", "new"), 1)
 }
 
 func (s *StartRunTestSuite) TestRevive_LiveSession_DoesNothing() {

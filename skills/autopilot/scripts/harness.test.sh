@@ -52,7 +52,10 @@ case "$cmd" in
   'cat /etc/autopilot-remote-image'*) printf '%s\n' "$FAKE_IMAGE_HASH" ;;
   'cat $HOME/.autopilot-remote-'*)
     if [ -f "$FAKE_AUTOPILOT_TEST/sent" ]; then echo done; else echo connected; fi ;;
-  *'agtermctl tree --json'*) echo '{"result":{"tree":{"workspaces":[]}}}' ;;
+  *'agtermctl tree --json'*)
+    if [ -f "$FAKE_AUTOPILOT_TEST/box-tree.json" ]; then cat "$FAKE_AUTOPILOT_TEST/box-tree.json"
+    else echo '{"result":{"tree":{"workspaces":[]}}}'; fi ;;
+  'cat '*'/.workspace/autopilot/harness'*) echo "$FAKE_BOX_HARNESS" ;;
   'bash -s -- '*) bash -c "$cmd" ;;
   'tar -C '*)
     mkdir -p "$FAKE_AUTOPILOT_TEST/payload"
@@ -99,3 +102,38 @@ grep -q '^harness: "opencode"$' "$work/ws/.workspace/autopilot/remote.yaml"
 grep -q opencode "$work/remote-command"
 grep -q 'AUTO_MAIN=local-box' "$work/remote.log"
 echo 'remote OpenCode transfer and launch: PASS'
+
+# run_remote <args>: the remote script again, with no data sent yet; remote-command holds the box session's command
+run_remote() {
+  rm -rf "$work/sent" "$payload" "$work/remote-command"
+  (cd "$work/ws" && bash "$here/remote.sh" "$@") > "$work/remote.log" 2>&1 || { cat "$work/remote.log" >&2; exit 1; }
+}
+session_file="$work/ws/.workspace/autopilot/remote-session.json"
+# the arguments after the script's name: mode, workspace, token, size, harness, old auto main
+box_args() { tr -d '\\' < "$work/remote-command" | sed -n "s/.* box-session \(.*\)/\1/p"; }
+fail() { echo "FAIL: $*" >&2; cat "$work/remote.log" >&2; exit 1; }
+
+echo '{"result":{"tree":{"workspaces":[{"sessions":[{"id":"caller","foreground":["claude"]}]}]}}}' > "$work/tree.json"
+mkdir -p "$HOME/.claude/skills/one" && echo '---' > "$HOME/.claude/skills/one/SKILL.md"
+run_remote
+grep -q '^harness: "opencode"$' "$work/ws/.workspace/autopilot/remote.yaml" || fail 'a box on OpenCode left it for a Claude Code caller'
+echo 'a box on OpenCode keeps it: PASS'
+
+run_remote --harness claude
+grep -q '^harness: "claude"$' "$work/ws/.workspace/autopilot/remote.yaml" || fail '--harness claude did not win'
+echo '--harness wins: PASS'
+
+echo '{"result":{"tree":{"workspaces":[{"name":"example","sessions":[{"id":"old-main","name":"auto main"}]}]}}}' > "$work/box-tree.json"
+export FAKE_BOX_HARNESS=claude
+run_remote
+case "$(box_args)" in "sync example "*) ;; *) fail "the same harness is not a sync: $(box_args)" ;; esac
+[ "$(jq -r .box_session_id "$session_file")" = old-main ] || fail 'a sync changed auto main'
+echo 'the same harness syncs: PASS'
+
+run_remote --harness opencode
+case "$(box_args)" in "switch example "*" opencode old-main "*) ;; *) fail "the other harness is not a switch: $(box_args)" ;; esac
+[ "$(jq -r .box_session_id "$session_file")" = box-main ] || fail 'the switch did not record the new auto main'
+grep -q '^harness: "opencode"$' "$work/ws/.workspace/autopilot/remote.yaml" || fail 'the switch did not record OpenCode'
+echo 'the other harness switches: PASS'
+
+if (cd "$work/ws" && bash "$here/remote.sh" --harness vim) >/dev/null 2>&1; then fail 'an unknown harness was accepted'; fi

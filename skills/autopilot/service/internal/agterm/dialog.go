@@ -1,6 +1,11 @@
 package agterm
 
-import "strings"
+import (
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+)
 
 // Dialog is a Claude Code start dialog that the service answers.
 type Dialog string
@@ -44,12 +49,58 @@ const (
 	inputRule = "─"
 	// inputPlaceholder starts the dim example that Claude Code shows in an empty input box.
 	inputPlaceholder = `Try "`
+	openCodeBar      = "┃"
+	openCodeFoot     = "╹▀"
+	// openCodePlaceholder starts the dim example that OpenCode shows in the empty input box of a new session.
+	openCodePlaceholder = "Ask anything"
 )
 
-// Draft returns the text in the input box of a Claude Code screen: what a person types there and has not sent yet.
-// It is empty for an empty box, and for a screen with no input box. The box is the last prompt line right below a
-// rule, up to the next rule; an earlier prompt in the history has no rule above it.
+// busyMarkers are what Claude Code and OpenCode show while a turn runs.
+var busyMarkers = []string{"esc to interrupt", "esc interrupt"}
+
+// openCodeUsage is the context size in the OpenCode footer, such as `45.2K (23%)`.
+var openCodeUsage = regexp.MustCompile(`([\d.,]+)([KM]?) \(\d+%\)`)
+
+// Draft returns the text in the input box of a Claude Code or OpenCode screen: what a person types there and has not
+// sent yet. It is empty for an empty box, and for a screen with no input box.
 func Draft(screen string) string {
+	text, _ := inputBox(screen)
+	return text
+}
+
+// Idle reports whether the screen shows an empty input box and no work that runs.
+func Idle(screen string) bool {
+	text, found := inputBox(screen)
+	return found && text == "" && !slices.ContainsFunc(busyMarkers, func(m string) bool { return strings.Contains(screen, m) })
+}
+
+// OpenCodeTokens reads the context size of the session from the footer of an OpenCode screen; false for another screen.
+func OpenCodeTokens(screen string) (int, bool) {
+	_, foot, found := openCodeBox(screen)
+	if !found {
+		return 0, false
+	}
+	m := openCodeUsage.FindStringSubmatch(foot)
+	if m == nil {
+		return 0, true
+	}
+	size, err := strconv.ParseFloat(strings.ReplaceAll(m[1], ",", ""), 64)
+	if err != nil {
+		return 0, true
+	}
+	return int(size * map[string]float64{"": 1, "K": 1e3, "M": 1e6}[m[2]]), true
+}
+
+func inputBox(screen string) (string, bool) {
+	if text, _, found := openCodeBox(screen); found {
+		return text, true
+	}
+	return claudeBox(screen)
+}
+
+// claudeBox finds the last prompt line right below a rule, up to the next rule; an earlier prompt in the history has
+// no rule above it.
+func claudeBox(screen string) (string, bool) {
 	lines := strings.Split(screen, "\n")
 	isRule := func(line string) bool {
 		line = strings.TrimSpace(line)
@@ -63,7 +114,7 @@ func Draft(screen string) string {
 		}
 	}
 	if start < 0 {
-		return ""
+		return "", false
 	}
 	var draft []string
 	for _, line := range lines[start:] {
@@ -73,9 +124,40 @@ func Draft(screen string) string {
 		draft = append(draft, line)
 	}
 	text := strings.TrimPrefix(strings.TrimSpace(strings.Join(draft, "\n")), inputMark)
-	text = strings.TrimSpace(strings.ReplaceAll(text, " ", " "))
+	text = strings.TrimSpace(strings.ReplaceAll(text, "\u00a0", " "))
 	if strings.HasPrefix(text, inputPlaceholder) {
-		return ""
+		return "", true
 	}
-	return text
+	return text, true
+}
+
+// openCodeBox finds the bar lines right above the last foot rule and what the screen shows below it. The last bar line
+// names the agent and the model; the sidebar right of the rule is cut off.
+func openCodeBox(screen string) (string, string, bool) {
+	lines := strings.Split(screen, "\n")
+	foot := -1
+	for i := len(lines) - 1; i > 0; i-- {
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), openCodeFoot) {
+			foot = i
+			break
+		}
+	}
+	if foot < 0 {
+		return "", "", false
+	}
+	width := len([]rune(strings.TrimRight(lines[foot], " ")))
+	var bars []string
+	for i := foot - 1; i >= 0 && strings.HasPrefix(strings.TrimSpace(lines[i]), openCodeBar); i-- {
+		line := []rune(lines[i])
+		line = line[:min(len(line), width)]
+		bars = append([]string{strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(line)), openCodeBar))}, bars...)
+	}
+	if len(bars) == 0 {
+		return "", "", false
+	}
+	text := strings.TrimSpace(strings.Join(bars[:len(bars)-1], "\n"))
+	if strings.HasPrefix(text, openCodePlaceholder) {
+		text = ""
+	}
+	return text, strings.Join(lines[foot+1:], "\n"), true
 }
