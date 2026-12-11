@@ -45,6 +45,7 @@ func TestCard_EscapesAndLinks(t *testing.T) {
 	text := sectionText(t, posts[0].Blocks)
 	require.Equal(t, "*<https://linear.example/acme/ACME-1?a=1&amp;b=2%7Cx%20y|ACME-1>* Fix &lt;b&gt; &amp; more", text)
 	require.Contains(t, posts[0].Blocks, `"action_id":"cancel-run"`)
+	require.Contains(t, posts[0].Blocks, `"confirm":{`, "one wrong tap must not cancel a run")
 	require.Contains(t, posts[0].Blocks, `"value":"ACME-1"`)
 }
 

@@ -751,6 +751,15 @@ func (s *StartRunTestSuite) TestStart_NeverRealizedPostsAFinalLine() {
 	s.Empty(s.callsOf("session", "type"))
 }
 
+func (s *StartRunTestSuite) TestStart_SessionOfARunCanceledMeanwhilePostsNothing() {
+	s.writeFake("tree.json", treeUnrealized)
+	s.Require().NoError(s.runs.End(s.Ctx, s.run.IssueKey, s.Clock.Now()))
+
+	s.Require().NoError(s.start())
+
+	s.Empty(s.slack.Posts())
+}
+
 func (s *StartRunTestSuite) TestStart_LateRealizedSessionStillGetsTheDialogAnswer() {
 	for i := 2; i <= 5; i++ {
 		s.writeFake(fmt.Sprintf("tree-%d.json", i), treeUnrealized)

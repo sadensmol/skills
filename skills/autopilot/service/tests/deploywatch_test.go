@@ -365,6 +365,18 @@ func (s *DeployWatchTestSuite) TestLiveRunOfAnAutoTestProject_StartsTheTestWithN
 	s.Equal([]controllerslack.ReplaceMainTestClick{{ThreadTS: statusThreadTS, Repo: prRepo, ChannelID: statusChannelID}}, s.tests.started)
 }
 
+func (s *DeployWatchTestSuite) TestLiveRunThatMergesAndTestsItself_PostsNoLiveLine() {
+	s.registry.Projects[0].AutoMerge = true
+	s.registry.Projects[0].AutoTest = true
+	s.registry.Projects[0].Repos[0].Test = config.RepoTest{Start: "make up", Stop: "make down", URL: "http://box.example:18000"}
+	s.deployJobIs("completed", "success")
+
+	s.tick()
+
+	s.Empty(s.texts())
+	s.Len(s.tests.started, 1)
+}
+
 func (s *DeployWatchTestSuite) TestAutoTestThatCannotStart_PostsTheTestButton() {
 	s.registry.Projects[0].AutoTest = true
 	s.registry.Projects[0].Repos[0].Test = config.RepoTest{Start: "make up", Stop: "make down", URL: "http://box.example:18000"}

@@ -26,7 +26,8 @@ def main() -> int:
         print(f"audio file {args.audio} is missing", file=sys.stderr)
         return 1
     model = WhisperModel(args.model, device="cpu", compute_type="int8")
-    segments, _ = model.transcribe(str(args.audio), vad_filter=True)
+    # no silence filter: it drops quiet sentences of a phone clip
+    segments, _ = model.transcribe(str(args.audio))
     print(" ".join(segment.text.strip() for segment in segments).strip())
     return 0
 

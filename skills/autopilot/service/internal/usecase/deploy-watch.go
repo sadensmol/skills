@@ -321,8 +321,12 @@ func (w *DeployWatch) live(ctx context.Context, p domain.PendingDeploy, project 
 		}
 		card.TestRepos = card.TestRepos[1:]
 	}
-	if err := w.d.Slack.LiveCard(ctx, run.ChannelID, card); err != nil {
-		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
+	// with auto merge too, the test card is the owner's only news, unless a step is left for the owner
+	quiet := autoTest && project.AutoMerge && len(card.TestRepos) == 0 && handDeploys(project, repos) == ""
+	if !quiet {
+		if err := w.d.Slack.LiveCard(ctx, run.ChannelID, card); err != nil {
+			return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
+		}
 	}
 	if err := w.d.Runs.SetPhase(ctx, run.IssueKey, donePhase, w.d.Now()); err != nil {
 		return fmt.Errorf("cannot set phase of run %s: %w", run.IssueKey, err)

@@ -30,6 +30,8 @@ const (
 	askRunKey    = domain.IssueKey("ACM-7")
 )
 
+var pngFile = []byte("\x89PNG\r\n\x1a\nscreen")
+
 type AskTestSuite struct {
 	Suite
 	fake   string
@@ -291,6 +293,44 @@ func (s *AskTestSuite) TestOwnerReplyWithoutOpenAskGoesToTheRunSessionsInbox() {
 	s.Empty(s.agtermCalls("session type"), "the service never types into a run session")
 	s.Empty(s.slack.Posts())
 	s.Equal([]SlackReaction{{Method: "add", Name: slackpost.ReactionSeen, Channel: askChannelID, TS: "1700001500.000100"}}, s.slack.Reactions())
+}
+
+func (s *AskTestSuite) TestOwnerReplyWithOnlyAPictureReachesTheRunWithTheFile() {
+	reply := s.ownerReply("")
+	reply.Files = []controllerslack.File{{Name: "image.png", Mimetype: "image/png", URL: s.slack.AddFile("image.png", pngFile)}}
+
+	s.Require().NoError(s.uc.ThreadReply(s.Ctx, reply))
+
+	lines := s.delivered()
+	s.Require().Len(lines, 1)
+	path := filepath.Join(s.base, "run", "attachments", "owner-1700001500.000100-1-image.png")
+	s.Contains(lines[0], "attached files, read each one before you answer: "+path)
+	content, err := os.ReadFile(path)
+	s.Require().NoError(err)
+	s.Equal(pngFile, content)
+}
+
+func (s *AskTestSuite) TestAnswerOfAnOpenAskNamesItsPicture() {
+	ask := s.open("Which color?")
+	reply := s.ownerReply("like this")
+	reply.Files = []controllerslack.File{{Name: "image.png", Mimetype: "image/png", URL: s.slack.AddFile("image.png", pngFile)}}
+
+	s.Require().NoError(s.uc.ThreadReply(s.Ctx, reply))
+
+	stored, err := s.asks.Find(s.Ctx, ask.ID)
+	s.Require().NoError(err)
+	s.Contains(stored.Answer, "like this\n")
+	s.Contains(stored.Answer, "owner-1700001500.000100-1-image.png")
+}
+
+func (s *AskTestSuite) TestOwnerReplyWhosePictureCannotBeCopiedSaysSo() {
+	reply := s.ownerReply("see this")
+	reply.Files = []controllerslack.File{{Name: "image.png", Mimetype: "image/png", URL: "http://127.0.0.1:1/none"}}
+
+	s.Require().NoError(s.uc.ThreadReply(s.Ctx, reply))
+
+	s.Require().Len(s.delivered(), 1)
+	s.Contains(s.delivered()[0], "could not be copied from Slack, so report them with autopilot fault: image.png")
 }
 
 func (s *AskTestSuite) TestOwnerReplyThatCannotReachTheRunSessionFails() {

@@ -32,7 +32,7 @@ const (
 	LanguageNode   Language = "node"
 )
 
-const diffCoverVersion = "11.0.2"
+const diffCoverVersion = "12.0.0"
 
 // overrideDir names the subfolder of the repo where the tests run.
 const overrideDir = "dir"

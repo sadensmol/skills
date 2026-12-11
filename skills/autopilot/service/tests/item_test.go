@@ -2,6 +2,7 @@ package tests
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/suite"
 
+	"github.com/sadensmol/autopilot/internal/agterm"
 	"github.com/sadensmol/autopilot/internal/controller/cli"
 	"github.com/sadensmol/autopilot/internal/engine"
 )
@@ -98,6 +100,39 @@ func (s *ItemTestSuite) TestOpen_GivesEachProblemARowUnderTheRunSessionWithoutAn
 	}
 	s.Contains(s.calls("session status")[0], "session status idle")
 	s.Equal("sess-2", s.items()[1].RowID)
+}
+
+// viewingRows runs the viewer of a row while the row opens, as a fast viewer process does.
+type viewingRows struct {
+	base     string
+	viewErrs []error
+}
+
+func (r *viewingRows) NewSession(_ context.Context, d agterm.NewSessionData) (string, error) {
+	words := strings.Fields(d.Command)
+	view := engine.ItemView{Base: r.base, ID: words[len(words)-1], Out: &bytes.Buffer{}}
+	r.viewErrs = append(r.viewErrs, view.Step())
+	return fmt.Sprintf("row-%d", len(r.viewErrs)), nil
+}
+
+func (r *viewingRows) State(context.Context, string) (agterm.SessionState, error) {
+	return agterm.SessionState{}, nil
+}
+
+func (r *viewingRows) SetStatus(context.Context, string, string, bool) error { return nil }
+
+func (r *viewingRows) Close(context.Context, string) error { return nil }
+
+func (s *ItemTestSuite) TestOpen_AFastViewerFindsItsItem() {
+	fake := &viewingRows{base: s.base}
+	rows := engine.NewRows(engine.RowsData{Rows: fake, RunSession: itemRun, Program: "autopilot", Now: time.Now})
+
+	warnings, err := rows.Open(s.T().Context(), s.base, []engine.OpenItem{{ID: "a", Label: "First"}, {ID: "b", Label: "Second"}})
+
+	s.Require().NoError(err)
+	s.Empty(warnings)
+	s.Equal([]error{nil, nil}, fake.viewErrs)
+	s.Equal("row-2", s.items()[1].RowID)
 }
 
 func (s *ItemTestSuite) TestOpen_AgainKeepsTheLiveRow() {

@@ -69,6 +69,7 @@ func (s *BoardTestSuite) newBoard() *usecase.Board {
 		Linear: linear.NewClient(s.linear.URL(), "k", nil),
 		Slack:  poster,
 		Runs:   s.runs,
+		Waits:  repository.NewWait(s.DB),
 		Asks:   s.asks,
 		Tests:  tests,
 		Merger: usecase.NewPRMerge(usecase.PRMergeData{
@@ -289,4 +290,51 @@ func (s *BoardTestSuite) TestMergeClick_MergesThePRAndClosesTheRowAndThePRCard()
 	s.NotContains(updates[0].Blocks, slackpost.BoardMergeAction)
 	s.Equal(prCardTS, updates[1].TS)
 	s.Contains(updates[1].Blocks, "Merging…")
+}
+
+// finishRuns records three finished runs that took 80 minutes, 30 of them from implementing on.
+func (s *BoardTestSuite) finishRuns() {
+	start := s.Clock.Now().Add(-24 * time.Hour)
+	for _, key := range []domain.IssueKey{"ACM-21", "ACM-22", "ACM-23"} {
+		_, err := s.runs.Create(s.Ctx, domain.Run{IssueKey: key, Product: "widgets", ChannelID: statusChannelID,
+			RequestTS: string(key), ThreadTS: string(key), Phase: "todo"}, start)
+		s.Require().NoError(err)
+		s.Require().NoError(s.runs.SetPhase(s.Ctx, key, "implementing", start.Add(50*time.Minute)))
+		s.Require().NoError(s.runs.SetPhase(s.Ctx, key, "done", start.Add(80*time.Minute)))
+		s.Require().NoError(s.runs.End(s.Ctx, key, start.Add(80*time.Minute)))
+	}
+}
+
+func (s *BoardTestSuite) TestShow_RunShowsTheTimeThatFinishedRunsTookFromItsPhase() {
+	s.finishRuns()
+	s.Clock.Advance(8 * time.Minute)
+
+	s.Contains(s.show(s.newBoard()).Blocks, "implementing · about 40m left", "qa still takes half of 80 minutes")
+}
+
+func (s *BoardTestSuite) TestShow_RunOfAProjectWithoutHistoryShowsARoughTime() {
+	s.Contains(s.show(s.newBoard()).Blocks, "implementing · about 45m left")
+}
+
+func (s *BoardTestSuite) TestShow_PRShowsTheTimeAfterTheMerge() {
+	s.openPR()
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "pr", s.Clock.Now()))
+
+	s.Contains(s.show(s.newBoard()).Blocks, "about 15m after the merge")
+}
+
+func (s *BoardTestSuite) TestShow_PausedRunShowsTheTimeAfterThePause() {
+	s.Require().NoError(s.runs.SetPause(s.Ctx, statusRunKey, domain.PauseTest, nil, s.Clock.Now()))
+
+	s.Contains(s.show(s.newBoard()).Blocks, "paused while your test runs · then about 45m")
+}
+
+func (s *BoardTestSuite) TestShow_WaitingIssueShowsTheTimeOfItsBlockerAndItsOwn() {
+	s.Require().NoError(repository.NewWait(s.DB).Create(s.Ctx, domain.Wait{IssueKey: "ACM-30", ChannelID: statusChannelID,
+		ThreadTS: boardTestTS, After: []domain.IssueKey{statusRunKey}}, s.Clock.Now()))
+
+	board := s.show(s.newBoard())
+
+	s.Contains(board.Blocks, "ACM-30")
+	s.Contains(board.Blocks, "waits for "+string(statusRunKey)+" · about 1h45m left")
 }

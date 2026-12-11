@@ -164,6 +164,15 @@ func (f *FakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		fmt.Fprintf(w, `{"ok":true,"messages":[{"type":"message","user":"UOWNER","text":%q,"ts":%q}]}`, text, r.Form.Get("latest"))
+	case "conversations.replies":
+		text, found := f.Messages[r.Form.Get("channel")+"|"+r.Form.Get("latest")]
+		if !found || r.Form.Get("ts") == "" {
+			fmt.Fprint(w, `{"ok":true,"messages":[]}`)
+			return
+		}
+		// slack answers with the first message of the thread too
+		fmt.Fprintf(w, `{"ok":true,"messages":[{"type":"message","user":"UOWNER","text":"first","ts":%q},{"type":"message","user":"UOWNER","text":%q,"ts":%q}]}`,
+			r.Form.Get("ts"), text, r.Form.Get("latest"))
 	case "conversations.list":
 		f.writeChannels(w, r.PostForm.Get("cursor"))
 	case "reactions.add", "reactions.remove":
