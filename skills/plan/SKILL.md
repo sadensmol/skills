@@ -42,8 +42,8 @@ Copy `references/template.md` and fill it. Keep these `##` headings, in this ord
 4. `## Open questions` — everything the user must decide: unresolved questions and
    unrequested additions, each with a recommendation and the assumed answer.
 5. `## Open disagreements` — pair mode only, omitted when there is none.
-6. `## Solution` — the business behaviour after the change, an optional flow diagram, and
-   at most five key decisions.
+6. `## Solution` — the business behaviour after the change, an optional flow diagram, at
+   most five key decisions, and an example of every schema or API change.
 7. `## Subtasks` — only when the work splits into separate tickets: one row per subtask
    with a short description of what it delivers, its steps and dependencies.
 8. `## Implementation` — ordered steps: a business-level heading and two sentences each;
@@ -123,7 +123,8 @@ of the explanation.
   it in a few words where it first appears.
 - Keep paths, symbols, commands and queries out of explanation sentences. They go only in
   reference places: the closed blocks (a step's `where:` / `how:` / `check:` lines, the
-  test details) and the appendix tables.
+  test details), the appendix tables, and the visible schema and API examples (*Show every
+  schema and API change as an example*).
 - Leave out detail the reader does not need to follow the plan or decide on it. The
   implementer finds the rest in the code.
 - Use a diagram only when it makes the problem or change easier to understand.
@@ -138,6 +139,26 @@ of the explanation.
   `## Open questions`, not a fact.
 - Before the plan goes to plannotator, a hand-over or a commit, validate every mermaid
   block (`sadensmol-task` → `references/mermaid.md`). No `%%{init}%%` theme line.
+
+## Show every schema and API change as an example (MUST FOLLOW)
+
+The user's rule (2026-12-10): "every time when you suggest some schema in db, or api schema
+or related changes you should clearly specify examples in planning document - how this look
+like (before and after if needed)". A description alone never replaces the example.
+
+- **What needs one:** a change to a table, a column, a constraint or stored rows; an endpoint,
+  a request, a response, a message, an event or a field; a config file, a cache value or any
+  other format that a person or another system reads.
+- **Where:** visible, in `## Solution` → `### Examples`, one `####` per changed table, message
+  or format. A question or an option that suggests a schema shows its own short example.
+- **How it looks:** a table → its real column names as the heading and sample rows below; an
+  API → the JSON or proto of one call; a config → the lines of the file.
+- **Before and after:** something that exists changes → the same record before and after. New →
+  only after, marked `new`. Removed → only before, marked `removed`.
+- **Real values and exact names:** take the values from the data, the code or a log, and name
+  the source. Write `invented` over an example that has no source.
+- At most 15 lines each. Show the usual case. Add a case only when it looks different (empty,
+  a wildcard, refused). The full SQL or spec stays in the step's closed block.
 
 ## The logs — auto-updated during planning (MUST FOLLOW)
 
@@ -304,6 +325,7 @@ Autopilot uses its own `autopilot-builder` instead.
 | An unrequested addition approved by plan approval | It is an `Add …?` open question with `assumed: not added` until the user says yes |
 | Every model decision listed in the solution | At most five key decisions; the rest only in the log |
 | "The bug is X" with no evidence | Mark the problem `PROVED`, `NOT REPRODUCED` or `NOT A PROBLEM`, with the evidence |
+| A new table, column, field or endpoint only described in words | Show it in `### Examples`: real rows or a real payload, before and after |
 | A plan step without a file or a check | Every `S<n>` names `where` and `check` |
 | Subtasks hidden in a closed block or only in step text | A visible `## Subtasks` table: id, title, what it delivers, steps, needs |
 | Story tickets without assignee or estimate | Take both from the workspace tracker skill's rules; unknown → ask |

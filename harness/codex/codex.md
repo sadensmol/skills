@@ -44,9 +44,9 @@ absent, such as in a fresh subagent or after compaction.
 and continue. It does **not** exist in non-interactive runs (`codex exec`) — there, stop at
 the gate and report what you need instead of deciding for the user.
 
-Inside agterm (`AGTERM_ENABLED=1`), a question longer than 3 lines goes to the agterm ask
-dialog, not to `request_user_input` (MUST FOLLOW). Read `harness/README.md` → *ask-user
-inside agterm* first. Start the blocking `agtermctl ask` in a unified exec session and poll it
+Inside agterm (`AGTERM_ENABLED=1`), a question longer than 3 lines is an HTML question page,
+not `request_user_input` or `agtermctl ask` (MUST FOLLOW). Read `harness/README.md` → *ask-user
+inside agterm* first. Start the blocking open call in a unified exec session and poll it
 until it exits.
 
 ## track-todos

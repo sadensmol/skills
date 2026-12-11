@@ -435,7 +435,8 @@ about it".
   (`references/finish.md` → *Authorization and the approval gate*).
 - Open nothing else unless the user asks for it: no code-review report, no review document,
   no per-file `annotate` page, no page companion, no explainer. Findings, results and
-  reports go in the chat reply.
+  reports go in the chat reply. One exception: a question that only the user can answer
+  opens its question page (the harness file → *ask-user*).
 - The rest of this section applies only when the user asks to see something.
 
 ## Show the user anything in a page companion — only on request (MUST FOLLOW)
