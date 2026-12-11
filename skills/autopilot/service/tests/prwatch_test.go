@@ -851,7 +851,7 @@ func (s *PRWatchTestSuite) TestPRWatch_WantedMergeHappensOnceThePRIsCleanAndGree
 	s.writeGH("repo.json", `{"allow_merge_commit":false,"allow_squash_merge":true,"allow_rebase_merge":true}`)
 	s.Require().NoError(s.runs.SetMergeWanted(s.Ctx, statusRunKey, prRepo, true, s.Clock.Now()))
 	watch := s.newWatch(ask)
-	merge := "pr\tmerge\t" + prURL + "\t--squash\t--delete-branch\n"
+	merge := "pr\tmerge\t" + prURL + "\t--squash\t--delete-branch\t--match-head-commit\tdef\n"
 
 	s.view("OPEN", `"mergeable":"CONFLICTING","reviews":[],"comments":[],"statusCheckRollup":[]`)
 	s.Require().NoError(watch.Tick(s.Ctx))
@@ -925,7 +925,7 @@ func (s *PRWatchTestSuite) TestPROpen_AutoMergeMergesAtOnceWithNoButtons() {
 
 	s.openAutoMerge()
 
-	s.Contains(s.ghLog(), "pr\tmerge\t"+prURL+"\t--squash\t--delete-branch\n")
+	s.Contains(s.ghLog(), "pr\tmerge\t"+prURL+"\t--squash\t--delete-branch\t--match-head-commit\tabc\n")
 	post := s.slack.Posts()[len(s.slack.Posts())-1]
 	s.Equal("✅ PR ready: "+prURL+"\nAuto merge is on: merging it now.", post.Text)
 	s.NotContains(post.Blocks, `"action_id":"`+slackpost.MergeAction+`"`)
@@ -957,4 +957,64 @@ func (s *PRWatchTestSuite) TestPROpen_AutoMergeThatFailsTellsTheThread() {
 	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
 	s.Require().NoError(err)
 	s.True(repos[0].MergeWanted, "the PR watch tries the merge once more")
+}
+
+// failedAutoMerge leaves the merge wish of an auto merge that failed at head abc, and makes the next merge work.
+func (s *PRWatchTestSuite) failedAutoMerge() {
+	s.view("OPEN", `"mergeable":"UNKNOWN"`)
+	s.writeGH("merge-fails", "Pull request is not mergeable")
+	s.openAutoMerge()
+	s.Require().NoError(os.Remove(filepath.Join(s.ghDir, "merge-fails")))
+	s.Require().NoError(os.Remove(filepath.Join(s.ghDir, "argv.log")))
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "pr", s.Clock.Now()))
+}
+
+func (s *PRWatchTestSuite) autoMergeWatch(autoMerge bool) *usecase.PRWatch {
+	s.registry.Projects[0].AutoMerge = autoMerge
+	return s.newWatch(s.newAsk())
+}
+
+const cleanPR = `"mergeable":"MERGEABLE","statusCheckRollup":[],"comments":[],"reviews":[`
+
+func (s *PRWatchTestSuite) TestPRWatch_FailedAutoMergeIsTriedAgainAtTheSameHead() {
+	s.failedAutoMerge()
+	s.view("OPEN", cleanPR+`]`)
+
+	s.Require().NoError(s.autoMergeWatch(true).Tick(s.Ctx))
+
+	s.Contains(s.ghLog(), "pr\tmerge\t"+prURL+"\t--squash\t--delete-branch\t--match-head-commit\tabc\n")
+}
+
+func (s *PRWatchTestSuite) TestPRWatch_FailedAutoMergeDoesNotMergeALaterCommit() {
+	s.failedAutoMerge()
+	s.view("OPEN", `"headRefOid":"def",`+cleanPR+`]`)
+
+	s.Require().NoError(s.autoMergeWatch(true).Tick(s.Ctx))
+
+	s.NotContains(s.ghLog(), "pr\tmerge")
+}
+
+func (s *PRWatchTestSuite) TestPRWatch_FailedAutoMergeStaysOpenOnceAutoMergeIsOff() {
+	s.failedAutoMerge()
+	s.view("OPEN", cleanPR+`]`)
+
+	s.Require().NoError(s.autoMergeWatch(false).Tick(s.Ctx))
+
+	s.NotContains(s.ghLog(), "pr\tmerge")
+}
+
+func (s *PRWatchTestSuite) TestPRWatch_NewFeedbackStopsAWantedMerge() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":true,"allow_squash_merge":true,"allow_rebase_merge":true}`)
+	s.Require().NoError(s.runs.SetMergeWanted(s.Ctx, statusRunKey, prRepo, true, s.Clock.Now()))
+	s.view("OPEN", cleanPR+`{"state":"CHANGES_REQUESTED","submittedAt":"`+laterThanOpen+`"}]`)
+	watch := s.newWatch(ask)
+
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.Require().NoError(watch.Tick(s.Ctx))
+
+	s.NotContains(s.ghLog(), "pr\tmerge")
+	s.Equal(1, strings.Count(s.inboxText(), pointer))
+	s.Contains(s.lastPost(), "new review feedback")
 }

@@ -310,10 +310,12 @@ func (a *Ask) saveRunFiles(ctx context.Context, run domain.Run, ts string, files
 	}
 	var saved, lost []string
 	for n, f := range files {
-		path, err := a.saveRunFile(ctx, run, f, fmt.Sprintf("owner-%s-%d-%s", ts, n+1, attachmentName(f.Name, f.URL)))
+		// the name goes into the line to the run session, so it must not carry other text or a line break
+		name := attachmentName(f.Name, f.URL)
+		path, err := a.saveRunFile(ctx, run, f, fmt.Sprintf("owner-%s-%d-%s", ts, n+1, name))
 		if err != nil {
-			log.Warn().Ctx(ctx).Err(err).Msgf("cannot hand file %s of message %s to run %s", f.Name, ts, run.IssueKey)
-			lost = append(lost, f.Name)
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot hand file %s of message %s to run %s", name, ts, run.IssueKey)
+			lost = append(lost, name)
 			continue
 		}
 		saved = append(saved, path)

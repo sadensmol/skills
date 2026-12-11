@@ -19,7 +19,7 @@ import (
 type IPRMergeGit interface {
 	View(ctx context.Context, prURL string) (gh.PullRequest, error)
 	MergeMethod(ctx context.Context, ref gh.PRRef) (string, error)
-	Merge(ctx context.Context, prURL, method string) error
+	Merge(ctx context.Context, prURL, method, headSHA string) error
 }
 
 // IPRMergeRuns is the part of the run store that a merge uses.
@@ -86,6 +86,8 @@ func (m *PRMerge) Merge(ctx context.Context, click controllerslack.MergeClick) e
 		return nil
 	}
 	repo := repos[i]
+	// the owner wants the PR as it is now, whatever commit an auto merge waits for
+	repo.MergeWantedSHA = ""
 	if click.MessageTS != "" {
 		repo.PRCard.TS = click.MessageTS
 	}
@@ -104,14 +106,16 @@ func (m *PRMerge) MergeRepo(ctx context.Context, run domain.Run, repo domain.Run
 	}
 	method, err := m.d.GH.MergeMethod(ctx, ref)
 	if err == nil {
-		err = m.d.GH.Merge(ctx, prURL, method)
+		err = m.d.GH.Merge(ctx, prURL, method, repo.MergeWantedSHA)
 	}
 	if err == nil {
 		return nil
 	}
 	if pr, viewErr := m.d.GH.View(ctx, prURL); viewErr == nil && pr.Conflicting() {
-		if err := m.d.Runs.SetMergeWanted(ctx, run.IssueKey, repo.Repo, true, m.d.Now()); err != nil {
-			return fmt.Errorf("cannot store the merge wish of %s in run %s: %w", repo.Repo, run.IssueKey, err)
+		if repo.MergeWantedSHA == "" {
+			if err := m.d.Runs.SetMergeWanted(ctx, run.IssueKey, repo.Repo, true, m.d.Now()); err != nil {
+				return fmt.Errorf("cannot store the merge wish of %s in run %s: %w", repo.Repo, run.IssueKey, err)
+			}
 		}
 		log.Info().Ctx(ctx).Msgf("%s of run %s conflicts with its base branch: merging it once the run resolves it", prURL, run.IssueKey)
 		cards.redraw(ctx, run, repo, prCardConflict, "")

@@ -21,7 +21,7 @@ type IPROpenRuns interface {
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
 	SetPR(ctx context.Context, key domain.IssueKey, repo, prURL string, now time.Time) error
 	SetPRWatch(ctx context.Context, key domain.IssueKey, repo string, w domain.PRWatch, now time.Time) error
-	SetMergeWanted(ctx context.Context, key domain.IssueKey, repo string, wanted bool, now time.Time) error
+	SetAutoMergeWanted(ctx context.Context, key domain.IssueKey, repo, sha string, now time.Time) error
 	SetPRCard(ctx context.Context, key domain.IssueKey, repo string, card domain.PRCard, now time.Time) error
 	SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error
 	Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error)
@@ -116,7 +116,7 @@ func (p *PROpen) Open(ctx context.Context, key domain.IssueKey, rawURL string) e
 		return fmt.Errorf("cannot read the verdict of %s in run %s: %w", ref.Repo, key, err)
 	}
 	if project.AutoMerge && p.d.Merger != nil {
-		return p.autoMerge(ctx, run, ref, mergeNote{text: prOpenText(prURL, verdict), quiet: testsAlone(project, ref.Repo)})
+		return p.autoMerge(ctx, run, ref, mergeNote{text: prOpenText(prURL, verdict), quiet: testsAlone(project, ref.Repo), headSHA: pr.HeadRefOID})
 	}
 	return p.postCard(ctx, run, ref, prOpenText(prURL, verdict))
 }
@@ -125,6 +125,8 @@ func (p *PROpen) Open(ctx context.Context, key domain.IssueKey, rawURL string) e
 type mergeNote struct {
 	text  string
 	quiet bool
+	// headSHA is the only commit that may merge.
+	headSHA string
 }
 
 // testsAlone reports whether a merged PR of repo reaches the owner as a started test, with no step of the owner.
@@ -136,9 +138,9 @@ func testsAlone(project config.Project, repoName string) bool {
 // autoMerge tells the thread that the ready PR merges now and merges it, with no buttons and no question to the
 // owner. A failed merge is told in the thread by the merge; the PR watch finishes the run after the merge.
 func (p *PROpen) autoMerge(ctx context.Context, run domain.Run, ref gh.PRRef, note mergeNote) error {
-	merged := domain.RunRepo{Repo: ref.Repo, PRURL: ref.URL()}
+	merged := domain.RunRepo{Repo: ref.Repo, PRURL: ref.URL(), MergeWantedSHA: note.headSHA}
 	// the PR watch tries once more when this merge fails
-	if err := p.d.Runs.SetMergeWanted(ctx, run.IssueKey, ref.Repo, true, p.d.Now()); err != nil {
+	if err := p.d.Runs.SetAutoMergeWanted(ctx, run.IssueKey, ref.Repo, note.headSHA, p.d.Now()); err != nil {
 		return fmt.Errorf("cannot store the merge wish of %s in run %s: %w", ref.Repo, run.IssueKey, err)
 	}
 	if note.quiet {
@@ -211,8 +213,12 @@ func (p *PROpen) Reworked(ctx context.Context, key domain.IssueKey, rawURL, summ
 	}
 	text := reworkText(ref.URL(), summary, verdict)
 	if project, err := runProject(p.d.Registry, run); err == nil && project.AutoMerge && p.d.Merger != nil {
+		pr, err := p.d.GH.View(ctx, ref.URL())
+		if err != nil {
+			return fmt.Errorf("cannot read the PR %s: %w", ref.URL(), err)
+		}
 		prCards{slack: p.d.Slack, ownerID: p.d.OwnerID}.redraw(ctx, run, repos[i], prCardReplaced, "")
-		return p.autoMerge(ctx, run, ref, mergeNote{text: text, quiet: testsAlone(project, ref.Repo)})
+		return p.autoMerge(ctx, run, ref, mergeNote{text: text, quiet: testsAlone(project, ref.Repo), headSHA: pr.HeadRefOID})
 	}
 	if err := p.postCard(ctx, run, ref, text); err != nil {
 		return err

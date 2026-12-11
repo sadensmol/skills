@@ -57,6 +57,7 @@ thread. A later reply goes to that new run, as any reply to an active run does.
 | `✅ PR ready: <url>` and `Auto merge is on: merging it now.`, with no buttons and no @mention, when `auto_merge` is on for the project. The service merges the PR at once; a failed merge is told as for a **Merge** click | the service | `autopilot pr <KEY> <url>` or `autopilot rework …` |
 | `⛔ <KEY> is stuck: deploy of <repo> failed: <job url>.` (or `failed: job was skipped.`) when the deploy job fails again after its rerun (*Deploy recovery*), or `… not live after <n> minutes.` when the deploy is not live within its `timeout_minutes` | the service | — |
 | A failed **Merge** click: `could not merge <url>: <error>`. A conflict with the base branch is no failure: the card shows `Merging once the run resolves the conflict with the base branch…`, and the service merges the PR when it is clean and green | the service | — |
+| `did not merge <url>: it has new review feedback`, when a merge waits and a new review or comment comes; the run gets the PR feedback line | the service | — |
 | `🧪 Test of <repo> is up: <url>`, with a **Stop test** button | the service | the owner's **Test** click |
 | `Did not start the test of <repo>: <repo> of <KEY> is under test on this device since <time>.`, with a **Stop it and start this test** button, or `The test of <repo> already runs since <time>. …` | the service | a **Test** click or a `test` message while the device runs a test |
 | `Test of <repo> failed: <error>. Log: <path>` | the service | a **Test** click |

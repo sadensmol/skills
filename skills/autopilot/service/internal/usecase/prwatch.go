@@ -55,7 +55,7 @@ type IPRGit interface {
 	View(ctx context.Context, prURL string) (gh.PullRequest, error)
 	ReviewComments(ctx context.Context, ref gh.PRRef) ([]gh.ReviewComment, error)
 	MergeMethod(ctx context.Context, ref gh.PRRef) (string, error)
-	Merge(ctx context.Context, prURL, method string) error
+	Merge(ctx context.Context, prURL, method, headSHA string) error
 	DeleteBranch(ctx context.Context, ref gh.PRRef, branch string) error
 }
 
@@ -230,8 +230,8 @@ func (w *PRWatch) pollPR(ctx context.Context, run domain.Run, repo domain.RunRep
 }
 
 // followUp sends the pointer line when the PR has feedback newer than the last one pointed at, or conflicts with its
-// base branch at a head commit not pointed at yet. A PR whose merge the owner wants is merged once it merges cleanly
-// and its checks passed. Both wait for the next poll while the run reworks the PR. The status of the session does not
+// base branch at a head commit not pointed at yet. A PR whose merge is wanted is merged once it merges cleanly and its
+// checks passed; new reviews or comments drop the wish, and the wish of an auto merge counts for its head commit only. Both wait for the next poll while the run reworks the PR. The status of the session does not
 // count: the inbox waiter of a run keeps it active, and the pointer goes to the inbox.
 func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunRepo, ref gh.PRRef, pr gh.PullRequest) error {
 	inline, err := w.d.GH.ReviewComments(ctx, ref)
@@ -241,14 +241,30 @@ func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunR
 	seen, _ := time.Parse(time.RFC3339, repo.Watch.LastCommentID)
 	newest := newestFeedback(pr, inline, seen)
 	conflict := pr.Conflicting() && pr.HeadRefOID != repo.Watch.ConflictSHA
-	merge := repo.MergeWanted && pr.ReadyToMerge()
+	unchecked := pr
+	unchecked.Checks = nil
+	feedback := !newestFeedback(unchecked, inline, seen).IsZero()
+	merge := repo.MergeWanted && pr.ReadyToMerge() && !feedback
+	if merge && repo.MergeWantedSHA != "" {
+		project, err := runProject(w.d.Registry, run)
+		if err != nil {
+			return err
+		}
+		merge = project.AutoMerge && repo.MergeWantedSHA == pr.HeadRefOID
+	}
 	watch := domain.PRWatch{State: prOpen, LastCommentID: repo.Watch.LastCommentID, ConflictSHA: repo.Watch.ConflictSHA, CheckedAt: w.d.Now()}
 	if !newest.IsZero() || conflict || merge {
 		if run.Phase != prPhase {
 			return nil
 		}
 		if merge {
+			repo.MergeWantedSHA = pr.HeadRefOID
 			return w.mergeWanted(ctx, run, repo, ref)
+		}
+		if repo.MergeWanted && feedback {
+			if err := w.dropWish(ctx, run, repo, fmt.Sprintf("did not merge %s: it has new review feedback", repo.PRURL)); err != nil {
+				return err
+			}
 		}
 		line := fmt.Sprintf("PR feedback on %s: run the follow-up loop; %s", repo.PRURL, strings.Join(feedbackCauses(pr, inline, seen, conflict), "; "))
 		if err := w.d.Waker.Deliver(ctx, run.IssueKey, line); err != nil {
@@ -272,18 +288,23 @@ func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunR
 func (w *PRWatch) mergeWanted(ctx context.Context, run domain.Run, repo domain.RunRepo, ref gh.PRRef) error {
 	method, err := w.d.GH.MergeMethod(ctx, ref)
 	if err == nil {
-		err = w.d.GH.Merge(ctx, repo.PRURL, method)
+		err = w.d.GH.Merge(ctx, repo.PRURL, method, repo.MergeWantedSHA)
 	}
 	if err == nil {
 		log.Info().Ctx(ctx).Msgf("merged %s of run %s as the owner wanted", repo.PRURL, run.IssueKey)
 		return nil
 	}
 	log.Warn().Ctx(ctx).Err(err).Msgf("cannot merge %s of run %s", repo.PRURL, run.IssueKey)
+	return w.dropWish(ctx, run, repo, fmt.Sprintf("could not merge %s: %s", repo.PRURL, err))
+}
+
+// dropWish forgets that the merge of a PR is wanted, brings the card's buttons back and tells the thread why.
+func (w *PRWatch) dropWish(ctx context.Context, run domain.Run, repo domain.RunRepo, why string) error {
 	if err := w.d.Runs.SetMergeWanted(ctx, run.IssueKey, repo.Repo, false, w.d.Now()); err != nil {
 		return fmt.Errorf("cannot drop the merge wish of %s in run %s: %w", repo.Repo, run.IssueKey, err)
 	}
 	prCards{slack: w.d.Slack, ownerID: w.d.OwnerID}.redraw(ctx, run, repo, "", "")
-	if err := w.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, slackpost.Escape(fmt.Sprintf("could not merge %s: %s", repo.PRURL, err))); err != nil {
+	if err := w.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, slackpost.Escape(why)); err != nil {
 		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 	}
 	if err := w.d.Runs.SetLastPostAt(ctx, run.IssueKey, w.d.Now()); err != nil {

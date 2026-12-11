@@ -298,10 +298,20 @@ ON CONFLICT (issue_key, repo) DO UPDATE SET
 
 // SetMergeWanted stores whether the PR watch merges a repo's PR once it can.
 func (r *Run) SetMergeWanted(ctx context.Context, key domain.IssueKey, repo string, wanted bool, now time.Time) error {
-	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET merge_wanted = ?, updated_at = ? WHERE issue_key = ? AND repo = ?`,
+	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET merge_wanted = ?, merge_wanted_sha = '', updated_at = ? WHERE issue_key = ? AND repo = ?`,
 		wanted, formatTime(now), key, repo)
 	if err != nil {
 		return fmt.Errorf("cannot store the merge wish of %s in run %s: %w", repo, key, err)
+	}
+	return requireAffected(result, fmt.Sprintf("repo %s of run %s", repo, key))
+}
+
+// SetAutoMergeWanted makes the PR watch merge a repo's PR once it can, but only at the head commit sha.
+func (r *Run) SetAutoMergeWanted(ctx context.Context, key domain.IssueKey, repo, sha string, now time.Time) error {
+	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET merge_wanted = 1, merge_wanted_sha = ?, updated_at = ? WHERE issue_key = ? AND repo = ?`,
+		sha, formatTime(now), key, repo)
+	if err != nil {
+		return fmt.Errorf("cannot store the auto merge wish of %s in run %s: %w", repo, key, err)
 	}
 	return requireAffected(result, fmt.Sprintf("repo %s of run %s", repo, key))
 }
@@ -390,7 +400,7 @@ func (r *Run) pendingDeployKeys(ctx context.Context) ([]domain.IssueKey, error) 
 func (r *Run) Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error) {
 	rows, err := r.db.QueryContext(ctx, `
 SELECT repo, red_base_sha, red_tests_sha, red_test_ids, red_qa_files, red_criteria_tests, red_reproofs, pr_url, pr_card_ts, pr_card_text, pr_state, pr_last_comment_id, pr_conflict_sha, pr_checked_at,
-    merge_wanted, branch, merge_sha, deploy_state, merged_at, deploy_retried_at
+    merge_wanted, merge_wanted_sha, branch, merge_sha, deploy_state, merged_at, deploy_retried_at
 FROM run_repo WHERE issue_key = ? ORDER BY repo`, key)
 	if err != nil {
 		return nil, fmt.Errorf("cannot list repos of run %s: %w", key, err)
@@ -403,7 +413,7 @@ FROM run_repo WHERE issue_key = ? ORDER BY repo`, key)
 		var ids, qaFiles, criteriaTests, reProofs string
 		if err := rows.Scan(&repo.Repo, &repo.RedBaseSHA, &repo.RedTestsSHA, &ids, &qaFiles, &criteriaTests, &reProofs,
 			&repo.PRURL, &repo.PRCard.TS, &repo.PRCard.Text, &repo.Watch.State, &repo.Watch.LastCommentID, &repo.Watch.ConflictSHA, &checkedAt,
-			&repo.MergeWanted, &repo.Merge.Branch, &repo.Merge.SHA, &repo.Merge.DeployState, &mergedAt, &retriedAt); err != nil {
+			&repo.MergeWanted, &repo.MergeWantedSHA, &repo.Merge.Branch, &repo.Merge.SHA, &repo.Merge.DeployState, &mergedAt, &retriedAt); err != nil {
 			return nil, fmt.Errorf("cannot read repo of run %s: %w", key, err)
 		}
 		if repo.RedTestIDs, err = decodeStrings(ids); err != nil {

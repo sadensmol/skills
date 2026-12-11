@@ -243,9 +243,14 @@ func (c *Client) MergeMethod(ctx context.Context, ref PRRef) (string, error) {
 	return "", fmt.Errorf("repo %s/%s allows no merge method", ref.Owner, ref.Repo)
 }
 
-// Merge merges a pull request with the method flag and deletes its branch on GitHub.
-func (c *Client) Merge(ctx context.Context, prURL, method string) error {
-	_, err := c.run(ctx, "pr", "merge", prURL, method, "--delete-branch")
+// Merge merges a pull request with the method flag and deletes its branch on GitHub. With a headSHA, GitHub refuses
+// the merge when the pull request has another head commit by then.
+func (c *Client) Merge(ctx context.Context, prURL, method, headSHA string) error {
+	args := []string{"pr", "merge", prURL, method, "--delete-branch"}
+	if headSHA != "" {
+		args = append(args, "--match-head-commit", headSHA)
+	}
+	_, err := c.run(ctx, args...)
 	return err
 }
 
