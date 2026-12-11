@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -213,6 +214,7 @@ type ResourceTestSuite struct {
 	waker  *fakeWaker
 	tests  *fakeTestSlot
 	steps  *socket.Steps
+	messages unanswered
 	closer   *fakeCloser
 	projects *fakeProjects
 	watch    *usecase.ResourceWatch
@@ -223,6 +225,7 @@ func TestResourceTestSuite(t *testing.T) {
 }
 
 func (s *ResourceTestSuite) SetupTest() {
+	s.messages.Store(0)
 	s.statusBase.SetupTest()
 	s.Require().NoError(s.runs.End(s.Ctx, statusRunKey, s.Clock.Now()))
 	s.device = &fakeDevice{sample: calmDevice, pids: map[string][]int{}, tools: map[string][]int{}}
@@ -898,7 +901,9 @@ func (s *ResourceTestSuite) TestARestartAnswersOnlyAfterTheRunningGateEnds() {
 	gate := s.runningGate(oldRunKey)
 	restarted := make(chan struct{})
 	answer := make(chan socket.Response, 1)
-	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", time.Minute, func() { close(restarted) })
+	restart := socket.NewRestartHandler(socket.RestartData{
+		Steps: s.steps, Tests: s.tests, Messages: &s.messages, Workspace: "acme", Limit: time.Minute, Restart: func() { close(restarted) },
+	})
 	go func() { answer <- restart(s.Ctx, socket.Request{Verb: socket.VerbRestart}) }()
 
 	select {
@@ -917,7 +922,9 @@ func (s *ResourceTestSuite) TestARestartAnswersOnlyAfterTheRunningGateEnds() {
 func (s *ResourceTestSuite) TestARestartIsRefusedWhileTheOwnerTestsTheApp() {
 	s.tests.set(true)
 	restarted := false
-	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", time.Minute, func() { restarted = true })
+	restart := socket.NewRestartHandler(socket.RestartData{
+		Steps: s.steps, Tests: s.tests, Messages: &s.messages, Workspace: "acme", Limit: time.Minute, Restart: func() { restarted = true },
+	})
 
 	resp := restart(s.Ctx, socket.Request{Verb: socket.VerbRestart})
 
@@ -930,7 +937,9 @@ func (s *ResourceTestSuite) TestARestartIsRefusedWhileTheOwnerTestsTheApp() {
 }
 
 func (s *ResourceTestSuite) TestAGateDuringARestartIsRefusedAndDoesNotRun() {
-	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", time.Minute, func() {})
+	restart := socket.NewRestartHandler(socket.RestartData{
+		Steps: s.steps, Tests: s.tests, Messages: &s.messages, Workspace: "acme", Limit: time.Minute, Restart: func() {},
+	})
 	s.Require().Equal(socket.CodeOK, restart(s.Ctx, socket.Request{Verb: socket.VerbRestart}).Code)
 
 	resp := s.lane(func(context.Context, socket.Request) socket.Response {
@@ -947,7 +956,9 @@ func (s *ResourceTestSuite) TestARestartThatWaitsTooLongIsCalledOffAndResumesThe
 	resumed := make(chan []domain.IssueKey, 1)
 	s.steps.OnCalledOff(func(keys []domain.IssueKey) { resumed <- keys })
 	restarted := false
-	restart := socket.NewRestartHandler(s.steps, s.tests, "acme", 200*time.Millisecond, func() { restarted = true })
+	restart := socket.NewRestartHandler(socket.RestartData{
+		Steps: s.steps, Tests: s.tests, Messages: &s.messages, Workspace: "acme", Limit: 200*time.Millisecond, Restart: func() { restarted = true },
+	})
 	answer := make(chan socket.Response, 1)
 	go func() { answer <- restart(s.Ctx, socket.Request{Verb: socket.VerbRestart}) }()
 	s.Eventually(func() bool {
@@ -1052,4 +1063,40 @@ func (s *ResourceTestSuite) TestARunOfAHighestProjectNeverWaitsForTheLane() {
 	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "qa", s.Clock.Now()))
 
 	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+}
+
+// unanswered counts the owner messages that a restart would lose.
+type unanswered struct{ atomic.Int32 }
+
+func (u *unanswered) Unanswered() int { return int(u.Load()) }
+
+func (s *ResourceTestSuite) TestRestart_WaitsForTheOwnersMessagesThatItWouldLose() {
+	s.messages.Store(1)
+	restarted := make(chan struct{})
+	answer := make(chan socket.Response, 1)
+	restart := socket.NewRestartHandler(socket.RestartData{
+		Steps: s.steps, Tests: s.tests, Messages: &s.messages, Workspace: "acme", Limit: time.Minute, Restart: func() { close(restarted) },
+	})
+	go func() { answer <- restart(s.Ctx, socket.Request{Verb: socket.VerbRestart}) }()
+
+	select {
+	case resp := <-answer:
+		s.FailNow("the restart answered while a message waited", resp.Output)
+	case <-time.After(300 * time.Millisecond):
+	}
+	s.messages.Store(0)
+	s.Equal(socket.CodeOK, (<-answer).Code)
+	<-restarted
+}
+
+func (s *ResourceTestSuite) TestRestart_IsCalledOffWhenAMessageStaysUnanswered() {
+	s.messages.Store(2)
+	restart := socket.NewRestartHandler(socket.RestartData{
+		Steps: s.steps, Tests: s.tests, Messages: &s.messages, Workspace: "acme", Limit: 200 * time.Millisecond, Restart: func() { s.Fail("restarted") },
+	})
+
+	resp := restart(s.Ctx, socket.Request{Verb: socket.VerbRestart})
+
+	s.Equal(socket.CodeError, resp.Code)
+	s.Contains(resp.Error, "2 owner message(s)")
 }

@@ -72,6 +72,12 @@ func StartChecks(ctx context.Context, lin ICheckLinear, slack IChannels, registr
 	return served, nil
 }
 
+// the harnesses that a session can run
+const (
+	harnessClaude   = "claude"
+	harnessOpenCode = "opencode"
+)
+
 const (
 	runFolder       = "run"
 	issueFile       = "issue.md"
@@ -80,6 +86,9 @@ const (
 	maxSessionTitle = 50
 	// controlSession is the name of the control room session; run sessions sit right after it, at the top.
 	controlSession = "auto main"
+	// openCodeEnv gives an OpenCode run session background subagents, and with --auto the no permissions mode that Claude
+	// Code gets from its flag: it overrides every permission rule of the owner's OpenCode config.
+	openCodeEnv = `AUTOPILOT_HARNESS=opencode OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true OPENCODE_PERMISSION='{"*":"allow"}'`
 	stuckNote      = "%s is stuck: %s. Fix it, then reply `retry` in this thread; a restart of the service retries it too."
 	// restartLine tells a resumed or still living run session to go on from its run log.
 	restartLine = "autopilot restarted %s: continue the run"
@@ -165,6 +174,8 @@ type RunStarterData struct {
 	ClaudeProjects string
 	// NewID makes the id of a new Claude Code session.
 	NewID func() string
+	// OpenCodeSession finds the newest OpenCode session of a folder, which a new run session resumes; empty when none.
+	OpenCodeSession func(ctx context.Context, dir string) (string, error)
 }
 
 // RunStarter makes a run's worktrees and starts its session.
@@ -200,6 +211,8 @@ type watch struct {
 type startState struct {
 	worktrees []madeWorktree
 	sessionID string
+	// resume continues the old OpenCode conversation of the run; a first start never does.
+	resume bool
 }
 
 // Start makes one worktree per repo on the issue's branch, then the run session. On a failure it undoes what it made
@@ -257,10 +270,17 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	if err != nil {
 		return fmt.Errorf("cannot select the run harness: %w", err)
 	}
-	var agentSession, command string
+	var agentSession, command, resumed string
+	if harness == harnessOpenCode && made.resume {
+		if resumed, err = s.d.OpenCodeSession(ctx, base); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot find the OpenCode session of run %s: it starts with a new one", run.IssueKey)
+		}
+	}
 	switch {
-	case harness == "opencode":
-		command = fmt.Sprintf("AUTOPILOT_HARNESS=opencode opencode --auto --prompt '/autopilot run %s'", run.IssueKey)
+	case resumed != "":
+		command = fmt.Sprintf("%s opencode --auto --session %s", openCodeEnv, resumed)
+	case harness == harnessOpenCode:
+		command = fmt.Sprintf("%s opencode --auto --prompt '/autopilot run %s'", openCodeEnv, run.IssueKey)
 	case s.hasTranscript(ctx, run.AgentSession):
 		agentSession = run.AgentSession
 		command = fmt.Sprintf("claude --dangerously-skip-permissions --resume %s '%s'", agentSession, fmt.Sprintf(restartLine, run.IssueKey))
@@ -285,6 +305,13 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	}
 	if err := s.d.Sessions.SetContext(ctx, made.sessionID, issue.URL); err != nil {
 		return fmt.Errorf("cannot set the session context: %w", err)
+	}
+	if resumed != "" {
+		// opencode ignores --prompt with --session, so the restart line goes through the inbox
+		run.WorktreeBase = base
+		if err := s.d.Inbox.Put(run, fmt.Sprintf(restartLine, run.IssueKey)); err != nil {
+			return err
+		}
 	}
 	s.wg.Add(1)
 	go s.watchSession(watch{run: run, sessionID: made.sessionID, harness: harness})
@@ -313,7 +340,7 @@ func (s *RunStarter) wake(ctx context.Context, run domain.Run) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("cannot detect the harness of run %s: %w", run.IssueKey, err)
 	}
-	if harness == "claude" {
+	if harness == harnessClaude {
 		text, err := s.d.Sessions.Text(ctx, run.SessionID)
 		if err != nil {
 			return false, fmt.Errorf("cannot read session %s of run %s: %w", run.SessionID, run.IssueKey, err)
@@ -329,8 +356,8 @@ func (s *RunStarter) wake(ctx context.Context, run domain.Run) (bool, error) {
 }
 
 // Revive starts the session of an active run again when the run has no live session: it died, or it never got a
-// terminal. The worktrees and the phase stay; the new session resumes the old Claude Code conversation when its
-// transcript exists, and continues from the run log. It is false, and does
+// terminal. The worktrees and the phase stay; the new session resumes the old conversation of its harness when there
+// is one, and continues from the run log. It is false, and does
 // nothing, when the session lives. A failed start asks the owner for help again and keeps the run.
 func (s *RunStarter) Revive(ctx context.Context, run domain.Run, product config.Project) (bool, error) {
 	s.mu.Lock()
@@ -353,7 +380,7 @@ func (s *RunStarter) revive(ctx context.Context, run domain.Run, product config.
 		}
 	}
 	log.Info().Ctx(ctx).Msgf("starting the run session of %s again", run.IssueKey)
-	var made startState
+	made := startState{resume: true}
 	if err := s.launch(ctx, run, product, &made); err != nil {
 		s.undo(ctx, made)
 		s.stuck(ctx, run, err.Error())
@@ -421,6 +448,7 @@ func (s *RunStarter) ReviveStuck(ctx context.Context, products map[string]config
 			log.Error().Ctx(ctx).Err(err).Msg("cannot list the runs to revive")
 			return
 		}
+		s.closeForeign(ctx, runs)
 		for _, run := range runs {
 			// a paused run gets its session and its resume line only when the pause ends: a line now would wake it into
 			// the pause, and a new session would start a step the pause refuses
@@ -454,13 +482,44 @@ func (s *RunStarter) ReviveStuck(ctx context.Context, products map[string]config
 	}()
 }
 
+// closeForeign closes the run sessions that run another harness than the control room, so each run goes on in the
+// harness of the control room: a working run at once, another run when a line arrives for it.
+func (s *RunStarter) closeForeign(ctx context.Context, runs []domain.Run) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	control, err := s.d.Sessions.SessionByName(ctx, s.d.AgtermWorkspace, controlSession)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msg("cannot find the control room to compare the harness of the runs")
+		return
+	}
+	want, err := s.d.Sessions.Harness(ctx, control)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msg("cannot detect the harness of the control room")
+		return
+	}
+	for _, run := range runs {
+		if run.SessionID == "" {
+			continue
+		}
+		have, err := s.d.Sessions.Harness(ctx, run.SessionID)
+		if err != nil || have == want {
+			continue
+		}
+		if err := s.d.Sessions.Close(ctx, run.SessionID); err != nil {
+			log.Error().Ctx(ctx).Err(err).Msgf("cannot close the %s session of run %s", have, run.IssueKey)
+			continue
+		}
+		log.Info().Ctx(ctx).Msgf("closed the %s session of run %s: the control room runs %s", have, run.IssueKey, want)
+	}
+}
+
 // watchSession waits for the session to get a terminal, then answers the start dialogs.
 // It runs after Start returned, so a sleeping Mac never blocks intake.
 func (s *RunStarter) watchSession(w watch) {
 	defer s.wg.Done()
 	ctx := s.d.Background
 	realized, err := s.waitRealized(ctx, w)
-	if err == nil && realized && w.harness == "claude" {
+	if err == nil && realized && w.harness == harnessClaude {
 		err = s.answerDialog(ctx, w.sessionID)
 	}
 	if (err == nil && realized) || ctx.Err() != nil {

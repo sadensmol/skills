@@ -6,16 +6,24 @@ the calling one, attached to agterm-server in the box. The box image is
 built from `remote/` in this skill; it holds no secret. Logins, workspaces and the box's own Docker data
 live on an encrypted disk inside the box, opened with a passphrase that only the owner types.
 
-`remote` detects the harness in the calling session's pane. OpenCode callers start
-OpenCode in the box; Claude Code callers start Claude Code. The image includes both.
-An existing `auto main` with a different harness stops the command with a clear error.
-Stop that control room before changing harnesses. The box records its choice in
-`.workspace/autopilot/harness`; reconnects keep it. `remote.yaml` records it for skill sync.
+**The harness of the box.** `remote --harness opencode` starts the box on OpenCode, and
+`--harness claude` on Claude Code, from either caller. Without the option, an OpenCode caller
+starts OpenCode, a box that uses OpenCode stays on it, and everything else is Claude Code. The
+owner's words ("start the remote on OpenCode") mean the option. The image includes both
+harnesses; a box without OpenCode installs it. When `auto main` runs the other harness, `remote`
+moves it: a box session `autopilot switch` prepares and checks everything first, then stops the
+old control room and becomes `auto main`. The old one keeps running when a check fails. The new
+service moves every run to the new harness: a working run at once, from its run log; a run that
+waits for a person when a line arrives for it. The box records its choice in
+`.workspace/autopilot/harness`, and `remote.yaml` records it for this Mac.
 
 For OpenCode, the transfer uses `~/.agents/skills` and `~/.config/opencode`, including
 commands, agents, config, and standing instructions. It runs `harness/opencode/install.sh`
 and rewrites Mac paths. Skill sync uses those same locations and skips Claude plugins.
-The owner signs in with `opencode auth login` inside the box. OpenCode config and provider
+In autopilot, OpenCode runs in no permissions mode (`--auto` and `OPENCODE_PERMISSION='{"*":"allow"}'`):
+the control room of the box, and every run session, here and in the box. It overrides the
+permission rules of the owner's OpenCode config. The owner signs in to the provider of the default model inside the box, with a headless (device
+code) method: a browser on the Mac cannot reach the box. OpenCode config and provider
 credentials stay on the encrypted disk. The Mac does not copy its provider auth store.
 The remaining references to Claude files and plugins below apply to Claude Code callers.
 
@@ -53,7 +61,7 @@ A box session marked `"ended": true` is gone: it never counts as the running `au
 
 ## Remote
 
-`remote [--size SIZE]` is the one verb the owner needs, the first time and every time after. Run it from a
+`remote [--harness claude|opencode] [--size SIZE]` is the one verb the owner needs, the first time and every time after. Run it from a
 Mac session whose cwd is inside the workspace folder.
 
 **A workspace has one remote, so `remote` takes no host (MUST FOLLOW).** Never ask for one and never pass
@@ -115,12 +123,12 @@ Run it like this:
 2. Run the script as a `run-background-shell` and wait for its exit; it waits for the owner in the session:
 
    ```bash
-   bash <this-skill-dir>/scripts/remote.sh [--size SIZE] [--force] [--alias NAME]
+   bash <this-skill-dir>/scripts/remote.sh [--harness claude|opencode] [--size SIZE] [--force] [--alias NAME]
    ```
 
 3. **When the output shows the box session, tell the owner in one line:** the session `auto main` (or
-   `autopilot sync`) is open right after this one; type the disk passphrase there when it asks, then
-   follow the Claude and GitHub sign-ins.
+   `autopilot sync`, `autopilot switch`) is open right after this one; type the disk passphrase there when it asks, then
+   follow the sign-ins (Claude or OpenCode, and GitHub).
 4. A failure prints `remote: <reason>` (or a `remote-setup:` line). Show it and stop. When it refuses
    because autopilot runs for this workspace on the Mac, ask the user before you stop that service.
 5. **Report** in two lines: `auto main` runs in the box, shown here as the session of the last line
@@ -226,6 +234,8 @@ The image holds only what needs root or a system service; every step of the owne
 
 - `autopilot-disk` (root, through sudo) — open, close and report the encrypted disk.
 - `autopilot-lock` — close every session that works on the disk, stop the box's Docker, close the disk.
+- `autopilot-watch` (a systemd user service, installed by `box-session.sh`) — the watchdog of `auto main`, the
+  supervisor and the service (`control-room.md` → *Watchdog*).
 - `autopilot-oom-guard` (root, a system service) — **out of memory, the kernel ends a task, never a control
   room (MUST FOLLOW).** It keeps every `auto main` harness (`claude /autopilot`, `opencode --prompt /autopilot`)
   and the service (`autopilot supervise`, `autopilot serve`) at `oom_score_adj` -1000, and gives each of their

@@ -146,16 +146,14 @@ func (b *RunInbox) wake(ctx context.Context, run domain.Run) error {
 	if err != nil {
 		return err
 	}
-	if harness == "claude" {
-		screen, err := b.d.Sessions.Text(ctx, run.SessionID)
-		if err != nil {
-			return err
-		}
-		if !agterm.Ready(screen) {
-			return nil
-		}
+	screen, err := b.d.Sessions.Text(ctx, run.SessionID)
+	if err != nil {
+		return err
 	}
-	woke, err := typeWakeLine(ctx, b.d.Sessions, run.SessionID, fmt.Sprintf(runWakeLine, run.IssueKey))
+	if (harness == harnessClaude && !agterm.Ready(screen)) || (harness == harnessOpenCode && !agterm.Idle(screen)) {
+		return nil
+	}
+	woke, err := typeLine(ctx, b.d.Sessions, run.SessionID, fmt.Sprintf(runWakeLine, run.IssueKey))
 	if err != nil {
 		return err
 	}

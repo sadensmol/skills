@@ -97,9 +97,9 @@ type IWakeSessions interface {
 	Type(ctx context.Context, sessionID, text string) error
 }
 
-// typeWakeLine types the wake line into a session whose input box is empty; the owner's draft is never mixed in.
+// typeLine types one line into a session whose input box is empty; the owner's draft is never mixed in.
 // It is false when the input holds a draft.
-func typeWakeLine(ctx context.Context, sessions IWakeSessions, sessionID, line string) (bool, error) {
+func typeLine(ctx context.Context, sessions IWakeSessions, sessionID, line string) (bool, error) {
 	screen, err := sessions.Text(ctx, sessionID)
 	if err != nil {
 		return false, err

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# remote.sh [--size SIZE] [--force] [--alias NAME] — `/autopilot remote` on the Mac: bring this workspace's
+# remote.sh [--harness claude|opencode] [--size SIZE] [--force] [--alias NAME] — `/autopilot remote` on the Mac: bring this workspace's
 # autopilot up in its remote box, in ONE agterm-server session of the box that is attached here, right
 # after the calling session. The calling session is never touched and no window opens.
 #   1. The box answers over ssh, else remote-setup.sh installs it; agterm-server runs in it.
@@ -7,22 +7,25 @@
 #      its command: disk passphrase and sign-ins typed by the owner there, then the workspace, repos,
 #      skills, plugins and checks, then the caller's harness in that same session (`auto main`).
 #      When `auto main` already runs, a short `autopilot sync` session does the same without starting an agent, and
-#      `auto main` is attached instead.
+#      `auto main` is attached instead. When it runs the other harness, an `autopilot switch` session prepares
+#      everything first, then stops that control room and becomes `auto main` on the new harness.
 #   3. This script sends the data the box cannot read from the Mac (manifest, .workspace/, skills and
 #      commands that are not in a git repo, the router routes files) once the session reports `connected`.
 # A workspace has one remote, so it takes no host: the box comes from .workspace/autopilot/remote.yaml, else
 # from --alias, else from the one `# autopilot-remote` block of ~/.ssh/config, which remote setup writes.
+# The harness is --harness, else OpenCode when the caller is OpenCode or the box already uses it, else Claude Code.
 # --force moves .workspace/ in again (the box keeps a backup). Last line: `AUTO_MAIN=<local session id>`.
 set -euo pipefail
 
 die() { echo "remote: $*" >&2; exit 1; }
 
-alias="" size="" force=0
+alias="" size="" force=0 harness=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --alias) alias="${2:?--alias needs a value}"; shift 2 ;;
     --size) size="${2:?--size needs a value}"; shift 2 ;;
     --force) force=1; shift ;;
+    --harness) harness="${2:?--harness needs a value}"; shift 2 ;;
     -*) die "unknown option $1" ;;
     *) die "it takes no ssh host: a workspace has one remote (remote.yaml, else the box of remote setup)" ;;
   esac
@@ -30,11 +33,7 @@ done
 [ -z "$size" ] || [[ "$size" =~ ^[0-9]+[MGT]$ ]] || die "the size must look like 100G"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-harness="$(bash "$here/harness.sh")" || exit 1
-agent_home="$HOME/.claude" skills_source="$HOME/.claude/skills"
-if [ "$harness" = opencode ]; then
-  agent_home="$HOME/.config/opencode" skills_source="$HOME/.agents/skills"
-fi
+case "$harness" in ""|claude|opencode) ;; *) die "--harness must be claude or opencode" ;; esac
 ctl="${AGTERMCTL:-agtermctl}"
 command -v "$ctl" >/dev/null || die "agtermctl is not on PATH"
 [ -n "${AGTERM_SESSION_ID:-}" ] && [ -n "${AGTERM_WINDOW_ID:-}" ] || die "run it in an agterm session"
@@ -62,7 +61,15 @@ if [ -f "$remote_file" ]; then
   [ -z "$alias" ] || [ "$alias" = "$had" ] || die "this workspace already has the remote $had: remove $remote_file to move it"
   alias="$had"
   host="$(yaml_value ssh_host)"
+  # a box on OpenCode stays there, whichever harness asks for it
+  if [ -z "$harness" ] && [ "$(yaml_value harness)" = opencode ]; then harness=opencode; fi
 fi
+[ -n "$harness" ] || harness="$(bash "$here/harness.sh")" || exit 1
+agent_home="$HOME/.claude" skills_source="$HOME/.claude/skills"
+if [ "$harness" = opencode ]; then
+  agent_home="$HOME/.config/opencode" skills_source="$HOME/.agents/skills"
+fi
+[ -d "$skills_source" ] || die "there are no skills for $harness on this Mac: $skills_source is missing"
 if [ -z "$alias" ]; then
   blocks="$(sed -n 's/^# autopilot-remote \(.*\) begin$/\1/p' "$HOME/.ssh/config" 2>/dev/null || true)"
   [ -n "$blocks" ] || die "no box yet: run /autopilot remote setup <ssh-host> first"
@@ -340,18 +347,21 @@ for old in $(B "$bctl tree --json" | jq -r --arg ws "$ws" --arg n "$failed_name"
   B "$bctl session close --target $old" >/dev/null 2>&1 || true
 done
 main_id="$(box_session_id "auto main")"
-if [ -n "$main_id" ]; then
-  running_harness="$(B "cat '$dest/.workspace/autopilot/harness' 2>/dev/null || echo claude")"
-  [ "$running_harness" = "$harness" ] || die "auto main already uses $running_harness: stop that control room before switching to $harness"
+if [ -z "$main_id" ]; then
+  mode=main name="auto main"
+elif [ "$(B "cat '$dest/.workspace/autopilot/harness' 2>/dev/null || echo claude")" = "$harness" ]; then
+  mode=sync name="autopilot sync"
+else
+  mode=switch name="autopilot switch"
+  echo "   auto main moves to $harness"
 fi
-if [ -n "$main_id" ]; then mode=sync name="autopilot sync"; else mode=main name="auto main"; fi
 token="$(openssl rand -hex 8)"  # pragma: allowlist secret
 b64="$(base64 < "$here/box-session.sh" | tr -d '\n')"
 echo "== box session \"$name\": the owner answers its prompts (disk passphrase, sign-ins) there"
 # shellcheck disable=SC2016
-rid="$(B "bash -s -- $(printf '%q ' "$b64" "$ws" "$name" "$mode" "$token" "$size" "$harness")" <<'EOS' | jq -r '.result.id'
-b64="$1" ws="$2" name="$3" mode="$4" token="$5" size="${6:-}" harness="$7"
-cmd="bash -c \"\$(printf %s $b64 | base64 -d)\" box-session $(printf '%q ' "$mode" "$ws" "$token" "$size" "$harness")"
+rid="$(B "bash -s -- $(printf '%q ' "$b64" "$ws" "$name" "$mode" "$token" "$size" "$harness" "$main_id")" <<'EOS' | jq -r '.result.id'
+b64="$1" ws="$2" name="$3" mode="$4" token="$5" size="${6:-}" harness="$7" old_main="${8:-}"
+cmd="bash -c \"\$(printf %s $b64 | base64 -d)\" box-session $(printf '%q ' "$mode" "$ws" "$token" "$size" "$harness" "$old_main")"
 "$HOME/.local/bin/agtermctl" session new --workspace-name "$ws" --create-workspace --cwd "$HOME" --name "$name" \
   --no-select --json --command "zsh -lc $(printf %q "$cmd")"
 EOS
@@ -359,6 +369,13 @@ EOS
 [ -n "$rid" ] && [ "$rid" != null ] || die "cannot start the box session"
 local_id="$(attach "$rid")"
 echo "   shown here as agterm://session/$local_id"
+# follow.sh closes every row of the box workspace when the session of remote-session.json ends
+session_file="$W/.workspace/autopilot/remote-session.json"
+record_main() {
+  (umask 077; jq -n --arg a "$alias" --arg r "$1" --arg after "$AGTERM_SESSION_ID" \
+    '{box_alias: $a, box_session_id: $r, after: $after}' > "$session_file")
+}
+[ "$mode" != switch ] || record_main "$rid"
 
 box_agent_home="\$HOME/.claude"
 [ "$harness" != opencode ] || box_agent_home="\$HOME/.config/opencode"
@@ -409,7 +426,7 @@ for _ in $(seq 1440); do
         fi
         # agterm-server's agent hooks go into ~/.claude, which is on the open disk now
         "$ctl" server install "$alias" >/dev/null 2>&1 || echo "   note: agterm-server's agent hooks are still incomplete"
-        tar -C "$data" -cf - . | B "tar -C $inc -xf - --warning=no-unknown-keyword --no-same-owner && touch $inc/ready" \
+        COPYFILE_DISABLE=1 tar -C "$data" --no-xattrs --no-mac-metadata -cf - . | B "tar -C $inc -xf - --warning=no-unknown-keyword --no-same-owner && touch $inc/ready" \
           || die "cannot send the data to the box"
         echo "   data sent"
         sent=1
@@ -418,6 +435,10 @@ for _ in $(seq 1440); do
       # the box reset its skill mirrors to origin: this Mac's uncommitted and unpushed skill work goes in
       # again before the box checks the skills
       if [ "$skills_sent" = 0 ]; then
+        # a box whose disk was closed could not send its edits before: they come to this Mac first, or they block
+        # the way to the box
+        (cd "$W" && AUTOPILOT_HARNESS="$harness" AGT_SOCKET="${AGTERM_SOCKET:-}" bash "$here/sync-skills.sh" --confirm-in "$AGTERM_SESSION_ID") \
+          || echo "   note: the box's skill edits are not on this Mac"
         (cd "$W" && AUTOPILOT_HARNESS="$harness" bash "$here/sync-skills.sh" --to-box) \
           || echo "   note: this Mac's skill edits are not all in the box: run /autopilot remote sync-skills"
         B "touch $inc/skills-sent" || die "cannot tell the box that the skill edits are sent"
@@ -427,6 +448,7 @@ for _ in $(seq 1440); do
   esac
   sleep 5
 done
+[ "$mode" != switch ] || [ "$s" = done ] || record_main "$main_id"
 case "$s" in
   done) ;;
   failed)
@@ -447,10 +469,10 @@ if [ "$mode" = sync ]; then
   local_id="$(attach "$main_id")"
 else
   main_id="$rid"
+  [ "$mode" != switch ] || L session rename "auto main" --target "$local_id" >/dev/null 2>&1 || true
 fi
 # follow.sh shows every session of the box workspace here, now and after each start of agterm (reattach.sh)
-(umask 077; jq -n --arg a "$alias" --arg r "$main_id" --arg after "$AGTERM_SESSION_ID" \
-  '{box_alias: $a, box_session_id: $r, after: $after}' > "$W/.workspace/autopilot/remote-session.json")
+record_main "$main_id"
 nohup bash "$here/follow.sh" "$W" >> "$W/.workspace/autopilot/follow.log" 2>&1 < /dev/null &
 echo "   every session of the box workspace is shown here as it starts (follow.sh, pid $!)"
 echo "== auto main runs in the box"

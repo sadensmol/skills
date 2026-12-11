@@ -39,6 +39,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/shell"
 	"github.com/sadensmol/autopilot/internal/slackpost"
 	"github.com/sadensmol/autopilot/internal/testslot"
+	"github.com/sadensmol/autopilot/internal/transcript"
 	"github.com/sadensmol/autopilot/internal/tunnel"
 	"github.com/sadensmol/autopilot/internal/usecase"
 	"github.com/sadensmol/autopilot/internal/voice"
@@ -129,6 +130,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		AgtermWorkspace: registry.AgtermWorkspace,
 		Sessions:        agtermClient,
 		Projects:        projects,
+		ClaudeTokens: func(session string) (int, error) {
+			return transcript.ClaudeTokens(claudeProjects(), session)
+		},
 		Tick:            controlQueueTick,
 		Now:             timeNow,
 	})
@@ -169,6 +173,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		DialogAttempts:   dialogAttempts,
 		ClaudeProjects:   claudeProjects(),
 		NewID:            uuid.NewString,
+		OpenCodeSession:  transcript.OpenCodeSession,
 	})
 	defer func() {
 		// the watches end with starterCtx; a serve that fails earlier must stop them before the store closes
@@ -245,9 +250,17 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			}
 		}
 	})
-	mux.Register(socket.VerbRestart, socket.NewRestartHandler(steps, testSlots, registry.AgtermWorkspace, restartDrainLimit, func() {
-		// the answer reaches the caller before serve stops and closes its connections
-		time.AfterFunc(restartAnswerGrace, func() { stopServe(errRestartRequested) })
+	testReplies := new(startingIntake)
+	mux.Register(socket.VerbRestart, socket.NewRestartHandler(socket.RestartData{
+		Steps:     steps,
+		Tests:     testSlots,
+		Messages:  testReplies,
+		Workspace: registry.AgtermWorkspace,
+		Limit:     restartDrainLimit,
+		Restart: func() {
+			// the answer reaches the caller before serve stops and closes its connections
+			time.AfterFunc(restartAnswerGrace, func() { stopServe(errRestartRequested) })
+		},
 	}))
 	mux.Register(socket.VerbResume, socket.NewResumeHandler(status))
 	mux.Register(socket.VerbPost, socket.NewPostHandler(status))
@@ -408,7 +421,6 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Guard:    asks,
 		Now:      timeNow,
 	})))
-	testReplies := new(startingIntake)
 	mux.Register(socket.VerbTestAnswer, socket.NewTestAnswerHandler(testReplies))
 	mux.Register(socket.VerbTestBug, socket.NewTestBugHandler(testReplies))
 	mux.Register(socket.VerbRequestAnswer, socket.NewRequestAnswerHandler(testReplies))
@@ -612,6 +624,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			log.Error().Err(err).Msg("the stall watch stopped with an error")
 		}
 	}()
+	go intake.RunReminders(ctx, remindTick)
 	// the open requests live in memory: a restart hands the undecided ones to the control room again
 	go func() {
 		if err := intake.RecoverRequests(ctx); err != nil {
@@ -650,6 +663,15 @@ type startingIntake struct {
 var errIntakeStarting = errors.New("the service is still starting: try again in a minute")
 
 var errRestartRequested = errors.New("restart requested")
+
+// Unanswered is 0 before the intake exists: no message is taken yet.
+func (s *startingIntake) Unanswered() int {
+	intake := s.intake.Load()
+	if intake == nil {
+		return 0
+	}
+	return intake.Unanswered()
+}
 
 func (s *startingIntake) AnswerTestReply(ctx context.Context, id int64, answer string) error {
 	intake := s.intake.Load()
@@ -751,6 +773,8 @@ const (
 	stallCPUBudget = 30 * time.Second
 	// stallMaxRestarts is how many restarts in a row with no progress come before the owner is asked.
 	stallMaxRestarts = 3
+	// remindTick is the pause between two looks for messages that the control room left undecided.
+	remindTick = time.Minute
 	// controlQueueTick is the pause between two looks at the control room for the next queued line.
 	controlQueueTick = 3 * time.Second
 	// resourceTick is one minute, the window of the load average that the resource watch reads.

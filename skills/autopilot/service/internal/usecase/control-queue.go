@@ -18,6 +18,9 @@ import (
 const (
 	// controlBusy is the agent status of a control room that works on a line.
 	controlBusy = "active"
+	// busyWait is how long a line with no waiter waits for the end of a turn; after it the wake line goes into the
+	// turn, since a long turn would hold the owner's messages.
+	busyWait = 3 * time.Minute
 )
 
 // IControlQueueSessions finds the control room session, and reads and types into it for the wake line.
@@ -37,6 +40,8 @@ type ControlQueueData struct {
 	AgtermWorkspace string
 	Sessions        IControlQueueSessions
 	Projects        IControlProjects
+	// ClaudeTokens reads the context size of a Claude Code session.
+	ClaudeTokens func(session string) (int, error)
 	// Tick is the pause between two looks for lines that wait with no waiter.
 	Tick time.Duration
 	Now  func() time.Time
@@ -52,6 +57,7 @@ type ControlQueue struct {
 	seq     int
 	room    *waitRoom
 	wokeAt  time.Time
+	trim    trimState
 }
 
 type controlLine struct {
@@ -66,12 +72,16 @@ func NewControlQueue(d ControlQueueData) *ControlQueue {
 }
 
 // Send queues a line of the project of a Slack channel for the control room and wakes its waiter. It fails only when
-// the control room session does not exist.
+// the control room session does not exist. A line that waits already is not queued twice.
 func (q *ControlQueue) Send(ctx context.Context, project, line string) error {
 	if _, err := q.d.Sessions.SessionByName(ctx, q.d.AgtermWorkspace, controlSession); err != nil {
 		return fmt.Errorf("cannot find the control room session: %w", err)
 	}
 	q.mu.Lock()
+	if slices.ContainsFunc(q.pending, func(l controlLine) bool { return l.text == line }) {
+		q.mu.Unlock()
+		return nil
+	}
 	q.seq++
 	q.pending = append(q.pending, controlLine{project: project, seq: q.seq, at: q.d.Now(), text: line})
 	q.mu.Unlock()
@@ -121,6 +131,7 @@ func (q *ControlQueue) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			q.Pump(ctx)
+			q.Trim(ctx)
 		}
 	}
 }
@@ -148,10 +159,10 @@ func (q *ControlQueue) Pump(ctx context.Context) {
 		log.Warn().Ctx(ctx).Err(err).Msg("cannot read the state of the control room")
 		return
 	}
-	if state.Status == controlBusy {
+	if state.Status == controlBusy && now.Sub(oldest.at) < busyWait {
 		return
 	}
-	woke, err := typeWakeLine(ctx, q.d.Sessions, control, controlWakeLine)
+	woke, err := typeLine(ctx, q.d.Sessions, control, controlWakeLine)
 	if err != nil {
 		log.Error().Ctx(ctx).Err(err).Msg("cannot type the wake line into the control room")
 		return

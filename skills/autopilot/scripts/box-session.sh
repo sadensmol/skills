@@ -1,5 +1,5 @@
 #!/bin/bash
-# box-session.sh MODE WORKSPACE TOKEN [SIZE] — the box side of `/autopilot remote`. remote.sh sends this file
+# box-session.sh MODE WORKSPACE TOKEN [SIZE] [HARNESS] [OLD_MAIN] — the box side of `/autopilot remote`. remote.sh sends this file
 # as the command of a new agterm-server session in the box, so it is never stored there, and the owner
 # watches and answers it in that session.
 #   1. Open the encrypted disk (the owner types the passphrase; SIZE for a new disk) and link the logins
@@ -8,12 +8,13 @@
 #   3. Move the workspace in when the box lacks it, mirror the repos, install the Mac's skills and plugins,
 #      run the skills repo's harness settings installer,
 #      rewrite Mac paths, check the settings and the secret keys (names only), trust the folder.
-#   4. MODE main: run the caller's harness in the workspace folder, in this session. MODE sync: end.
+#   4. MODE main: run the harness in the workspace folder, in this session. MODE sync: end. MODE switch: stop
+#      the control room OLD_MAIN, which runs the other harness, then go on as MODE main.
 # ~/.autopilot-remote-TOKEN (outside the disk, so it works before the disk opens) tells the Mac the stage:
 # connected, done or failed. On a failure the session keeps a shell open, so the owner reads what is NOT READY.
 set -uo pipefail
 
-mode="${1:?mode}" ws="${2:?workspace}" token="${3:?token}" size="${4:-}" harness="${5:-claude}"  # pragma: allowlist secret
+mode="${1:?mode}" ws="${2:?workspace}" token="${3:?token}" size="${4:-}" harness="${5:-claude}" old_main="${6:-}"  # pragma: allowlist secret
 case "$harness" in claude|opencode) ;; *) echo "box: invalid harness" >&2; exit 1 ;; esac
 export AUTOPILOT_HARNESS="$harness"
 dest="$HOME/workspaces/$ws"
@@ -62,6 +63,13 @@ mkdir -p /secure/home/.ssh && chmod 700 /secure/home/.ssh
 link_into_disk "$HOME/.ssh" /secure/home/.ssh
 echo "   open"
 
+if [ "$harness" = opencode ] && ! command -v opencode >/dev/null; then
+  echo "== OpenCode is missing: installing it"
+  npm install -g --silent --prefix "$HOME/.local" opencode-ai >/dev/null || die "cannot install OpenCode"
+  export PATH="$HOME/.local/bin:$PATH"
+fi
+[ "$harness" != opencode ] || opencode --version >/dev/null 2>&1 || die "OpenCode does not run in the box"
+
 echo "== sign-ins"
 if [ "$harness" = claude ]; then
   if ! claude auth status --json 2>/dev/null | jq -e '.loggedIn == true' >/dev/null; then
@@ -73,7 +81,7 @@ if ! gh auth status >/dev/null 2>&1; then
   gh auth login --hostname github.com --git-protocol https --web </dev/null || die "the GitHub sign-in did not finish"
 fi
 gh auth setup-git >/dev/null
-echo "   $harness and GitHub signed in"
+if [ "$harness" = claude ]; then echo "   Claude and GitHub signed in"; else echo "   GitHub signed in"; fi
 
 agent_home="$HOME/.claude"
 [ "$harness" != opencode ] || agent_home="$HOME/.config/opencode"
@@ -160,12 +168,31 @@ while IFS=$'\t' read -r kind a b c; do
   esac
 done <<<"$manifest"
 
+# file by file: ~/.claude is a link onto the disk, which a recursive copy would not enter
+if [ -d "$inc/home" ]; then
+  (cd "$inc/home" && find . -type f) | while read -r f; do
+    mkdir -p "$(dirname "$HOME/$f")" && cp "$inc/home/$f" "$HOME/$f"
+  done
+fi
+mac_home="$(field mac_home)" mac_ws="$(field mac_workspace)"
+# before any installer runs, which else adds the box's paths beside the Mac's; the installer writes real paths
+if [ "$harness" = opencode ]; then
+  for f in "$agent_home"/*.json "$agent_home"/*.jsonc; do
+    [ -f "$f" ] || continue
+    while IFS=$'\t' read -r _ from to; do
+      sed -i "s|$from|$to|g" "$f"
+    done < <(awk -F'\t' '$1 == "path" { print length($2) "\t" $2 "\t" $3 }' <<<"$manifest" | sort -rn)
+    sed -i -e "s|$mac_home/|$HOME/|g" -e "s|$dest/|$(readlink -f "$dest")/|g" "$f"
+  done
+fi
+
 # the mirrors now hold origin only: the Mac sends its uncommitted and unpushed skill work (sync-skills --to-box)
 # before the skills are checked, so a skill that exists only on the Mac is not reported missing
 echo mirrors > "$status"
 echo "== waiting for the Mac's skill edits"
-for _ in $(seq 600); do [ -f "$inc/skills-sent" ] && break; sleep 1; done
-[ -f "$inc/skills-sent" ] || echo "   the Mac sent none within 10 minutes: the check below shows only what is pushed"
+# the Mac's question about the box's edits can wait 30 minutes for the owner
+for _ in $(seq 2400); do [ -f "$inc/skills-sent" ] && break; sleep 1; done
+[ -f "$inc/skills-sent" ] || echo "   the Mac sent none within 40 minutes: the check below shows only what is pushed"
 
 echo "== skills"
 skills="$HOME/.claude/skills"
@@ -177,7 +204,9 @@ while IFS=$'\t' read -r kind a b c; do
   case "$kind" in
     skill)
       want+="$a "
-      [ -f "$b/SKILL.md" ] || { bad "skill $a: $b/SKILL.md is not in the box (is it pushed?)"; continue; }
+      # an OpenCode entry can be a namespace folder: its skills are one level down
+      [ -f "$b/SKILL.md" ] || { [ "$harness" = opencode ] && ls "$b"/*/SKILL.md >/dev/null 2>&1; } \
+        || { bad "skill $a: $b/SKILL.md is not in the box (is it pushed?)"; continue; }
       if [ "$(readlink "$skills/$a" 2>/dev/null)" != "$b" ]; then rm -rf "${skills:?}/$a"; ln -s "$b" "$skills/$a"; fi ;;
     copy)
       want+="$a "
@@ -203,12 +232,6 @@ for e in "$agent_home"/commands/*.md; do
   n="$(basename "$e")"
   case "$want_commands" in *" $n "*) ;; *) rm -f "$e"; echo "   removed the command $n (not on the Mac)" ;; esac
 done
-# file by file: ~/.claude is a link onto the disk, which a recursive copy would not enter
-if [ -d "$inc/home" ]; then
-  (cd "$inc/home" && find . -type f) | while read -r f; do
-    mkdir -p "$(dirname "$HOME/$f")" && cp "$inc/home/$f" "$HOME/$f"
-  done
-fi
 echo "   $(wc -w <<<"$want" | tr -d ' ') skills and $(wc -w <<<"$want_commands" | tr -d ' ') commands, the same as the Mac"
 
 echo "== plugins"
@@ -247,8 +270,14 @@ while IFS=$'\t' read -r kind a b c; do
   "$a" >/dev/null && echo "   set by $a" || bad "the settings installer $a failed"
 done <<<"$manifest"
 
+if [ "$harness" = opencode ]; then
+  # without it nothing wakes the control room when a line waits for it
+  shell_plugin="$(jq -r '.plugin[]? | strings | select(endswith("/background-shell/index.js"))' "$agent_home"/opencode.jsonc "$agent_home"/opencode.json 2>/dev/null | head -n 1)"
+  [ -n "$shell_plugin" ] && [ -f "${shell_plugin#file://}" ] \
+    || bad "the OpenCode background shell plugin is not in the box: the skill edits of this Mac did not reach it"
+fi
+
 echo "== settings"
-mac_home="$(field mac_home)" mac_ws="$(field mac_workspace)"
 files="$(cd "$dest/.workspace" && grep -rlIF --exclude='*.bak*' "$mac_home/" . || true)"
 for f in $files; do
   # the longest Mac path first, then the workspace folder, then the Mac home (tools such as ~/.local/bin)
@@ -271,16 +300,17 @@ done
 src="$(sed -n 's/^ *source_dir: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' "$cfg" 2>/dev/null | head -n 1)"
 [ -d "$src" ] || bad "service.source_dir of config.yaml is not a folder in the box: $src"
 if [ "$harness" = opencode ]; then
-  for f in "$agent_home"/*.json "$agent_home"/*.jsonc; do
-    [ -f "$f" ] || continue
-    while IFS=$'\t' read -r _ from to; do
-      sed -i "s|$from|$to|g" "$f"
-    done < <(awk -F'\t' '$1 == "path" { print length($2) "\t" $2 "\t" $3 }' <<<"$manifest" | sort -rn)
-    sed -i -e "s|$mac_home/|$HOME/|g" "$f"
-  done
-  if ! jq -e 'length > 0' "$HOME/.local/share/opencode/auth.json" >/dev/null 2>&1; then
-    opencode auth login || die "the OpenCode sign-in did not finish"
+  config="$agent_home/opencode.jsonc"
+  [ -f "$config" ] || config="$agent_home/opencode.json"
+  auth="$HOME/.local/share/opencode/auth.json"
+  # the provider of the default model; one that the config itself defines brings its own key
+  provider="$(jq -r '(.model // "" | split("/")[0]) as $p | if .provider[$p]? then "" else $p // "" end' "$config" 2>/dev/null || true)"
+  if ! jq -e --arg p "$provider" 'if $p == "" then length > 0 else has($p) end' "$auth" >/dev/null 2>&1; then
+    echo "   OpenCode: pick a headless (device code) sign-in, a browser on your Mac cannot reach the box"
+    if [ -n "$provider" ]; then opencode auth login -p "$provider"; else opencode auth login; fi \
+      || die "the OpenCode sign-in did not finish"
   fi
+  echo "   OpenCode signed in${provider:+ to $provider}"
 fi
 
 echo "== base directory"
@@ -314,12 +344,37 @@ fi
 
 rm -rf "$inc/copies" "$inc/copies.tar" "$inc/home"
 [ "$problems" = 0 ] || hold
+harness_file="$dest/.workspace/autopilot/harness"
+old_harness="$(cat "$harness_file" 2>/dev/null || echo claude)"
+if [ "$mode" != sync ] && [ "$old_harness" != "$harness" ]; then
+  echo "== stopping the service that runs on the other harness"
+  # first, so the watchdog brings everything back on the new harness
+  printf '%s\n' "$harness" > "$harness_file"
+  pid="$(cat "$dest/.workspace/autopilot/supervise.pid" 2>/dev/null || true)"
+  runs_supervisor() { [ -n "$pid" ] && tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q 'autopilot supervise'; }
+  if runs_supervisor; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 60); do runs_supervisor || break; sleep 1; done
+    if runs_supervisor; then printf '%s\n' "$old_harness" > "$harness_file"; die "the service of the old control room did not stop"; fi
+  fi
+fi
+if [ "$mode" = switch ]; then
+  ctl="$HOME/.local/bin/agtermctl"
+  "$ctl" session close --target "$old_main" >/dev/null || die "cannot close the old control room $old_main"
+  "$ctl" session rename "auto main" --target "${AGTERM_SESSION_ID:?}" >/dev/null || die "cannot name this session auto main"
+  mode=main
+fi
 echo done > "$status"
 echo "== the workspace is ready"
 if [ "$mode" = main ]; then
-  printf '%s\n' "$harness" > "$dest/.workspace/autopilot/harness"
+  printf '%s\n' "$harness" > "$harness_file"
+  # the watchdog brings auto main and its service back when they die
+  watch="$(dirname "$src")/scripts/watch.sh"
+  if [ -f "$watch" ]; then bash "$watch" install || echo "   the watchdog did not start: $watch"; fi
   if [ "$harness" = opencode ]; then
-    cd "$dest" && exec zsh -lc 'opencode --prompt /autopilot'
+    # no permissions mode, by the owner's decision: autopilot runs unattended
+    cd "$dest" && export OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true OPENCODE_PERMISSION='{"*":"allow"}' \
+      && exec zsh -lc 'opencode --auto --prompt /autopilot'
   fi
   cd "$dest" && exec zsh -lc 'claude /autopilot'
 fi

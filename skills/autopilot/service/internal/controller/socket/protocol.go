@@ -95,6 +95,8 @@ type Request struct {
 	More  bool     `json:"more,omitempty"`
 	// Say is the short answer that request-issue and test-bug post, and speak for a voice message.
 	Say string `json:"say,omitempty"`
+	// Session is the Claude Code session that waits for the inbox lines.
+	Session string `json:"session,omitempty"`
 }
 
 type Response struct {

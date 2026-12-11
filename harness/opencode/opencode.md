@@ -3,7 +3,8 @@
 You are in OpenCode. This file answers the capability contract in `harness/README.md`.
 
 Its tool registry is: `bash`, `read`, `write`, `edit`, `patch`, `glob`, `grep`, `list`,
-`webfetch`, `skill`, `task`, `question`, `todowrite`. Anything a skill asks for that is not
+`webfetch`, `skill`, `task`, `question`, `todowrite`, and this repository's plugin tools
+`background_shell` and `background_shell_stop`. Anything a skill asks for that is not
 on that list does not exist here — do not simulate it, say so and take the stated fallback.
 
 ## Global config locations
@@ -39,9 +40,9 @@ If `question` is absent from the live tool registry, use the same flat numbered 
 chat and wait for the user's selection. Never claim that the capability is unavailable
 when the chat fallback can perform the same gate.
 
-Inside agterm (`AGTERM_ENABLED=1`), a question longer than 3 lines goes to the agterm ask
-dialog, not to `question` (MUST FOLLOW). Read `harness/README.md` → *ask-user inside agterm*
-first. Run the blocking `agtermctl ask` in the foreground `bash` with a timeout long enough
+Inside agterm (`AGTERM_ENABLED=1`), a question longer than 3 lines is an HTML question page,
+not `question` or `agtermctl ask` (MUST FOLLOW). Read `harness/README.md` → *ask-user inside
+agterm* first. Run the blocking open call in the foreground `bash` with a timeout long enough
 for the answer.
 
 ## track-todos
@@ -63,9 +64,12 @@ profile for an authenticated page.
 
 ## run-background-shell
 
-`bash` with a trailing `&`, for commands that will not stop on their own. A background
-process **cannot read terminal input and cannot write to terminal output**, so redirect its
-output to a file and read that. Nothing notifies you when it exits.
+The `background_shell` tool: `background_shell({ command, description })`. It has no timeout and
+returns at once. When the command exits, its exit code and the end of its output arrive as a
+message in this session, also while you are idle, so never poll it and never use `sleep`.
+`background_shell_stop({ id })` ends one; OpenCode ends them all when it exits. Use it only in a
+main session, not in a subagent: the message would not reach the main session. Never start a
+command with `bash` and a trailing `&`: nothing notifies you when that exits.
 
 ## spawn-subagent
 

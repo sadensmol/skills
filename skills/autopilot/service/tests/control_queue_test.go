@@ -243,3 +243,21 @@ func TestControlQueue_NoControlRoomRefusesTheLine(t *testing.T) {
 	require.Error(t, f.queue.Send(context.Background(), "blog", "request"))
 }
 
+
+func TestControlQueue_TheSameLineWaitsOnce(t *testing.T) {
+	f := newQueueFixture()
+	require.NoError(t, f.queue.Send(context.Background(), "blog", "request 1"))
+	require.NoError(t, f.queue.Send(context.Background(), "blog", "request 1"))
+
+	require.Equal(t, []string{"request 1"}, f.taken(t))
+}
+
+func TestControlQueue_AControlRoomThatStaysBusyWithNoWaiterGetsTheWakeLine(t *testing.T) {
+	f := newQueueFixture()
+	f.room.set("active")
+	require.NoError(t, f.queue.Send(context.Background(), "blog", "request"))
+
+	f.later(3 * time.Minute)
+
+	require.Len(t, f.room.lines(), 1, "a long turn must not hold the owner's message")
+}
