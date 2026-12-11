@@ -33,6 +33,8 @@ reset; tree_sessions=""; touch "$s/stopped"; looks 9; eq "$(wc -l < "$calls" | t
 tree_sessions='{"id":"S1","name":"auto main"}' ping=3
 reset; looks 2; eq "$(count 'systemd-run')" 0 "a short absence of the supervisor is not a fault"
 looks 1; eq "$(count 'unit autopilot-supervise-acme')" 1 "a dead supervisor is started"
+# without the flag systemd turns $$ into $, so supervise.pid holds no pid
+eq "$(count 'expand-environment=no')" 1 "systemd leaves the supervisor's \$\$ to the shell"
 reset; echo 42 > "$s/supervise.pid"; process="autopilot supervise --settings x"; looks 9
 eq "$(count kill)" 0 "a service that starts gets time"
 looks 1; eq "$(count 'kill -KILL 999')" 1 "a service that hangs is ended for its supervisor"
