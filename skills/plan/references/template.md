@@ -77,6 +77,22 @@ Status: draft · Stage: PLAN · Mode: single | pair · Updated: <YYYY-MM-DD>
 - <decision in one line> — <why>. [U1]
 - <decision in one line> — <why>. [D1]
 
+### Examples
+
+#### `<table, endpoint, message or file>` — changed | new | removed
+
+Before (<source>):
+
+| <column> | <column> |
+|---|---|
+| <real value> | <real value> |
+
+After:
+
+| <column> | <column> |
+|---|---|
+| <real value> | <real value> |
+
 ## Subtasks
 
 | Id | Subtask | What it delivers | Steps | Needs |
@@ -207,6 +223,7 @@ none yet
 | Risks and gaps | critical items only; one bullet each, at most 3 lines |
 | Solution text | 15 lines, plus one optional diagram |
 | Key decisions | at most 5 bullets, one line each |
+| Examples | one per changed table, message or format; at most 15 lines each |
 | Subtasks | one row per subtask; one line per cell |
 | A step body | 2 sentences |
 | New coverage | one row per new behaviour; one line per cell |
@@ -214,7 +231,8 @@ none yet
 
 Over a limit → cut words, or move the detail into the closed block of that item. In the
 visible text, use no file paths, symbols, SQL, row ids, commands or numbers that the
-reader does not need to judge the plan. Link an item at most once per sentence.
+reader does not need to judge the plan. `### Examples` is the exception: it shows the real
+column and field names. Link an item at most once per sentence.
 
 ### Problem
 
@@ -279,6 +297,9 @@ security, compatibility with old data, clients or mixed versions, or a missed re
 - Use one diagram when the flow has more than three steps or more than two actors.
   `flowchart` for business logic, `sequenceDiagram` for calls between services,
   `stateDiagram-v2` for a status lifecycle. Labels in plain words.
+- `### Examples` is required when the plan changes a database schema or rows, an API or any
+  other format (`SKILL.md` → *Show every schema and API change as an example*). Omit it when
+  nothing of that kind changes.
 - `Key decisions` lists only the decisions the reviewer may want to change: the approach,
   scope trade-offs, user decisions. One line each, with the reason and the id link.
   Routine model choices stay in the decision log only.

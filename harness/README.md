@@ -39,35 +39,49 @@ the capability is absent.
 
 ## ask-user inside agterm
 
-Inside agterm (`AGTERM_ENABLED=1`), a question longer than 3 lines (with its context) never
-goes to the harness's question tool or to chat text. It goes to the agterm ask dialog on
-this session. A short question still uses the harness tool. Run the call as a background
-shell when the harness has one, and wait for it to exit:
+Inside agterm (`AGTERM_ENABLED=1`), a question longer than 3 lines (with its context) is a
+**question page**: a local HTML page that explains the question and takes the answer. It never
+goes to the agterm ask dialog (`agtermctl ask`), the harness's question tool or chat text. A
+short question still uses the harness tool. So does a guard skip: a hook looks for that call.
 
-```bash
-agtermctl ask "<the question, one line>" \
-  --message "<the change: what it is, its size, what it touches>" \
-  --choice rec="<option> (Recommended)" --checked rec \
-  --choice-subtitle rec="<what happens on this choice>
-Suggestion: <how the existing code does it, with the file, and why>" \
-  --choice alt="<option>" --choice-subtitle alt="<what happens on this choice>" \
-  --other "Type something" --button ok=Answer --button cancel=Cancel \
-  --target "$AGTERM_SESSION_ID" --pane-id "$AGTERM_PANE_ID" --timeout 86400 \
-  --socket "$AGTERM_SOCKET"
+The page holds these parts, in this order:
+
+1. **The question**: one sentence, as the title.
+2. **What I need from you**: 2 or 3 sentences. What the user decides, and what starts on each
+   answer.
+3. **What you asked for and what I did**: required when the question is about work that is done
+   or planned. A table with one row per request of the user: *You asked* (their words, or the
+   ticket's) | *What I did* | *Match* (yes, different, not done yet). The rows that do not match
+   come first. Below it, everything the user did not ask for, each with its reason.
+4. **How it looks**: a real example, before and after (rows, messages, screens).
+5. **The answer**: one button per option, the recommended first, and a text box.
+
+Write for a reader who has not seen the code. Explain each term at its first use. Leave out line
+counts, file lists, field numbers and test names. Style it in the plannotator theme
+(`sadensmol-review` → `references/plannotator.md` → *Theme*). Look at the page before you ask.
+
+The answer needs no JavaScript. Two forms, because one form must not send `value` twice:
+
+```html
+<form data-agterm="session.overlay.submit">
+  <button name="value" value="yes">Yes, it matches (recommended)</button>
+</form>
+<form data-agterm="session.overlay.submit">
+  <textarea name="value" required></textarea><button>Send</button>
+</form>
 ```
 
-- **Title**: the question itself. **`--message`**: a good description of the change, in
-  plain sentences. It must be one line: a newline fails with `ask text must not contain
-  control characters`. Separate the points with ` · `.
-- **Options**: one `--choice` per option, each with a `--choice-subtitle`. A subtitle can
-  span lines. It says what happens next, and gives a suggestion: when the existing code
-  does it one way or another, say so there, and name the file.
-- Put the recommended option first, label it `(Recommended)` and preselect it with
-  `--checked`. Use `--multiple` when the choices are not exclusive.
-- One dialog per question, one at a time: a session holds one pending ask.
-- The answer is one JSON line. `selected` holds the choice id, and `text` the typed
-  answer. `escaped` or `cancelled` means no answer: stop and say so in one line.
-- `agtermctl ask` missing or failing: use the harness question tool, and say why in one line.
+Open it from a background shell when the harness has one:
+
+```bash
+agtermctl session overlay open --html "$F" --companion --block --target "$AGTERM_SESSION_ID" --socket "$AGTERM_SOCKET"
+```
+
+- Then say one line in chat: the question, and that it is on the page under this session.
+- The answer is one JSON line: `value` holds it. Exit 2 means that the user closed the page with
+  no answer: stop and say so in one line.
+- One page per question, one at a time.
+- The page cannot open: use the harness question tool, and say why in one line.
 
 A skill never names a tool. It says "fan out one reviewer per area" or "run plannotator as
 a background subagent", and the harness file says what that means here.
