@@ -65,6 +65,7 @@ type PROpenData struct {
 	Tests IPRTests
 	// Merger merges the PR at once when the project's auto merge is on; nil leaves every PR to the owner.
 	Merger IPRAutoMerge
+	Reviews *DocumentReviews
 	Now    func() time.Time
 }
 
@@ -99,6 +100,9 @@ func (p *PROpen) Open(ctx context.Context, key domain.IssueKey, rawURL string) e
 	if !project.HasRepo(ref.Repo) {
 		return fmt.Errorf("repo %s is not a repo of product %s", ref.Repo, run.Product)
 	}
+	if p.d.Reviews != nil {
+		if err := p.d.Reviews.RequirePublication(ctx, run, ref.Repo); err != nil { return err }
+	}
 	pr, err := p.d.GH.View(ctx, prURL)
 	if err != nil {
 		return fmt.Errorf("cannot read the PR %s: %w", prURL, err)
@@ -115,7 +119,16 @@ func (p *PROpen) Open(ctx context.Context, key domain.IssueKey, rawURL string) e
 	if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return fmt.Errorf("cannot read the verdict of %s in run %s: %w", ref.Repo, key, err)
 	}
+	reviewPending := false
+	if r, ok := project.Repo(ref.Repo); ok { reviewPending = r.Review.Enabled() }
+	if p.d.Reviews != nil {
+		reviewPending, err = p.d.Reviews.Prepare(ctx, run, domain.RunRepo{Repo: ref.Repo, PRURL: prURL}, pr.HeadRefOID)
+		if err != nil { return fmt.Errorf("cannot prepare pre-merge document approval: %w", err) }
+	}
 	if project.AutoMerge && p.d.Merger != nil {
+		if reviewPending {
+			return p.postCard(ctx, run, ref, prOpenText(prURL, verdict))
+		}
 		return p.autoMerge(ctx, run, ref, mergeNote{text: prOpenText(prURL, verdict), quiet: testsAlone(project, ref.Repo), headSHA: pr.HeadRefOID})
 	}
 	return p.postCard(ctx, run, ref, prOpenText(prURL, verdict))
@@ -200,6 +213,9 @@ func (p *PROpen) Reworked(ctx context.Context, key domain.IssueKey, rawURL, summ
 	if i < 0 {
 		return fmt.Errorf("%s is not a PR of run %s: register it with autopilot pr first", ref.URL(), key)
 	}
+	if p.d.Reviews != nil {
+		if err := p.d.Reviews.RequirePublication(ctx, run, ref.Repo); err != nil { return err }
+	}
 	verdict, err := p.d.Verdicts.Latest(ctx, key, ref.Repo)
 	if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return fmt.Errorf("cannot read the verdict of %s in run %s: %w", ref.Repo, key, err)
@@ -217,8 +233,20 @@ func (p *PROpen) Reworked(ctx context.Context, key domain.IssueKey, rawURL, summ
 		if err != nil {
 			return fmt.Errorf("cannot read the PR %s: %w", ref.URL(), err)
 		}
+		reviewPending := false
+		if r, ok := project.Repo(ref.Repo); ok { reviewPending = r.Review.Enabled() }
+		if p.d.Reviews != nil {
+			reviewPending, err = p.d.Reviews.Prepare(ctx, run, repos[i], pr.HeadRefOID)
+			if err != nil { return fmt.Errorf("cannot prepare revised document approval: %w", err) }
+		}
+		if reviewPending { return p.postCard(ctx, run, ref, text) }
 		prCards{slack: p.d.Slack, ownerID: p.d.OwnerID}.redraw(ctx, run, repos[i], prCardReplaced, "")
 		return p.autoMerge(ctx, run, ref, mergeNote{text: text, quiet: testsAlone(project, ref.Repo), headSHA: pr.HeadRefOID})
+	}
+	if p.d.Reviews != nil && p.d.Reviews.Enabled(run, ref.Repo) {
+		pr, err := p.d.GH.View(ctx, ref.URL())
+		if err != nil { return fmt.Errorf("cannot read the revised PR head: %w", err) }
+		if _, err := p.d.Reviews.Prepare(ctx, run, repos[i], pr.HeadRefOID); err != nil { return fmt.Errorf("cannot prepare revised document approval: %w", err) }
 	}
 	if err := p.postCard(ctx, run, ref, text); err != nil {
 		return err

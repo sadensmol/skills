@@ -76,6 +76,7 @@ type DeployWatchData struct {
 	Sessions        IDeploySessions
 	// Control queues the faults for the control room by project priority; nil types them at once.
 	Control IControlRoom
+	PostDeploy *PostDeploy
 	// Tests starts the test of a live run of a project with auto_test on.
 	Tests IDeployTests
 	Now   func() time.Time
@@ -178,7 +179,7 @@ func (w *DeployWatch) check(ctx context.Context, p domain.PendingDeploy) error {
 	}
 	switch step.state {
 	case domain.DeployDeployed:
-		return w.live(ctx, p, project)
+		return w.live(ctx, p, project, c.sha)
 	case domain.DeploySkipped, domain.DeployFailed:
 		if p.Repo.Merge.RetriedAt.IsZero() {
 			err := w.rerun(ctx, p, c.slug, step.job)
@@ -275,14 +276,17 @@ func (w *DeployWatch) waitFix(ctx context.Context, p domain.PendingDeploy, proje
 		return err
 	}
 	if step.state == domain.DeployDeployed {
-		return w.live(ctx, p, project)
+		return w.live(ctx, p, project, c.sha)
 	}
 	return nil
 }
 
 // live stores a live repo. When it is the last repo of its run to go live, the run is done first: Linear done, the
 // live line, the phase done, then the done reaction in place of the working one.
-func (w *DeployWatch) live(ctx context.Context, p domain.PendingDeploy, project config.Project) error {
+func (w *DeployWatch) live(ctx context.Context, p domain.PendingDeploy, project config.Project, deployedSHA string) error {
+	if w.d.PostDeploy != nil {
+		if err := w.d.PostDeploy.Confirm(p.Run, p.Repo, deployedSHA); err != nil { return fmt.Errorf("cannot preserve the confirmed post-deploy handoff: %w", err) }
+	}
 	run := p.Run
 	repos, err := w.d.Runs.Repos(ctx, run.IssueKey)
 	if err != nil {

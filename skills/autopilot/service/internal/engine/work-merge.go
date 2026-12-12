@@ -1,0 +1,475 @@
+package engine
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+
+	"github.com/rs/zerolog/log"
+)
+
+type MergeWorkData struct {
+	Repo        string
+	Base        string
+	SHA         string
+	Incoming    string
+	IncomingSHA string
+	IncomingQATests string
+}
+
+type mergeParents struct {
+	Repo     string
+	GitDir   string
+	Head     string
+	Incoming string
+	Ref      string
+}
+
+type workFile struct {
+	Mode   string
+	Digest string
+}
+
+type mergeWorkState struct {
+	Index string
+	Files map[string]workFile
+}
+
+type mergeReceipt struct {
+	Parents mergeParents
+	QA      QATests
+	IncomingQA []string
+	State   mergeWorkState
+}
+
+// only the parent captures this receipt, after Git independently reproduces every protected file and index entry.
+func MergeWork(ctx context.Context, d MergeWorkData) (string, error) {
+	parents, err := readMergeParents(ctx, d)
+	if err != nil {
+		return "", err
+	}
+	qa, err := LoadQATestManifest(d.Base)
+	if err != nil {
+		return "", err
+	}
+	incomingQA, err := incomingMergeQA(ctx, d, parents)
+	if err != nil {
+		return "", err
+	}
+	protected := append(slices.Clone(qa.Files), qa.SupplementaryFiles...)
+	protected = append(protected, incomingQA...)
+	state, err := readMergeWork(ctx, parents.Repo, protected)
+	if err != nil {
+		return "", err
+	}
+	receipt := mergeReceipt{Parents: parents, QA: qa, IncomingQA: incomingQA, State: state}
+	if err := proveMergeWork(ctx, d, receipt); err != nil {
+		return "", err
+	}
+	if again, err := readMergeParents(ctx, d); err != nil || again != parents {
+		return "", errors.New("merge provenance: parents changed during verification")
+	}
+	again, err := readMergeWork(ctx, parents.Repo, protected)
+	if err != nil {
+		return "", err
+	}
+	if !reflect.DeepEqual(state, again) {
+		return "", errors.New("merge provenance: index or working files changed during verification")
+	}
+	currentQA, err := LoadQATestManifest(d.Base)
+	if err != nil {
+		return "", err
+	}
+	if !reflect.DeepEqual(qa, currentQA) {
+		return "", errors.New("merge provenance: QA ownership changed during verification")
+	}
+	body, err := json.Marshal(receipt)
+	if err != nil {
+		return "", fmt.Errorf("cannot encode merge baseline: %w", err)
+	}
+	key, err := mergeWorkKey(parents.GitDir, true)
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(body)
+	token := hex.EncodeToString(mac.Sum(nil))
+	dir := filepath.Join(RunFolder(d.Base), "work-merge")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", fmt.Errorf("cannot create merge baseline folder: %w", err)
+	}
+	path := filepath.Join(dir, fmt.Sprintf("%s.json", token))
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		old, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("cannot read existing merge baseline: %w", err)
+		}
+		if string(old) != string(body) {
+			return "", errors.New("merge baseline content does not match its token")
+		}
+		return token, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("cannot create merge baseline: %w", err)
+	}
+	_, writeErr := f.Write(body)
+	closeErr := f.Close()
+	if writeErr != nil {
+		return "", fmt.Errorf("cannot write merge baseline: %w", writeErr)
+	}
+	if closeErr != nil {
+		return "", fmt.Errorf("cannot close merge baseline: %w", closeErr)
+	}
+	return token, nil
+}
+
+func readMergeParents(ctx context.Context, d MergeWorkData) (mergeParents, error) {
+	repo, err := filepath.EvalSymlinks(d.Repo)
+	if err != nil {
+		return mergeParents{}, fmt.Errorf("cannot resolve merge repo: %w", err)
+	}
+	repo, err = filepath.Abs(repo)
+	if err != nil {
+		return mergeParents{}, fmt.Errorf("cannot resolve absolute merge repo: %w", err)
+	}
+	head, err := mergeGit(ctx, repo, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return mergeParents{}, err
+	}
+	gitDir, err := mergeGit(ctx, repo, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return mergeParents{}, err
+	}
+	data, err := os.ReadFile(filepath.Join(strings.TrimSpace(gitDir), "MERGE_HEAD"))
+	if err != nil {
+		return mergeParents{}, fmt.Errorf("cannot read active merge parent: %w", err)
+	}
+	if len(strings.Fields(string(data))) != 1 {
+		return mergeParents{}, errors.New("merge provenance: exactly one MERGE_HEAD is required")
+	}
+	ref, err := mergeGit(ctx, repo, "rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", d.Incoming)
+	if err != nil {
+		return mergeParents{}, err
+	}
+	ref = strings.TrimSpace(ref)
+	if !strings.HasPrefix(ref, "refs/remotes/") {
+		return mergeParents{}, errors.New("merge provenance: incoming must name a remote-tracking ref")
+	}
+	tip, err := mergeGit(ctx, repo, "rev-parse", "--verify", "--end-of-options", fmt.Sprintf("%s^{commit}", ref))
+	if err != nil {
+		return mergeParents{}, err
+	}
+	pinned, err := mergeGit(ctx, repo, "rev-parse", "--verify", "--end-of-options", fmt.Sprintf("%s^{commit}", d.IncomingSHA))
+	if err != nil {
+		return mergeParents{}, err
+	}
+	if strings.TrimSpace(head) != d.SHA || strings.TrimSpace(pinned) != d.IncomingSHA || d.IncomingSHA != strings.TrimSpace(string(data)) {
+		return mergeParents{}, errors.New("merge provenance: HEAD or MERGE_HEAD does not match the requested parents")
+	}
+	if _, err := mergeGit(ctx, repo, "merge-base", "--is-ancestor", "--end-of-options", d.IncomingSHA, strings.TrimSpace(tip)); err != nil {
+		return mergeParents{}, fmt.Errorf("merge provenance: remote ref ancestry does not match the requested parents: %w", err)
+	}
+	if _, err := os.Stat(filepath.Join(strings.TrimSpace(gitDir), "MERGE_AUTOSTASH")); !errors.Is(err, os.ErrNotExist) {
+		return mergeParents{}, errors.New("merge provenance: autostash merges are not supported")
+	}
+	return mergeParents{Repo: repo, GitDir: strings.TrimSpace(gitDir), Head: d.SHA, Incoming: d.IncomingSHA, Ref: ref}, nil
+}
+
+func proveMergeWork(ctx context.Context, d MergeWorkData, receipt mergeReceipt) error {
+	parents, state := receipt.Parents, receipt.State
+	protected := append(slices.Clone(receipt.QA.Files), receipt.QA.SupplementaryFiles...)
+	protected = append(protected, receipt.IncomingQA...)
+	scratch := filepath.Join(RunFolder(d.Base), "work-merge")
+	if err := os.MkdirAll(scratch, 0o700); err != nil {
+		return fmt.Errorf("cannot create merge scratch folder: %w", err)
+	}
+	dir, err := os.MkdirTemp(scratch, "work-merge-")
+	if err != nil {
+		return fmt.Errorf("cannot create merge reconstruction: %w", err)
+	}
+	defer func() {
+		if err := os.RemoveAll(dir); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot remove merge reconstruction %s", dir)
+		}
+	}()
+	if _, err := mergeGit(ctx, parents.Repo, "clone", "--quiet", "--shared", "--no-checkout", "--", parents.Repo, dir); err != nil {
+		return err
+	}
+	if _, err := mergeGit(ctx, dir, "checkout", "--quiet", "--detach", parents.Head); err != nil {
+		return err
+	}
+	if _, err := mergeGit(ctx, dir, "update-ref", parents.Ref, parents.Incoming); err != nil {
+		return err
+	}
+	// the ref spelling determines conflict-marker labels; an unsupported merge style fails closed on byte comparison.
+	_, mergeErr := mergeGit(ctx, dir, "merge", "--no-commit", "--no-ff", d.Incoming)
+	var exit *exec.ExitError
+	if mergeErr != nil && (!errors.As(mergeErr, &exit) || exit.ExitCode() != 1) {
+		return fmt.Errorf("cannot reconstruct merge: %w", mergeErr)
+	}
+	auto, err := readMergeWork(ctx, dir, protected)
+	if err != nil {
+		return err
+	}
+	if state.Index != auto.Index {
+		return errors.New("merge provenance: index differs from Git's automatic merge; only the parent may stage")
+	}
+	for _, f := range unionWorkFiles(state.Files, auto.Files) {
+		if slices.ContainsFunc(protected, func(q string) bool { return SameFile(q, f) }) && state.Files[f] != auto.Files[f] {
+			return fmt.Errorf("merge provenance: protected QA working file differs from Git's automatic merge: %s", f)
+		}
+	}
+	return nil
+}
+
+func readMergeWork(ctx context.Context, repo string, protected []string) (mergeWorkState, error) {
+	index, err := mergeGit(ctx, repo, "ls-files", "-v", "--stage", "-z")
+	if err != nil {
+		return mergeWorkState{}, err
+	}
+	others, err := mergeGit(ctx, repo, "ls-files", "--others", "--exclude-standard", "-z")
+	if err != nil {
+		return mergeWorkState{}, err
+	}
+	names := append(slices.Clone(protected), strings.Split(others, "\x00")...)
+	for _, entry := range strings.Split(index, "\x00") {
+		if _, name, ok := strings.Cut(entry, "\t"); ok {
+			names = append(names, name)
+		}
+	}
+	state := mergeWorkState{Index: index, Files: map[string]workFile{}}
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		if !cleanFilePath(name) {
+			return mergeWorkState{}, fmt.Errorf("unsafe merge file path %q", name)
+		}
+		for parent := filepath.Dir(name); parent != "."; parent = filepath.Dir(parent) {
+			info, err := os.Lstat(filepath.Join(repo, parent))
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return mergeWorkState{}, fmt.Errorf("cannot inspect merge folder %s: %w", parent, err)
+			}
+			if !info.IsDir() {
+				return mergeWorkState{}, fmt.Errorf("merge path has a non-directory parent: %s", name)
+			}
+		}
+		path := filepath.Join(repo, name)
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			state.Files[name] = workFile{}
+			continue
+		}
+		if err != nil {
+			return mergeWorkState{}, fmt.Errorf("cannot inspect merge file %s: %w", name, err)
+		}
+		var body []byte
+		mode := "100644"
+		switch {
+		case info.Mode()&os.ModeSymlink != 0:
+			target, readErr := os.Readlink(path)
+			body, err, mode = []byte(target), readErr, "120000"
+		case info.Mode().IsRegular():
+			body, err = os.ReadFile(path)
+			if info.Mode()&0o111 != 0 {
+				mode = "100755"
+			}
+		default:
+			return mergeWorkState{}, fmt.Errorf("unsupported merge file type: %s", name)
+		}
+		if err != nil {
+			return mergeWorkState{}, fmt.Errorf("cannot read merge file %s: %w", name, err)
+		}
+		state.Files[name] = workFile{Mode: mode, Digest: fmt.Sprintf("%x", sha256.Sum256(body))}
+	}
+	return state, nil
+}
+
+func mergeWorkChanges(ctx context.Context, d WorkData) ([]string, error) {
+	decoded, err := hex.DecodeString(d.Baseline)
+	if err != nil || len(decoded) != sha256.Size || d.Role != RoleQA {
+		return nil, errors.New("merge baseline needs a parent-issued authentication token and the qa role")
+	}
+	body, err := os.ReadFile(filepath.Join(RunFolder(d.Base), "work-merge", fmt.Sprintf("%s.json", d.Baseline)))
+	if err != nil {
+		return nil, fmt.Errorf("cannot read merge baseline: %w", err)
+	}
+	var receipt mergeReceipt
+	if err := json.Unmarshal(body, &receipt); err != nil {
+		return nil, fmt.Errorf("cannot parse merge baseline: %w", err)
+	}
+	parents, err := readMergeParents(ctx, MergeWorkData{Repo: d.Repo, Base: d.Base, SHA: d.SHA, Incoming: receipt.Parents.Ref, IncomingSHA: receipt.Parents.Incoming})
+	if err != nil {
+		return nil, err
+	}
+	if parents != receipt.Parents {
+		return nil, errors.New("merge baseline belongs to different parents or repo")
+	}
+	key, err := mergeWorkKey(parents.GitDir, false)
+	if err != nil {
+		return nil, err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(body)
+	if !hmac.Equal(mac.Sum(nil), decoded) {
+		return nil, errors.New("merge baseline content does not match its authentication token")
+	}
+	if receipt.IncomingQA == nil {
+		return nil, errors.New("merge baseline lacks verified incoming QA ownership; the parent must capture before any QA mission")
+	}
+	qa, err := LoadQATestManifest(d.Base)
+	if err != nil {
+		return nil, err
+	}
+	for i, old := range [][]string{receipt.QA.Files, receipt.QA.SupplementaryFiles} {
+		current := [][]string{qa.Files, qa.SupplementaryFiles}[i]
+		for _, f := range old {
+			if !slices.ContainsFunc(current, func(q string) bool { return SameFile(q, f) }) {
+				return nil, fmt.Errorf("merge baseline QA ownership was dropped or moved: %s", f)
+			}
+		}
+	}
+	for _, f := range receipt.IncomingQA {
+		inProof := slices.ContainsFunc(qa.Files, func(q string) bool { return SameFile(q, f) })
+		inSupplementary := slices.ContainsFunc(qa.SupplementaryFiles, func(q string) bool { return SameFile(q, f) })
+		if !inProof && !inSupplementary {
+			return nil, fmt.Errorf("incoming QA ownership is missing: %s", f)
+		}
+		alreadyOwned := slices.ContainsFunc(receipt.QA.Files, func(q string) bool { return SameFile(q, f) }) ||
+			slices.ContainsFunc(receipt.QA.SupplementaryFiles, func(q string) bool { return SameFile(q, f) })
+		if !alreadyOwned && !inSupplementary {
+			return nil, fmt.Errorf("new incoming QA file must be supplementary: %s", f)
+		}
+	}
+	state, err := readMergeWork(ctx, parents.Repo, append(slices.Clone(qa.Files), qa.SupplementaryFiles...))
+	if err != nil {
+		return nil, err
+	}
+	if state.Index != receipt.State.Index {
+		return nil, errors.New("merge baseline index changed: only the parent may stage after both role checks")
+	}
+	var changed []string
+	for _, f := range unionWorkFiles(receipt.State.Files, state.Files) {
+		if receipt.State.Files[f] != state.Files[f] {
+			changed = append(changed, f)
+		}
+	}
+	return changed, nil
+}
+
+func incomingMergeQA(ctx context.Context, d MergeWorkData, parents mergeParents) ([]string, error) {
+	if d.IncomingQATests == "" {
+		return nil, errors.New("incoming QA ownership needs the parent's independently checked incoming manifest")
+	}
+	qa, err := loadQATestManifest(d.IncomingQATests)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read incoming QA ownership: %w", err)
+	}
+	tree, err := mergeGit(ctx, parents.Repo, "ls-tree", "-r", "-z", "--full-tree", parents.Incoming)
+	if err != nil {
+		return nil, err
+	}
+	var tracked []string
+	for _, entry := range strings.Split(tree, "\x00") {
+		meta, path, ok := strings.Cut(entry, "\t")
+		fields := strings.Fields(meta)
+		if ok && len(fields) == 3 && fields[1] == "blob" {
+			tracked = append(tracked, path)
+		}
+	}
+	files := make([]string, 0, len(qa.Files)+len(qa.SupplementaryFiles))
+	for _, f := range append(slices.Clone(qa.Files), qa.SupplementaryFiles...) {
+		i := slices.IndexFunc(tracked, func(path string) bool { return SameFile(path, f) })
+		if i == -1 {
+			return nil, fmt.Errorf("incoming QA file %q is not a tracked file of incoming commit %s", f, parents.Incoming)
+		}
+		files = append(files, tracked[i])
+	}
+	slices.Sort(files)
+	return slices.Compact(files), nil
+}
+
+func mergeWorkKey(gitDir string, create bool) ([]byte, error) {
+	path := filepath.Join(gitDir, "autopilot-work-merge.key")
+	if create {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			key := make([]byte, sha256.Size)
+			if _, err := rand.Read(key); err != nil {
+				if closeErr := f.Close(); closeErr != nil {
+					return nil, fmt.Errorf("cannot close merge baseline key: %w", closeErr)
+				}
+				return nil, fmt.Errorf("cannot generate merge baseline key: %w", err)
+			}
+			_, writeErr := f.Write(key)
+			closeErr := f.Close()
+			if writeErr != nil {
+				return nil, fmt.Errorf("cannot write merge baseline key: %w", writeErr)
+			}
+			if closeErr != nil {
+				return nil, fmt.Errorf("cannot close merge baseline key: %w", closeErr)
+			}
+		} else if !errors.Is(err, os.ErrExist) {
+			return nil, fmt.Errorf("cannot create merge baseline key: %w", err)
+		}
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("cannot inspect merge baseline key: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 || info.Size() != sha256.Size {
+		return nil, errors.New("merge baseline key must be a private regular 32-byte file")
+	}
+	key, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("cannot read merge baseline key: %w", err)
+	}
+	return key, nil
+}
+
+func unionWorkFiles(a, b map[string]workFile) []string {
+	names := make([]string, 0, len(a)+len(b))
+	for name := range a {
+		names = append(names, name)
+	}
+	for name := range b {
+		if _, ok := a[name]; !ok {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func mergeGit(ctx context.Context, repo string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "rerere.enabled=false"}, args...)...)
+	cmd.Dir = repo
+	for _, value := range os.Environ() {
+		if !strings.HasPrefix(value, "GIT_") {
+			cmd.Env = append(cmd.Env, value)
+		}
+	}
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_AUTHOR_NAME=autopilot", "GIT_AUTHOR_EMAIL=autopilot@localhost", "GIT_COMMITTER_NAME=autopilot", "GIT_COMMITTER_EMAIL=autopilot@localhost")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("merge git %s: %s: %w", args[0], strings.TrimSpace(stderr.String()), err)
+	}
+	return string(out), nil
+}

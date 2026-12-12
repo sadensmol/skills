@@ -198,6 +198,175 @@ func (s *PRTestTestSuite) TestTest_StartsThePRHeadAndIsReadyWhenTheAppAnswers() 
 	s.FileExists(filepath.Join(s.checkout(), "started"))
 }
 
+func (s *PRTestTestSuite) controlTester(registry config.Registry, state string) *usecase.PRTest {
+	dir := s.T().TempDir()
+	s.T().Setenv("FAKE_GH_DIR", dir)
+	s.Require().NoError(os.WriteFile(filepath.Join(dir, "view-7.json"), []byte(fmt.Sprintf(`{"state":%q}`, state)), 0o600))
+	bin, err := filepath.Abs(filepath.Join("testdata", "fake-gh.sh"))
+	s.Require().NoError(err)
+	d := s.testerData("acme", registry)
+	d.GH = gh.New(bin, time.Second)
+	return usecase.NewPRTest(d)
+}
+
+func (s *PRTestTestSuite) TestControlPreviewStartsRegisteredUnmergedPRHead() {
+	tester := s.controlTester(s.registry(s.appTest()), "OPEN")
+	defer tester.Wait()
+	control := new(CLISuite)
+	control.SetT(s.T())
+	control.SetupTest()
+	defer control.TearDownTest()
+	mux := socket.NewMux()
+	mux.Register(socket.VerbPRTest, socket.NewPRTestHandler(tester))
+	mux.Register(socket.VerbTestStop, socket.NewTestStopHandler(tester))
+	control.start(mux)
+
+	code, out, errOut := control.viaEnv("pr-test", string(statusRunKey), "--repo", prRepo)
+
+	s.Require().Equal(0, code, errOut)
+	s.Contains(out, "PR preview")
+	s.Contains(out, prURL)
+	s.Equal(usecase.TestReady, s.settled(tester).Phase)
+	head, err := os.ReadFile(filepath.Join(s.checkout(), prHeadFile))
+	s.Require().NoError(err)
+	s.Equal(prHeadContent, string(head))
+	s.FileExists(filepath.Join(s.checkout(), "started"))
+	slot, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.True(held)
+	s.Equal(statusRunKey, slot.IssueKey)
+	s.Equal(prRepo, slot.Repo)
+	s.NotEmpty(slot.SHA, "a document review must bind to the exact service-owned preview head")
+	tester.Wait()
+	code, out, errOut = control.viaEnv("test-stop")
+	s.Equal(0, code, errOut)
+	s.Contains(out, "stopped")
+	_, held, err = testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.False(held)
+}
+
+func (s *PRTestTestSuite) TestControlPreviewRefusesUnauthorizedOrClosedTargets() {
+	for _, invalid := range []string{"unknown run", "ended run", "unknown repo", "unserved project", "unregistered PR", "wrong PR repo", "disabled test", "merged watch", "MERGED", "CLOSED", "GH error", "no GH reader"} {
+		s.Run(invalid, func() {
+			child := new(PRTestTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			registry := child.registry(child.appTest())
+			req := socket.Request{Key: string(statusRunKey), Repo: prRepo}
+			state := "OPEN"
+			switch invalid {
+			case "unknown run":
+				req.Key = "ACM-404"
+			case "ended run":
+				child.Require().NoError(child.runs.End(child.Ctx, statusRunKey, child.Clock.Now()))
+			case "unknown repo":
+				req.Repo = "other"
+			case "unserved project":
+				registry.Projects = nil
+			case "unregistered PR":
+				child.Require().NoError(child.runs.SetPR(child.Ctx, statusRunKey, prRepo, "", child.Clock.Now()))
+			case "wrong PR repo":
+				child.Require().NoError(child.runs.SetPR(child.Ctx, statusRunKey, prRepo, "https://github.com/acme/other/pull/7", child.Clock.Now()))
+			case "disabled test":
+				registry.Projects[0].Repos[0].Test = config.RepoTest{}
+			case "merged watch":
+				child.Require().NoError(child.runs.SetPRWatch(child.Ctx, statusRunKey, prRepo, domain.PRWatch{State: "merged"}, child.Clock.Now()))
+			case "MERGED", "CLOSED":
+				state = invalid
+			}
+			tester := child.controlTester(registry, state)
+			if invalid == "no GH reader" {
+				tester = child.newTester(registry)
+			}
+			defer tester.Wait()
+			if invalid == "GH error" {
+				child.Require().NoError(os.WriteFile(filepath.Join(os.Getenv("FAKE_GH_DIR"), "view-fails"), []byte("fail"), 0o600))
+			}
+
+			resp := socket.NewPRTestHandler(tester)(child.Ctx, req)
+
+			child.Equal(socket.CodeError, resp.Code, resp.Output)
+			_, held, err := testslot.New(child.slots).Current()
+			child.Require().NoError(err)
+			child.False(held)
+			child.NoFileExists(filepath.Join(child.checkout(), "started"))
+			child.NoFileExists(filepath.Join(child.workspace, "stops.log"))
+		})
+	}
+}
+
+func (s *PRTestTestSuite) TestControlPreviewBusyDoesNotReplaceTheOwnersTest() {
+	registry := s.registry(s.appTest())
+	tester := s.controlTester(registry, "OPEN")
+	s.True(s.testMain(tester, registry))
+	tester.Wait()
+
+	resp := socket.NewPRTestHandler(tester)(s.Ctx, socket.Request{Key: string(statusRunKey), Repo: prRepo})
+
+	s.Equal(socket.CodeError, resp.Code)
+	s.Contains(resp.Error, "under test")
+	slot, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.True(held)
+	s.Empty(slot.IssueKey)
+	s.Equal(mainThreadTS, slot.ThreadTS)
+	s.NoFileExists(filepath.Join(s.workspace, "stops.log"))
+}
+
+func (s *PRTestTestSuite) TestControlTestStopFreesRestoredSlotBeforeRestartAndIsIdempotent() {
+	registry := s.registry(s.appTest())
+	tester := s.newTester(registry)
+	s.True(s.testMain(tester, registry))
+	tester.Wait()
+	restarted := false
+	restart := socket.NewRestartHandler(socket.RestartData{
+		Steps: socket.NewSteps(), Tests: testslot.New(s.slots), Messages: new(unanswered), Workspace: "acme", Limit: time.Second,
+		Restart: func() { restarted = true },
+	})
+	s.Equal(socket.CodeError, restart(s.Ctx, socket.Request{}).Code)
+	s.False(restarted)
+
+	stop := socket.NewTestStopHandler(s.newTester(registry))
+	resp := stop(s.Ctx, socket.Request{})
+
+	s.Require().Equal(socket.CodeOK, resp.Code, resp.Error)
+	s.Contains(resp.Output, "stopped")
+	_, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.False(held)
+	s.Equal(socket.CodeOK, restart(s.Ctx, socket.Request{}).Code)
+	s.True(restarted)
+	resp = stop(s.Ctx, socket.Request{})
+	s.Equal(socket.CodeOK, resp.Code, resp.Error)
+	s.Contains(resp.Output, "no test")
+	stops, err := os.ReadFile(filepath.Join(s.workspace, "stops.log"))
+	s.Require().NoError(err)
+	s.Equal(1, strings.Count(string(stops), "\n"))
+}
+
+func (s *PRTestTestSuite) TestControlTestStopFailureKeepsSlotAndRestartGuard() {
+	test := s.appTest()
+	test.Stop = "exit 1"
+	registry := s.registry(test)
+	tester := s.newTester(registry)
+	s.True(s.testMain(tester, registry))
+	tester.Wait()
+
+	resp := socket.NewTestStopHandler(tester)(s.Ctx, socket.Request{})
+
+	s.Equal(socket.CodeError, resp.Code)
+	_, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.True(held)
+	restart := socket.NewRestartHandler(socket.RestartData{
+		Steps: socket.NewSteps(), Tests: testslot.New(s.slots), Messages: new(unanswered), Workspace: "acme", Limit: time.Second,
+		Restart: func() { s.Fail("a failed stop cannot permit a restart") },
+	})
+	s.Equal(socket.CodeError, restart(s.Ctx, socket.Request{}).Code)
+}
+
 func (s *PRTestTestSuite) TestTest_CleansUpOldBuildsBeforeTheStart() {
 	data := s.testerData("acme", s.registry(config.RepoTest{
 		Start: fmt.Sprintf("echo start >> %s", filepath.Join(s.workspace, "steps.log")),
@@ -1005,6 +1174,24 @@ func (s *PRTestTestSuite) TestRework_ClosesTheOldTestAndPostsANewCardWithATestBu
 
 	s.click(tester)
 	s.Equal(usecase.TestReady, s.settled(tester).Phase, "the new version can be tested at once")
+}
+
+func (s *PRTestTestSuite) TestUnconfiguredReviewRuntimeKeepsTheExistingReworkPath() {
+	registry := s.registry(s.appTest())
+	ghDir := s.T().TempDir()
+	s.T().Setenv("FAKE_GH_DIR", ghDir)
+	bin, err := filepath.Abs(filepath.Join("testdata", "fake-gh.sh"))
+	s.Require().NoError(err)
+	open := usecase.NewPROpen(usecase.PROpenData{
+		Registry: registry, GH: gh.New(bin, time.Second), OwnerID: statusOwnerID, Slack: slackpost.NewPoster(s.slack.API()),
+		Runs: s.runs, Verdicts: repository.NewVerdict(s.DB), Guard: s.newAsk(), Now: s.Clock.Now,
+		Reviews: usecase.NewDocumentReviews(usecase.DocumentReviewsData{Registry: registry}),
+	})
+
+	response := socket.NewReworkHandler(open)(s.Ctx, socket.Request{Key: string(statusRunKey), URL: prURL, Text: "the draft changed"})
+
+	s.Equal(socket.CodeOK, response.Code, response.Error)
+	s.NoFileExists(filepath.Join(ghDir, "argv.log"))
 }
 
 func (s *PRTestTestSuite) TestRework_KeepsTheFeedbackAlreadyPointedAt() {

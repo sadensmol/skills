@@ -201,7 +201,12 @@ func (r *gateRun) qaFiles(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot list the files of %s: %w", r.sha, err)
 	}
-	files, _ := redTests(criteria, qaFiles, tracked)
+	files, tests := redTests(criteria, qaFiles, tracked)
+	for _, t := range tests {
+		if t.Proof == "retained" && t.Requirement == "" {
+			files = append(files, t.File)
+		}
+	}
 	return files, nil
 }
 

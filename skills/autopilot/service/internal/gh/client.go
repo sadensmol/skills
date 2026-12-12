@@ -199,6 +199,20 @@ func (c *Client) View(ctx context.Context, prURL string) (PullRequest, error) {
 	return pr, nil
 }
 
+func (c *Client) Files(ctx context.Context, prURL string) ([]string, error) {
+	ref, err := ParsePRURL(prURL)
+	if err != nil {
+		return nil, err
+	}
+	out, err := c.run(ctx, "api", "--paginate", fmt.Sprintf("repos/%s/%s/pulls/%d/files", ref.Owner, ref.Repo, ref.Number), "--jq", ".[].filename")
+	if err != nil {
+		return nil, fmt.Errorf("cannot read PR files: %w", err)
+	}
+	if strings.TrimSpace(string(out)) == "" {
+		return nil, nil
+	}
+	return strings.Split(strings.TrimSuffix(string(out), "\n"), "\n"), nil
+}
 // ReviewComments lists the inline comments of a pull request, every page of them.
 func (c *Client) ReviewComments(ctx context.Context, ref PRRef) ([]ReviewComment, error) {
 	out, err := c.run(ctx, "api", "--paginate", fmt.Sprintf("repos/%s/%s/pulls/%d/comments", ref.Owner, ref.Repo, ref.Number))
@@ -216,6 +230,16 @@ func (c *Client) ReviewComments(ctx context.Context, ref PRRef) ([]ReviewComment
 		comments = append(comments, page...)
 	}
 	return comments, nil
+}
+
+func (c *Client) SetDocumentReviewStatus(ctx context.Context, prURL, sha, state string) error {
+	ref, err := ParsePRURL(prURL)
+	if err != nil { return err }
+	_, err = c.run(ctx, "api", "--method", "POST", fmt.Sprintf("repos/%s/%s/statuses/%s", ref.Owner, ref.Repo, sha),
+		"-f", fmt.Sprintf("state=%s", state), "-f", "context=autopilot/document-review",
+		"-f", "description=Owner document approval for this exact PR head", "-f", fmt.Sprintf("target_url=%s", ref.URL()))
+	if err != nil { return fmt.Errorf("cannot report document review status: %w", err) }
+	return nil
 }
 
 // MergeMethod is the gh flag of the first merge method the repo allows: a merge commit, a squash, a rebase.

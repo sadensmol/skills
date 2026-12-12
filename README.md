@@ -32,7 +32,7 @@ body. All three harnesses read that format, so the same folder serves all of the
 │   ├── README.md                     the capability contract skills refer to
 │   ├── claude-code.md                injected by the plugin's hook
 │   ├── claude-code/
-│   │   ├── statusline.sh             status line: task mode (Planning/Main/Review), model, context %, effort
+│   │   ├── statusline.sh             status line: task mode, model, context %, effort, remote device use
 │   │   ├── subagent-statusline.sh    subagent rows: tier (Runner/Planner/Main), model
 │   │   ├── install.sh                points statusLine + subagentStatusLine at them
 │   │   └── install.test.sh           its checks; hermetic, no Claude Code needed
@@ -48,7 +48,7 @@ body. All three harnesses read that format, so the same folder serves all of the
 │       │                             TUI plugin into tui.json
 │       ├── install.test.sh           its checks; hermetic, no OpenCode needed
 │       ├── plugin/background-shell/  plugin: background commands that report their exit
-│       └── tui/codex-resets/         TUI plugin: Codex limit reset countdown and context use
+│       └── tui/codex-resets/         TUI plugin: Codex limit reset countdown, context and remote device use
 │                                     on the prompt's model line, its bottom row hidden;
 │                                     index.js is built from the .tsx (npm run build)
 ├── test/                             container checks for the whole install
@@ -207,6 +207,7 @@ read it through a symlink — Claude Code as `~/.claude/CLAUDE.md`, Codex as
 of them at once and none can drift.
 It holds nothing harness-specific: rules that apply to only one runtime go in that
 harness's file under `harness/`, which is in context there anyway.
+Its harness-parity rule requires Claude Code and OpenCode changes and checks together.
 
 The file lives in `instructions/`, not at the repository root: a root `AGENTS.md` is what Codex
 and OpenCode read as the *project* rules for this repository, which is `CLAUDE.md`'s job.
@@ -259,6 +260,13 @@ refuses to touch a `.jsonc` that has real comments in it, since `jq` cannot pars
 only warns when the `planning` or `main` agent the task skill starts on is missing. It also
 appends the repository's TUI plugin (`tui/codex-resets`) to the `plugin` list of `tui.json`,
 keeping every other plugin there.
+
+Both harnesses show remote device statistics on Linux and in SSH sessions: host, CPU, GPU, memory,
+and working-folder disk use. They refresh every 15 seconds and omit unavailable metrics.
+CPU means one-minute load divided by cores. GPU use comes from Jetson sysfs or `nvidia-smi`.
+Force the display on or off with `CLAUDE_STATUSLINE_DEVICE=1|0` or `OPENCODE_STATUSLINE_DEVICE=1|0`.
+OpenCode uses the existing prompt TUI plugin. After editing its source, run `npm ci`, `npm run build`,
+and `npm test` in `harness/opencode/tui/codex-resets`, then restart OpenCode.
 
 To register one MCP that selects its settings from the active agterm workspace:
 

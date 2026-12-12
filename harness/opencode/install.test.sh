@@ -166,11 +166,12 @@ eq "$(cat "$cfg")" '{"lsp": true}' "unparseable tui.json: opencode config not ha
 
 # --- 10b. the background shell plugin is registered, other plugins kept --------
 SHELL_URL="file://$REPO/harness/opencode/plugin/background-shell/index.js"
+DECISIONS_URL="file://$REPO/harness/opencode/plugin/task-decisions/index.js"
 h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"
 jq -n --arg stale "file://$REPO/harness/opencode/old/index.js" \
   '{plugin: ["some-npm-plugin", ["tuple-plugin", {"a": 1}], $stale]}' > "$cfg"
 run "$h" >/dev/null 2>&1; run "$h" >/dev/null 2>&1
-eq "$(jq -c .plugin "$cfg")" "$(jq -cn --arg u "$SHELL_URL" '["some-npm-plugin", ["tuple-plugin", {"a": 1}], $u]')" \
+eq "$(jq -c .plugin "$cfg")" "$(jq -cn --arg u "$SHELL_URL" --arg d "$DECISIONS_URL" '["some-npm-plugin", ["tuple-plugin", {"a": 1}], $u, $d]')" \
    "plugin: foreign plugins kept, stale harness/ entry dropped, ours appended once"
 
 # --- 11. missing task agents are reported, never written ----------------------

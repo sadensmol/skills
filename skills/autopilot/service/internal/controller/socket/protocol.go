@@ -13,12 +13,23 @@ const (
 	VerbAskWait = "ask-wait"
 	VerbRed     = "red"
 	VerbGate    = "gate"
+	VerbManualPolicyRefresh = "manual-policy-refresh"
 	VerbComment = "comment"
 	// VerbSubtask creates a child issue under the issue of a run.
 	VerbSubtask = "subtask"
 	VerbPR      = "pr"
 	VerbManual  = "manual"
 	VerbRework  = "rework"
+	VerbPRTest  = "pr-test"
+	VerbPRReview = "pr-review"
+	VerbPRReviewStatus = "pr-review-status"
+	VerbLocalReview = "local-review"
+	VerbLocalReviewStatus = "local-review-status"
+	VerbLocalReviewCheck = "local-review-check"
+	VerbLocalReviewStop = "local-review-stop"
+	VerbPostDeploy = "post-deploy"
+	VerbPostDeployDone = "post-deploy-done"
+	VerbTestStop = "test-stop"
 	VerbRuns    = "runs"
 	VerbCancel  = "cancel"
 	VerbResume  = "resume"
@@ -36,6 +47,7 @@ const (
 	VerbRequestIssues = "request-issues"
 	// VerbRequestReopen hands a message that still waits for a decision to the control room again.
 	VerbRequestReopen = "request-reopen"
+	VerbChannelHistory = "channel-history"
 	// VerbIssue shows one issue and its blockers.
 	VerbIssue = "issue"
 	// VerbStart starts a run on an existing issue from the control room, with no owner message.
@@ -58,10 +70,12 @@ const (
 
 // Verbs lists every verb the service knows; a verb without a handler answers "not implemented yet".
 var Verbs = []string{
+	VerbLocalReview, VerbLocalReviewStatus, VerbLocalReviewCheck, VerbLocalReviewStop,
+	VerbManualPolicyRefresh,
 	VerbPing, VerbPost, VerbStatus, VerbAsk, VerbAskWait, VerbRed, VerbGate,
 	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFinish, VerbFix,
 	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbRequestIssues, VerbRequestReopen, VerbIssue, VerbStart, VerbPriority, VerbRelate, VerbProjectPriority, VerbRestart,
-	VerbInbox, VerbFault, VerbTell,
+	VerbInbox, VerbFault, VerbTell, VerbChannelHistory, VerbPRTest, VerbTestStop, VerbPRReview, VerbPRReviewStatus, VerbPostDeploy, VerbPostDeployDone,
 }
 
 // response codes; the CLI uses them as exit codes.
@@ -87,6 +101,7 @@ type Request struct {
 	ID      int64    `json:"id,omitempty"`
 	Repo    string   `json:"repo,omitempty"`
 	SHA     string   `json:"sha,omitempty"`
+	File    string   `json:"file,omitempty"`
 	URL     string   `json:"url,omitempty"`
 	Body    string   `json:"body,omitempty"`
 	Options []Option `json:"options,omitempty"`
@@ -97,6 +112,9 @@ type Request struct {
 	Say string `json:"say,omitempty"`
 	// Session is the Claude Code session that waits for the inbox lines.
 	Session string `json:"session,omitempty"`
+	Limit int `json:"limit,omitempty"`
+	Cursor string `json:"cursor,omitempty"`
+	ThreadTS string `json:"thread_ts,omitempty"`
 }
 
 type Response struct {

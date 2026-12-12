@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sadensmol/autopilot/internal/domain"
@@ -14,14 +15,14 @@ import (
 const criteriaFile = "criteria.json"
 
 // loadRunTests reads run/criteria.json and run/qa-tests.json; both must exist.
-func loadRunTests(base string) (engine.Criteria, []string, error) {
+func loadRunTests(base string) (engine.Criteria, engine.QATests, error) {
 	criteria, err := engine.LoadCriteria(filepath.Join(engine.RunFolder(base), criteriaFile))
 	if err != nil {
-		return engine.Criteria{}, nil, err
+		return engine.Criteria{}, engine.QATests{}, err
 	}
-	qaFiles, err := engine.LoadQATests(base)
+	qaFiles, err := engine.LoadQATestManifest(base)
 	if err != nil {
-		return engine.Criteria{}, nil, err
+		return engine.Criteria{}, engine.QATests{}, err
 	}
 	return criteria, qaFiles, nil
 }
@@ -31,7 +32,11 @@ func manualChecks(criteria engine.Criteria) []string {
 	var manual []string
 	for _, cr := range criteria.Criteria {
 		if cr.Manual != "" {
-			manual = append(manual, fmt.Sprintf("%s: %s", cr.ID, cr.Manual))
+			line := fmt.Sprintf("%s: %s", cr.ID, cr.Manual)
+			for _, check := range cr.ManualCases {
+				line = fmt.Sprintf("%s; %s: %s", line, check.Kind, check.Check)
+			}
+			manual = append(manual, line)
 		}
 	}
 	return manual
@@ -50,6 +55,7 @@ func (r *gateRun) criteriaCheck(ctx context.Context, language profile.Language, 
 	manual := manualChecks(criteria)
 	problems := append(engine.ValidateCriteria(criteria, language), engine.QAOwnershipProblems(criteria, qaFiles)...)
 	problems = append(problems, frozenTestProblems(criteria, r.d.Red.CriteriaTests)...)
+	problems = append(problems, r.retainedHeadProblems(ctx)...)
 	here, err := trackedFiles(ctx, r.d.Checkout, r.sha)
 	if err != nil {
 		return stepResult(ctx, CheckCriteria, err), manual
@@ -63,7 +69,26 @@ func (r *gateRun) criteriaCheck(ctx context.Context, language profile.Language, 
 		elsewhere = append(elsewhere, files...)
 	}
 	checked := 0
+	if r.d.Red.TestsSHA != "" {
+		_, current := redTests(criteria, qaFiles, here)
+		for _, t := range current {
+			if t.Requirement != "" && !slices.ContainsFunc(r.d.Red.CriteriaTests, func(old domain.CriterionTest) bool { return old.Requirement == t.Requirement && old.CriterionID == t.CriterionID }) {
+				problems = append(problems, fmt.Sprintf("required %s criterion %s has no stored proof checkpoint", t.Requirement, t.CriterionID))
+			}
+			if t.Requirement == "manual" && slices.ContainsFunc(r.d.Red.CriteriaTests, func(old domain.CriterionTest) bool {
+				return old.Requirement == "manual" && old.CriterionID == t.CriterionID && (old.Manual != "" || len(old.ManualCases) > 0) && !keepsRequirement(t, []domain.CriterionTest{old})
+			}) {
+				problems = append(problems, fmt.Sprintf("manual criterion %s changed its obligations; refresh the proof checkpoint", t.CriterionID))
+			}
+			if t.Requirement == "" && !slices.ContainsFunc(r.d.Red.CriteriaTests, func(old domain.CriterionTest) bool { return sameCriterionTest(t, old) }) {
+				problems = append(problems, fmt.Sprintf("criterion test %s (%s) has no stored %s proof; run red in QA", t.ID, t.JUnitName, t.Proof))
+			}
+		}
+	}
 	for _, cr := range criteria.Criteria {
+		if cr.Pending != "" {
+			problems = append(problems, fmt.Sprintf("%s: required integration pending: %s", cr.ID, cr.Pending))
+		}
 		for _, t := range cr.Tests {
 			if _, ok := trackedPath(here, t.File); !ok {
 				if _, ok := trackedPath(elsewhere, t.File); !ok {
@@ -94,10 +119,27 @@ func (r *gateRun) criteriaCheck(ctx context.Context, language profile.Language, 
 func frozenTestProblems(criteria engine.Criteria, frozen []domain.CriterionTest) []string {
 	var problems []string
 	for _, old := range frozen {
+		if old.Requirement != "" {
+			found := false
+			for _, cr := range criteria.Criteria {
+				if cr.ID != old.CriterionID {
+					continue
+				}
+				found = (!old.HasInputs || cr.HasInputs) &&
+					(old.Requirement == "manual" && cr.Manual != "" && len(cr.ManualCases) > 0 && cr.Pending == "" || old.Requirement == "pending" && cr.Pending != "")
+				if found && old.Requirement == "manual" {
+					found = keepsRequirement(old, []domain.CriterionTest{manualRequirement(cr)})
+				}
+			}
+			if !found {
+				problems = append(problems, fmt.Sprintf("required %s criterion %s is missing or needs red re-proof after integration", old.Requirement, old.CriterionID))
+			}
+			continue
+		}
 		kept := false
 		for _, cr := range criteria.Criteria {
 			for _, t := range cr.Tests {
-				kept = kept || sameCriterionTest(domain.CriterionTest{ID: t.ID, JUnitName: t.JUnitName, File: t.File}, old)
+				kept = kept || sameCriterionTest(domain.CriterionTest{ID: t.ID, JUnitName: t.JUnitName, File: t.File, Proof: t.Proof, CriterionID: cr.ID, HasInputs: cr.HasInputs}, old)
 			}
 		}
 		if !kept {

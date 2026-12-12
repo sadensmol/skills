@@ -56,6 +56,7 @@ type PRWatchTestSuite struct {
 	tests usecase.IPRTests
 	// waker, when set, replaces the run starter as the waker of the watch.
 	waker usecase.IRunWaker
+	postDeploy *usecase.PostDeploy
 }
 
 // testStops records the tests the watch closes.
@@ -75,6 +76,7 @@ func TestPRWatchTestSuite(t *testing.T) {
 func (s *PRWatchTestSuite) SetupTest() {
 	s.statusBase.SetupTest()
 	s.waker = nil
+	s.postDeploy = nil
 	s.ghDir = s.T().TempDir()
 	s.agterm = os.Getenv("FAKE_AGTERM_DIR")
 	s.repoRoot = s.T().TempDir()
@@ -113,6 +115,7 @@ func (s *PRWatchTestSuite) newWatchWithTimeout(ask *usecase.Ask, timeout time.Du
 		waker = s.waker
 	}
 	return usecase.NewPRWatch(usecase.PRWatchData{
+		PostDeploy: s.postDeploy,
 		Tests:     s.tests,
 		Registry:  s.registry,
 		Interval:  5 * time.Minute,
@@ -129,6 +132,45 @@ func (s *PRWatchTestSuite) newWatchWithTimeout(ask *usecase.Ask, timeout time.Du
 		Guard:     ask,
 		Now:       s.Clock.Now,
 	})
+}
+
+func (s *PRWatchTestSuite) TestPostDeployIntentIsDurableBeforeTheMergedRunCloses() {
+	s.registry.Projects[0].Repos[0].Deploy = config.RepoDeploy{Job: "deploy", Timeout: time.Hour}
+	s.registry.Projects[0].Repos[0].PostDeploy = config.RepoPostDeploy{Handoff: "draft-text"}
+	dir := s.T().TempDir()
+	s.postDeploy = usecase.NewPostDeploy(usecase.PostDeployData{Dir: dir, Registry: s.registry, Now: s.Clock.Now})
+	s.Require().NoError(s.runs.SetPR(s.Ctx, statusRunKey, prRepo, prURL, s.Clock.Now()))
+	s.view("MERGED", mergedView)
+
+	s.Require().NoError(s.newWatch(s.newAsk()).Tick(s.Ctx))
+
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.False(run.EndedAt.IsZero())
+	recovered := usecase.NewPostDeploy(usecase.PostDeployData{Dir: dir, Registry: s.registry, Now: s.Clock.Now})
+	events, err := recovered.List()
+	s.Require().NoError(err)
+	s.Require().Len(events, 1)
+	s.False(events[0].Ready, "a merge is not confirmed deployment")
+	s.Equal(statusRunKey, events[0].IssueKey)
+	s.Equal("draft-text", events[0].Handoff)
+}
+
+func (s *PRWatchTestSuite) TestPostDeployPersistenceFailurePreventsSessionClosure() {
+	s.registry.Projects[0].Repos[0].Deploy = config.RepoDeploy{Job: "deploy", Timeout: time.Hour}
+	s.registry.Projects[0].Repos[0].PostDeploy = config.RepoPostDeploy{Handoff: "draft-text"}
+	blocked := filepath.Join(s.T().TempDir(), "not-a-directory")
+	s.Require().NoError(os.WriteFile(blocked, []byte("blocked"), 0o600))
+	s.postDeploy = usecase.NewPostDeploy(usecase.PostDeployData{Dir: blocked, Registry: s.registry, Now: s.Clock.Now})
+	s.Require().NoError(s.runs.SetPR(s.Ctx, statusRunKey, prRepo, prURL, s.Clock.Now()))
+	s.view("MERGED", mergedView)
+
+	err := s.newWatch(s.newAsk()).Tick(s.Ctx)
+
+	s.Require().ErrorContains(err, "before run closure")
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.True(run.EndedAt.IsZero())
 }
 
 func (s *PRWatchTestSuite) newOpen(ask *usecase.Ask) *usecase.PROpen {

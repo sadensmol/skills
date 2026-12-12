@@ -48,6 +48,11 @@ type FakeSlack struct {
 	Channels []SlackChannel
 	// Messages are what conversations.history returns, by channel|ts.
 	Messages map[string]string
+	// History and Threads are the JSON messages of a channel, and of a thread by channel|ts, for a read with no latest.
+	History map[string][]string
+	Threads map[string][]string
+	// RejectHistory makes conversations.history answer ok:false with this error code.
+	RejectHistory string
 	// RejectWith makes every chat call answer ok:false with this error code.
 	RejectWith string
 	// RejectUploads makes files.getUploadURLExternal answer ok:false with this error code, as a missing scope does.
@@ -157,6 +162,14 @@ func (f *FakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"ok":true,"channel":%q,"permalink":%q}`, r.Form.Get("channel"),
 			"https://slack.example/archives/"+r.Form.Get("channel")+"/p"+strings.ReplaceAll(ts, ".", ""))
 	case "conversations.history":
+		if f.RejectHistory != "" {
+			fmt.Fprintf(w, `{"ok":false,"error":%q}`, f.RejectHistory)
+			return
+		}
+		if r.Form.Get("latest") == "" {
+			fmt.Fprintf(w, `{"ok":true,"messages":[%s]}`, strings.Join(f.History[r.Form.Get("channel")], ","))
+			return
+		}
 		key := r.Form.Get("channel") + "|" + r.Form.Get("latest")
 		text, found := f.Messages[key]
 		if !found {
@@ -165,6 +178,10 @@ func (f *FakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		fmt.Fprintf(w, `{"ok":true,"messages":[{"type":"message","user":"UOWNER","text":%q,"ts":%q}]}`, text, r.Form.Get("latest"))
 	case "conversations.replies":
+		if r.Form.Get("latest") == "" {
+			fmt.Fprintf(w, `{"ok":true,"messages":[%s]}`, strings.Join(f.Threads[r.Form.Get("channel")+"|"+r.Form.Get("ts")], ","))
+			return
+		}
 		text, found := f.Messages[r.Form.Get("channel")+"|"+r.Form.Get("latest")]
 		if !found || r.Form.Get("ts") == "" {
 			fmt.Fprint(w, `{"ok":true,"messages":[]}`)

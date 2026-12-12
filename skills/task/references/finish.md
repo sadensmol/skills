@@ -211,6 +211,10 @@ message, tell the user in chat:
 - the local code-review result: P0/P1 fixed, P2s fixed and left, disputed findings with
   both positions;
 - the task-scope result: in scope, or the deviations (their `ask-user` is due now, §4a).
+- **one migration file per table:** list the new migration files of the diff against
+  `origin/main` and the tables each one touches. Two files that touch one table are a P1
+  finding: merge them before the gate (`sadensmol-programming-db` →
+  `references/migrations.md`). A builder brief written before a rule fix still breaks it.
 - **every DB or data migration:** its file and its full diff inline, and whether the task
   asks for it. Ask one `ask-user` per migration in the same stop: approve or drop. An
   unrequested one says "The task does not ask for a migration." Approval of the diff never
@@ -218,7 +222,8 @@ message, tell the user in chat:
   (`SKILL.md` → *DB and data migrations*).
 
 Approved = the gate returns JSON `decision: "approved"`, or the user says so in chat
-("approved", "lgtm", "go", "ship"). Launch with `review --gate --json` through the review
+("approved", "lgtm", "ship"); "go", "go ahead" or an answer to an open question is not
+approval. Launch with `review --gate --json` through the review
 helper. Consume the complete result as `sadensmol-review` → `references/plannotator.md`
 specifies; its legacy plaintext approval also counts. Never require the literal word
 `Approve` in the rendered message or ask for the same approval again. A closed page,

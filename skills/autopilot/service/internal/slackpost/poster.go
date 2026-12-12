@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/slack-go/slack"
 )
@@ -174,9 +175,13 @@ type PRCard struct {
 
 // PRCard posts the PR card in a thread and returns its ts.
 func (p *Poster) PRCard(ctx context.Context, channelID, threadTS string, c PRCard) (string, error) {
+	blocks, err := prCardBlocks(c)
+	if err != nil {
+		return "", fmt.Errorf("cannot build the PR card of %s: %w", c.IssueKey, err)
+	}
 	opts := []slack.MsgOption{
 		slack.MsgOptionText(prCardLine(c), false),
-		slack.MsgOptionBlocks(prCardBlocks(c)...),
+		slack.MsgOptionBlocks(blocks...),
 		slack.MsgOptionDisableLinkUnfurl(),
 		slack.MsgOptionDisableMediaUnfurl(),
 		slack.MsgOptionTS(threadTS),
@@ -190,9 +195,13 @@ func (p *Poster) PRCard(ctx context.Context, channelID, threadTS string, c PRCar
 
 // UpdatePRCard redraws a posted PR card, for example with a State and no buttons.
 func (p *Poster) UpdatePRCard(ctx context.Context, channelID, ts string, c PRCard) error {
+	blocks, err := prCardBlocks(c)
+	if err != nil {
+		return fmt.Errorf("cannot build the PR card of %s: %w", c.IssueKey, err)
+	}
 	if _, _, _, err := p.api.UpdateMessageContext(ctx, channelID, ts,
 		slack.MsgOptionText(prCardLine(c), false),
-		slack.MsgOptionBlocks(prCardBlocks(c)...),
+		slack.MsgOptionBlocks(blocks...),
 	); err != nil {
 		return fmt.Errorf("cannot update the PR card of %s in slack: %w", c.IssueKey, err)
 	}
@@ -207,10 +216,35 @@ func prCardLine(c PRCard) string {
 	return line
 }
 
-func prCardBlocks(c PRCard) []slack.Block {
-	section := slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, prCardLine(c), false, false), nil, nil)
+func prCardBlocks(c PRCard) ([]slack.Block, error) {
+	const sectionLimit = 3000
+	const messageLimit = 40000
+	text := []rune(prCardLine(c))
+	if len(text) > messageLimit {
+		return nil, fmt.Errorf("escaped PR card text exceeds Slack's %d-character single-message limit", messageLimit)
+	}
+	blocks := make([]slack.Block, 0, len(text)/sectionLimit+2)
+	for len(text) > 0 {
+		end := min(len(text), sectionLimit)
+		if end < len(text) {
+			for i := end - 1; i >= 0 && text[i] != ';'; i-- {
+				if text[i] == '&' {
+					end = i
+					break
+				}
+			}
+		}
+		if len(blocks) >= maxBlocks-1 {
+			return nil, fmt.Errorf("PR card text exceeds Slack's %d-block message limit with its controls", maxBlocks)
+		}
+		blocks = append(blocks, slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, string(text[:end]), false, false), nil, nil))
+		text = text[end:]
+	}
 	if c.State != "" {
-		return []slack.Block{section, slack.NewContextBlock("pr-state", slack.NewTextBlockObject(slack.PlainTextType, c.State, false, false))}
+		if utf8.RuneCountInString(c.State) > sectionLimit {
+			return nil, fmt.Errorf("PR card state exceeds Slack's %d-character text limit", sectionLimit)
+		}
+		return append(blocks, slack.NewContextBlock("pr-state", slack.NewTextBlockObject(slack.PlainTextType, c.State, false, false))), nil
 	}
 	value := fmt.Sprintf("%s %s", c.IssueKey, c.PRURL)
 	buttons := []slack.BlockElement{
@@ -231,7 +265,7 @@ func prCardBlocks(c PRCard) []slack.Block {
 		buttons = append(buttons, slack.NewButtonBlockElement(TestAction, value,
 			slack.NewTextBlockObject(slack.PlainTextType, testButtonText, false, false)).WithURL(c.TestURL))
 	}
-	return []slack.Block{section, slack.NewActionBlock("pr-actions", buttons...)}
+	return append(blocks, slack.NewActionBlock("pr-actions", buttons...)), nil
 }
 
 // TestCard is the post of a running default branch test: the text, an Open app link and a Stop test button.
@@ -377,14 +411,18 @@ func (p *Poster) Reply(ctx context.Context, channelID, threadTS, ts string) (Mes
 func findMessage(messages []slack.Message, channelID, ts string) (Message, error) {
 	for _, m := range messages {
 		if m.Timestamp == ts {
-			out := Message{Text: m.Text, UserID: m.User}
-			for _, f := range m.Files {
-				out.Files = append(out.Files, File{Name: f.Name, Mimetype: f.Mimetype, URL: f.URLPrivateDownload})
-			}
-			return out, nil
+			return sent(m), nil
 		}
 	}
 	return Message{}, fmt.Errorf("cannot read slack message %s in %s: %w", ts, channelID, errNoMessage)
+}
+
+func sent(m slack.Message) Message {
+	out := Message{Text: m.Text, UserID: m.User}
+	for _, f := range m.Files {
+		out.Files = append(out.Files, File{Name: f.Name, Mimetype: f.Mimetype, URL: f.URLPrivateDownload})
+	}
+	return out
 }
 
 // Message is a channel message that Poster.Message read back.

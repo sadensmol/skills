@@ -15,7 +15,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/gate/profile"
 )
 
-const engineUsage = "usage: autopilot item open <base> <id>=<label> ... | item start|done|blocked <base> <id> | item close <base> | item view <base> <id> | work check --repo <dir> --base <dir> --sha <commit> --role builder|qa|reader [--zone <pattern> ...] | criteria check <criteria.json> --repo <dir> --base <dir>"
+const engineUsage = "usage: autopilot item open <base> <id>=<label> ... | item start|done|blocked <base> <id> | item close <base> | item view <base> <id> | work check --repo <dir> --base <dir> --sha <commit> --role builder|qa|reader [--zone <pattern> ...] [--baseline <token>] | work merge --repo <dir> --base <dir> --sha <commit> --incoming <remote-ref> --incoming-sha <commit> --incoming-qa-tests <manifest> | criteria check <criteria.json> --repo <dir> --base <dir>"
 
 // IsEngineCommand reports whether name is a command that runs in this process, not through the service.
 func IsEngineCommand(name string) bool {
@@ -46,7 +46,8 @@ type engineCommand struct {
 var errEngineUsage = errors.New("wrong arguments")
 
 var engineCommands = map[string]engineCommand{
-	"work check":     {valueFlags: []string{"repo", "base", "sha", "role", "zone"}, ok: "work ok", failed: "WORK PROBLEMS", run: workCheck},
+	"work check":     {valueFlags: []string{"repo", "base", "sha", "role", "zone", "baseline"}, ok: "work ok", failed: "WORK PROBLEMS", run: workCheck},
+	"work merge":     {valueFlags: []string{"repo", "base", "sha", "incoming", "incoming-sha", "incoming-qa-tests"}},
 	"criteria check": {valueFlags: []string{"repo", "base"}, ok: "criteria ok", failed: "CRITERIA PROBLEMS", run: criteriaCheck},
 }
 
@@ -72,6 +73,21 @@ func RunEngine(args []string, env Env, stdout, stderr io.Writer) int {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if name == "work merge" {
+		e := engineRun{pos: pos, flags: flags}
+		d := engine.MergeWorkData{Repo: e.flag("repo"), Base: e.flag("base"), SHA: e.flag("sha"), Incoming: e.flag("incoming"), IncomingSHA: e.flag("incoming-sha"), IncomingQATests: e.flag("incoming-qa-tests")}
+		if len(pos) != 0 || d.Repo == "" || d.Base == "" || d.SHA == "" || d.Incoming == "" || d.IncomingSHA == "" || d.IncomingQATests == "" {
+			fmt.Fprintln(stderr, engineUsage)
+			return ExitUsage
+		}
+		token, err := engine.MergeWork(ctx, d)
+		if err != nil {
+			fmt.Fprintf(stderr, "autopilot work merge: %v\n", err)
+			return ExitError
+		}
+		fmt.Fprintf(stdout, "work baseline %s\n", token)
+		return ExitOK
+	}
 	problems, err := cmd.run(ctx, engineRun{pos: pos, flags: flags})
 	switch {
 	case errors.Is(err, errEngineUsage):
@@ -91,7 +107,7 @@ func RunEngine(args []string, env Env, stdout, stderr io.Writer) int {
 func workCheck(ctx context.Context, e engineRun) ([]string, error) {
 	d := engine.WorkData{
 		Repo: e.flag("repo"), Base: e.flag("base"), SHA: e.flag("sha"),
-		Role: engine.WorkRole(e.flag("role")), Zones: e.flags["zone"],
+		Role: engine.WorkRole(e.flag("role")), Zones: e.flags["zone"], Baseline: e.flag("baseline"),
 	}
 	if len(e.pos) != 0 || d.Repo == "" || d.Base == "" || d.SHA == "" || d.Role == "" {
 		return nil, errEngineUsage
@@ -126,7 +142,7 @@ func criteriaCheck(_ context.Context, e engineRun) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	qaFiles, err := engine.LoadQATests(base)
+	qaFiles, err := engine.LoadQATestManifest(base)
 	if err != nil {
 		return nil, err
 	}

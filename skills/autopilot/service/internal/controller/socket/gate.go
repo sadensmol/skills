@@ -21,8 +21,20 @@ func NewRedHandler(g IGate) HandlerFunc {
 		if err != nil {
 			return Response{Code: CodeError, Error: err.Error()}
 		}
-		return Response{Output: fmt.Sprintf("red proven at %s on base %s for %d tests:\n  %s",
-			red.TestsSHA, red.BaseSHA, len(red.TestIDs), strings.Join(red.TestIDs, "\n  "))}
+		output := fmt.Sprintf("red proven at %s on base %s for %d tests:\n  %s",
+			red.TestsSHA, red.BaseSHA, len(red.TestIDs), strings.Join(red.TestIDs, "\n  "))
+		if red.ManualOnly() {
+			output = fmt.Sprintf("manual-only acceptance checkpoint at %s on baseline %s; no automated red proof", red.TestsSHA, red.BaseSHA)
+		}
+		for _, test := range red.CriteriaTests {
+			if test.Proof == "retained" {
+				output = fmt.Sprintf("%s\nretained\t%s\t%s\tbaseline %s", output, test.ID, test.JUnitName, test.BaselineSHA)
+			}
+			if test.Requirement != "" {
+				output = fmt.Sprintf("%s\n%s\t%s", output, test.Requirement, test.CriterionID)
+			}
+		}
+		return Response{Output: output}
 	}
 }
 

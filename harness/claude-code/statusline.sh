@@ -1,10 +1,10 @@
 #!/bin/bash
 # Claude Code status line: task mode, model, context fill, effort and plan usage, like OpenCode's prompt bar.
 # Mode: Review (pair reviewer), Planning (task PLAN stage), Main (IMPL stage or no task).
-# On a remote device (Linux, or a session over ssh) it adds the device's use: host, cpu (1-minute load over the
+# On a remote device (Linux, or a session over ssh) it adds the device's use: cpu (1-minute load over the
 # cores), gpu, memory and the disk of the working folder. CLAUDE_STATUSLINE_DEVICE=1 or 0 forces it on or off.
 
-# device prints " · <host> cpu N% gpu N% mem N% disk N%"; a part it cannot read is left out. The paths below
+# device prints " · cpu N% gpu N% mem N% disk N%"; a part it cannot read is left out. The paths below
 # CLAUDE_STATUSLINE_ROOT stand in for /proc and /sys in tests.
 device() {
   local root="${CLAUDE_STATUSLINE_ROOT:-}" dir="$1" out="" load cores pct total avail gpu f
@@ -29,7 +29,7 @@ device() {
   fi
   pct=$(df -P "${dir:-/}" 2>/dev/null | awk 'NR == 2 { sub("%", "", $5); print $5 }')
   [[ -n "$pct" ]] && out+=" disk $(level "$pct")"
-  [[ -n "$out" ]] && printf ' · \033[2m%s\033[0m%s' "$(hostname -s 2>/dev/null)" "$out"
+  [[ -n "$out" ]] && printf ' ·%s' "$out"
 }
 
 # clock formats an epoch: BSD date takes -r, GNU date takes -d @

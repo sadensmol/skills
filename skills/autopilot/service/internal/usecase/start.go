@@ -362,7 +362,12 @@ func (s *RunStarter) wake(ctx context.Context, run domain.Run) (bool, error) {
 func (s *RunStarter) Revive(ctx context.Context, run domain.Run, product config.Project) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.revive(ctx, run, product)
+	// the caller read the run before it got the lock: another caller may have started its session meanwhile
+	current, err := s.d.Runs.FindByKey(ctx, run.IssueKey)
+	if err != nil {
+		return false, fmt.Errorf("cannot find run %s: %w", run.IssueKey, err)
+	}
+	return s.revive(ctx, current, product)
 }
 
 func (s *RunStarter) revive(ctx context.Context, run domain.Run, product config.Project) (bool, error) {

@@ -100,6 +100,21 @@ func (s *PRMergeTestSuite) TestMerge_UsesTheFirstAllowedMethod() {
 	s.Empty(s.slack.Posts())
 }
 
+func (s *PRMergeTestSuite) TestUnconfiguredReviewRuntimeDoesNotChangeTheExistingMergePath() {
+	bin, err := filepath.Abs(filepath.Join("testdata", "fake-gh.sh"))
+	s.Require().NoError(err)
+	merger := usecase.NewPRMerge(usecase.PRMergeData{
+		GH: gh.New(bin, time.Second), OwnerID: statusOwnerID, Slack: slackpost.NewPoster(s.slack.API()), Runs: s.runs,
+		Reviews: usecase.NewDocumentReviews(usecase.DocumentReviewsData{Registry: testRegistry()}), Now: s.Clock.Now,
+	})
+
+	err = merger.Merge(s.Ctx, controllerslack.MergeClick{IssueKey: string(statusRunKey), PRURL: prURL, ChannelID: statusChannelID})
+
+	s.Require().NoError(err)
+	s.NotContains(s.ghLog(), "pr\tview")
+	s.Contains(s.ghLog(), "pr\tmerge")
+}
+
 func (s *PRMergeTestSuite) TestMerge_UnknownPRIsRefused() {
 	s.Require().NoError(s.merge("https://github.com/acme/acme-api/pull/8"))
 

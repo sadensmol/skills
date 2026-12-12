@@ -102,8 +102,9 @@ page. A Slack app, its install and its tokens for the user's own bot are setup w
    app in the mention list.
 8. **Restart the bot** so it reads the env file (for compose: `docker compose up -d`), and
    read its log until it says it is connected.
-9. **Verify in Slack**: run the command the user asked for and read the bot's answer. A
-   step that is not verified is not done.
+9. **Verify in Slack**: run the command the user asked for and read the bot's answer. When
+   the answer holds a link or starts a flow, open the link and drive the flow to the result
+   it promises. A posted link is not proof. A step that is not verified is not done.
 
 ## Read on demand
 

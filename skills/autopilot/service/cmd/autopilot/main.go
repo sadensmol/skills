@@ -51,6 +51,10 @@ func run(args []string) int {
 		return checkLinear(args[1:], os.Stdout, os.Stderr)
 	case "check-products":
 		return checkProducts(args[1:], os.Stdout, os.Stderr)
+	case "test-stop-upgrade":
+		return testStopUpgrade(args[1:], os.Stdout, os.Stderr)
+	case "channel-post":
+		return channelPost(args[1:], os.Stdout, os.Stderr)
 	case "serve":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()

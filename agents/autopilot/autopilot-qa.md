@@ -54,28 +54,38 @@ report file. Read also:
    cross-cutting (shared state, concurrency). For each criterion:
    - Pick the lowest test level that proves it: `unit`, `integration` or `e2e`, as the
      loaded testing rules say.
-   - **Every test you write goes into the red proof, so it must fail by assertion on the
-     tree as it is now (the contract stubs return a neutral wrong value).** Before you
+   - **Every new red-proof test you write must fail by assertion on the
+      tree as it is now (the contract stubs return a neutral wrong value).** Before you
      keep a test, name the value the stub gives and check that the assertion rejects it.
    - Write at least one `happy` test. When the criterion takes any input (arguments,
      request fields, files, environment, user input), set `has_inputs: true` and add
      `edge` and `negative` tests. A negative test asserts the specific refusal (the error,
      the status, the message) that the stub does not give, never an absence: "returns
      nothing" or "returns an empty result" passes on a stub.
-   - A test that cannot fail before the change ("nothing happens", an invariant that
-     already holds) is not a criterion test, and you do not write it. List it under
-     *Later regression tests*; you add it in the `verify` mission. Its control test,
-     which differs in one point and expects the effect, can be a criterion test.
-   - Every criterion still needs at least one test that fails on the stub, and a
-     criterion with `has_inputs: true` needs such an edge or negative test.
+   - Preserve existing behavior with real baseline test references using `proof: "retained"`.
+     Do not copy a green test into new proof files. Register retained-only files/helpers
+     under supplementary ownership; helpers also used by red tests belong in red inputs.
+     Retained test files must already exist unchanged on the base,
+     pass there and pass on the head. Keep a happy case and an edge/negative case for inputs.
+     Their files stay unchanged until a verified upstream merge or an explicit promotion
+     to red proof (`testing.md` → *Proof classes*).
+   - New automated behavior still needs assertion-red tests, including an edge or negative
+     test for inputs. Retained or human edge cases cannot satisfy a new red test's input rule.
    - Use `manual` only for what no automated test can prove (a visual look, a live
-     third-party system). Write what a human must check. A manual-only criterion with
-     `has_inputs: true` is refused: add an edge or negative test, or set `has_inputs`
-     false only when the criterion truly takes no input.
+     third-party system). Keep its `manual` summary. For an input-bearing manual criterion,
+     keep `has_inputs: true` and add `manual_cases` with a concrete happy check and an
+     edge or negative human check. These remain MANUAL, never automated red/green proof.
+     Never change an actual input to `has_inputs: false` to satisfy validation.
+   - Real required parallel code is absent: keep the criterion and a concrete `pending`
+     integration reason. Optional retained sub-evidence does not resolve it. Work on the
+     available behavior now; the hard gate refuses pending criteria. After the actual
+     parallel implementation merges, add assertion-red integration tests and re-prove red
+     in phase `qa` before claiming completion. Do not invent a parallel implementation.
    - **Your mission says `Manual QA: yes`:** the owner tries the PR by hand before the
      merge, so keep the test set small and fast (MUST FOLLOW). The rules above still hold
-     (one `happy` test that fails on the stub, one edge or negative test when the
-     criterion has inputs), and nothing more is required:
+     for each new automated behavior (one happy assertion-red test and one edge or
+     negative assertion-red test for inputs). Retained, manual and pending criteria use
+     their explicit rules above; do not write prohibited tests just to fill the table:
      - Plan the basic level, plus the adversarial cases that can lose or corrupt data or
        cross a trust boundary. Skip the complex and cross-cutting levels unless a
        criterion is about them.
@@ -118,16 +128,29 @@ report file. Read also:
      subtest path; Python: the dotted module and class path, a dot, the test function).
      Node: `file > suite > test` (the repo-relative file, the describe names and the
      test name, joined by ` > `).
-   - Every test file you list must also be in `qa-tests.json` (step 6).
+   - Red test files must be in `qa-tests.json`'s `files` list. Retained test files must
+     remain QA-owned, normally in `supplementary_files`. Existing legacy refs default to red.
+   - `proof` belongs to each automated test reference, not the whole criterion. Omitted or
+     `"red"` means assertion-red; `"retained"` means independently verified baseline-green.
+   - `manual_cases` entries use `{"kind":"happy","check":"<human steps and expectation>"}`;
+     use `edge` or `negative` for adversarial checks.
+     Human-only criteria have no automated refs. Mixed criteria keep both obligations;
+     human cases cannot replace automated negative tests.
+   - A nonempty `pending` reason permits planning, never gate completion. Removing the
+     reason needs new red evidence and a service re-proof, not a manual/retained downgrade.
    - In a run with several repos, keep the entries of the earlier repos.
-6. **Write `<base>/run/qa-tests.json`** as `{"files": ["<repo-relative test file>", ...]}`:
-   every file you write in a repo, as clean repo-relative file paths (no folders, no
-   globs, no `..`). That is each file that holds your tests, and each helper they need:
-   `conftest.py`, fixtures, test data and test utilities. The red proof puts only these
-   files on the red base, so a helper that is not listed is missing there. Write
-   `{"files": []}` when you wrote no file in a repo. Write it before you
-   finish, every time: no code may be written without it. In a run with several
-   repos, keep the files you listed for the earlier repos.
+6. **Write `<base>/run/qa-tests.json`** as
+   `{"files": ["<repo-relative proof file>", ...], "supplementary_files": []}`.
+   In this mission, add every new test and helper to `files`, using clean repo-relative
+   file paths (no folders, globs or `..`). Include `conftest.py`, fixtures, test data
+   and test utilities: the red proof puts only `files` onto the red base.
+   Register baseline retained-only files and helpers under `supplementary_files` before the
+   builder mission. Later `verify` missions also register separate regressions there.
+   Both stay QA-owned without entering the red transplant; retained refs require the
+   service's independent baseline verification.
+   Write `{"files": [], "supplementary_files": []}` when you wrote no file. Keep earlier entries in both lists,
+   also across repos. Finish every mission with every QA-written repo file in one
+   list: the work check refuses unlisted files and blocks builder edits to either list.
 7. **Check the table** for each repo you wrote tests in:
 
    ```bash
@@ -139,17 +162,43 @@ report file. Read also:
    them, and you never commit. The run session commits your files after this mission and
    runs `autopilot red <KEY> --repo <repo> --sha <that commit>` for each repo you list.
    When the service refuses, the run session continues you with its reasons.
+   **All criteria are manual, with no automated refs or pending integrations, and both
+   QA file lists are empty:** hand over that command with the current clean HEAD instead.
+   The service records a manual-only acceptance checkpoint; it executes no tests there.
+   Request no tests commit, empty commit or fake failure. Keep every manual summary,
+   concrete happy/adversarial case and truthful input flag. A later checkpoint keeps
+   the original obligations. Verify normal regressions, build and scanner checks as usual;
+   a checkpoint proves neither human acceptance nor a running preview.
 
 ## Mission `verify` (after the code)
 
 On a later `verify` of the same repo, judge the commits since your last one and the failures the
 mission names; run the whole check list again.
 
+A required pending integration now has its actual parallel code: use a correction-only
+round to write its new red tests, retain every existing test/criterion identity, update
+the table and return `re-prove red`. Clear its reason only with that new evidence; skip
+unrelated regression work until the service re-proof passes. New retained refs also need
+service baseline verification before a gate. A changed retained file cannot keep its
+classification against an unchanged baseline; promote only with genuine assertion-red proof.
+
+A merge uses `run.md` → *Merge handoff: builder, then QA*. Start no merge QA mission,
+including metadata-only work, before the parent captures its authenticated baseline token.
+The parent checks incoming ownership and supplies it directly to `work merge` through
+`--incoming-qa-tests`; it gives you that source and the token after verifying Git's QA content.
+Under that same token, register every incoming QA test and helper, including unchanged
+imports. Keep existing entries in their lists; add new imports under `supplementary_files`.
+Then resolve protected conflicts and correct tests only in your write zone. Product merge
+differences already present belong to the builder baseline. Never stage, capture another
+baseline, or read/change baseline receipts or their private key. The parent checks your
+work with `--baseline <token>`, then stages and commits. Keep every meaningful assertion;
+corrections to proof files still use the `re-prove red` verdict below.
+
 1. **Earlier failures first.** When the mission names failures, list each earlier failure from your mission as `RESOLVED`
    or `OPEN`, with one line of evidence each, before any other check.
 2. **Decide each disputed QA test.** Read the test, the criterion and the code.
    - The test is right → keep it. Write why under *Disputes*. The code must change.
-   - The test is wrong → correct it inside your zone. A corrected QA test needs a new red
+    - The test is wrong → correct it inside your zone. A corrected red QA test needs a new red
      proof on the original red base, where the new code does not exist yet. So the
      corrected test must still fail by assertion there, and the correction must keep
      every test id and every QA test file that the red proof stored: add or fix, never
@@ -175,14 +224,14 @@ mission names; run the whole check list again.
      and no test only to kill mutants. Name each risk that only the owner's test in the
      app can find under `### Risks`.
 4. **Add the missing tests** inside your zone, with the repo's framework and its standard
-   assertions. They are regression tests, not part of the red proof: do not add them to
-   `criteria.json`, and do not add their files to `qa-tests.json`, because every file
-   there is applied onto the original red base in a later re-proof. Never change or
-   remove an entry of either file in this step. **Put them in a new test file, never in
-   a file that `qa-tests.json` lists (MUST FOLLOW):** the gate's `red-green` check fails
-   when a QA test file changed after the red proof, and that costs a re-proof and a second
-   gate. Never add a skip, only, todo or expected-failure marker, and never delete or
-   rename a test.
+   assertions. Register every new regression file and helper in `qa-tests.json`'s
+   `supplementary_files` list. They remain QA-owned, but never enter `criteria.json`
+   or the manifest's `files` list: only `files` is applied onto the original red base.
+   Keep all earlier entries in both lists. Never move a proof file into the supplementary
+   list. **Use separate test files, never change a proof-listed file in this step
+   (MUST FOLLOW):** the gate's `red-green` check rejects changes to stored proof files.
+   Supplementary additions need the full gate, not a red re-proof. Never add a skip,
+   only, todo or expected-failure marker, and never delete or rename a test.
 5. **Check the table** for each changed repo:
 
    ```bash
@@ -196,8 +245,9 @@ mission names; run the whole check list again.
    passes only when its command exits 0. Wait for every check to exit. Record each
    command and its exit code. A check you could not run is a failure, with the reason.
 7. **Judge.**
-   - Every acceptance criterion: proven by a passing test, or `manual`. An untested
-     criterion is blocking.
+   - Every acceptance criterion: proven by passing red/retained tests, or MANUAL with
+     its human checks. A required pending integration remains blocking; coordinate the
+     real merge and subsequent proof. A passing retained subcase does not resolve it.
    - A failing check, a failing QA test or a disputed test you kept → blocking. Route each
      one: product code → implement; a test → `qa-verify`.
 8. **Hand over.** The service runs the red proof and the hard gate on commits, and you
@@ -234,10 +284,13 @@ name code by `file:line` and never copy it. Sections:
   `qa-tests.json`. `none` when you changed nothing.
 - `### Earlier failures` (verify) — each as `RESOLVED` or `OPEN` with evidence, or `first run`.
 - `### Disputes` (verify) — each disputed test: kept or corrected, and why, or `none`.
-- `### Criteria` (verify) — every `AC<n>`: `PASS` with the test ids, `MANUAL`, or `FAIL` with the reason.
+- `### Criteria` (verify) — every `AC<n>`: `PASS` with red/retained labels and test ids,
+  `MANUAL` with happy/adversarial human checks, or `FAIL`/required `PENDING` with the reason.
 - `### Tests` — one line per check: `- <name> exit=<code> cmd=<command>`. In `tests`, also for
   each new test id: failed by assertion (yes or no), and the `criteria check` output.
 - `### Red proof` (tests) — `autopilot red <KEY> --repo <repo> --sha <commit of these tests>`.
+  For the all-manual path, use the current clean HEAD and state `manual-only acceptance
+  checkpoint; no automated red proof; no tests commit required`.
 - `### Gate` (verify) — after a correction round: `autopilot red <KEY> --repo <repo> --sha <commit
   of the correction>`. After a full round: `autopilot gate <KEY> --repo <repo> --sha <head after
   the run session's commit>`.

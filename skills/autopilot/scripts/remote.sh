@@ -121,10 +121,12 @@ if [ "$have_image" != "$want_image" ]; then
   [ "$(B "cat $box_image_file 2>/dev/null" || true)" = "$want_image" ] || die "the rebuilt box does not run the new image"
   echo "   the box runs the new image"
 fi
-# agterm hooks: a box session's skill edits arrive as a mirrored notification (sync-skills); a start of agterm,
+# agterm hooks: a box session's skill edits and its requests to the host arrive as mirrored notifications
+# (sync-skills, host-request); a start of agterm,
 # which never saves an attached box session, starts the follower that attaches every box session again (reattach)
 hooks_conf="$(L hooks list --json | jq -r '.result.hooks.path // empty')"
 for hook_line in "on notify bash $(printf '%q' "$here/sync-skills.sh") --event" \
+    "on notify bash $(printf '%q' "$here/host-request.sh") --event" \
     "on app.launched bash $(printf '%q' "$here/reattach.sh")"; do
   if [ -n "$hooks_conf" ] && ! grep -qxF "$hook_line" "$hooks_conf" 2>/dev/null; then
     mkdir -p "$(dirname "$hooks_conf")" && printf '%s\n' "$hook_line" >> "$hooks_conf"

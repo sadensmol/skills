@@ -66,6 +66,8 @@ TUI="$CONFIG_DIR/tui.json"
 PLUGIN="$REPO/harness/opencode/tui/codex-resets"
 SHELL_PLUGIN="$REPO/harness/opencode/plugin/background-shell/index.js"
 [ -f "$SHELL_PLUGIN" ] || SHELL_PLUGIN=""
+DECISIONS_PLUGIN="$REPO/harness/opencode/plugin/task-decisions/index.js"
+[ -f "$DECISIONS_PLUGIN" ] || DECISIONS_PLUGIN=""
 
 if [ -f "$CONFIG" ]; then
   jq empty "$CONFIG" >/dev/null 2>&1 || {
@@ -88,6 +90,7 @@ MERGED="$(jq \
   --arg runtime "$RUNTIME" \
   --arg repo "$REPO" \
   --arg shell "$SHELL_PLUGIN" \
+  --arg decisions "$DECISIONS_PLUGIN" \
   --argjson servers "$WORKSPACE_MCPS" \
   '(.["$schema"] //= $schema)
     | if .agent.planner.mode == "subagent"
@@ -104,7 +107,8 @@ MERGED="$(jq \
    | if $shell == "" then . else .plugin = (
        ((.plugin // [])
          | map(select((type == "string" and startswith("file://" + $harness)) | not)))
-        + ["file://" + $shell]) end
+        + ["file://" + $shell]
+        + (if $decisions == "" then [] else ["file://" + $decisions] end)) end
    | reduce $servers[] as $name (.; .mcp[$name] = {
        type: "local", command: ["python3", ($repo + "/harness/opencode/workspace-mcp.py"), $name], enabled: true
      })' \

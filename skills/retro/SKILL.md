@@ -39,10 +39,21 @@ State the exact start and end timestamps before analysis. Do not include older s
 
 ### 1. Collect sessions
 
-Inspect both Claude Code and OpenCode session histories of the workspace (*Scope*).
-Use each runtime's session-history capability or its documented local session store.
-Enumerate sessions by timestamp, then load every session from each runtime in the time window.
-Keep the session identifier, project context, timestamps, and complete message order.
+Collect the sessions of **both runtimes, Claude Code and OpenCode, on every machine of the workspace**
+(MUST FOLLOW). A retro of one runtime only is not a retro: never skip OpenCode because the current session
+runs in Claude Code, or the other way round.
+
+| Where | Claude Code | OpenCode |
+|---|---|---|
+| This machine | the transcripts in `~/.claude/projects/*/*.jsonl` whose records have a `cwd` inside the base directory | `opencode db "<query>" --format json` on the `session` table: root sessions (`parent_id` null) whose `directory` is the base directory or inside it, updated in the window; read each with `opencode export <id>` |
+| The autopilot box | the same, over `ssh <box_alias>`, inside `box_folder` | the same, over `ssh <box_alias>`, inside `box_folder` |
+
+- The box row applies when `<base>/.workspace/autopilot/remote.yaml` exists (`box_alias`, `box_folder`). Match
+  `box_folder` and its real path (`readlink -f`): the sessions there record either one.
+- Never use `opencode session list` to find sessions: it shows one project only and stops at 100.
+- A subagent session (Claude Code `isSidechain`, OpenCode `parent_id`) belongs to its root session.
+- Keep the session identifier, machine, project context, timestamps, and complete message order.
+- Zero sessions for a runtime or a machine is a finding to prove, not to assume: show the query that returned none.
 
 If either runtime cannot enumerate or load its sessions, ask the user for access before analysis.
 Do not bypass a permission boundary. The user may grant access, provide session identifiers,
@@ -107,38 +118,40 @@ Do not treat reviewer agreement as proof. A finding still needs direct evidence.
 ### 4. Workspace retro steps (hook)
 
 When a `<workspace>-retro` skill exists for the workspace of *Scope*, load it and run its
-steps here. Its findings join the incidents of step 3, and its tables go into the report. A
+steps here, on that workspace only. Its findings join the incidents of step 3, and its tables go into the report. A
 workspace with no `<workspace>-retro` skill adds no step.
 
 ### 5. Apply learning
 
-**Who fixes what (MUST FOLLOW).** The cause decides the target, not the workspace of the run:
+**Only this workspace (MUST FOLLOW).** A retro reads and changes only its own workspace: its sessions
+(*Scope*), its registry (`.workspace/` of its base directory), its project repos and its own `<workspace>-*`
+skills. It never reads, reviews or edits another workspace's sessions, registry, repos or skills, and it never
+compares workspaces.
 
-- A cause in a workspace's own workflow or data: fix that workspace's skills or registry.
-- A cause in a base workflow or a `sadensmol-` skill: fix the base skill, also from the retro of
-  a project workspace. Every workspace retro may check and fix the base layer.
-- The sessions that edit the base skills belong to the workspace whose base directory holds
-  the base skills' source. That workspace's retro reviews them.
+- A cause in this workspace's workflow or data: fix this workspace's skills or registry.
+- A cause in a shared `sadensmol-` skill: fix it only when the source of the base skills lives in this
+  workspace's base directory. Else it is a `needs user decision` item: name the base skill and the proposed text,
+  and change nothing outside this workspace.
 
 For `clear` findings, update only the smallest relevant target and preserve unrelated user changes.
-Load `sadensmol-learn` when a lesson belongs to a shared `sadensmol-*` skill. Use the owning
-workspace skill for workspace-specific lessons. Update hooks or configuration only when the transcript
+Load `sadensmol-learn` for a lesson in a shared `sadensmol-*` skill that this retro may fix. Use this
+workspace's own skill for its lessons. Update hooks or configuration only when the transcript
 shows that they caused or could directly prevent the incident.
 
 Do not add speculative rules, broad refactors, duplicate guidance, or secrets.
 Do not edit the retro skill from a retro unless the user explicitly approves that change.
 Run the narrowest available validation after each change.
 
-For `unclear` findings, ask the user before editing. Include the evidence, the unresolved choice,
-and these options: `learn this`, `fix a different target`, or `skip this incident`.
-Wait for the user's decision, then apply only the selected action.
+An `unclear` finding, a rule conflict, a hook or code change, and an action outside the skills
+(a token to rotate, a file to delete) are not edited here: mark them `needs user decision` and
+decide them with the user in step 7.
 
 ### 6. Report
 
 **Mandatory completion gate:** Applying changes and running validation are
 intermediate steps, not the final deliverable. Do not stop after step 5. Before
 the final response, verify that it contains the reviewed time window, separate
-Claude Code and OpenCode counts, and the complete table below. If no incidents
+Claude Code and OpenCode counts per machine, and the complete table below. If no incidents
 remain, include a table row stating that no supported incidents were found.
 
 Finish with a concise Markdown table. Use one row per consolidated incident and
@@ -153,5 +166,23 @@ Below it, add every table that a workspace retro skill asks for in step 4.
 
 Link each changed file or configuration path. Mark unresolved incidents as `needs user decision`.
 Include the workspace, the reviewed time window and separate Claude Code and OpenCode session
-counts above the table.
+counts, per machine (this machine, the autopilot box), above the table.
 The workflow is incomplete until this table appears in the same final response as the retro result.
+Below the table, list the open decisions, numbered in the order of step 7, one line each.
+
+### 7. Walk the open decisions (MUST FOLLOW)
+
+Right after the report, decide each `needs user decision` item with the user, one at a time.
+Never hand over the list and stop. Order: secrets and safety first, then rule conflicts, then
+the rest by cost.
+
+For each item, ask one question (the harness `ask-user` capability). It holds:
+
+- The problem in plain words, and one short quote from the transcript as evidence.
+- What changes on each answer: the file and the new text, or the action.
+- The options, the recommended one first: `apply <the concrete fix>`, then any real
+  alternative, `fix a different target`, and `skip`. Give a recommendation; never a bare menu.
+
+Do every part of the chosen action yourself (`instructions/AGENTS.md` → no hand-off), validate
+it, and update that row's *What changed* in the report page. Then ask the next question. A
+skipped item is dropped without comment. After the last one, give the updated table.

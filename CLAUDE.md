@@ -26,8 +26,10 @@ Not now, not "temporarily", not in an example.
   contents, or `kubeconfig`/`sops` material.
 - Reference secrets **only by env-var name** (`$JIRA_API_TOKEN`, `$SLACK_TOKEN`).
   Show the shape (`ATATT3x…`), never a real value.
-- Skills must instruct the **user** to put secrets in `~/.profile` themselves, and
-  must never echo, print, log, or write a secret to a file.
+- Skills must never echo, print or log a secret. A skill that sets up a secret moves it
+  unseen into its target (clipboard or file → pipe → an env file with mode 600), as
+  `sadensmol-slack` → *Set up a Slack app for a bot* step 5 does. The user types only
+  their own password or 2FA code.
 - Placeholders only in examples: `you@example.com`, `yourorg.atlassian.net`,
   `<LIST_ID>`, `<paste your token>`.
 - A leaked secret is not fixed by a follow-up commit — it stays in history. Rotate
@@ -133,7 +135,10 @@ hole otherwise reopens in the next session.
 
 ## Conventions
 
-- Do not create git commits — the user commits.
+- The user decides when to commit and merge. Never commit, push or merge on your own. When
+  a task leaves skill changes, end with one line: the skills have uncommitted changes. When the
+  user says commit (or merge), do it then, with only the paths of this session (never
+  `git add -A`), and list other sessions' dirty paths without touching them.
 - A skill never names a harness's tool. Write the intent (`fan out`, `run in the
   background`, `ask the user`) and let `harness/<harness>.md` translate it. When a harness
   gains or loses a capability, that file changes and no skill does.

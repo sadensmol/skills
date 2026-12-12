@@ -46,9 +46,13 @@ func dispatch(ctx context.Context, socket ISocket, h *Handler, evt socketmode.Ev
 	switch evt.Type {
 	case socketmode.EventTypeConnected:
 		log.Ctx(ctx).Info().Msg("connected to Slack")
+		h.connected()
 	case socketmode.EventTypeConnectionError, socketmode.EventTypeInvalidAuth, socketmode.EventTypeIncomingError,
 		socketmode.EventTypeErrorBadMessage, socketmode.EventTypeErrorWriteFailed:
 		log.Ctx(ctx).Warn().Msgf("slack socket %s", evt.Type)
+		h.lost()
+	case socketmode.EventTypeDisconnect:
+		h.lost()
 	case socketmode.EventTypeEventsAPI:
 		if evt.Request == nil {
 			return

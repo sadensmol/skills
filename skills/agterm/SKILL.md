@@ -169,6 +169,12 @@ output and leave only `agterm: session is gone`. After a clean quit, a missing d
 replays the captured running command inside a new persistent shell, except in the fresh-shell cases
 listed under `## restore modes` in `reference.md`.
 
+**Never type into a session where a person or another agent works (MUST FOLLOW):** its input
+field is theirs, and a draft there gets sent with your line. Hand a line to another agent through
+its own channel: the tool's own inbox when it has one, else the target pane's `msg` mailbox
+(`msg send --to SESSION:PANE`). `session type` drives only a program that you started, in a pane
+that you own.
+
 `session type` drives an ALREADY-RUNNING program — it is not a launcher. Its keystrokes land in a line
 buffer you do not own: a newline submits (a multi-line brief becomes N premature Enters), and the user
 or a concurrent agent writes to that same buffer. An untargeted `session type` from another agent hits

@@ -153,6 +153,8 @@ type PRTestData struct {
 	Registry        config.Registry
 	RepoPath        func(repo string) string
 	Git             ITestGit
+	GH              IPROpenGit
+	Reviews         IDocumentReviewStop
 	Shell           ITestShell
 	// Cleanup runs before each test start to free the disk that old builds hold; empty runs nothing.
 	Cleanup         string
@@ -175,6 +177,10 @@ type PRTestData struct {
 	PollInterval time.Duration
 	Sleep        func(ctx context.Context, d time.Duration) error
 	Now          func() time.Time
+}
+
+type IDocumentReviewStop interface {
+	Stop(ctx context.Context, key domain.IssueKey, repo string) error
 }
 
 // PRTest starts the PR of a run's repo on the owner's click, so the owner can try it before the merge, and the
@@ -356,6 +362,59 @@ func (t *PRTest) stateOf(k string) (TestState, bool) {
 	return s, ok
 }
 
+func (t *PRTest) Start(ctx context.Context, key domain.IssueKey, name string) (TestState, error) {
+	run, err := t.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return TestState{}, fmt.Errorf("cannot find run %s: %w", key, err)
+	}
+	if !run.EndedAt.IsZero() {
+		return TestState{}, fmt.Errorf("run %s has ended", key)
+	}
+	project, err := runProject(t.d.Registry, run)
+	if err != nil {
+		return TestState{}, err
+	}
+	repo, ok := project.Repo(name)
+	if ok && repo.Review.Mode == "local" { return TestState{}, errors.New("local-first review policy requires local-review before GitHub PR previews") }
+	if !ok || !repo.Test.Enabled() {
+		return TestState{}, fmt.Errorf("repo %s has no test in project %s", name, run.Product)
+	}
+	repos, err := t.d.Runs.Repos(ctx, key)
+	if err != nil {
+		return TestState{}, fmt.Errorf("cannot read the repos of run %s: %w", key, err)
+	}
+	i := slices.IndexFunc(repos, func(r domain.RunRepo) bool { return r.Repo == name && r.PRURL != "" })
+	if i < 0 {
+		return TestState{}, fmt.Errorf("repo %s has no registered PR in run %s", name, key)
+	}
+	ref, err := gh.ParsePRURL(repos[i].PRURL)
+	if err != nil {
+		return TestState{}, fmt.Errorf("cannot read the PR of %s in run %s: %w", name, key, err)
+	}
+	if ref.Repo != name || repos[i].Watch.State == "merged" || repos[i].Watch.State == "closed" {
+		return TestState{}, fmt.Errorf("repo %s has no open registered PR in run %s", name, key)
+	}
+	if t.d.GH == nil {
+		return TestState{}, errors.New("cannot verify the registered PR: GitHub reader is unavailable")
+	}
+	pr, err := t.d.GH.View(ctx, ref.URL())
+	if err != nil {
+		return TestState{}, fmt.Errorf("cannot verify the registered PR %s: %w", ref.URL(), err)
+	}
+	if pr.State != "OPEN" {
+		return TestState{}, fmt.Errorf("PR %s is not open (%s)", ref.URL(), pr.State)
+	}
+	if err := t.Test(ctx, controllerslack.TestClick{IssueKey: string(key), PRURL: repos[i].PRURL, ChannelID: run.ChannelID}); err != nil {
+		return TestState{}, err
+	}
+	state, ok := t.State(key, name)
+	if !ok || state.Phase != TestStarting && state.Phase != TestReady {
+		return TestState{}, fmt.Errorf("PR preview did not start: %s", state.Detail)
+	}
+	state.Detail = fmt.Sprintf("%s; %s", state.Detail, ref.URL())
+	return state, nil
+}
+
 // Test takes a click on the Test button of a PR card. The click counts only when the run of the issue key is
 // active, lives in the channel of the card, has a PR with that URL, and its repo has a test. The test starts only
 // when the device slot is free; it runs after this call returns, and the test page shows how far it got.
@@ -483,7 +542,13 @@ type startData struct {
 func (t *PRTest) run(ctx context.Context, run domain.Run, repo config.Repo, d startData) {
 	k := testKey(run.IssueKey, repo.Name)
 	logPath := fmt.Sprintf("%s.log", d.slot.Dir)
-	_, err := t.start(ctx, k, repo, d, logPath)
+	sha, err := t.start(ctx, k, repo, d, logPath)
+	if err == nil {
+		d.slot.SHA = sha
+		if saveErr := t.d.Slots.Save(d.slot); saveErr != nil {
+			err = fmt.Errorf("cannot store the running PR preview head: %w", saveErr)
+		}
+	}
 	appURL := t.awaitAppURL(ctx, repo)
 	if t.closing(k) || (err == nil && !t.ready(k, appURL)) {
 		t.closeStart(ctx, k, d.slot, logPath)
@@ -991,6 +1056,11 @@ func (t *PRTest) Stop(ctx context.Context, key domain.IssueKey, repo string) (bo
 	}
 	if state, _ := t.State(key, repo); state.Phase == TestStarting {
 		return false, ErrTestStarting
+	}
+	if t.d.Reviews != nil {
+		if err := t.d.Reviews.Stop(ctx, key, repo); err != nil {
+			return false, fmt.Errorf("cannot close the document review before stopping its preview: %w", err)
+		}
 	}
 	if err := t.d.Shell.RunIn(ctx, slot.Dir, fmt.Sprintf("%s.log", slot.Dir), slot.Stop); err != nil {
 		return false, fmt.Errorf("cannot stop the test of %s in run %s: %w", repo, key, err)

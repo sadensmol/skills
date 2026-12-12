@@ -88,7 +88,8 @@ QA's tests must fail on it by assertion, not crash.
 1. **Make QA's tests pass.** You are done when every QA test of the repo passes and the tests
    that passed before still pass. Run the repo's test command. A stub keeps its signature.
 2. **QA's tests are not yours.** Never edit, move, rename or delete a file listed in
-   `qa-tests.json`. The work check refuses it.
+   either `files` or `supplementary_files` in `qa-tests.json`, including helpers.
+   The work check refuses it.
 3. **A QA test you think is wrong:** do not work around it and do not weaken the code. Write the
    test id, the file and why under *Risks* as `disputed QA test`, and finish the rest.
 4. **A fix mission** names its failures, each with an item id. Work on one at a time, in the
@@ -113,6 +114,13 @@ QA's tests must fail on it by assertion, not crash.
 
 ## Rules for every mission
 
+- A merge uses `run.md` → *Merge handoff: builder, then QA*. Start it only with
+  `--no-commit --no-ff`. Resolve only product/docs working files. Leave every QA test
+  and helper, including incoming QA imports, exactly as Git generated it. Leave protected
+  conflicts for QA. Never stage any resolution or capture a merge baseline: the parent
+  independently checks incoming ownership, verifies Git provenance and records the handoff
+  before any QA mission. QA then registers incoming files and resolves them under that
+  baseline; the parent checks QA and commits the merge.
 - Never commit, stage, stash, push, rebase or open a pull request: only the run session commits.
 - No global installs, no dotfile or global config edits. Tests, build, lint and type checks are fine.
 

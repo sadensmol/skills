@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,6 +40,7 @@ type DeployWatchTestSuite struct {
 	agtermDir string
 	registry  config.Registry
 	tests     *liveTests
+	postDeploy *usecase.PostDeploy
 }
 
 // liveTests records each default branch test the deploy watch starts; err fails every start.
@@ -72,6 +74,7 @@ func (s *DeployWatchTestSuite) SetupTest() {
 	s.Require().NoError(os.WriteFile(filepath.Join(s.agtermDir, "tree.json"), []byte(treeControlOnly), 0o644))
 	s.registry = deployRegistry(config.RepoDeploy{Job: deployJob, Timeout: time.Hour})
 	s.tests = new(liveTests)
+	s.postDeploy = nil
 	s.merge(prRepo, prURL)
 	s.Require().NoError(s.runs.End(s.Ctx, statusRunKey, s.Clock.Now()))
 }
@@ -138,6 +141,7 @@ func (s *DeployWatchTestSuite) tick() {
 	agtermBin, err := filepath.Abs(filepath.Join("testdata", "fake-agtermctl.sh"))
 	s.Require().NoError(err)
 	watch := usecase.NewDeployWatch(usecase.DeployWatchData{
+		PostDeploy:      s.postDeploy,
 		Registry:        s.registry,
 		Interval:        5 * time.Minute,
 		Linear:          linear.NewClient(s.linear.URL(), "k", nil),
@@ -151,6 +155,118 @@ func (s *DeployWatchTestSuite) tick() {
 		Now:             s.Clock.Now,
 	})
 	s.Require().NoError(watch.Tick(s.Ctx))
+}
+
+func (s *DeployWatchTestSuite) postDeployRuntime(dir string) (*usecase.PostDeploy, *usecase.ControlQueue) {
+	control := usecase.NewControlQueue(usecase.ControlQueueData{
+		AgtermWorkspace: "acme", Sessions: agterm.New(s.fakeAgterm(), "/tmp/ap-test.sock"),
+		Projects: config.NewProjectStore(s.registry), Now: s.Clock.Now,
+	})
+	return usecase.NewPostDeploy(usecase.PostDeployData{Dir: dir, Registry: s.registry, Control: control, Now: s.Clock.Now}), control
+}
+
+func (s *DeployWatchTestSuite) TestPostDeployHandoffSurvivesRunClosureAndServiceRestart() {
+	marker := filepath.Join(s.T().TempDir(), "site-is-live")
+	s.registry.Projects[0].Repos[0].Deploy.Check = fmt.Sprintf("test -f %q", marker)
+	s.registry.Projects[0].Repos[0].PostDeploy = config.RepoPostDeploy{Handoff: "draft-text"}
+	dir := s.T().TempDir()
+	var control *usecase.ControlQueue
+	s.postDeploy, control = s.postDeployRuntime(dir)
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Require().False(run.EndedAt.IsZero())
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	intent, err := s.postDeploy.Plan(run, repos[0])
+	s.Require().NoError(err)
+	s.False(intent.Ready)
+	s.Require().Error(s.postDeploy.Done(intent.ID))
+	s.deployJobIs("completed", "success")
+	s.tick()
+	s.Require().NoError(s.postDeploy.Pump(s.Ctx))
+	ctx, cancel := context.WithTimeout(s.Ctx, 10*time.Millisecond)
+	_, err = control.Take(ctx)
+	cancel()
+	s.Require().ErrorIs(err, context.DeadlineExceeded)
+	s.Equal(domain.DeployPending, s.deployState())
+	s.Require().NoError(os.WriteFile(marker, nil, 0o600))
+	s.tick()
+	s.Equal(domain.DeployDeployed, s.deployState())
+
+	recovered, newControl := s.postDeployRuntime(dir)
+	s.Require().NoError(recovered.Pump(s.Ctx))
+	ctx, cancel = context.WithTimeout(s.Ctx, time.Second)
+	line, err := newControl.Take(ctx)
+	cancel()
+
+	s.Require().NoError(err)
+	s.Contains(line, fmt.Sprintf("autopilot post-deploy %s:", intent.ID))
+	s.Contains(line, "draft-text after confirmed deploy")
+	s.Contains(line, string(statusRunKey))
+	s.Contains(line, mergeSHA)
+	events, err := recovered.List()
+	s.Require().NoError(err)
+	s.Require().Len(events, 1)
+	s.True(events[0].Ready)
+	s.Equal(statusChannelID, events[0].ChannelID)
+	s.Equal(statusThreadTS, events[0].ThreadTS)
+	s.Equal(mergeSHA, events[0].DeployedSHA)
+	s.Require().NoError(recovered.Done(intent.ID))
+	s.Clock.Advance(6*time.Minute)
+	again, emptyControl := s.postDeployRuntime(dir)
+	s.Require().NoError(again.Pump(s.Ctx))
+	ctx, cancel = context.WithTimeout(s.Ctx, 10*time.Millisecond)
+	_, err = emptyControl.Take(ctx)
+	cancel()
+	s.Require().ErrorIs(err, context.DeadlineExceeded)
+}
+
+func (s *DeployWatchTestSuite) TestPostDeployHandoffReplaysUntilAcknowledged() {
+	s.registry.Projects[0].Repos[0].PostDeploy = config.RepoPostDeploy{Handoff: "draft-text"}
+	dir := s.T().TempDir()
+	var control *usecase.ControlQueue
+	s.postDeploy, control = s.postDeployRuntime(dir)
+	s.deployJobIs("completed", "success")
+	s.tick()
+	s.Require().NoError(s.postDeploy.Pump(s.Ctx))
+	ctx, cancel := context.WithTimeout(s.Ctx, time.Second)
+	first, err := control.Take(ctx)
+	cancel()
+	s.Require().NoError(err)
+	s.Clock.Advance(5*time.Minute)
+	recovered, newControl := s.postDeployRuntime(dir)
+
+	s.Require().NoError(recovered.Pump(s.Ctx))
+	ctx, cancel = context.WithTimeout(s.Ctx, time.Second)
+	replayed, err := newControl.Take(ctx)
+	cancel()
+
+	s.Require().NoError(err)
+	s.Equal(first, replayed)
+	events, err := recovered.List()
+	s.Require().NoError(err)
+	s.Require().Len(events, 1)
+	s.False(events[0].Acknowledged)
+}
+
+func (s *DeployWatchTestSuite) TestPostDeployHandoffCarriesTheVerifiedFixCommit() {
+	s.registry = deployRegistry(config.RepoDeploy{Job: deployJob, Check: fmt.Sprintf("test {sha} = %s", fixSHA), Timeout: time.Hour})
+	s.registry.Projects[0].Repos[0].PostDeploy = config.RepoPostDeploy{Handoff: "draft-text"}
+	s.postDeploy, _ = s.postDeployRuntime(s.T().TempDir())
+	s.fault()
+	s.writeGH("head.json", fmt.Sprintf(`{"object":{"sha":%q}}`, fixSHA))
+	s.writeGH("compare.json", `{"status":"ahead"}`)
+	s.writeGH(fmt.Sprintf("runs-%s.json", fixSHA), `[{"databaseId":12}]`)
+	s.writeGH("run-12.json", fmt.Sprintf(`{"url":"https://x/12","jobs":[{"name":%q,"status":"completed","conclusion":"success"}]}`, deployJob))
+
+	s.tick()
+
+	events, err := s.postDeploy.List()
+	s.Require().NoError(err)
+	s.Require().Len(events, 1)
+	s.True(events[0].Ready)
+	s.Equal(mergeSHA, events[0].MergeSHA)
+	s.Equal(fixSHA, events[0].DeployedSHA)
 }
 
 func (s *DeployWatchTestSuite) deployState() domain.DeployState {

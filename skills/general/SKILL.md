@@ -92,6 +92,14 @@ started in a different folder. Read that file before you change a base skill.
 - A base skill never has an `if <workspace>` branch, and never explains a workspace's flow
   "for example". That text goes to the workspace skill or the registry, whole.
 
+## Harness parity (MUST FOLLOW)
+
+Maintain Claude Code and OpenCode support together in every skill change.
+Keep shared instructions in one file. Put runtime-specific wiring in each harness's own files.
+Update and verify both harnesses in the same task, including their installers and checks when affected.
+Never finish a Claude Code change while its OpenCode equivalent remains missing, or the reverse.
+Report a specific capability blocker when an equivalent cannot work.
+
 ## What a skill holds, and what `.workspace/` holds (MUST FOLLOW)
 
 A base skill holds only principles, mechanics and generic workflows. A workspace skill holds

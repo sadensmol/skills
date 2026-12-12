@@ -184,6 +184,13 @@ if [ "$harness" = opencode ]; then
     done < <(awk -F'\t' '$1 == "path" { print length($2) "\t" $2 "\t" $3 }' <<<"$manifest" | sort -rn)
     sed -i -e "s|$mac_home/|$HOME/|g" -e "s|$dest/|$(readlink -f "$dest")/|g" "$f"
   done
+  # the Mac's MCP servers drive its browser and its sign-ins; here they only tempt a session away from the autopilot CLI
+  for f in "$agent_home"/opencode.json "$agent_home"/opencode.jsonc; do
+    [ -f "$f" ] || continue
+    tmp="$(mktemp "$f.XXXXXX")"
+    jq 'if .mcp then .mcp |= map_values(.enabled = false) else . end' "$f" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$f" \
+      || bad "cannot turn the MCP servers off in $f"
+  done
 fi
 
 # the mirrors now hold origin only: the Mac sends its uncommitted and unpushed skill work (sync-skills --to-box)

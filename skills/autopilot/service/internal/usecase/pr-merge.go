@@ -45,7 +45,13 @@ type PRMergeData struct {
 	Runs    IPRMergeRuns
 	// TestPages keeps the Test button on a card whose buttons come back.
 	TestPages TestPages
+	Reviews IReviewApproval
 	Now       func() time.Time
+}
+
+type IReviewApproval interface {
+	Enabled(run domain.Run, repo string) bool
+	Require(ctx context.Context, run domain.Run, repo domain.RunRepo, head string) error
 }
 
 // PRMerge merges a run's PR on the owner's click. It only merges: the PR watch sees the merge and finishes the run,
@@ -97,6 +103,25 @@ func (m *PRMerge) Merge(ctx context.Context, click controllerslack.MergeClick) e
 // MergeRepo merges the PR of a repo of an active run, as a click on its Merge button does: its card, when it has
 // one, shows the merge. Auto merge calls it when the PR is ready, with no card.
 func (m *PRMerge) MergeRepo(ctx context.Context, run domain.Run, repo domain.RunRepo) error {
+	if m.d.Reviews != nil && m.d.Reviews.Enabled(run, repo.Repo) {
+		pr, err := m.d.GH.View(ctx, repo.PRURL)
+		if err != nil {
+			return fmt.Errorf("cannot read the head for pre-merge document approval: %w", err)
+		}
+		if pr.State != "OPEN" || pr.HeadRefOID == "" {
+			return errors.New("document approval needs an open PR with a known head")
+		}
+		if repo.MergeWantedSHA != "" && repo.MergeWantedSHA != pr.HeadRefOID {
+			return errors.New("the PR head changed after the merge request")
+		}
+		if err := m.d.Reviews.Require(ctx, run, repo, pr.HeadRefOID); err != nil {
+			if postErr := m.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, fmt.Sprintf("Did not merge: %s", err)); postErr != nil {
+				log.Warn().Err(postErr).Msg("cannot post the document approval refusal")
+			}
+			return err
+		}
+		repo.MergeWantedSHA = pr.HeadRefOID
+	}
 	cards := prCards{slack: m.d.Slack, ownerID: m.d.OwnerID, testPages: m.d.TestPages}
 	cards.redraw(ctx, run, repo, prCardMerging, "")
 	prURL := repo.PRURL

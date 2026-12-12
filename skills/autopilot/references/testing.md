@@ -6,12 +6,28 @@ It never writes, edits, skips or deletes a test, and it never changes a gate flo
 
 ## QA ownership
 
-- The `qa` subagent writes the criteria table `<base>/run/criteria.json` and the list of QA's test
-  files `<base>/run/qa-tests.json` (`{"files": [<repo-relative paths>]}`). The list holds
-  every file QA writes in a repo: the tests and their helpers (`conftest.py`, fixtures,
-  test utilities). Only `qa` may write those files.
-- `autopilot work check` refuses a builder mission that changed a QA test file, and a QA
-  mission that wrote outside its zone (`run.md` → *Missions*).
+- The `qa` subagent writes the criteria table `<base>/run/criteria.json` and the ownership
+  manifest `<base>/run/qa-tests.json`:
+
+  ```json
+  {"files": ["<criterion test or red-proof helper>"], "supplementary_files": ["<later regression test or helper>"]}
+  ```
+
+  Both lists use clean repo-relative file paths. Together they hold every file QA writes
+  in a repo, including helpers (`conftest.py`, fixtures, test utilities). Only `qa` may
+  write those files. An absent `supplementary_files` means an empty list.
+- `files` is the red-proof input. Keep its entries and the stored criterion test ids.
+  Correcting a proof file needs a re-proof. Put later regression tests and their new
+  helpers in separate files under `supplementary_files`, never in `files` or
+  `criteria.json`. A file cannot belong to both lists. Never move a proof file into
+  `supplementary_files`: that would drop it from the proof.
+- The service applies only `files` to the red base, including during a re-proof.
+  Supplementary files remain QA-owned and run in the full head suite at the gate.
+  Ordinary supplementary regressions prove no criterion. Explicit retained references
+  may use these files after independent baseline verification; they never count as red tests.
+- `autopilot work check` refuses a builder mission that changes a file in either list.
+  It refuses a QA mission that writes outside its zone or leaves a changed repo file
+  out of both lists (`run.md` → *Missions*). Keep earlier entries in both lists.
 - Check the table after each QA mission, for each repo it touched. Always pass `--base`:
 
   ```bash
@@ -19,6 +35,114 @@ It never writes, edits, skips or deletes a test, and it never changes a gate flo
   ```
 
   Anything but `criteria ok` → continue `qa` with the problems.
+
+### Ownership during a merge
+
+Use `run.md` → *Merge handoff: builder, then QA*. The parent independently checks the
+incoming QA ownership source and passes it with `--incoming-qa-tests`. Every listed path
+must exist at the pinned incoming commit. The handoff protects these files before current
+ownership registration, verifies their bytes and index entries against Git's reconstructed
+merge, and freezes the incoming paths in the authenticated receipt.
+
+The parent captures the baseline before **any** QA mission, including metadata-only work.
+QA then registers incoming tests and helpers and resolves files under that same baseline.
+Every incoming path must enter final ownership, even if unchanged. New imports go under
+`supplementary_files`; existing entries cannot be dropped or moved between lists. The
+check uses the receipt's frozen incoming list, not a later edit of the source manifest.
+QA's work check uses its token, so preexisting product resolutions do not count as QA edits. Both
+roles keep the index unchanged; only the parent stages and commits after both checks pass.
+The receipt binds HEAD and the pinned MERGE_HEAD, not a mutable remote tip. A shared remote
+ref may advance only while it retains the pinned incoming commit as an ancestor. Deleted
+refs and rewrites that discard the pinned commit still fail; never recapture after QA edits.
+The receipt and private Git-metadata key belong to the parent, never to either subagent.
+This changes no red-proof or gate rule: corrected proof files still need a red re-proof.
+
+## Proof classes
+
+The existing CLI commands stay the same. An all-manual table with empty QA file lists uses `autopilot red` on the current HEAD as an explicit manual-only acceptance checkpoint.
+It needs no tests commit and claims no automated red proof. Keep all human obligations and existing regression/build checks.
+It cannot replace a stored automated or pending proof. New automated evidence needs its own proof in QA.
+`criteria check` validates the planning table;
+it does not prove tests or declare a pending integration complete. Legacy test refs with
+no `proof` field still require assertion-red proof. Do not drop or rename criteria or tests.
+
+- **New automated behavior:** use existing `tests` refs with omitted `proof` or `"proof":"red"`.
+  Their files/helpers belong to `qa-tests.json.files`. Every selected JUnit case must fail
+  by assertion on the red base and pass on head. An input-bearing red group needs its own
+  edge/negative test; a retained or human case cannot substitute for it.
+- **Retained behavior:** add `"proof":"retained"` to real existing test refs, with the same
+  `id`, `level`, `kind`, `file`, `junit_name` fields. Supply a happy case and, for inputs,
+  an edge/negative case. Register files and QA helpers under supplementary ownership.
+  The service runs the untouched baseline independently, requires each selected case to
+  pass, and refuses absent or changed retained files. The head must keep those files
+  unchanged and pass those cases too. Retained refs count as no new red proof.
+  Retained-only helpers use supplementary ownership. Any QA helper also used by red
+  tests belongs in `files`, even when it already exists on the base, so red immutability
+  covers changes to that helper too.
+- **Human-only checks:** keep `manual`, truthful `has_inputs`, and no automated `tests`.
+  Add `manual_cases`, for example:
+
+  ```json
+  {"kind":"happy","check":"Identify each picture before reading its label"}
+  ```
+
+  Include a happy check and an edge or negative check for actual inputs. Each check
+  needs concrete steps and an expected result. The gate and PR keep all these human
+  obligations as MANUAL; they never enter automated proof counts.
+  A mixed criterion may keep both automated refs and human cases; every automated
+  proof class still needs its own input edge/negative evidence.
+- **Required integration not yet present:** keep a nonempty `pending` reason naming the
+  real missing integration and required checks. Optional retained refs may document
+  existing sub-behavior; do not add invented new tests against absent contracts. The
+  initial table/red stage accepts this distinction, but the hard gate rejects it.
+  Merge the real parallel code, write new assertion-red checks, clear `pending`, and
+  re-prove red in phase `qa`. A manual/retained substitution or a dropped criterion
+  cannot resolve a stored pending requirement.
+
+The service freezes classes, test/criterion identities, known input-bearing status and manual/pending
+requirements in optional fields of the existing JSON proof entries. No schema migration
+is needed. Removing a pending label without a new service proof still fails the gate.
+Stored red tests cannot downgrade to retained/manual. Retained tests may promote to red
+only while preserving their identities and proving actual assertion failures on the base.
+Move promoted files into red inputs only through QA, outside an active merge handoff.
+
+On a normal re-proof, retained refs keep their verified baseline. After an actual default
+branch merge, the service may advance that baseline only after verifying the same existing
+test identities green and files unchanged on the newly built merged base. Local changes
+cannot move the baseline. Evidence appears under `run/red/<repo>/retained-<n>/`; the red
+reply lists retained baselines separately. Keep those distinctions in the run log and PR.
+Adding retained criterion refs after the first proof also requires `autopilot red` in QA
+to verify and store their baselines; ownership registration alone is not criterion proof.
+
+### All-manual acceptance checkpoint
+
+When every criterion is explicitly manual, keep the valid table and both QA file lists empty:
+`{"files":[],"supplementary_files":[]}`. Each criterion needs a nonempty `manual` summary
+and concrete `manual_cases`. Keep truthful `has_inputs`; actual inputs need happy and
+edge/negative human checks. No criterion may have automated refs or a `pending` reason.
+
+After `criteria check` and the QA work check pass, use the repo's current clean HEAD:
+
+```bash
+autopilot red <KEY> --repo <repo> --sha "$(git -C <base>/<repo> rev-parse HEAD)"
+```
+
+Create no tests commit, empty commit, fake failing test or profile override for this path.
+The service stores a **manual-only acceptance checkpoint**, not automated red proof.
+Initially its baseline and checkpoint SHAs both equal that HEAD. It freezes every human
+summary, case, criterion identity and known input-bearing status without running tests.
+Record that distinction in the run log and PR; the obligations remain MANUAL.
+
+Refresh an existing manual-only checkpoint in `planning` or `qa` with the same command.
+The current clean HEAD must descend from its previous checkpoint; the initial baseline stays.
+Keep every original obligation. Additions need a refresh before the gate can pass.
+Automated or pending proofs cannot become manual-only checkpoints. New automated evidence
+still needs genuine service proof in QA; this is no zero-test waiver for other proof classes.
+
+Continue with implementation, QA verify and the full gate. Existing regressions, test counts,
+applicable coverage/mutation, build and scanner checks still apply. Only `red-green` becomes
+`n/a` with an explicit manual-only explanation. A checkpoint does not start or prove a
+running preview, approve the human checks, or permit publication or merge before owner review.
 
 ## Manual-QA repos
 
@@ -66,25 +190,29 @@ test runs). A test-count time box hit is `could-not-run`. Start each as a
 
 ## Red proof
 
-The red base is the commit right before QA's tests. The service takes it as the first
-parent of the commit you pass.
+For automated proof, the red base is the commit right before QA's tests. The service takes
+it as the first parent of the commit you pass. An all-manual run uses the checkpoint above.
 
 1. After the `tests` mission passed `work check`, commit its files in this repo
    (`run.md` → *Commits*): the tests commit. The contract commit (or the branch start) is its parent.
 2. `autopilot red <KEY> --repo <repo> --sha <tests commit>`.
-3. Exit 0: the output lists the tests proven red. Write the SHAs in the run log.
+3. Exit 0: the output lists assertion-red tests separately from verified retained refs,
+   human requirements and pending integrations. Write the SHAs and classes in the run log.
+   Pending integrations still prohibit a hard-gate handoff.
 4. A refusal (`red not proven`, `gate refused`, or another error): continue `qa` with the
    refusal. After the fix, fold QA's change into the tests commit with
    `git commit --amend`, so its parent stays the commit before QA's tests (`sadensmol-git`
    takes a restore point first). Then run `red` again. The tests commit is not pushed yet,
    so the amend is safe.
-5. The proof is write-once. A second `red` for a repo works only while the run is in
-   phase `qa` (a re-proof, below).
+5. Automated proof is write-once. A second `red` for a repo works only while the run is in
+   phase `qa` (a re-proof, below). Only an existing all-manual checkpoint can also refresh in `planning`.
 6. **After a merge of the default branch** that brings newer commits, QA may rework the
    criteria and their tests for the merged code. Commit the rework, then run `red` on that
    commit in phase `qa`. The service builds the new red base from the merged default branch
    commit plus the branch's work before QA's tests (the contract stubs), and proves the whole
-   current criteria set red there; the PR body lists it. A conflicting line keeps the lines of
+   current red set there and checks retained evidence separately; the PR body lists it.
+   Extended proof classes keep every stored identity and required manual/integration entry.
+   A conflicting line keeps the lines of
    both sides. When even that cannot merge, or the merge of both sides does not build (the
    report holds none of the red tests), the original red base stays. When some test packages
    build on neither base (they use the merged API that the original base lacks), every test
@@ -101,7 +229,8 @@ The report of a `verify` mission has a `### Verdict`:
   while the phase is `qa`. The service proves red again on the original red base, keeps
   every stored test id and QA file, and lists the re-proof for the PR body. Then continue `qa`
   with a `verify` mission for the rest of its work.
-- **`ready for gate`** — commit QA's new regression tests, then run the gate.
+- **`ready for gate`** — check QA's work with its zones and confirm supplementary ownership;
+  commit QA's new regression tests, then run the gate. Do not re-prove red for these additions.
 - **`fail`** — take the route of each item under `### Blocking`: `implement` → a fix round;
   `qa-verify` → a new `verify` mission. Go back with
   `autopilot status <KEY> implementing` only when an item has the `implement` route.
@@ -124,8 +253,8 @@ line per red re-proof. The checks:
 | Check | Passes when |
 |---|---|
 | `tests-pass` | every test passes on the head in two fresh runs of the test command (Go runs with `-count=1`, so no result comes from the cache). A test that fails only in the second run is flaky: the detail is `flaky: <test ids> failed in one of two runs`. Fix the race in the test or the code; never retry the gate to get past it |
-| `red-green` | every test proven red now passes, and no QA test file changed against the stored proof |
-| `criteria` | the criteria table is valid and QA-owned, and every criterion test passed |
+| `red-green` | every test proven red now passes, and no QA test file changed against the stored proof; `n/a` for a valid all-manual checkpoint |
+| `criteria` | the table is valid and QA-owned, every red/retained reference passed, retained files match their verified baseline, manual cases remain visible, and no required integration or new proof is pending |
 | `diff-coverage` | the changed code lines are covered at least to the floor. Test files and tool config files (`*.config.*`, such as `vite.config.ts`) are no code lines |
 | `mutation` | the mutation score of the changed lines (Go, Python) or the changed files reaches the floor; `n/a` in a manual-QA repo |
 | `test-count` | the test count is not below the merge base with the default branch, and no new skip marker exists. The merge base runs without coverage, so a coverage tool that the change adds is not needed there |

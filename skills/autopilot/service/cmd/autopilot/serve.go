@@ -123,6 +123,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbProjectPriority, socket.NewProjectPriorityHandler(projects))
 	api := slack.New(settings.SlackBotToken, slack.OptionAppLevelToken(settings.SlackAppToken))
 	poster := slackpost.NewPoster(api)
+	mux.Register(socket.VerbChannelHistory, socket.NewChannelHistoryHandler(poster, registry))
 	linearClient := linear.NewClient(linear.DefaultEndpoint, settings.LinearAPIKey, nil)
 	agtermClient := agterm.New("agtermctl", agtermSocket)
 	// the control room's waiter takes the lines of a higher project first, one at a time: nothing is typed into it
@@ -140,6 +141,13 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	controlDone := make(chan struct{})
 	go func() { controlQueue.Run(controlCtx); close(controlDone) }()
 	defer func() { stopControl(); <-controlDone }()
+	postDeploy := usecase.NewPostDeploy(usecase.PostDeployData{Dir: filepath.Join(settingsDir, "post-deploy"), Registry: registry, Control: controlQueue, Now: timeNow})
+	postDeployCtx, stopPostDeploy := context.WithCancel(ctx)
+	postDeployDone := make(chan struct{})
+	go func() { postDeploy.Run(postDeployCtx); close(postDeployDone) }()
+	defer func() { stopPostDeploy(); <-postDeployDone }()
+	mux.Register(socket.VerbPostDeploy, socket.NewPostDeployHandler(postDeploy, false))
+	mux.Register(socket.VerbPostDeployDone, socket.NewPostDeployHandler(postDeploy, true))
 	runInbox := usecase.NewRunInbox(usecase.RunInboxData{
 		Runs:     repository.NewRun(db),
 		Sessions: agtermClient,
@@ -275,9 +283,29 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewRedHandler(gates))))
 	mux.Register(socket.VerbGate, socket.PauseGuard(repository.NewRun(db), asks, timeNow,
 		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates))))
+	mux.Register(socket.VerbManualPolicyRefresh, socket.PauseGuard(repository.NewRun(db), asks, timeNow,
+		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewManualPolicyHandler(gates))))
 	ghClient := gh.New("gh", ghTimeout)
 	pageURL, appURLs := openTunnels(ctx, settings, registry)
 	testPages := usecase.NewLiveTestPages(pageURL, registry)
+	reviewCtx, stopReviews := context.WithCancel(ctx)
+	reviews := usecase.NewDocumentReviews(usecase.DocumentReviewsData{
+		Dir: filepath.Join(settingsDir, "document-reviews"), Workspace: registry.AgtermWorkspace,
+		Registry: registry, Runs: repository.NewRun(db), Slots: testSlots, GH: ghClient, Slack: poster,
+		Waker: starter, Bin: "plannotator", Background: reviewCtx,
+		OpenTunnel: func(ctx context.Context, origin string) (string, error) {
+			return tunnel.Open(ctx, "cloudflared", origin, tunnelWait)
+		},
+	})
+	reviewsDone := make(chan struct{})
+	go func() { reviews.Run(reviewCtx); close(reviewsDone) }()
+	defer func() { stopReviews(); <-reviewsDone }()
+	mux.Register(socket.VerbPRReview, socket.NewDocumentReviewHandler(reviews, true))
+	mux.Register(socket.VerbPRReviewStatus, socket.NewDocumentReviewHandler(reviews, false))
+	mux.Register(socket.VerbLocalReview, socket.NewLocalReviewHandler(reviews, false))
+	mux.Register(socket.VerbLocalReviewCheck, socket.NewLocalReviewHandler(reviews, true))
+	mux.Register(socket.VerbLocalReviewStatus, socket.NewDocumentReviewHandler(reviews, false))
+	mux.Register(socket.VerbLocalReviewStop, socket.NewLocalReviewStopHandler(reviews))
 	prTest := usecase.NewPRTest(usecase.PRTestData{
 		Cleanup:         testCleanup,
 		Workspace:       registry.AgtermWorkspace,
@@ -285,6 +313,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Registry:        registry,
 		RepoPath:        settings.RepoPath,
 		Git:             git.New(),
+		GH:              ghClient,
+		Reviews:         reviews,
 		Shell:           shell.New(),
 		Slots:           testSlots,
 		Priority:        resourceWatch,
@@ -302,7 +332,10 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:             timeNow,
 	})
 	defer prTest.Wait()
+	mux.Register(socket.VerbPRTest, socket.NewPRTestHandler(prTest))
+	mux.Register(socket.VerbTestStop, socket.NewTestStopHandler(prTest))
 	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
+		Reviews:   reviews,
 		GH:        ghClient,
 		OwnerID:   settings.Owner.SlackUserID,
 		Slack:     poster,
@@ -311,6 +344,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:       timeNow,
 	})
 	prOpen := usecase.NewPROpen(usecase.PROpenData{
+		Reviews:   reviews,
 		Registry:  registry,
 		GH:        ghClient,
 		OwnerID:   settings.Owner.SlackUserID,
@@ -374,6 +408,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		}()
 	}
 	prWatch := usecase.NewPRWatch(usecase.PRWatchData{
+		PostDeploy: postDeploy,
+		Reviews:   reviews,
 		Registry:  registry,
 		Interval:  time.Duration(settings.PRPollMinutes) * time.Minute,
 		Linear:    linearClient,
@@ -455,6 +491,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		}
 	}()
 	deployWatch := usecase.NewDeployWatch(usecase.DeployWatchData{
+		PostDeploy: postDeploy,
 		Registry:        registry,
 		Interval:        time.Duration(settings.PRPollMinutes) * time.Minute,
 		Linear:          linearClient,
@@ -588,7 +625,19 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	for id := range served {
 		channelIDs = append(channelIDs, id)
 	}
+	// Slack sends nothing again that it sent while the service was down: the service reads it when it is back
+	missed := usecase.NewMissed(usecase.MissedData{
+		Slack:      poster,
+		Requests:   repository.NewIntakeRequest(db),
+		Intake:     intake,
+		ChannelIDs: channelIDs,
+		File:       filepath.Join(settingsDir, heardFile),
+		Tick:       missedTick,
+		Now:        timeNow,
+	})
+	go missed.Run(ctx)
 	handler := controllerslack.NewHandler(ctx, controllerslack.HandlerData{
+		Connection: missed,
 		OwnerID:    settings.Owner.SlackUserID,
 		ChannelIDs: channelIDs,
 		Intake:     intake,
@@ -773,6 +822,10 @@ const (
 	stallCPUBudget = 30 * time.Second
 	// stallMaxRestarts is how many restarts in a row with no progress come before the owner is asked.
 	stallMaxRestarts = 3
+	// heardFile, in the settings folder, holds when the service last listened to Slack.
+	heardFile = "slack-heard"
+	// missedTick is the pause between two records of it.
+	missedTick = 10 * time.Second
 	// remindTick is the pause between two looks for messages that the control room left undecided.
 	remindTick = time.Minute
 	// controlQueueTick is the pause between two looks at the control room for the next queued line.

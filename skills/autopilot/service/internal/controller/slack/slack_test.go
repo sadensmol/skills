@@ -484,3 +484,19 @@ func TestBlockActions_BoardClicksSplitTheValueAndKeepTheRow(t *testing.T) {
 	require.Empty(t, rec.stopClicks())
 	require.Empty(t, rec.stopMainClicks())
 }
+
+// connection records what Listen tells about the connection.
+type connection struct{ heard []string }
+
+func (c *connection) Connected() { c.heard = append(c.heard, "connected") }
+func (c *connection) Lost()      { c.heard = append(c.heard, "lost") }
+
+func TestListen_TellsWhenTheConnectionComesAndGoes(t *testing.T) {
+	c := &connection{}
+	h := controllerslack.NewHandler(context.Background(), controllerslack.HandlerData{Connection: c})
+
+	run(t, h, socketmode.Event{Type: socketmode.EventTypeConnected}, socketmode.Event{Type: socketmode.EventTypeDisconnect},
+		socketmode.Event{Type: socketmode.EventTypeConnected}, socketmode.Event{Type: socketmode.EventTypeIncomingError})
+
+	require.Equal(t, []string{"connected", "lost", "connected", "lost"}, c.heard)
+}

@@ -139,6 +139,7 @@ func (p Pause) WaitsForLane() bool {
 // TestIDs are the JUnit ids that failed by assertion on the base; the gate needs them to pass on the head.
 // QAFiles and CriteriaTests are frozen at the proof, so a later edit of the run's files cannot move what the
 // gate compares. ReProofs lists every re-proof with the QA test files it changed, for the PR.
+// manual-only records use BaseSHA for the initial clean checkpoint and TestsSHA for the latest acceptance checkpoint, not a tests commit.
 type RedBase struct {
 	Repo          string
 	BaseSHA       string
@@ -149,11 +150,31 @@ type RedBase struct {
 	ReProofs      []string
 }
 
-// CriterionTest is one test of the criteria table as a red proof froze it.
+func (r RedBase) ManualOnly() bool {
+	if r.BaseSHA == "" || r.TestsSHA == "" || len(r.TestIDs) != 0 || len(r.QAFiles) != 0 || len(r.CriteriaTests) == 0 {
+		return false
+	}
+	for _, claim := range r.CriteriaTests {
+		if claim.Requirement != "manual" || claim.CriterionID == "" || claim.Manual == "" || len(claim.ManualCases) == 0 ||
+			claim.ID != "" || claim.JUnitName != "" || claim.File != "" || claim.Proof != "" || claim.BaselineSHA != "" {
+			return false
+		}
+	}
+	return true
+}
+
 type CriterionTest struct {
 	ID        string `json:"id"`
 	JUnitName string `json:"junit_name"`
 	File      string `json:"file"`
+	CriterionID string `json:"criterion_id,omitempty"`
+	Proof string `json:"proof,omitempty"`
+	BaselineSHA string `json:"baseline_sha,omitempty"`
+	HasInputs bool `json:"has_inputs,omitempty"`
+	// requirement-only entries freeze manual obligations and pending integrations in the existing JSON proof list.
+	Requirement string `json:"requirement,omitempty"`
+	Manual string `json:"manual,omitempty"`
+	ManualCases map[string][]string `json:"manual_cases,omitempty"`
 }
 
 // PRWatch is the poll state of one PR. State is open, merged or closed. LastCommentID is the time (RFC3339) of the

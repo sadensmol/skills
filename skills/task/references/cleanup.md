@@ -20,6 +20,8 @@ commands:
   `SKIPPED` checks, including e2e, regression, deploy and other external checks.
 - `commits=complete` — every change committed; every task worktree clean.
 - `tests=green` — local tests, CI/CD checks, e2e and regression runs, where they apply.
+  `tests=followup` only where the workspace's `finish` hands the post-merge e2e run to a
+  detached follow-up that notifies the user; record its log path in a comment.
 - `problems=none` or `problems=tracked` — every bug found is fixed or has a new tracker
   task; record each key/link (comments in the checklist).
 - `docs=updated` or `docs=none` — the docs step ran after the last code change and
