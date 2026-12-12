@@ -119,6 +119,41 @@ func (s *CLISuite) TestPingRoundTrip() {
 	s.Equal("pong", strings.TrimSpace(out))
 }
 
+func (s *CLISuite) TestBugCorrectionIsControlRoomOnlyAndBindsItsArguments() {
+	const source = "https://acme.slack.com/archives/CWIDGETS/p1700005000000200"
+	const reason = "Owner confirmed this was a question"
+	args := []string{socket.VerbBugCorrect, "ABC-123", "--bug", "1", "--message", source, "--reason", reason}
+	code, out, errOut := s.cliRun(nil, filepath.Join(s.workspace, domain.RunsFolder, "ABC-123"), args...)
+	s.Equal(cli.ExitError, code)
+	s.Empty(out)
+	s.Contains(errOut, "control room")
+	var requests []socket.Request
+	mux := s.store()
+	mux.Register(socket.VerbBugCorrect, socket.HandlerFunc(func(_ context.Context, req socket.Request) socket.Response {
+		requests = append(requests, req)
+		return socket.Response{Output: "correction receipt"}
+	}))
+	s.start(mux)
+	code, _, errOut = s.viaEnv(args...)
+	s.Equal(cli.ExitOK, code, errOut)
+	code, _, errOut = s.viaEnv(append(args, "--receipt", strings.Repeat("a", 64))...)
+	s.Equal(cli.ExitOK, code, errOut)
+	s.stop()
+	s.Require().Len(requests, 2)
+	for _, req := range requests {
+		s.Equal("ABC-123", req.Key)
+		s.Equal(int64(1), req.ID)
+		s.Equal(source, req.URL)
+		s.Equal(reason, req.Text)
+	}
+	s.Empty(requests[0].Body)
+	s.Equal(strings.Repeat("a", 64), requests[1].Body)
+	for _, invalid := range [][]string{{socket.VerbBugCorrect, "ABC-123"}, {socket.VerbBugCorrect, "ABC-123", "--bug", "0", "--message", source, "--reason", reason}, append(args, "--receipt", "bad")} {
+		code, _, _ := s.viaEnv(invalid...)
+		s.Equal(cli.ExitUsage, code)
+	}
+}
+
 func (s *CLISuite) TestManualPolicyRefreshRefusesRunWorktreeBeforeSocket() {
 	code, out, errOut := s.cliRun(nil, filepath.Join(s.workspace, domain.RunsFolder, "ABC-123", "acme"),
 		"manual-policy-refresh", "ABC-123", "--repo", "acme", "--sha", strings.Repeat("a", 40), "--reason", "Owner changed the review delivery policy")
@@ -322,6 +357,35 @@ func (s *CLISuite) TestLocalReviewControlsRoundTrip() {
 	code, _, errOut = s.viaEnv("local-review-check", "ACM-7", "--repo", "acme-api", "--sha", head)
 	s.Require().Equal(0, code, errOut)
 	s.Equal(socket.Request{Verb: "local-review-check", Key: "ACM-7", Repo: "acme-api", SHA: head}, rec.last())
+}
+
+func (s *CLISuite) TestNativeApprovalAdoptionAndPublicationControlsRoundTrip() {
+	rec := new(recorder)
+	s.start(rec)
+	code, _, errOut := s.viaEnv("local-review-adopt", "ACM-7", "--repo", "acme-api", "--binding", "binding.json", "--result", "result.json", "--exit-code", "0", "--reason", "Owner approved the completed native review and requested publication")
+	s.Require().Equal(0, code, errOut)
+	s.Equal("local-review-adopt", rec.last().Verb)
+	s.Equal("binding.json", rec.last().File)
+	s.Equal("result.json", rec.last().Body)
+	s.Require().NotNil(rec.last().ExitCode)
+	s.Equal(0, *rec.last().ExitCode)
+	code, _, errOut = s.viaEnv("merge", "ACM-7", "--repo", "acme-api", "--sha", strings.Repeat("a", 40))
+	s.Require().Equal(0, code, errOut)
+	s.Equal(socket.Request{Verb: "merge", Key: "ACM-7", Repo: "acme-api", SHA: strings.Repeat("a", 40)}, rec.last())
+}
+
+func (s *CLISuite) TestNativeAdoptionAndPublicationAreControlRoomOnly() {
+	rec := new(recorder)
+	s.start(rec)
+	for _, args := range [][]string{
+		{"local-review-adopt", "ACM-7", "--repo", "acme-api", "--binding", "binding.json", "--result", "result.json", "--exit-code", "0", "--reason", "Owner authorized publication"},
+		{"merge", "ACM-7", "--repo", "acme-api", "--sha", strings.Repeat("a", 40)},
+	} {
+		code, _, errOut := s.cliRun(map[string]string{"AUTOPILOT_SOCKET": s.sockPath}, "/ws/.autopilot-runs/ACM-7/acme-api", args...)
+		s.Equal(1, code, errOut)
+		s.Contains(errOut, "control room")
+	}
+	s.Empty(rec.reqs)
 }
 
 func (s *CLISuite) TestPostDeployControlsRoundTrip() {
@@ -634,6 +698,9 @@ func (s *CLISuite) TestBadArgumentsExit2WithoutCallingService() {
 	file := filepath.Join(s.workspace, "note.md")
 	s.Require().NoError(os.WriteFile(file, []byte("x"), 0o600))
 	bad := [][]string{
+		{"local-review-adopt", "ACM-7", "--repo", "api", "--binding", "binding.json", "--result", "result.json", "--reason", "Owner approved"},
+		{"local-review-adopt", "ACM-7", "--repo", "api", "--binding", "binding.json", "--result", "result.json", "--exit-code", "1", "--reason", "Owner approved"},
+		{"merge", "ACM-7", "--repo", "api"},
 		{"local-review", "ACM-7", "--repo", "api", "--file", "content/article.md"},
 		{"local-review", "ACM-7", "--repo", "api", "--sha", "head"},
 		{"local-review-check", "ACM-7", "--repo", "api"},

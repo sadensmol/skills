@@ -43,6 +43,19 @@ func required(flags map[string][]string, names ...string) error {
 }
 
 var specs = map[string]verbSpec{
+	socket.VerbBugCorrect: bugCorrectionSpec(),
+	socket.VerbMerge: repoSHASpec(socket.VerbMerge),
+	socket.VerbLocalReviewAdopt: {
+		usage: "autopilot local-review-adopt <KEY> --repo <repo> --binding <binding.json> --result <result.json> --exit-code 0 --reason <owner authorization>",
+		valueFlags: []string{"repo", "binding", "result", "exit-code", "reason"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 { return socket.Request{}, errArgs }
+			if err := required(flags, "repo", "binding", "result", "exit-code", "reason"); err != nil { return socket.Request{}, err }
+			code, err := strconv.Atoi(flags["exit-code"][0])
+			if err != nil || code != 0 || strings.TrimSpace(flags["reason"][0]) == "" { return socket.Request{}, errArgs }
+			return socket.Request{Verb: socket.VerbLocalReviewAdopt, Key: pos[0], Repo: flags["repo"][0], File: flags["binding"][0], Body: flags["result"][0], Text: flags["reason"][0], ExitCode: &code}, nil
+		},
+	},
 	socket.VerbLocalReviewStatus: reviewSpec(socket.VerbLocalReviewStatus),
 	socket.VerbLocalReviewStop: reviewSpec(socket.VerbLocalReviewStop),
 	socket.VerbLocalReviewCheck: repoSHASpec(socket.VerbLocalReviewCheck),

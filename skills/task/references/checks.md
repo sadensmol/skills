@@ -51,10 +51,9 @@ lock file; the OS releases it when its holders exit.
 Run `gh pr checks <url> --watch --interval 30`, `gh run watch <id> --exit-status`, or a
 bounded shell/API polling loop in the background. Save output, preserve the exit code,
 and deliver one completion notification. Do not start one agent per waiting PR or run.
-Claude Code blocks `sleep N` followed by another command: run the loop with
-`run_in_background` (`until <check>; do sleep 30; done`) or use Monitor. Never work around
-the block with `python3 -c 'time.sleep()'`, `perl` or `sleep & wait` (11 blocked waits in
-one week). OpenCode: the same background loop.
+When a runtime blocks foreground waits, use its background-shell capability or a native CI watcher.
+Never work around the block with `python3 -c 'time.sleep()'`, `perl`, or `sleep & wait`.
+Use the same notifying background wait behavior in Claude Code and OpenCode.
 
 Each wait update names what it waits on (CI, deploy, e2e run, reviewer) and the expected
 finish time: the job's usual duration, counted from the run's start. When the wait passes

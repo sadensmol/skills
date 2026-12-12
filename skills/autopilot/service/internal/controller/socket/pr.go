@@ -19,6 +19,18 @@ type IFixMerge interface {
 	Merge(ctx context.Context, key domain.IssueKey, prURL string) error
 }
 
+type IPublicationRequests interface {
+	Request(ctx context.Context, key domain.IssueKey, repo, sha string) error
+}
+
+func NewMergeRequestHandler(merger IPublicationRequests) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		if req.Key == "" || req.Repo == "" || req.SHA == "" { return Response{Code: CodeError, Error: "merge requires a run, registered repo and authorized head SHA"} }
+		if err := merger.Request(ctx, domain.IssueKey(req.Key), req.Repo, req.SHA); err != nil { return Response{Code: CodeError, Error: err.Error()} }
+		return Response{Output: "publication request processed by the existing PR merge workflow; inspect the PR and deploy result"}
+	}
+}
+
 // NewPRHandler stores the PR of a run for watching and posts it to the thread.
 func NewPRHandler(p IPROpen) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {

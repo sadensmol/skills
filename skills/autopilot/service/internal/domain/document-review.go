@@ -1,5 +1,20 @@
 package domain
 
+import "time"
+
+type NativeReviewAdoption struct {
+	BindingFile string `json:"binding_file"`
+	BindingSHA256 string `json:"binding_sha256"`
+	ResultFile string `json:"result_file"`
+	ResultSHA256 string `json:"result_sha256"`
+	ReviewDocument string `json:"review_document"`
+	ReviewSHA256 string `json:"review_sha256"`
+	PersistentDataDir string `json:"persistent_data_dir,omitempty"`
+	Reason string `json:"reason"`
+	ExitCode int `json:"exit_code"`
+	RecordedAt time.Time `json:"recorded_at"`
+}
+
 type ReviewedDocument struct {
 	Path string `json:"path"`
 	SHA256 string `json:"sha256"`
@@ -23,4 +38,5 @@ type DocumentReview struct {
 	URL string `json:"url,omitempty"`
 	Delivered bool `json:"delivered,omitempty"`
 	StatusReported bool `json:"status_reported,omitempty"`
+	Adoption *NativeReviewAdoption `json:"adoption,omitempty"`
 }

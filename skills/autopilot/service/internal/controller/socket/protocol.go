@@ -13,6 +13,7 @@ const (
 	VerbAskWait = "ask-wait"
 	VerbRed     = "red"
 	VerbGate    = "gate"
+	VerbBugCorrect = "bug-correct"
 	VerbManualPolicyRefresh = "manual-policy-refresh"
 	VerbComment = "comment"
 	// VerbSubtask creates a child issue under the issue of a run.
@@ -27,6 +28,8 @@ const (
 	VerbLocalReviewStatus = "local-review-status"
 	VerbLocalReviewCheck = "local-review-check"
 	VerbLocalReviewStop = "local-review-stop"
+	VerbLocalReviewAdopt = "local-review-adopt"
+	VerbMerge = "merge"
 	VerbPostDeploy = "post-deploy"
 	VerbPostDeployDone = "post-deploy-done"
 	VerbTestStop = "test-stop"
@@ -70,6 +73,8 @@ const (
 
 // Verbs lists every verb the service knows; a verb without a handler answers "not implemented yet".
 var Verbs = []string{
+	VerbBugCorrect,
+	VerbLocalReviewAdopt, VerbMerge,
 	VerbLocalReview, VerbLocalReviewStatus, VerbLocalReviewCheck, VerbLocalReviewStop,
 	VerbManualPolicyRefresh,
 	VerbPing, VerbPost, VerbStatus, VerbAsk, VerbAskWait, VerbRed, VerbGate,
@@ -102,6 +107,7 @@ type Request struct {
 	Repo    string   `json:"repo,omitempty"`
 	SHA     string   `json:"sha,omitempty"`
 	File    string   `json:"file,omitempty"`
+	ExitCode *int `json:"exit_code,omitempty"`
 	URL     string   `json:"url,omitempty"`
 	Body    string   `json:"body,omitempty"`
 	Options []Option `json:"options,omitempty"`

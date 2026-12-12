@@ -53,7 +53,7 @@ can be denied by config, in which case keep the plan in your reply.
 
 ## Device statistics
 
-The installed TUI plugin shows the remote host, CPU, GPU, memory, and working-folder disk use.
+The installed TUI plugin shows CPU, GPU, memory, and working-folder disk use.
 It refreshes every 15 seconds, as Claude Code's status line does. CPU means one-minute load divided by cores.
 It reads Jetson GPU load from sysfs, or NVIDIA GPU use through `nvidia-smi`.
 Unavailable metrics stay hidden. Linux and SSH sessions enable the display by default.

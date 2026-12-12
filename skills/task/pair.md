@@ -185,8 +185,7 @@ For every hard decision, in this order:
    - Before any `AGREE:`, check the merge against the user's words: `.task-user-decisions.md`
      and `.task-qa.md`. A merge that contradicts a logged user decision is a `COUNTER:`
      that quotes it. A new table, column or outbox needs a logged user decision that asks
-     for it; without one, answer `COUNTER:` and ask the user first (2026-12-08..11: the
-     pair agreed four times on schema the user had rejected, and PR #1823 was reverted).
+     for it; without one, answer `COUNTER:` and ask the user first.
    - `COUNTER: <the whole amended merge>` — the merge as it stands with your changes in
      it, each change with its reason from the code (`file:line`). Long: write it to
      `<base>/.pair/files/merge-<topic>-<n>.md` and send the path. Not a list of

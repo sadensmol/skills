@@ -1,3 +1,5 @@
+@AGENTS.md
+
 # skills — repository rules
 
 **This repository is PUBLIC.** It is the source of truth for the skills used by

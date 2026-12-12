@@ -54,6 +54,8 @@ worktree." Then stop and do nothing else.
 | empty | control room: start | `references/control-room.md` → *Start* |
 | `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `priority <KEY> <level>`, `relate <KEY> <blocked-by\|related> <KEY>`, `project-priority [<project> <level>]`, `cancel <KEY>`, `resume <KEY>` | control room: verb | `references/control-room.md` → *Verbs* |
 | `pr-test <KEY> --repo <repo>`, `test-stop` | control room: test control | `references/control-room.md` → *PR preview and test stop* |
+| `channel-post <project> --thread <ts> --file <path>` | control room: deliver a thread follow-up, including after run closure | `references/control-room.md` → *Deliver after a run ends* |
+| `local-review …`, `local-review-status …`, `local-review-check …`, `merge …`, `post-deploy`, `post-deploy-done …` | local review, approved publication, and durable follow-ups | `references/control-room.md` → *Local document review before GitHub* |
 | `remote [--harness claude\|opencode] [--size SIZE]`, or "start the remote on OpenCode" | remote box: check every step, fix what is missing, show `auto main` | `references/remote.md` → *Remote* |
 | `remote setup <ssh-host> [--port N] [--alias NAME]` | remote box: install or upgrade | `references/remote.md` → *Setup* |
 | `remote migrate [--force]` | remote box: move `.workspace/` in again | `references/remote.md` → *Migrate* |
@@ -134,6 +136,9 @@ installed, go on with this skill alone.
 
 ## Rules for both modes
 
+- **Intent before mutation.** Replies to completed work go to control-room intent triage first.
+  A question, status request, or reminder never automatically files a bug, reopens an issue, or starts a run.
+  Create or restart work only after a clear work/fix request receives the normal decision.
 - **The host does what the box cannot (MUST FOLLOW).** A session in the remote box that needs host access (a
   GitHub permission, a sign-in, a browser, an MCP server) sends a request to its parent session on the host:
   `references/remote.md` → *Host requests*.

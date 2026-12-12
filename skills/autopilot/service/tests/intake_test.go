@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/sadensmol/autopilot/internal/config"
 	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
+	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/gate/profile"
 	"github.com/sadensmol/autopilot/internal/linear"
@@ -1002,12 +1004,13 @@ func (s *IntakeTestSuite) TestIntake_OtherThreadReply_RevivesNothing() {
 	s.Equal(1, s.replies.Count())
 }
 
-func (s *IntakeTestSuite) TestIntake_RetryReplyOnAnEndedRun_RevivesNothingAndStartsTheRunAgain() {
+func (s *IntakeTestSuite) TestIntake_RetryReplyOnAnEndedRun_RequiresIntentDecision() {
 	s.endedRunReply("retry")
 
 	s.Empty(s.starter.Revived())
 	s.Zero(s.replies.Count())
-	s.Len(s.starter.Started(), 2)
+	s.Len(s.starter.Started(), 1)
+	s.Len(s.handedRequests(), 2)
 }
 
 const testThreadTS = "1700003000.000100"
@@ -2139,34 +2142,231 @@ func (s *IntakeTestSuite) endedRunReply(text string) {
 	s.send(threadReply("1700005000.000200", waitTS, text))
 }
 
-func (s *IntakeTestSuite) TestIntake_ReplyOnAnEndedRun_AddsTheBugToItsIssueAndStartsTheRunAgain() {
-	s.endedRunReply("the login button does nothing")
-
-	var descriptions []string
-	for _, r := range s.linear.Requests() {
-		if r.Operation == "SetDescription" {
-			s.Equal("iss-7", r.Variables["id"])
-			descriptions = append(descriptions, r.Variables["description"].(string))
-		}
-	}
-	s.Require().Len(descriptions, 1)
-	s.Contains(descriptions[0], "> the login button does nothing")
-	started := s.starter.Started()
-	s.Require().Len(started, 2)
-	s.Equal(domain.IssueKey(firstKey), started[1].Run.IssueKey)
-	s.Equal(waitTS, started[1].Run.ThreadTS)
+func (s *IntakeTestSuite) TestIntake_ClosedRunQuestionRequiresIntentDecisionWithoutMutations() {
+	s.endedRunReply("Is the deployment complete?")
+	s.Equal(0, s.countOps("SetDescription"))
+	s.Equal(0, s.countOps("SetState"))
+	s.Len(s.starter.Started(), 1)
+	s.Len(s.created, 1)
 	run, err := s.runs.FindByKey(s.Ctx, firstKey)
 	s.Require().NoError(err)
-	s.True(run.EndedAt.IsZero())
-	s.Len(s.handedRequests(), 1)
-	s.Zero(s.replies.Count())
-	posts := s.plainPosts()
-	s.Require().NotEmpty(posts)
-	s.Equal(waitTS, posts[len(posts)-1].ThreadTS)
-	s.Contains(posts[len(posts)-1].Text, "Bug added to ACM-7")
+	s.False(run.EndedAt.IsZero())
+	ids := s.handedRequests()
+	s.Require().Len(ids, 2)
+	s.Contains(s.control.Typed()[len(s.control.Typed())-2], "whose run has ended")
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, ids[1], "The deployment completed."))
+	s.Equal(0, s.countOps("SetDescription"))
+	s.Len(s.starter.Started(), 1)
 }
 
-func (s *IntakeTestSuite) TestIntake_ReplyOnAnEndedRun_ReopensItsIssue() {
+func (s *IntakeTestSuite) TestIntake_ClosedRunReminderWithoutQuestionMarkRequiresIntentDecision() {
+	s.endedRunReply("The follow-up draft is still missing")
+	s.Equal(0, s.countOps("SetDescription"))
+	s.Equal(0, s.countOps("SetState"))
+	s.Len(s.starter.Started(), 1)
+	s.Len(s.created, 1)
+	s.Require().Len(s.handedRequests(), 2)
+	s.Contains(s.control.Typed()[len(s.control.Typed())-2], "delivery reminders")
+}
+
+func (s *IntakeTestSuite) TestIntake_ClosedRunRepliesDeduplicateBeforeAndAfterAnswer() {
+	s.endedRunReply("Is the deployment complete?")
+	m := controllerslack.Message{ChannelID: channelID, UserID: ownerID, TS: "1700005000.000200", ThreadTS: waitTS, Text: "Is the deployment complete?"}
+	s.Require().NoError(s.intake.ThreadReply(s.Ctx, m))
+	s.Require().NoError(s.intake.ThreadReply(s.Ctx, m))
+	ids := s.handedRequests()
+	s.Require().Len(ids, 2)
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, ids[1], "Deployment completed."))
+	s.Require().NoError(s.intake.ThreadReply(s.Ctx, m))
+	s.Len(s.handedRequests(), 2)
+	s.Equal(0, s.countOps("SetDescription"))
+	s.Len(s.starter.Started(), 1)
+	s.Equal(domain.IntakeDone, s.requestRow(waitTS).State)
+}
+
+func (s *IntakeTestSuite) TestIntake_ClosedRunRepliesRecoverTheirContextWithoutMutations() {
+	s.endedRunReply("The follow-up draft is still missing")
+	s.slack.Messages = map[string]string{channelID + "|1700005000.000200": "The follow-up draft is still missing"}
+	s.handler = s.newHandler()
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+	ids := s.handedRequests()
+	s.Require().Len(ids, 3)
+	s.Contains(s.control.Typed()[len(s.control.Typed())-2], "whose run has ended")
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, ids[2], "I will provide the delivery status."))
+	s.handler = s.newHandler()
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+	s.Len(s.handedRequests(), 3)
+	s.Equal(0, s.countOps("SetDescription"))
+	s.Len(s.starter.Started(), 1)
+}
+
+type correctionFixture struct {
+	description string
+	state string
+	source string
+}
+
+func (s *IntakeTestSuite) correctionSetup() *correctionFixture {
+	s.endedRunReply("Is the deployment complete?")
+	f := &correctionFixture{state: "completed", source: "https://slack.example/archives/CWIDGETS/p1700005000000200"}
+	f.description = fmt.Sprintf("## Work\n\nReal completed work remains.\n\n## Bug 1\n\nSlack: %s\n\n> Is the deployment complete?\n\n## Bug 2\n\nReal fix remains.\n\n## History\n\nOriginal audit remains.\n", f.source)
+	s.slack.Messages = map[string]string{channelID + "|1700005000.000200": "Is the deployment complete?"}
+	s.linear.On("IssueByKey", func(vars map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"issue": map[string]any{
+			"id": "iss-7", "identifier": firstKey, "title": "Synthetic completed task", "description": f.description,
+			"state": map[string]any{"name": "Done", "type": f.state},
+		}}}
+	})
+	s.linear.On("SetDescription", func(vars map[string]any) LinearReply {
+		f.description = vars["description"].(string)
+		return LinearReply{Data: map[string]any{"issueUpdate": map[string]any{"success": true}}}
+	})
+	return f
+}
+
+func (s *IntakeTestSuite) TestIntake_BugCorrectionRemovesOnlyTheBoundFalseSectionAndKeepsDone() {
+	f := s.correctionSetup()
+	before, err := s.runs.FindByKey(s.Ctx, firstKey)
+	s.Require().NoError(err)
+	original := f.description
+	d := usecase.BugCorrectionData{Key: firstKey, Source: f.source, Number: 1, Reason: "Owner confirmed this was a status question, not work"}
+	response := socket.NewBugCorrectionHandler(s.intake)(s.Ctx, socket.Request{Key: string(d.Key), URL: d.Source, ID: d.Number, Text: d.Reason})
+	s.Require().Equal(socket.CodeOK, response.Code, response.Error)
+	var preview usecase.BugCorrectionResult
+	s.Require().NoError(json.Unmarshal([]byte(response.Output), &preview))
+	s.False(preview.Applied)
+	s.Equal(0, s.countOps("SetDescription"))
+	d.Receipt = preview.Receipt
+	applied, err := s.intake.CorrectEndedBug(s.Ctx, d)
+	s.Require().NoError(err)
+	s.True(applied.Applied)
+	s.Equal("## Work\n\nReal completed work remains.\n\n## Bug 2\n\nReal fix remains.\n\n## History\n\nOriginal audit remains.\n", f.description)
+	s.Equal(1, s.countOps("SetDescription"))
+	s.Equal(0, s.countOps("SetState"))
+	s.Equal("completed", f.state)
+	s.Len(s.starter.Started(), 1)
+	after, err := s.runs.FindByKey(s.Ctx, firstKey)
+	s.Require().NoError(err)
+	s.Equal(before, after)
+	body, err := os.ReadFile(applied.Audit)
+	s.Require().NoError(err)
+	var audit struct { Issue linear.Issue `json:"issue"`; Source string `json:"source"`; After string `json:"after"` }
+	s.Require().NoError(json.Unmarshal(body, &audit))
+	s.Equal(original, audit.Issue.Description)
+	s.Equal(f.source, audit.Source)
+	s.Equal(f.description, audit.After)
+	info, err := os.Stat(applied.Audit)
+	s.Require().NoError(err)
+	s.Equal(os.FileMode(0o600), info.Mode().Perm())
+	_, err = s.intake.CorrectEndedBug(s.Ctx, d)
+	s.Error(err)
+	s.Equal(1, s.countOps("SetDescription"))
+}
+
+func (s *IntakeTestSuite) TestIntake_BugCorrectionAcceptsLinearNormalizedSourceWithQueryParameters() {
+	f := s.correctionSetup()
+	link := fmt.Sprintf("%s?thread_ts=%s&cid=%s", f.source, waitTS, channelID)
+	f.description = strings.ReplaceAll(f.description, fmt.Sprintf("Slack: %s", f.source), fmt.Sprintf("Slack: [%s](<%s>)", link, link))
+	normalized := f.description
+	d := usecase.BugCorrectionData{Key: firstKey, Source: link, Number: 1, Reason: "Owner confirmed a question"}
+	preview, err := s.intake.CorrectEndedBug(s.Ctx, d)
+	s.Require().NoError(err)
+	s.False(preview.Applied)
+	s.Equal(0, s.countOps("SetDescription"))
+	d.Receipt = preview.Receipt
+	f.description = strings.ReplaceAll(normalized, fmt.Sprintf("Slack: [%s](<%s>)", link, link), fmt.Sprintf("Slack: %s", f.source))
+	_, err = s.intake.CorrectEndedBug(s.Ctx, d)
+	s.Require().ErrorContains(err, "stale correction receipt")
+	s.Equal(0, s.countOps("SetDescription"))
+	f.description = normalized
+	applied, err := s.intake.CorrectEndedBug(s.Ctx, d)
+	s.Require().NoError(err)
+	s.True(applied.Applied)
+	s.Equal("## Work\n\nReal completed work remains.\n\n## Bug 2\n\nReal fix remains.\n\n## History\n\nOriginal audit remains.\n", f.description)
+	s.Equal(1, s.countOps("SetDescription"))
+	s.Equal(0, s.countOps("SetState"))
+}
+
+func (s *IntakeTestSuite) TestIntake_BugCorrectionNormalizedSourceRefusesAmbiguityOrExtraWork() {
+	f := s.correctionSetup()
+	link := fmt.Sprintf("%s?thread_ts=%s&cid=%s", f.source, waitTS, channelID)
+	normalized := strings.ReplaceAll(f.description, fmt.Sprintf("Slack: %s", f.source), fmt.Sprintf("Slack: [%s](<%s>)", link, link))
+	for _, invalid := range []string{"duplicate source section", "extra work", "changed quote", "mismatched target", "wrong query thread"} {
+		s.Run(invalid, func() {
+			f.description = normalized
+			switch invalid {
+			case "duplicate source section": f.description = fmt.Sprintf("%s\n## Bug 3\n\nSlack: [%s](<%s>)\n\n> Is the deployment complete?\n", normalized, link, link)
+			case "extra work": f.description = strings.ReplaceAll(normalized, "## Bug 2", "Do not remove this actual work.\n\n## Bug 2")
+			case "changed quote": f.description = strings.ReplaceAll(normalized, "> Is the deployment complete?", "> A different owner message")
+			case "mismatched target": f.description = strings.ReplaceAll(normalized, fmt.Sprintf("(<%s>)", link), "(<https://other.example/archives/CWIDGETS/p1700005000000200>)")
+			case "wrong query thread": f.description = strings.ReplaceAll(normalized, waitTS, "1700000000.000001")
+			}
+			_, err := s.intake.CorrectEndedBug(s.Ctx, usecase.BugCorrectionData{Key: firstKey, Source: link, Number: 1, Reason: "Owner confirmed a question"})
+			s.Require().Error(err)
+			s.Equal(0, s.countOps("SetDescription"))
+			s.Equal(0, s.countOps("SetState"))
+		})
+	}
+}
+
+func (s *IntakeTestSuite) TestIntake_BugCorrectionRefusesWrongBindingsAndAdditionalWork() {
+	f := s.correctionSetup()
+	original := f.description
+	base := usecase.BugCorrectionData{Key: firstKey, Source: f.source, Number: 1, Reason: "Owner confirmed a question"}
+	preview, err := s.intake.CorrectEndedBug(s.Ctx, base)
+	s.Require().NoError(err)
+	base.Receipt = preview.Receipt
+	for _, invalid := range []string{"wrong run", "wrong channel", "wrong message", "wrong host", "wrong thread", "wrong bug", "empty reason", "not done", "additional work", "duplicate source", "stale description", "stale reason"} {
+		s.Run(invalid, func() {
+			d := base
+			f.description, f.state = original, "completed"
+			switch invalid {
+			case "wrong run": d.Key = "ACM-999"
+			case "wrong channel": d.Source = strings.ReplaceAll(d.Source, "CWIDGETS", "COTHER")
+			case "wrong message": d.Source = strings.ReplaceAll(d.Source, "000200", "000201")
+			case "wrong host": d.Source = strings.ReplaceAll(d.Source, "slack.example", "other.example")
+			case "wrong thread": d.Source = fmt.Sprintf("%s?thread_ts=1700000000.000001", d.Source)
+			case "wrong bug": d.Number = 2
+			case "empty reason": d.Reason = " "
+			case "not done": f.state = "started"
+			case "additional work": f.description = strings.ReplaceAll(original, "## Bug 2", "Keep this additional work too.\n\n## Bug 2")
+			case "duplicate source": f.description = fmt.Sprintf("%s\nSlack: %s", original, f.source)
+			case "stale description": f.description = fmt.Sprintf("%s\nLater real work", original)
+			case "stale reason": d.Reason = "A different correction"
+			}
+			_, err := s.intake.CorrectEndedBug(s.Ctx, d)
+			s.Require().Error(err)
+			s.Equal(0, s.countOps("SetDescription"))
+			s.Equal(0, s.countOps("SetState"))
+			s.Len(s.starter.Started(), 1)
+		})
+	}
+}
+
+func (s *IntakeTestSuite) TestIntake_ClassifiedWorkOnAnEndedRun_StartsANewFollowUp() {
+	s.endedRunReply("the login button does nothing")
+	s.Equal(0, s.countOps("SetDescription"))
+	ids := s.handedRequests()
+	s.Require().Len(ids, 2)
+	s.Require().NoError(s.decideIssue(ids[1], usecase.IssueDecision{Title: "Fix the login button"}))
+	started := s.starter.Started()
+	s.Require().Len(started, 2)
+	s.Equal(domain.IssueKey(secondKey), started[1].Run.IssueKey)
+	s.NotEqual(waitTS, started[1].Run.ThreadTS)
+	s.Require().Len(s.created, 2)
+	s.Contains(s.created[1]["description"].(string), "Follow-up of ACM-7")
+	s.Contains(s.created[1]["description"].(string), "> the login button does nothing")
+	run, err := s.runs.FindByKey(s.Ctx, firstKey)
+	s.Require().NoError(err)
+	s.False(run.EndedAt.IsZero())
+	s.Equal(0, s.countOps("SetDescription"))
+	s.Zero(s.replies.Count())
+	s.send(threadReply("1700005000.000200", waitTS, "the login button does nothing"))
+	s.Len(s.created, 2)
+	s.Len(s.starter.Started(), 2)
+}
+
+func (s *IntakeTestSuite) TestIntake_ReplyOnAnEndedRun_DoesNotReopenItsIssue() {
 	s.endedRunReply("the login button does nothing")
 
 	var states []string
@@ -2175,15 +2375,15 @@ func (s *IntakeTestSuite) TestIntake_ReplyOnAnEndedRun_ReopensItsIssue() {
 			states = append(states, r.Variables["stateId"].(string))
 		}
 	}
-	s.Equal([]string{"st-todo"}, states)
+	s.Empty(states)
 }
 
-func (s *IntakeTestSuite) TestIntake_SecondReplyGoesToTheReopenedRun() {
-	s.endedRunReply("the login button does nothing")
+func (s *IntakeTestSuite) TestIntake_ReplyOnAnActiveRunStillGoesToTheRun() {
+	s.request(ownerMessage(waitTS, "Add a health endpoint"))
 
 	s.send(threadReply("1700005000.000300", waitTS, "and the logo is blurry"))
 
-	s.Len(s.starter.Started(), 2)
+	s.Len(s.starter.Started(), 1)
 	s.Equal(1, s.replies.Count())
 }
 
