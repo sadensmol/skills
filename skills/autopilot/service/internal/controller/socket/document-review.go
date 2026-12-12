@@ -19,6 +19,21 @@ type ILocalReviews interface {
 	RequireLocal(ctx context.Context, key domain.IssueKey, repo, sha string) error
 }
 
+type INativeReviewAdoption interface {
+	AdoptLocal(ctx context.Context, key domain.IssueKey, data usecase.AdoptLocalReviewData) (domain.DocumentReview, error)
+}
+
+func NewNativeReviewAdoptHandler(reviews INativeReviewAdoption) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		if req.Key == "" || req.Repo == "" || req.File == "" || req.Body == "" { return Response{Code: CodeError, Error: "native adoption requires run, repo, binding and result paths"} }
+		record, err := reviews.AdoptLocal(ctx, domain.IssueKey(req.Key), usecase.AdoptLocalReviewData{Repo: req.Repo, Binding: req.File, Result: req.Body, Reason: req.Text, ExitCode: req.ExitCode})
+		if err != nil { return Response{Code: CodeError, Error: err.Error()} }
+		body, err := json.Marshal(record)
+		if err != nil { return Response{Code: CodeError, Error: err.Error()} }
+		return Response{Output: string(body)}
+	}
+}
+
 func NewLocalReviewStopHandler(reviews ILocalReviews) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {
 		if req.Key == "" || req.Repo == "" { return Response{Code: CodeError, Error: "local-review-stop needs a run key and repo"} }

@@ -380,7 +380,13 @@ For each changed repo (commits ahead of `origin/<default_branch>`):
    review the range of the merge (*Review* step 3) before step 1. A PR never opens behind its
    base branch: the owner's **Merge** must work at once.
 1. HEAD equals the SHA of its gate `PASS` and of the reviewer's `PASS`. The tree is clean.
-2. `git -C <base>/<repo> push -u origin HEAD`. Never force-push.
+2. **Local-review policy comes before any push.** If the repo requires local document review, run
+   `autopilot local-review-check <KEY> --repo <repo> --sha <HEAD>` first. Without current approval,
+   send the control room the local file and SHA so it can start headless `local-review` and post its Slack link.
+   Keep writing, revisions, images, and local commits off GitHub until the owner finishes review and approves the current draft.
+   Apply returned feedback locally and repeat; never open pages automatically or treat dismissal as approval.
+   Metadata-only changes need the current check again; unchanged content can reuse its matching approval without another owner prompt.
+   With the required approval and gate/reviewer checks satisfied, `git -C <base>/<repo> push -u origin HEAD`. Never force-push.
 3. Write `<base>/run/pr-<repo>.md` with these sections:
    - **Summary** — what the change does, from `PLAN.md`, and the issue link.
    - **Acceptance criteria** — a table: `AC<n>`, the criterion, its tests or `manual`,

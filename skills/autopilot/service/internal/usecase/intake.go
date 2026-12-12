@@ -41,8 +41,9 @@ const (
 		"(control-room.md, Test replies). A question: autopilot test-answer %[1]d \"<answer>\". A bug: autopilot test-bug %[1]d " +
 		"\"<one-line summary>\" \"<why it is a bug>\". %[6]sMessage (data): %[4]s%[5]s"
 	// followUpNote leads the request line of a reply in the thread of a run that has ended.
-	followUpNote = "This thread belongs to %[1]s, whose run has ended. A bug or missed work there is a new issue, never %[1]s again; " +
-		"the service links the two. "
+	followUpNote = "This thread belongs to %[1]s, whose run has ended. Classify intent first: questions, status requests, delivery reminders " +
+		"and unclear intent need request-answer; they authorize no bug, work, reopen or run start. Only work the owner explicitly requests " +
+		"may become a linked follow-up issue, never %[1]s again. "
 	// requestLine hands one top-level message of the owner, or a reply in its thread, to the control room, which
 	// answers it, starts a test or creates an issue.
 	requestLine = "autopilot request %[1]d in #%[2]s: decide what the owner wants (control-room.md, Requests). A question, " +
@@ -244,6 +245,7 @@ type handedLine struct {
 
 type openRequest struct {
 	handedLine
+	record controllerslack.Message
 	// request is the top-level message; its text is empty when a restart forgot it.
 	request controllerslack.Message
 	// reply is the owner's reply in the request's thread; its TS is empty when the request itself is handed over.
@@ -573,15 +575,12 @@ func (i *Intake) handOverRequest(ctx context.Context, request, reply controllers
 	} else if known, ok := i.requests[thread]; ok {
 		request = known
 	}
-	id := i.d.Now().UnixMilli()
-	for {
-		if _, taken := i.openRequests[id]; !taken {
-			break
+	for _, open := range i.openRequests {
+		if old := open.handed(); old.ChannelID == handed.ChannelID && old.TS == handed.TS {
+			return nil
 		}
-		id++
 	}
-	files, dir := i.saveFiles(ctx, fmt.Sprintf("request-%d", id), handed)
-	i.openRequests[id] = openRequest{request: request, reply: reply, dir: dir}
+	record := request
 	earlier := ""
 	if reply.TS != "" {
 		finished, ended, err := i.endedRun(ctx, request.ChannelID, request.TS)
@@ -590,8 +589,25 @@ func (i *Intake) handOverRequest(ctx context.Context, request, reply controllers
 		}
 		if ended {
 			earlier = fmt.Sprintf(followUpNote, finished.IssueKey)
+			record = reply
+			req, err := i.d.Requests.Claim(ctx, record.ChannelID, record.TS, i.d.Now())
+			if err != nil {
+				return fmt.Errorf("cannot record the closed-thread intent decision: %w", err)
+			}
+			if req.State != domain.IntakeClaimed && req.State != domain.IntakeDeciding {
+				return nil
+			}
 		}
 	}
+	id := i.d.Now().UnixMilli()
+	for {
+		if _, taken := i.openRequests[id]; !taken {
+			break
+		}
+		id++
+	}
+	files, dir := i.saveFiles(ctx, fmt.Sprintf("request-%d", id), handed)
+	i.openRequests[id] = openRequest{record: record, request: request, reply: reply, dir: dir}
 	if reply.TS != "" && request.Text != "" {
 		earlier = fmt.Sprintf("%sEarlier in the thread (data): %s; the owner's reply follows. ", earlier, flatText(request.Text))
 	}
@@ -608,7 +624,7 @@ func (i *Intake) handOverRequest(ctx context.Context, request, reply controllers
 	open := i.openRequests[id]
 	open.handedLine = handedLine{product: product, line: line, sentAt: i.d.Now(), takenAt: i.d.Now()}
 	i.openRequests[id] = open
-	return i.setState(ctx, request, domain.IntakeDeciding)
+	return i.setState(ctx, record, domain.IntakeDeciding)
 }
 
 // requestReply takes a reply in the thread of a message that the control room decides: it goes to the control room
@@ -630,12 +646,8 @@ func (i *Intake) requestReply(ctx context.Context, m controllerslack.Message) (b
 	return true, i.handOverRequest(ctx, controllerslack.Message{ChannelID: m.ChannelID, TS: m.ThreadTS}, m)
 }
 
-// endedRunReply takes a reply in the thread of a run that has ended: the reply is a bug of that run's issue. It is
-// added to the issue's description, the issue goes back to its start status and the run starts again on it, in the
-// same thread. A later reply goes to the reopened run, as any reply in the thread of an active run does.
 func (i *Intake) endedRunReply(ctx context.Context, m controllerslack.Message) (bool, error) {
-	product, ok := i.d.ChannelProducts[m.ChannelID]
-	if !ok {
+	if _, ok := i.d.ChannelProducts[m.ChannelID]; !ok {
 		return false, nil
 	}
 	key := m.ChannelID + "|" + m.ThreadTS
@@ -643,44 +655,11 @@ func (i *Intake) endedRunReply(ctx context.Context, m controllerslack.Message) (
 		return true, nil
 	}
 	defer i.end(key)
-	run, ended, err := i.endedRun(ctx, m.ChannelID, m.ThreadTS)
+	_, ended, err := i.endedRun(ctx, m.ChannelID, m.ThreadTS)
 	if err != nil || !ended {
 		return false, err
 	}
-	thread := controllerslack.Message{ChannelID: m.ChannelID, TS: m.ThreadTS}
-	issue, err := i.d.Linear.IssueByKey(ctx, string(run.IssueKey))
-	if err != nil {
-		i.tell(ctx, thread, fmt.Sprintf("Could not read %s, so the bug was not added: %s", run.IssueKey, err))
-		return true, fmt.Errorf("cannot read issue %s of an ended run: %w", run.IssueKey, err)
-	}
-	permalink, err := i.d.Slack.Permalink(ctx, m.ChannelID, m.TS)
-	if err != nil {
-		i.tell(ctx, thread, fmt.Sprintf("Could not link the bug, so it was not added to %s.", run.IssueKey))
-		return true, fmt.Errorf("cannot link bug %s: %w", m.TS, err)
-	}
-	number := bugCount(issue.Description) + 1
-	bug := descriptionOf(m.Text, permalink) + i.attachments(ctx, m)
-	description := fmt.Sprintf("%s\n\n%s %d\n\n%s", strings.TrimRight(issue.Description, "\n"), bugHeading, number, bug)
-	if err := i.d.Linear.SetDescription(ctx, issue.ID, strings.TrimLeft(description, "\n")); err != nil {
-		i.tell(ctx, thread, fmt.Sprintf("Could not add the bug to %s.", run.IssueKey))
-		return true, fmt.Errorf("cannot add bug %s to %s: %w", m.TS, run.IssueKey, err)
-	}
-	if err := i.d.Slack.React(ctx, m.ChannelID, m.TS, slackpost.ReactionSeen); err != nil {
-		log.Ctx(ctx).Warn().Err(err).Msgf("cannot mark bug %s of %s as seen", m.TS, run.IssueKey)
-	}
-	if err := i.d.Runs.Reopen(ctx, run.IssueKey, domain.Phase(startPhaseKey), i.d.Now()); err != nil {
-		i.tell(ctx, thread, fmt.Sprintf("The bug was added to %s, but its run could not start again: %s", run.IssueKey, err))
-		return true, err
-	}
-	if err := (linearMirror{linear: i.d.Linear, registry: i.d.Registry}).set(ctx, run, startPhaseKey); err != nil {
-		log.Ctx(ctx).Warn().Err(err).Msgf("cannot move reopened issue %s back to its start status", run.IssueKey)
-	}
-	i.tell(ctx, thread, fmt.Sprintf("🐞 Bug added to %s as bug %d. The task is reopened, and its run starts again.", run.IssueKey, number))
-	if m.Voice && i.d.VoiceReplies != nil {
-		i.d.VoiceReplies.Mark(run.IssueKey)
-	}
-	request := controllerslack.Message{ChannelID: m.ChannelID, TS: run.RequestTS}
-	return true, i.openRun(ctx, request, product, domain.IntakeIssue{ID: issue.ID, Key: issue.Key, Title: issue.Title, URL: issue.URL})
+	return true, i.handOverRequest(ctx, controllerslack.Message{ChannelID: m.ChannelID, TS: m.ThreadTS}, m)
 }
 
 // endedRun returns the run started by the message at ts when that run has ended.
@@ -705,7 +684,7 @@ func (i *Intake) openRequestOf(ctx context.Context, id int64) (openRequest, erro
 	if open.issued > 0 {
 		return open, nil
 	}
-	req, err := i.d.Requests.Find(ctx, open.request.ChannelID, open.request.TS)
+	req, err := i.d.Requests.Find(ctx, open.record.ChannelID, open.record.TS)
 	if err != nil {
 		return openRequest{}, fmt.Errorf("cannot find the message of request %d: %w", id, err)
 	}
@@ -749,8 +728,8 @@ func (i *Intake) answerRequest(ctx context.Context, id int64, answer string) (op
 		return openRequest{}, fmt.Errorf("cannot post the answer to request %d: %w", id, err)
 	}
 	i.closeRequest(ctx, id)
-	if !i.threadOpen(open.request) {
-		if err := i.setState(ctx, open.request, domain.IntakeAnswered); err != nil {
+	if open.record.TS != open.request.TS || !i.threadOpen(open.request) {
+		if err := i.setState(ctx, open.record, domain.IntakeAnswered); err != nil {
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot mark request %d as answered", id)
 		}
 	}
@@ -908,6 +887,11 @@ func (i *Intake) DecideIssue(ctx context.Context, id int64, d IssueDecision) (do
 		}
 	}
 	intakeIssue := domain.IntakeIssue{ID: issue.ID, Key: issue.Key, Title: issue.Title, URL: issue.URL}
+	if open.record.TS != open.request.TS {
+		if err := i.d.Requests.SetIssue(ctx, open.record.ChannelID, open.record.TS, intakeIssue, i.d.Now()); err != nil {
+			return intakeIssue, fmt.Errorf("issue was created but its closed-thread decision could not be recorded: %w", err)
+		}
+	}
 	open.links = append(open.links, issue.URL)
 	i.sayAfterIssue(ctx, open, d.Say)
 	if d.More {
@@ -1123,6 +1107,9 @@ func (i *Intake) RecoverRequests(ctx context.Context) error {
 	var errs []error
 	for _, req := range waiting {
 		if _, ok := i.d.ChannelProducts[req.ChannelID]; !ok {
+			continue
+		}
+		if i.isOpen(controllerslack.Message{ChannelID: req.ChannelID, TS: req.RequestTS}) {
 			continue
 		}
 		read, err := i.d.Slack.Message(ctx, req.ChannelID, req.RequestTS)

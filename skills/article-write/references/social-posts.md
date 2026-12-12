@@ -2,6 +2,7 @@
 
 Read this in Step 9, after confirmed deployment and before writing LinkedIn, X.com, and Threads text drafts.
 Base each draft on the deployed article, including all accepted review changes. Do not post to a social account without a separate request.
+When the owner asks for the article link, include its verified live URL and count it toward the platform limit.
 
 **LinkedIn post:**
 - 3-5 short paragraphs, hook-driven opening line (question or bold statement)

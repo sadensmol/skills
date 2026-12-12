@@ -3,6 +3,7 @@ package tests
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -170,6 +171,125 @@ func (s *DocumentReviewTestSuite) localDraft(withImage bool) (string, string, []
 	s.reviewConfig.Projects[0].Repos[0].Test = config.RepoTest{}
 	s.reviews = s.newReviews()
 	return checkout, strings.TrimSpace(string(head)), picture
+}
+
+func (s *DocumentReviewTestSuite) nativeApprovalFiles(checkout, head string) usecase.AdoptLocalReviewData {
+	dir := s.T().TempDir()
+	product, err := os.ReadFile(filepath.Join(checkout, reviewedArticle))
+	s.Require().NoError(err)
+	copyBody := strings.ReplaceAll(string(product), "](/images/frame.jpg)", "](images/frame.jpg)")
+	copyBody = fmt.Sprintf("<!-- Local transport note only. -->\n\n%s", copyBody)
+	document := filepath.Join(dir, "review.md")
+	s.Require().NoError(os.WriteFile(document, []byte(copyBody), 0o600))
+	s.Require().NoError(os.MkdirAll(filepath.Join(dir, "images"), 0o700))
+	image, err := os.ReadFile(filepath.Join(checkout, "static", "images", "frame.jpg"))
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(filepath.Join(dir, "images", "frame.jpg"), image, 0o600))
+	result := filepath.Join(dir, "result.json")
+	s.Require().NoError(os.WriteFile(result, []byte(`{"decision":"approved","feedback":"Retain the owner's native approval note."}`), 0o600))
+	dataDir := filepath.Join(dir, "persistent-data")
+	s.Require().NoError(os.MkdirAll(dataDir, 0o700))
+	s.Require().NoError(os.WriteFile(filepath.Join(dataDir, "comments.json"), []byte(`{"comment":"Keep these native comments"}`), 0o600))
+	digest := fmt.Sprintf("%x", sha256.Sum256(product))
+	binding := map[string]any{"issue": string(statusRunKey), "mode": "local-only", "local_commit": head, "approved_local_commit": head,
+		"product_article": filepath.Join(checkout, reviewedArticle), "product_article_sha256": digest, "approved_product_sha256": digest,
+		"review_document": document, "result_file": result, "approval": "approved", "review_process_exited": true, "persistent_data_dir": dataDir}
+	body, err := json.Marshal(binding)
+	s.Require().NoError(err)
+	manifest := filepath.Join(dir, "binding.json")
+	s.Require().NoError(os.WriteFile(manifest, body, 0o600))
+	exit := 0
+	return usecase.AdoptLocalReviewData{Repo: prRepo, Binding: manifest, Result: result, ExitCode: &exit, Reason: "Owner approved the completed native review and explicitly requested publication"}
+}
+
+func (s *DocumentReviewTestSuite) TestAdoptNativeApprovalWithoutReviewRestartOrLostEvidence() {
+	checkout, head, _ := s.localDraft(true)
+	d := s.nativeApprovalFiles(checkout, head)
+	originalBinding, err := os.ReadFile(d.Binding)
+	s.Require().NoError(err)
+	originalResult, err := os.ReadFile(d.Result)
+	s.Require().NoError(err)
+	s.reviewBin = "/must-not-start-a-review"
+	s.reviews = s.newReviews()
+	posts := len(s.slack.Posts())
+
+	record, err := s.reviews.AdoptLocal(s.Ctx, statusRunKey, d)
+
+	s.Require().NoError(err)
+	s.Equal("approved", record.Decision)
+	s.Equal(head, record.SHA)
+	s.Require().NotNil(record.Adoption)
+	s.Equal(d.Reason, record.Adoption.Reason)
+	s.Equal("Retain the owner's native approval note.", record.Feedback)
+	s.Equal(posts, len(s.slack.Posts()))
+	s.Require().NoError(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+	again, err := s.reviews.StartLocal(s.Ctx, statusRunKey, usecase.LocalReviewData{Repo: prRepo, File: reviewedArticle, SHA: head})
+	s.Require().NoError(err)
+	s.Equal(record.ID, again.ID)
+	s.Equal("approved", again.Decision)
+	again, err = s.reviews.AdoptLocal(s.Ctx, statusRunKey, d)
+	s.Require().NoError(err)
+	s.Equal(record.ID, again.ID)
+	afterBinding, err := os.ReadFile(d.Binding)
+	s.Require().NoError(err)
+	s.Equal(originalBinding, afterBinding)
+	afterResult, err := os.ReadFile(d.Result)
+	s.Require().NoError(err)
+	s.Equal(originalResult, afterResult)
+	comments, err := os.ReadFile(filepath.Join(filepath.Dir(d.Binding), "persistent-data", "comments.json"))
+	s.Require().NoError(err)
+	s.Contains(string(comments), "Keep these native comments")
+}
+
+func (s *DocumentReviewTestSuite) TestNativeAdoptionRejectsUnapprovedStaleOrDifferentEvidence() {
+	for _, invalid := range []string{"dismissed", "failed process", "wrong run", "changed text", "changed image", "changed product", "missing reason"} {
+		s.Run(invalid, func() {
+			child := &DocumentReviewTestSuite{statusBase: new(statusBase)}
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			checkout, head, _ := child.localDraft(true)
+			d := child.nativeApprovalFiles(checkout, head)
+			switch invalid {
+			case "dismissed": child.Require().NoError(os.WriteFile(d.Result, []byte(`{"decision":"dismissed"}`), 0o600))
+			case "failed process": code := 1; d.ExitCode = &code
+			case "wrong run": body, err := os.ReadFile(d.Binding); child.Require().NoError(err); child.Require().NoError(os.WriteFile(d.Binding, []byte(strings.ReplaceAll(string(body), string(statusRunKey), "ACM-404")), 0o600))
+			case "changed text": child.Require().NoError(os.WriteFile(filepath.Join(filepath.Dir(d.Binding), "review.md"), []byte("Not the approved product draft."), 0o600))
+			case "changed image": child.Require().NoError(os.WriteFile(filepath.Join(filepath.Dir(d.Binding), "images", "frame.jpg"), []byte("different bytes"), 0o600))
+			case "changed product": child.Require().NoError(os.WriteFile(filepath.Join(checkout, reviewedArticle), []byte("Not the approved article."), 0o600)); child.fixture.git(checkout, "add", reviewedArticle); child.fixture.git(checkout, "commit", "--quiet", "-m", "unreviewed text")
+			case "missing reason": d.Reason = ""
+			}
+
+			_, err := child.reviews.AdoptLocal(child.Ctx, statusRunKey, d)
+
+			child.Require().Error(err)
+			child.Require().Error(child.reviews.RequireLocal(child.Ctx, statusRunKey, prRepo, head))
+		})
+	}
+}
+
+func (s *DocumentReviewTestSuite) TestNativePublicationUsesAdoptedApprovalWithoutAnotherMergeClick() {
+	checkout, head, _ := s.localDraft(true)
+	d := s.nativeApprovalFiles(checkout, head)
+	s.Require().NoError(s.runs.SetPR(s.Ctx, statusRunKey, prRepo, prURL, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPRWatch(s.Ctx, statusRunKey, prRepo, domain.PRWatch{State: "open"}, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPRCard(s.Ctx, statusRunKey, prRepo, domain.PRCard{}, s.Clock.Now()))
+	s.reviewGit.head = head
+	verdicts := repository.NewVerdict(s.DB)
+	merger := usecase.NewPRMerge(usecase.PRMergeData{GH: s.reviewGit, Runs: s.runs, Slack: slackpost.NewPoster(s.slack.API()), Reviews: s.reviews, Verdicts: verdicts, Now: s.Clock.Now})
+	s.Require().Error(merger.Request(s.Ctx, statusRunKey, prRepo, head), "a native publication request cannot skip the service gate")
+	s.Require().NoError(verdicts.Save(s.Ctx, domain.Verdict{IssueKey: statusRunKey, Repo: prRepo, SHA: head, Checks: []domain.CheckResult{{Name: "tests-pass", Status: domain.CheckPass}}}, s.Clock.Now()))
+	s.Require().Error(merger.Request(s.Ctx, statusRunKey, prRepo, head))
+	s.Empty(s.reviewGit.merges)
+	_, err := s.reviews.AdoptLocal(s.Ctx, statusRunKey, d)
+	s.Require().NoError(err)
+
+	s.Require().NoError(merger.Request(s.Ctx, statusRunKey, prRepo, head))
+
+	s.Equal([]string{head}, s.reviewGit.merges)
+	s.Require().Error(merger.Request(s.Ctx, statusRunKey, "other-repo", head))
+	s.Require().Error(merger.Request(s.Ctx, statusRunKey, prRepo, "a-newer-unapproved-head"))
+	s.Len(s.reviewGit.merges, 1)
 }
 
 func (s *DocumentReviewTestSuite) TestLocalReviewNeedsNoPRGitHubRemoteOrTestSlot() {

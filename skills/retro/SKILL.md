@@ -53,6 +53,7 @@ runs in Claude Code, or the other way round.
 - Never use `opencode session list` to find sessions: it shows one project only and stops at 100.
 - A subagent session (Claude Code `isSidechain`, OpenCode `parent_id`) belongs to its root session.
 - Keep the session identifier, machine, project context, timestamps, and complete message order.
+- Respect each runtime's access boundary. Use its native reader or an authorized local export; never inspect another harness's configuration or credential tree.
 - Zero sessions for a runtime or a machine is a finding to prove, not to assume: show the query that returned none.
 
 If either runtime cannot enumerate or load its sessions, ask the user for access before analysis.

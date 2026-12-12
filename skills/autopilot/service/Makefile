@@ -1,4 +1,5 @@
 TAG ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
+TEST_TIMEOUT ?= 20m
 
 .PHONY: build test secret-scan run-local
 
@@ -7,7 +8,7 @@ build:
 
 test:
 	go vet ./...
-	go test -race -count=1 ./...
+	go test -race -count=1 -timeout=$(TEST_TIMEOUT) ./...
 
 secret-scan:
 	docker run --rm -v "$(CURDIR)":/repo ghcr.io/gitleaks/gitleaks:v8.30.1 dir -v /repo

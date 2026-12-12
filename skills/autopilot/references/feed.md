@@ -26,9 +26,9 @@ wants (`control-room.md` → *Requests*). A question gets an answer in the threa
 app starts a test and no issue. Only work that the owner clearly asks for creates issues. Each one starts a run
 at once, or waits until the issues it depends on are done. When the wish is not clear, the control room asks in the
 thread. Until a run starts in the thread or a test starts, each owner reply in the thread goes to `auto main` too.
-Each reply in the thread of a run that has ended is a bug of that run: the service adds it to the issue's
-description as the next `## Bug <n>`, moves the issue back to its start status and starts the run again in the same
-thread. A later reply goes to that new run, as any reply to an active run does.
+Replies after a run ends return to the control room for the same intent decision.
+A question, status request, or reminder gets an answer without filing a bug, reopening the issue, or starting work.
+Only a clear change or fix request enters the normal work decision. Completion alone never makes a reply a bug.
 
 ## Who writes what
 
@@ -43,7 +43,7 @@ thread. A later reply goes to that new run, as any reply to an active run does.
 | `Could not pass this message to the control room, so nothing was done: <error>. …` | the service | a top-level message, or a reply in its thread, while `auto main` is not there |
 | `⛔ <KEY> is stuck: <reason>. Resume it from the control room when it is fixed.` | the service | a loop passes its cap, or `autopilot status <KEY> blocked` (no reason then) |
 | `<KEY> is stuck: <cause>. Fix it, then reply `+"`retry`"+` in this thread; a restart of the service retries it too.`, with an @mention and the same cause as an issue comment, when the run session cannot start, never gets a terminal or exits before it starts work. The run stays active | the service | — |
-| `🐞 Bug added to <KEY> as bug <n>. The task is reopened, and its run starts again.`, then a new card with **Cancel**, in the thread of an ended run | the service | any reply in that thread |
+| An answer or an explicitly classified follow-up work request in a completed thread | the control room through the service | Intent triage first; questions and reminders never mutate the completed issue or restart its run |
 | `❓ <KEY> needs you: <question>`, one `• <label>` line per option, then `Reply in this thread.`, with an @mention | the service | `autopilot ask` |
 | `✅ PR ready: <url>`, with an @mention, a **Review** link, a **Merge** button (owner only) and, when the repo has a `test` key, a **Test** button (*Test a PR*). When the gate verdict has manual checks: `Check by hand before you merge:` and one `• <check>` line each | the service | `autopilot pr <KEY> <url>` |
 | `🔁 Rework done (<short SHA>): <what changed>`, the PR link, with an @mention, the manual checks and a new card: **Review**, **Merge** and, when the repo has a `test` key, **Test**. The old card shows `Replaced by a newer version below.`, and its test is closed | the service | `autopilot rework <KEY> <url> "<what changed>"`, after each pushed PR round |

@@ -342,8 +342,7 @@ MSG
 ```
 
 - **Single mode:** `asked by`, `question`, `answer`. Log it BEFORE the reply, so the
-  turn ends with the answer itself, never with "I logged this answer" (ENG-3078: the
-  answer stayed in the log, and the user had to ask for it twice).
+  turn ends with the answer itself, never with "I logged this answer".
 - **Pair mode:** the agent that closes the loop with the user logs it, once (`pair.md` →
   *User requests go through the pair*, step 5): its own first answer, the peer's view and
   the merged answer, under `writer:` / `reviewer:` / `merged:`. A plain fact gets
@@ -573,8 +572,7 @@ Decide from the code, the ticket and the conventions, log it
   (the code, the merged sibling tickets and `.task-qa.md` / `.task-user-decisions.md`
   you read). No source in the ticket or the user's words, or the code or a log already
   answers it → drop the question; decide it yourself or log it as a follow-up. This
-  binds the planner's questions too: never pass one on unchecked (2026-12-07..11: 15
-  rejected dialogs, "WHY … ASK SUCH STUPID QUESTIONS WITHOUT CHECKING IT FIRST?").
+  binds the planner's questions too: never pass one on unchecked.
 - Before you ask, finish all work that does not need the answer.
 - Never end a turn on a question outside these three points. A status line is not a stop.
 - A pair agreement is never user approval. A plan approval never approves a diff.

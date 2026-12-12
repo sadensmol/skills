@@ -46,6 +46,7 @@ type PRMergeData struct {
 	// TestPages keeps the Test button on a card whose buttons come back.
 	TestPages TestPages
 	Reviews IReviewApproval
+	Verdicts IPROpenVerdicts
 	Now       func() time.Time
 }
 
@@ -97,6 +98,30 @@ func (m *PRMerge) Merge(ctx context.Context, click controllerslack.MergeClick) e
 	if click.MessageTS != "" {
 		repo.PRCard.TS = click.MessageTS
 	}
+	return m.MergeRepo(ctx, run, repo)
+}
+
+func (m *PRMerge) Request(ctx context.Context, key domain.IssueKey, name, sha string) error {
+	if sha == "" { return errors.New("publication requires the exact approved PR head") }
+	run, err := m.d.Runs.FindByKey(ctx, key)
+	if err != nil { return fmt.Errorf("cannot find publication run: %w", err) }
+	if !run.EndedAt.IsZero() { return errors.New("publication run has ended") }
+	repos, err := m.d.Runs.Repos(ctx, key)
+	if err != nil { return fmt.Errorf("cannot read publication repos: %w", err) }
+	i := slices.IndexFunc(repos, func(repo domain.RunRepo) bool { return repo.Repo == name && repo.PRURL != "" })
+	if i < 0 { return errors.New("publication requires the run's registered PR and repo") }
+	repo := repos[i]
+	ref, err := gh.ParsePRURL(repo.PRURL)
+	if err != nil { return fmt.Errorf("cannot read registered publication PR: %w", err) }
+	if ref.Repo != name || repo.Watch.State == "merged" || repo.Watch.State == "closed" { return errors.New("publication requires the repo's registered open PR") }
+	if m.d.Verdicts == nil { return errors.New("native publication requires the service's gate verdict reader") }
+	verdict, err := m.d.Verdicts.Latest(ctx, key, name)
+	if err != nil { return fmt.Errorf("cannot read the publication gate verdict: %w", err) }
+	if verdict.SHA != sha || !verdict.Passed() || len(verdict.Checks) == 0 { return errors.New("publication requires gate PASS at the exact authorized head") }
+	pr, err := m.d.GH.View(ctx, ref.URL())
+	if err != nil { return fmt.Errorf("cannot verify publication head: %w", err) }
+	if pr.State != "OPEN" || pr.HeadRefOID != sha { return errors.New("publication refuses a closed PR or a head different from the authorized SHA") }
+	repo.MergeWantedSHA = sha
 	return m.MergeRepo(ctx, run, repo)
 }
 

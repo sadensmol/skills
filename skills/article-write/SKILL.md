@@ -108,8 +108,10 @@ The control room fixes a missing review operation; never ask the owner to run a 
 ### Step 9: Prepare social drafts after deployment
 
 After the approved article deploys, verify its public page and deployed version. Then generate LinkedIn, X.com, and Threads text drafts.
+For a generic post-deploy handoff, inspect the merged content first. A page-only or code-only change does not authorize inventing a new article or social campaign.
 Read [references/social-posts.md](references/social-posts.md) before writing them. Use the final deployed article, including accepted review changes.
 Deliver the drafts through the project's configured channel. Generating text does not authorize posting it to a social account.
+Run closure must not lose this delivery. Use the service's completed-thread delivery operation instead of reopening work or filing a bug.
 If this session ends before deployment, leave this follow-up in the owning run's checkpoint; do not mark it complete.
 
 **Terminology — do NOT say "published".** Creating the `.md` file (even with

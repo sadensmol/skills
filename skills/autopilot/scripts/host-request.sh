@@ -14,7 +14,7 @@ if [ "${1:-}" != --event ]; then
   case "$PWD" in */.autopilot-runs/*) key="${PWD#*/.autopilot-runs/}"; text="run ${key%%/*}: $text" ;; esac
   ctl="$HOME/.local/bin/agtermctl"
   [ -x "$ctl" ] || ctl=agtermctl
-  "$ctl" notify "$(printf '%s' "$text" | tr '\n\t' '  ' | head -c 600)" --title "$title" --target "${AGTERM_SESSION_ID:?run it in a box session}" >/dev/null \
+  "$ctl" notify "$(printf '%s' "$text" | tr '\n\t' '  ' | head -c 600)" --title "$title" --target "${AGTERM_SESSION_ID:?run it in a box session}" --socket "${AGTERM_SOCKET:?run it in a box session}" >/dev/null \
     || { echo "host-request: the notification did not go out" >&2; exit 1; }
   echo "host-request: sent; the owner decides on the Mac, and the host session answers in this workspace's thread or log"
   exit 0

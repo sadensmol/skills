@@ -306,6 +306,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbLocalReviewCheck, socket.NewLocalReviewHandler(reviews, true))
 	mux.Register(socket.VerbLocalReviewStatus, socket.NewDocumentReviewHandler(reviews, false))
 	mux.Register(socket.VerbLocalReviewStop, socket.NewLocalReviewStopHandler(reviews))
+	mux.Register(socket.VerbLocalReviewAdopt, socket.NewNativeReviewAdoptHandler(reviews))
 	prTest := usecase.NewPRTest(usecase.PRTestData{
 		Cleanup:         testCleanup,
 		Workspace:       registry.AgtermWorkspace,
@@ -335,6 +336,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbPRTest, socket.NewPRTestHandler(prTest))
 	mux.Register(socket.VerbTestStop, socket.NewTestStopHandler(prTest))
 	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
+		Verdicts:  repository.NewVerdict(db),
 		Reviews:   reviews,
 		GH:        ghClient,
 		OwnerID:   settings.Owner.SlackUserID,
@@ -343,6 +345,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		TestPages: testPages,
 		Now:       timeNow,
 	})
+	mux.Register(socket.VerbMerge, socket.NewMergeRequestHandler(prMerge))
 	prOpen := usecase.NewPROpen(usecase.PROpenData{
 		Reviews:   reviews,
 		Registry:  registry,
@@ -465,6 +468,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbRequestIssues, socket.NewRequestIssuesHandler(testReplies))
 	mux.Register(socket.VerbIssue, socket.NewIssueHandler(testReplies))
 	mux.Register(socket.VerbRequestReopen, socket.NewRequestReopenHandler(testReplies))
+	mux.Register(socket.VerbBugCorrect, socket.NewBugCorrectionHandler(testReplies))
 	mux.Register(socket.VerbStart, socket.NewStartHandler(testReplies))
 	mux.Register(socket.VerbPriority, socket.NewPriorityHandler(usecase.NewRunPriority(usecase.RunPriorityData{
 		Linear: linearClient,
@@ -784,6 +788,12 @@ func (s *startingIntake) ReopenRequest(ctx context.Context, link string) error {
 		return errIntakeStarting
 	}
 	return intake.ReopenRequest(ctx, link)
+}
+
+func (s *startingIntake) CorrectEndedBug(ctx context.Context, d usecase.BugCorrectionData) (usecase.BugCorrectionResult, error) {
+	intake := s.intake.Load()
+	if intake == nil { return usecase.BugCorrectionResult{}, errIntakeStarting }
+	return intake.CorrectEndedBug(ctx, d)
 }
 
 func (s *startingIntake) RequestIssues(ctx context.Context, id int64, word string) ([]linear.IssueRef, error) {

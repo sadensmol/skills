@@ -60,6 +60,4 @@ before opening the plan gate.
 window, an empty annotation set, or a completed background notification only mean the
 session ended. Approved = the tool reports an explicit Approve, or the user says so in
 chat ("approved", "lgtm", "implement"). "Go" or "go ahead" is not approval, and a reply
-that answers an open question approves nothing (ENG-3108: "skil last question go ahead"
-was taken as approval, and code was written on an unapproved plan). Unsure → it was not
-approved; ask.
+that answers an open question approves nothing. Unsure → it was not approved; ask.
