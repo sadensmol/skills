@@ -12,6 +12,17 @@ description: >
 
 # Article Writer for sadensmol.com
 
+## Project workflow
+
+Read the project's article, review, and deployment rules before writing. Keep project-specific settings in its registry and project memory.
+Keep new articles and their review revisions local until the owner finishes reviewing and approves the current draft.
+Local commits are allowed in the owning workflow. Do not push, create a pull request, or upload article text or images to GitHub before approval.
+When Autopilot owns the request, load `sadensmol-autopilot` and use its run, commit, review, and deployment lifecycle.
+Reuse the supplied brief and answered questions. Ask only for information that is still missing.
+Follow the requested audience and supplied illustrations. A personal story does not need technical code samples, diagrams, or an unrelated stock hero.
+Content-only articles need source, reading, and visual checks plus the existing site tests and build. Do not invent failing keyword or file-existence tests.
+If a tooling fault blocks the run, report it once and continue local editorial drafting while the control room repairs it.
+
 ## Workflow
 
 ### Step 0: Locate the blog directory
@@ -26,7 +37,7 @@ Use the resolved path as the blog directory for all file operations below (`cont
 
 ### Step 1: Determine article source
 
-Ask the user:
+When the request does not already specify the source, ask the user:
 
 > Would you like to write an article from a link, or from scratch?
 >
@@ -39,7 +50,7 @@ Read [references/from-link.md](references/from-link.md) now, and follow it for t
 
 ### Step 3: Gather article details
 
-Ask the user for:
+Resolve these from the supplied brief and existing project conventions. Ask only when a choice remains unclear:
 - **Title** (suggest 2-3 options based on the topic — or auto-generate if it's a learning series)
 - **Tags** (suggest relevant ones from existing tags, see [blog-setup.md](references/blog-setup.md))
 - **Draft or publish?** (draft = true/false)
@@ -75,33 +86,36 @@ Write the full article following the style guide. Key rules:
 - Keep articles 150-400 lines (target ~5 min read / 1000-1500 words)
 - End with a short Summary/Conclusion
 
-**Hero image:** Every article should have a hero image — a real photograph (not a generated graphic or diagram). **ALWAYS use the browser that the `sadensmol-router` browser gate selects** to search Google Images for a visually striking photo that metaphorically represents the article's topic (e.g. dominos for chain reactions, network cables for distributed systems). Download it via the browser and save as `/static/images/posts/<slug>-hero.jpg`. Place the hero image **after the opening paragraph**, not right after the title. Do NOT use a web search, a plain page fetch, or curl for hero image search/download — always drive the browser.
+**Hero image:** Prefer a relevant supplied photograph or screenshot. Preserve its useful content and natural aspect ratio; do not crop away the subject or interface. When no suitable supplied image exists, use the browser selected by the router to find a real photograph. Save it in the normal image directory and place it after the opening paragraph. Do not use plain web fetches for image search or download.
 
-**Diagrams:** Every article MUST also include at least 1-2 diagrams to illustrate key concepts. Read [references/diagrams.md](references/diagrams.md) before you make one.
+**Diagrams:** Use them when they explain the subject. Supplied screenshots can provide the needed illustrations for a personal story. Read [references/diagrams.md](references/diagrams.md) before making a diagram.
 
 **Source links:** If the article is based on a source URL, follow *Including source links* in [references/from-link.md](references/from-link.md).
 
-### Step 8: Generate social media posts
+### Step 8: Review, improve, and review again
 
-After writing the article, generate ready-to-post text for LinkedIn and X.com (Twitter).
+Use the project's configured local review workflow before any GitHub upload. Review the actual article draft, not its plan or a code diff.
+When the project uses Slack-linked Plannotator review, use the service-owned review operation and post its verified test link in the article's Slack thread.
+Start from the local checkout and draft revision. Review must not depend on a pushed branch, a pull request, or PR registration.
+Start this review headlessly. Never open, reopen, or reload a browser tab or companion page for Slack delivery.
+Post one ready link and let the owner open it later. Reuse an unchanged review instead of repeatedly announcing or restarting it.
+Keep article content and images local while the owner comments or adds material. Apply the feedback locally and post the next ready review link.
+Repeat until the owner approves the current version. Preserve comments and bind approval to that version; an older approval cannot approve changed text.
+A dismissed review or closed tab is not approval. Do not publish, merge, or deploy before the required approval.
+After current-draft approval, the owning workflow may push, create its pull request, and complete the normal release checks.
+The control room fixes a missing review operation; never ask the owner to run a command or replace the requested review with a passive page.
 
-Read [references/social-posts.md](references/social-posts.md) before you write them.
+### Step 9: Prepare social drafts after deployment
 
-### Step 9: Review and refine
-
-Present the article to the user for review. Offer to:
-- Adjust tone or length
-- Add/remove sections
-- Change title or tags
-- Add code examples
-- Modify social media posts (LinkedIn/X.com/Threads)
+After the approved article deploys, verify its public page and deployed version. Then generate LinkedIn, X.com, and Threads text drafts.
+Read [references/social-posts.md](references/social-posts.md) before writing them. Use the final deployed article, including accepted review changes.
+Deliver the drafts through the project's configured channel. Generating text does not authorize posting it to a social account.
+If this session ends before deployment, leave this follow-up in the owning run's checkpoint; do not mark it complete.
 
 **Terminology — do NOT say "published".** Creating the `.md` file (even with
-`draft = false`) only means it will appear on the *next build*. The file is
-still **uncommitted and undeployed**. When reporting back, say the post/draft
-was *created* or *written* — never "published" or "live". Never run
-`git add`/`git commit` (the user commits on their own); if helpful, you may list
-the new/changed paths so they can stage them.
+`draft = false`) only means it will appear on the *next build*. Writing it does not establish deployment.
+Say *created* or *written* until deployment is verified. In a direct session, never run `git add` or `git commit`; the user owns commits.
+In an Autopilot run, its parent owns commits under that workflow. The article-writing subagent never stages or commits.
 
 ## Read on demand
 
@@ -114,7 +128,7 @@ you write, review or answer. The summary in this skill is not the full rule.
 | Step 4, before writing | [references/writing-style.md](references/writing-style.md) |
 | Step 3 (tags) and Step 5, frontmatter, file naming, images | [references/blog-setup.md](references/blog-setup.md) |
 | Step 7, before making a diagram | [references/diagrams.md](references/diagrams.md) |
-| Step 8, before writing the social posts | [references/social-posts.md](references/social-posts.md) |
+| Step 9, after deployment and before writing social drafts | [references/social-posts.md](references/social-posts.md) |
 
 ## Important Rules
 
@@ -127,7 +141,7 @@ you write, review or answer. The summary in this skill is not the full rule.
 - Every article must include at least 1-2 diagrams/images to illustrate key concepts
 - Generate diagrams using `mmdc` (globally installed) with `-b transparent -t neutral` — blog CSS auto-inverts on dark theme
 - **NEVER use ASCII-art tables or box diagrams** (`┌──┐`, `│ │`, `└──┘`) — they render badly. Use Mermaid diagrams for any table/box/layout schematic instead
-- Always generate LinkedIn, X.com, and Threads posts after writing the article
+- Generate LinkedIn, X.com, and Threads text drafts after confirmed article deployment, using the final approved article
 - Always include source/reference links when article is based on external content
 - For `learning_*` repos (e.g. `learning_system-design`), always use the series title format: `Learning System Design #<N>: <Topic>` — auto-detect the part number from existing posts
 - Series intro opener uses the `#N` numeral (e.g. `Part #12 of the ... series!`), never a spelled-out ordinal

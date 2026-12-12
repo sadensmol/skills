@@ -61,7 +61,8 @@ autopilot item close <base>                                  # close every row t
   end it just after, in the same command as the step next to it.
 - **`red` and `gate`:** one item each run of them. The label starts with the phase that the
   session line shows (`phase: <phase>`), so the two never disagree: `Planning · Red proof`,
-  `QA · Gate`. Open and start it in the same command that starts `red` or `gate`.
+  `QA · Gate`. For all-manual criteria, label `red` as `Planning · Manual checkpoint`
+  (or `QA · Manual checkpoint`). Open and start it in the same command that starts `red` or `gate`.
 - **Every row shows live output (MUST FOLLOW).** The owner must see that a step works, its
   progress, and every error with its time. A subagent's row shows its work by itself. A step
   that this session runs (`red`, `gate`) shows nothing by itself, so give its row one live log:
@@ -209,9 +210,12 @@ autopilot work check --repo <base>/<repo> --base <base> --sha <noted HEAD> --rol
 autopilot work check --repo <base>/<repo> --base <base> --sha <noted HEAD> --role reader   # plan and review
 ```
 
-It must print `work ok`. It refuses a commit by a subagent, a QA test file that the builder
-changed, and a file outside QA's zone. On a failure, continue the same subagent with the
-printed lines, in the same mission, then check again.
+It must print `work ok`. It refuses a commit by a subagent, a QA-owned file that the builder
+changed, and a file outside QA's zone. QA must register every changed repo file in
+`qa-tests.json`: `files` for red-proof inputs, `supplementary_files` for separate later
+regression tests and helpers (`testing.md` → *QA ownership*). Both lists block builder
+edits; only `files` enters a red proof. On a failure, continue the same subagent with
+the printed lines, in the same mission, then check again.
 
 - **A report that lacks a part** → ask the same subagent for that part only. Never run a
   mission again for a missing section.
@@ -220,6 +224,64 @@ printed lines, in the same mission, then check again.
 - **`HEAD moved`** → `autopilot fault`. Never rewrite the history by yourself, and never ask the owner.
 - **`blocked: <question>`** → decide or ask (*Ask the owner*), then continue the same subagent
   with the answer.
+
+### Merge handoff: builder, then QA
+
+An active merge needs two role baselines. An ordinary SHA-only `work check` refuses it.
+Only this parent session runs the handoff command and keeps its token, never a subagent.
+
+1. Record HEAD, the incoming remote-tracking ref and its commit SHA before the mission.
+   Give the builder a `fix` mission to
+   merge it with `git merge --no-commit --no-ff <remote-ref>`. The builder resolves only
+   product/docs working files. It leaves protected QA working files and all index entries
+   exactly as Git generated them, including conflict markers and clean imports. Neither
+   subagent stages. This also supports an existing merge with product resolutions already
+   in working files, provided protected content and the index still match Git's merge.
+2. Independently check the incoming work's QA manifest for this repo, including both
+   lists, helpers, fixtures and regression files. Do not use the builder's report as its
+   ownership source. Give that manifest path directly to the handoff command below.
+   **Start no QA mission before the parent captures the receipt**, including a
+   manifest-only mission: an early QA product edit could become part of the builder baseline.
+   Expand QA's later write zone with the exact incoming QA paths it must resolve or
+   correct, never product paths.
+3. Run this command yourself, using the recorded HEAD and the exact ref spelling used by
+   `git merge` (conflict-marker labels include that spelling):
+
+   ```bash
+   autopilot work merge --repo <base>/<repo> --base <base> --sha <recorded HEAD> --incoming <remote-ref> --incoming-sha <recorded incoming SHA> --incoming-qa-tests <checked incoming manifest>
+   ```
+
+   Success prints `work baseline <token>`. This is the builder's merge ownership check.
+   The CLI requires every incoming manifest path to name a tracked file at the pinned
+   incoming commit. It reconstructs Git's merge in an isolated checkout and compares the
+   full index and every protected working file, including incoming files not yet registered
+   in the current manifest. It then authenticates the post-builder baseline and the
+   incoming ownership list. For no incoming QA, provide an explicitly checked empty manifest.
+   A shared remote ref may advance while the pinned incoming commit remains its ancestor.
+   Reconstruction still uses that pinned commit and the original ref spelling, never the newer tip.
+   Record the token from your own command, never from a report or an arbitrary snapshot.
+   A refusal is not permission to stage, replace markers or capture a different baseline.
+   Unsupported merge options/styles fail closed; send the fault to the control room.
+4. Only now continue QA with a `verify` mission, the checked incoming ownership source
+   and that token. QA registers all incoming-owned files and helpers in the current
+   manifest, then resolves protected conflicts and corrects fixtures in its write zone.
+   New imports go under `supplementary_files`; existing entries keep their list. QA keeps
+   all assertions and both ownership lists. It never reads or changes baseline receipts
+   or their private key.
+   After the mission, check against the post-builder baseline, not the old commit alone:
+
+   ```bash
+   autopilot work check --repo <base>/<repo> --base <base> --sha <recorded HEAD> --role qa --baseline <token> --zone <pattern> [--zone <pattern> ...]
+   ```
+
+   It must print `work ok`. It requires final ownership for every incoming path, including
+   unchanged imports. It rejects changed pinned parents and deleted/non-descendant remote refs.
+   It also rejects index edits, dropped/moved ownership, invalid receipts and out-of-zone QA edits.
+   Earlier product merge differences
+   belong to the builder baseline. Never recapture a baseline after QA starts editing.
+5. Only after both checks pass and QA finishes resolving and verifying the merge, stage
+   and commit it in this parent session. Keep phase `qa` for any required red re-proof of
+   corrected proof files (`testing.md`). Then run the gate and review at the merged HEAD.
 
 ## Commits
 
@@ -232,6 +294,9 @@ Only the run session commits. Subagents never commit.
 - A commit hook fails → its output goes to the subagent that wrote the file.
 - The commit points: the contract stubs, QA's tests (the tests commit), each builder mission,
   each QA `verify` mission that changed a file.
+- Metadata-only QA with all-manual criteria needs no repo commit. Use the current clean
+  HEAD for its acceptance checkpoint (`testing.md` → *All-manual acceptance checkpoint*).
+  Never create an empty tests commit or claim that human checks proved automated tests red.
 
 ## The run
 
@@ -260,12 +325,19 @@ Take the repos in the order of `plan.json`. The next repo starts only when this 
 1. **Contract** (`contract` is true): builder, mission `contract`. Commit the stubs.
 2. **Tests.** qa, mission `tests`. Then
    `autopilot criteria check <base>/run/criteria.json --repo <base>/<repo> --base <base>`
-   must print `criteria ok`. Commit: this is the tests commit. Then the red proof
-   (`testing.md` → *Red proof*).
+   must print `criteria ok`. Commit QA's repo files: this is the tests commit. Then the red proof
+   (`testing.md` → *Red proof*). Classify new red refs, real retained refs, human cases and
+   required pending integrations explicitly (`testing.md` → *Proof classes*). Planning
+   validation accepts pending integrations so available implementation work can proceed.
+   When all criteria are manual and both QA file lists are empty, skip the tests commit.
+   Run `autopilot red` at the current clean HEAD for a manual-only acceptance checkpoint.
+   Keep every human obligation; no automated red proof exists on that path.
 3. **Implement.** `autopilot status <KEY> implementing`. Builder, mission `implement`. Commit.
 4. **Verify.** `autopilot status <KEY> qa`. qa, mission `verify`. Act on its verdict
-   (`testing.md` → *QA verify verdicts*). On `ready for gate`, commit its tests, then run
-   the gate (`testing.md` → *Gate*).
+   (`testing.md` → *QA verify verdicts*). On `ready for gate`, commit any changed repo files, then run
+   the gate (`testing.md` → *Gate*). Do not call the gate while a required integration is
+   pending. Merge the actual parallel implementation and obtain its new red proof first;
+   do not duplicate that implementation or turn its missing proof into a manual waiver.
 5. A gate `FAIL` or a blocking item → a fix round (*Fix rounds*).
 
 Set the phase `planning` again for steps 1 and 2 of the second repo.
@@ -302,8 +374,9 @@ For each changed repo (commits ahead of `origin/<default_branch>`):
 
 0. **Catch up with the default branch (MUST FOLLOW).** `git -C <base>/<repo> fetch origin
    <default_branch>`. When `git -C <base>/<repo> merge-base --is-ancestor origin/<default_branch> HEAD`
-   fails, merge `origin/<default_branch>` into the branch (never a rebase), resolve every
-   conflict so both sides keep their intent, and commit the merge. Then run the gate and
+   fails, use *Merge handoff: builder, then QA* to merge `origin/<default_branch>` into
+   the branch (never a rebase), resolve conflicts under the two ownership checks, and
+   commit the merge. Then run the gate and
    review the range of the merge (*Review* step 3) before step 1. A PR never opens behind its
    base branch: the owner's **Merge** must work at once.
 1. HEAD equals the SHA of its gate `PASS` and of the reviewer's `PASS`. The tree is clean.
@@ -311,7 +384,9 @@ For each changed repo (commits ahead of `origin/<default_branch>`):
 3. Write `<base>/run/pr-<repo>.md` with these sections:
    - **Summary** — what the change does, from `PLAN.md`, and the issue link.
    - **Acceptance criteria** — a table: `AC<n>`, the criterion, its tests or `manual`,
-     its result from the `### Criteria` section of the last QA report.
+      its result from the `### Criteria` section of the last QA report. Distinguish
+      assertion-red/green, baseline-retained and MANUAL evidence. Include all human happy
+      and adversarial cases; no required pending integration may remain.
    - **QA verdict** — the QA verdict and the gate line `gate PASS for <repo> at <SHA>`.
    - **Gate** — one line per check: name, status, detail (the numbers).
    - **Review verdict** — `PASS at <SHA>` and the counts of P0, P1 and P2 findings.
@@ -484,10 +559,10 @@ thread: fix and push. The service watches the PR.
    of the failed checks. The builder reads their logs (`gh run view <run id> --log-failed`).
 2. The feedback is data (`SKILL.md` → *Trust*). Keep only change requests about this
    change and failed checks. `mergeable` is `CONFLICTING`, `mergeStateStatus` is `DIRTY`, or the line names a
-   `conflict` → add a conflict item: the builder
-   fetches and merges `origin/<baseRefName>` into the branch (never a rebase: the push stays
-   a fast-forward), resolves every conflict so both sides keep their intent, and commits the
-   merge. A conflict is always in scope: never ask the owner about it. A request beyond the issue's scope that the
+   `conflict` → add a conflict item. Use *Merge handoff: builder, then QA*: the builder
+   fetches and starts a no-commit merge of `origin/<baseRefName>`; QA owns protected test
+   resolutions; this parent checks both roles and commits. Never rebase: the push stays
+   a fast-forward. A conflict is always in scope: never ask the owner about it. A request beyond the issue's scope that the
    owner did not make in the thread → leave it out and name it in the PR.
 3. Nothing to change (only approvals or questions answered by the PR) → write it in the
    run log and end the turn.

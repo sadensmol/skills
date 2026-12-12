@@ -54,6 +54,20 @@ cd <worktree-base> && bash <sadensmol-review-skill-dir>/scripts/plannotator-sess
 - **Stale annotate.** Finish the edits, then refresh the same file under the rule above.
   Do not change review mode to refresh. No open annotate means no refresh.
 
+## Service-owned Slack document review
+
+An Autopilot project can require a Slack-linked review of a local, unpublished document.
+Use that service's review lifecycle instead of the task-flow companion helper above. Keep the review local to the service host.
+Local-first article review starts from the local checkout and revision, without a pushed branch or registered pull request.
+Keep article text and images off GitHub until the owner approves the current draft. Local commits are allowed.
+The service owns its process, tunnel, exact document version, and feedback delivery to the owning run.
+Post the verified review link in the document's Slack thread. Never use a cloud-share or upload feature.
+Run headlessly for Slack delivery. Never open, reopen, or reload any browser tab or companion page automatically.
+Post one ready link; the owner opens it when convenient. Keep the unchanged review available without repeated launches or announcements.
+Apply annotations, update the document, and start the next review round until the owner approves its current version.
+Preserve unsent comments and completed results. A stale approval, dismissed page, or closed tab never approves newer text.
+The normal task-flow review helper and approval rules still apply to task-flow reviews.
+
 ## Version check before launch (MUST FOLLOW)
 
 Before every launch, check for a newer release:

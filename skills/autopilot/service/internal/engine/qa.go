@@ -20,38 +20,55 @@ func RunFolder(base string) string {
 	return filepath.Join(base, runFolderName)
 }
 
-// QATests is run/qa-tests.json: the repo-relative files that QA's tests live in.
 type QATests struct {
-	Files []string `json:"files"`
+	Files              []string `json:"files"`
+	SupplementaryFiles []string `json:"supplementary_files,omitempty"`
 }
 
 // ErrQATestsMissing means run/qa-tests.json does not exist.
 var ErrQATestsMissing = errors.New("run/qa-tests.json is missing: QA must write it (`{\"files\":[]}` when it has no test files)")
 
-// LoadQATests reads the QA test files of a run, normalised like zones. A missing file is ErrQATestsMissing, so
-// ownership never silently turns off. Every entry must be a clean repo-relative file path.
+// supplementary tests need the implementation, so re-proofs must not transplant them.
 func LoadQATests(base string) ([]string, error) {
+	q, err := LoadQATestManifest(base)
+	if err != nil {
+		return nil, err
+	}
+	return q.Files, nil
+}
+
+func LoadQATestManifest(base string) (QATests, error) {
 	path := filepath.Join(RunFolder(base), qaTestsFile)
+	return loadQATestManifest(path)
+}
+
+func loadQATestManifest(path string) (QATests, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, ErrQATestsMissing
+		return QATests{}, ErrQATestsMissing
 	}
 	if err != nil {
-		return nil, fmt.Errorf("cannot read %s: %w", path, err)
+		return QATests{}, fmt.Errorf("cannot read %s: %w", path, err)
 	}
 	var q QATests
 	if err := json.Unmarshal(data, &q); err != nil {
-		return nil, fmt.Errorf("cannot parse %s: %w", path, err)
+		return QATests{}, fmt.Errorf("cannot parse %s: %w", path, err)
 	}
-	files := make([]string, 0, len(q.Files))
-	for _, f := range q.Files {
-		n := normalize(f)
-		if !cleanFilePath(n) {
-			return nil, fmt.Errorf("%s: entry %q is not a clean repo-relative file path (no directory, glob, '..', '.', empty segment or leading '/')", path, f)
+	for _, files := range [][]string{q.Files, q.SupplementaryFiles} {
+		for i, f := range files {
+			n := normalize(f)
+			if !cleanFilePath(n) {
+				return QATests{}, fmt.Errorf("%s: entry %q is not a clean repo-relative file path (no directory, glob, '..', '.', empty segment or leading '/')", path, f)
+			}
+			files[i] = n
 		}
-		files = append(files, n)
 	}
-	return files, nil
+	for _, f := range q.SupplementaryFiles {
+		if slices.ContainsFunc(q.Files, func(q string) bool { return SameFile(q, f) }) {
+			return QATests{}, fmt.Errorf("%s: file %q is in both files and supplementary_files", path, f)
+		}
+	}
+	return q, nil
 }
 
 func cleanFilePath(p string) bool {
@@ -73,14 +90,18 @@ func SameFile(a, b string) bool {
 
 // QAOwnershipProblems refuses every test whose file is not one of QA's test files, so a builder's test cannot
 // prove a criterion. Paths compare normalised and ignoring case (macOS file systems do).
-func QAOwnershipProblems(c Criteria, qaFiles []string) []string {
+func QAOwnershipProblems(c Criteria, qa QATests) []string {
 	var problems []string
 	for _, cr := range c.Criteria {
 		for _, t := range cr.Tests {
 			if t.File == "" {
 				continue
 			}
-			if !slices.ContainsFunc(qaFiles, func(f string) bool { return SameFile(f, t.File) }) {
+			files := qa.Files
+			if t.Proof == "retained" {
+				files = append(slices.Clone(files), qa.SupplementaryFiles...)
+			}
+			if !slices.ContainsFunc(files, func(f string) bool { return SameFile(f, t.File) }) {
 				problems = append(problems, fmt.Sprintf("%s: test %s file %q is not a QA test file in run/qa-tests.json", cr.ID, t.ID, t.File))
 			}
 		}

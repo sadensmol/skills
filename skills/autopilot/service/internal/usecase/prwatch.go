@@ -93,6 +93,8 @@ type PRWatchData struct {
 	Guard     IRunGuard
 	// Tests, when set, closes the test of a PR that was merged or closed.
 	Tests IPRTests
+	Reviews IReviewApproval
+	PostDeploy *PostDeploy
 	Now   func() time.Time
 	// Sleep pauses between two polls; it returns the context's error when the context ends.
 	Sleep func(ctx context.Context, d time.Duration) error
@@ -286,6 +288,11 @@ func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunR
 // mergeWanted merges the PR whose merge the owner wanted; the next poll sees the merge and finishes the run. A failed
 // merge drops the wish, brings the card's buttons back and is told in the thread.
 func (w *PRWatch) mergeWanted(ctx context.Context, run domain.Run, repo domain.RunRepo, ref gh.PRRef) error {
+	if w.d.Reviews != nil && w.d.Reviews.Enabled(run, repo.Repo) {
+		if err := w.d.Reviews.Require(ctx, run, repo, repo.MergeWantedSHA); err != nil {
+			return fmt.Errorf("cannot merge without current document approval: %w", err)
+		}
+	}
 	method, err := w.d.GH.MergeMethod(ctx, ref)
 	if err == nil {
 		err = w.d.GH.Merge(ctx, repo.PRURL, method, repo.MergeWantedSHA)
@@ -394,6 +401,12 @@ func (w *PRWatch) end(ctx context.Context, run domain.Run, merged bool) error {
 	deploying := false
 	for _, repo := range repos {
 		deploying = deploying || repo.Merge.DeployState.Watched()
+	}
+	if merged && w.d.PostDeploy != nil {
+		for _, repo := range repos {
+			if repo.Watch.State != prMerged || !repo.Merge.DeployState.Watched() { continue }
+			if _, err := w.d.PostDeploy.Plan(run, repo); err != nil { return fmt.Errorf("cannot preserve post-deploy work before run closure: %w", err) }
+		}
 	}
 	ended, err := w.endLocked(ctx, run, merged && !deploying)
 	if err != nil || !ended {

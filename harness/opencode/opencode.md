@@ -51,6 +51,15 @@ for the answer.
 a multi-step flow. A single read-only action does not need a list. Note that `todowrite`
 can be denied by config, in which case keep the plan in your reply.
 
+## Device statistics
+
+The installed TUI plugin shows the remote host, CPU, GPU, memory, and working-folder disk use.
+It refreshes every 15 seconds, as Claude Code's status line does. CPU means one-minute load divided by cores.
+It reads Jetson GPU load from sysfs, or NVIDIA GPU use through `nvidia-smi`.
+Unavailable metrics stay hidden. Linux and SSH sessions enable the display by default.
+Set `OPENCODE_STATUSLINE_DEVICE=1` or `0` to force it on or off.
+Rebuild `harness/opencode/tui/codex-resets` after source changes; restart OpenCode to load the rebuilt plugin.
+
 ## browser
 
 Use Playwright MCP with `--extension` to access the user's open browser tabs and their
@@ -122,6 +131,8 @@ self-contained so a failed branch does not poison the rest.
 are notified automatically when it finishes**. The harness is explicit about the rest: do
 not sleep, do not poll for progress, do not ask the task for status, and do not duplicate
 its work while it runs.
+
+A skill that asks for a `background-subagent` gets this mode, never a foreground `task`.
 
 This mode requires `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true` in the environment. If
 it is not set, treat `background-subagent` as absent and run the work in the foreground.

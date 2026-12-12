@@ -77,6 +77,9 @@ func (g *Gate) Red(ctx context.Context, key domain.IssueKey, repo, sha string) (
 		return domain.RedBase{}, fmt.Errorf("cannot prove red for %s in run %s: %w", repo, key, err)
 	}
 	red := result.Proof
+	if previous.TestsSHA != "" && t.run.Phase != qaPhase && !red.ManualOnly() {
+		return domain.RedBase{}, fmt.Errorf("%w: new automated evidence after a manual-only checkpoint requires phase QA", gate.ErrRefused)
+	}
 	red.Repo = repo
 	if previous.TestsSHA != "" {
 		changed := "none"
@@ -85,6 +88,9 @@ func (g *Gate) Red(ctx context.Context, key domain.IssueKey, repo, sha string) (
 		}
 		reProof := fmt.Sprintf("%s: red re-proven at %s on base %s; QA test files changed since %s: %s",
 			repo, red.TestsSHA, red.BaseSHA, previous.TestsSHA, changed)
+		if previous.ManualOnly() && red.ManualOnly() {
+			reProof = fmt.Sprintf("%s: manual-only acceptance checkpoint refreshed at %s from %s; no automated red proof", repo, red.TestsSHA, previous.TestsSHA)
+		}
 		if red.BaseSHA != previous.BaseSHA {
 			reProof = fmt.Sprintf("%s: red re-proven at %s on base %s, the merged %s, after the base %s; QA test files changed since %s: %s",
 				repo, red.TestsSHA, red.BaseSHA, t.repo.DefaultBranch, previous.BaseSHA, previous.TestsSHA, changed)
@@ -140,9 +146,7 @@ func (g *Gate) Run(ctx context.Context, key domain.IssueKey, repo, sha string) (
 	return verdict, nil
 }
 
-// previousProof returns the repo's stored proof, empty for a first proof. The proof is write-once, so a later
-// commit cannot swap it for a weaker one; only a run back in QA, where QA verify may change its tests, proves red
-// again, and then on the original red base, before any implementation, or on the default branch commit it merged.
+// automated re-proofs require QA; planning may only refresh an existing manual-only checkpoint.
 func (g *Gate) previousProof(ctx context.Context, run domain.Run, repo string) (domain.RedBase, error) {
 	repos, err := g.d.Runs.Repos(ctx, run.IssueKey)
 	if err != nil {
@@ -152,11 +156,12 @@ func (g *Gate) previousProof(ctx context.Context, run domain.Run, repo string) (
 		if r.Repo != repo || r.RedTestsSHA == "" {
 			continue
 		}
-		if run.Phase != qaPhase {
+		previous := redProof(r)
+		if run.Phase != qaPhase && !(run.Phase == "planning" && previous.ManualOnly()) {
 			return domain.RedBase{}, fmt.Errorf("%w: %s in run %s already has a red proof at %s; red runs again only when the run is back in QA",
 				gate.ErrRefused, repo, run.IssueKey, r.RedTestsSHA)
 		}
-		return redProof(r), nil
+		return previous, nil
 	}
 	return domain.RedBase{}, nil
 }

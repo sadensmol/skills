@@ -145,7 +145,15 @@ type IBoard interface {
 	StopTestClick(ctx context.Context, c BoardStopTestClick) error
 }
 
+// IConnection hears when the connection to Slack comes and goes: no event arrives in between.
+type IConnection interface {
+	Connected()
+	Lost()
+}
+
 type HandlerData struct {
+	// Connection may be nil.
+	Connection IConnection
 	OwnerID    string
 	ChannelIDs []string
 	Intake     IIntake
@@ -164,6 +172,7 @@ type Handler struct {
 	merger     IMerger
 	tester     ITester
 	board      IBoard
+	connection IConnection
 	background context.Context
 	pending    sync.WaitGroup
 }
@@ -178,6 +187,7 @@ func NewHandler(background context.Context, d HandlerData) *Handler {
 		merger:     d.Merger,
 		tester:     d.Tester,
 		board:      d.Board,
+		connection: d.Connection,
 		background: background,
 	}
 }
@@ -185,6 +195,18 @@ func NewHandler(background context.Context, d HandlerData) *Handler {
 // Wait blocks until all work started by events has finished.
 func (h *Handler) Wait() {
 	h.pending.Wait()
+}
+
+func (h *Handler) connected() {
+	if h.connection != nil {
+		h.connection.Connected()
+	}
+}
+
+func (h *Handler) lost() {
+	if h.connection != nil {
+		h.connection.Lost()
+	}
 }
 
 func (h *Handler) served(channelID string) bool {

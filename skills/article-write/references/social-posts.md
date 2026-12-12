@@ -1,6 +1,7 @@
 # Social media posts
 
-Read this in Step 8, before you write the LinkedIn, X.com and Threads posts.
+Read this in Step 9, after confirmed deployment and before writing LinkedIn, X.com, and Threads text drafts.
+Base each draft on the deployed article, including all accepted review changes. Do not post to a social account without a separate request.
 
 **LinkedIn post:**
 - 3-5 short paragraphs, hook-driven opening line (question or bold statement)
@@ -28,4 +29,4 @@ Read this in Step 8, before you write the LinkedIn, X.com and Threads posts.
 - Keep under 500 characters for optimal engagement
 - Tone: relaxed, like talking to a friend, matching sadensmol's voice
 
-Present all three posts in a clearly labeled section after the article review, formatted as copyable text blocks.
+Deliver all three drafts after deployment, formatted as copyable text blocks through the project's configured channel.

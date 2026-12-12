@@ -158,7 +158,8 @@ control room whatever else the owner asks of it. Answer a waiting line before yo
 waiter is not a user message, but the line it printed is yours to handle at once.
 
 - **Never block the session.** A command that can take more than 2 minutes (a test suite, a build, a wait) runs in the
-  background: during a foreground command no line reaches you.
+  background, and every subagent is a `background-subagent`: during a foreground one no line and no owner message
+  reaches you.
 - **The guard hook.** `autopilot-inbox-guard.py` sees when this session has no waiter. It tells you so on each prompt
   and tool call, and it refuses to end the turn once. Do what it says first.
 - **A line that comes again is still undecided.** The service sends the line of a message that you took and did not
@@ -243,6 +244,10 @@ message is English. Everything else stays English: issue titles, the summary and
 additions of `request-duplicate` and `test-duplicate`, and every line in this session.
 
 1. Read the message, the earlier message and every attached file (a screenshot is often the whole message).
+   If files will support later work or a deferred brief, copy their original bytes to durable workspace scratch
+   before answering. Closing a request deletes its temporary attachment directory. Never hand those volatile
+   paths to a run. For an active run, original thread replies can be recovered with `request-reopen` and the
+   explicit `thread_ts`; verify the resulting files in that run's attachments directory before resuming work.
 2. Decide what the owner wants. Never decide by the punctuation alone.
    - **A question.** The owner asks what something means, why the app does something, how to do something, or
      whether something is expected: "why so?", "what does it mean?", "is this right?". A question about a wrong
@@ -260,9 +265,10 @@ additions of `request-duplicate` and `test-duplicate`, and every line in this se
    `autopilot request-answer <id> "<answer>"`, in at most three short lines, in the language of the message
    (SKILL.md → *Answer a person in their language*); the same holds for every `request-answer`. When the answer shows a bug, say so in the
    answer and ask whether to fix it. Never create an issue for a question.
-4. A command: never create an issue. Run the matching verb (*Verbs*: `start`, `cancel`, `resume`, `priority`), then
-   post its result with `autopilot request-answer <id> "<result>"`. A command with no verb (merge, stop a test, the
-   status) gets an answer that names the button or the `status` message that does it.
+4. A command: never create an issue. Run the matching verb (*Verbs*: `start`, `cancel`, `resume`, `priority`,
+   `pr-test`, `test-stop`), then post its result with `autopilot request-answer <id> "<result>"`.
+   An explicit stop request uses `test-stop`; never send the owner back to a button for it.
+   A command with no verb (merge, the status) gets an answer that names its existing operation.
 5. A test: `autopilot request-test <id>`, or `autopilot request-test <id> <repo>` when the project has more than one
    repo with a `test` key. The thread becomes a test thread (*Test replies*). It creates no issue.
    - **Start it at once (MUST FOLLOW).** A test request goes before every other step of this session: run
@@ -282,8 +288,12 @@ additions of `request-duplicate` and `test-duplicate`, and every line in this se
 8. Exit 1 names what is wrong. A request that is not open any more (a service restart forgets it, and a decided
    message closes it) cannot be decided. When the message still waits for a decision (an answer closed it by
    mistake, or a restart forgot it), `autopilot request-reopen <slack message link>` hands it to this session
-   again as a new request line; then decide it. The link of a thread reply hands that reply over again. A message the service never took in (it dropped it) starts as a new
-   request. A message with an issue or a test does not reopen.
+   again as a new request line; then decide it. The link of a thread reply hands that reply over again. A message the service never took in starts as a new request, a voice message too.
+
+   **The owner says that you missed a message (MUST FOLLOW).** The service takes in by itself what people sent while
+   it was down or not connected, up to 24 hours back (`arrived while the service did not listen` in its log). When one
+   is still missing, run `autopilot request-reopen <link>`; ask the owner for the link. Never open Slack in a browser,
+   and never build a tool for it. A message with an issue or a test does not reopen.
 
 ### Work requests (MUST FOLLOW)
 
@@ -427,8 +437,45 @@ Run each verb from this session only. Never run a control-room verb from a run w
 | `relate <KEY> <blocked-by\|related> <KEY>` | `autopilot relate …` marks the relation of two issues in Linear (*Order the tasks*). It refuses two issues that would wait for each other. Report its answer. |
 | `cancel <KEY>` | `autopilot cancel <KEY>`. The service cancels the issue, closes the run's sessions and keeps the worktree. Report its answer. |
 | `resume <KEY>` | See *Resume a blocked run*. |
+| `pr-test <KEY> --repo <repo>` | Start the registered, open PR head through the service. See *PR preview and test stop*. |
+| `test-stop` | Stop the current owner's test through the service and release its device slot. See *PR preview and test stop*. |
 | `stop` | See *Stop*. |
 | `restart` | Rebuild the binary when it is old (`make build`), then `autopilot restart`. It refuses while the owner tests an app of this workspace on the device, since `serve` would stop the test: report it and restart after the test ends. It waits until each owner message that is read now and each open test reply has its answer, because a restart loses them: answer them first. It also waits until no red proof or gate runs and starts none meanwhile, then `serve` exits and the supervisor starts the new binary at once. Wait for `autopilot ping`, then report. A `serve` that answers `unknown verb "restart"` predates the verb: use *Stop*, then *Start* from step 5. |
+
+### PR preview and test stop
+
+Both Claude Code and OpenCode use the same native CLI and service-owned tester:
+
+```bash
+autopilot test-stop
+autopilot pr-test <KEY> --repo <repo>
+```
+
+Run these only from the control room, outside `.autopilot-runs`. Use `test-stop` only
+after an explicit owner stop/replacement request. It calls `StopCurrent`, including for
+a restored default-branch test. A failed stop keeps the slot and the restart guard.
+An empty slot returns `no test holds the device slot`; repeating a stop is safe.
+Never run the recipe, kill the app processes, delete the slot file or bypass the restart guard.
+
+`pr-test` resolves the repo and PR from the active run and registry, checks that GitHub
+still reports the registered PR open, then calls `PRTest.Test` on the shared tester.
+It checks out `pull/<number>/head`, never the default branch. A busy device returns an
+error without stopping or replacing its test. Starting is asynchronous: an accepted
+`starting` response proves no ready app. Read the existing test page's
+`GET /test/<KEY>/<repo>/state` for readiness and its app URL. Verify the requested content
+on that version before claiming that the preview works. Stop before restarting an updated PR preview.
+
+These verbs require the serving binary to include their handlers; a newer CLI alone is not enough.
+When an older service cannot stop a test that the owner explicitly requests stopping, build the updated CLI and run:
+
+```bash
+autopilot test-stop-upgrade --settings "<settings>"
+```
+
+This upgrade-only command validates the recorded completed default-branch test, uses its existing stop lifecycle,
+releases the slot after success, and closes persisted cards. It refuses incomplete or PR-test slots.
+Keep the restart guard. A refusal names a real bootstrap blocker; never remove the slot or kill app processes by hand.
+No new Slack scope or harness permission is needed.
 
 ### Resume a blocked run
 
@@ -464,8 +511,8 @@ Never stop a run by stopping the service. Use `cancel <KEY>` for a run.
 
 A session that is not `auto main` (a Mac session that changed the service) restarts `serve`
 with `autopilot restart`, run where the service runs (on the box over ssh, from the workspace
-folder). It needs no `kill` and waits for running gates by itself. A `serve` without the verb:
-type `/autopilot restart` into the `auto main` session, with `sadensmol-agterm` →
-`session type`. Never hand the restart to the owner. Then wait until `autopilot ping`
+folder). It needs no `kill` and waits for running gates by itself. Never type into the
+`auto main` session or a run session (`SKILL.md` → *No one types into a session*).
+Never hand the restart to the owner. Then wait until `autopilot ping`
 answers from a new `serve` process before you report the state. One early check is not a
 result.

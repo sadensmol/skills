@@ -82,6 +82,8 @@ type Repo struct {
 	ProfileOverrides map[string]string
 	Deploy           RepoDeploy
 	Test             RepoTest
+	Review           RepoReview
+	PostDeploy       RepoPostDeploy
 	// QAMemoryMB is the measured peak memory of the repo's red proof, gate and QA checks; zero: not measured yet.
 	QAMemoryMB int
 	// TestMemoryMB is the measured peak memory of the owner's test of the repo; zero: not measured yet.
@@ -98,6 +100,33 @@ type RepoTest struct {
 	URL string
 	// CheckURL is where the service reaches the started app when the browser's URL does not route from the service.
 	CheckURL string
+}
+
+type RepoReview struct {
+	Paths []string
+	Port int
+	Mode string
+	AssetRoot string
+}
+
+type RepoPostDeploy struct {
+	Handoff string
+}
+
+func (r RepoReview) Enabled() bool {
+	return len(r.Paths) > 0
+}
+
+func (r RepoReview) Includes(file string) bool {
+	for _, prefix := range r.Paths {
+		if file == prefix || strings.HasSuffix(prefix, "/") && strings.HasPrefix(file, prefix) {
+			switch strings.ToLower(filepath.Ext(file)) {
+			case ".md", ".mdx", ".txt", ".html", ".htm":
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Probe is where the service checks that the started app answers.
@@ -349,6 +378,37 @@ func repoOf(o jsonObject) (Repo, error) {
 	}
 	if r.Test, err = testOf(o); err != nil {
 		return Repo{}, fmt.Errorf("repo %s: %w", r.Name, err)
+	}
+	if post, err := o.object("post_deploy"); err != nil {
+		return Repo{}, err
+	} else if post.keys != nil {
+		if r.PostDeploy.Handoff, err = post.required("handoff"); err != nil { return Repo{}, err }
+		if r.Deploy.Manual != "" || strings.TrimSpace(r.PostDeploy.Handoff) == "" || strings.ContainsAny(r.PostDeploy.Handoff, "\n\r") {
+			return Repo{}, fmt.Errorf("key %s requires an automatic verified deploy and a single-line handoff name in %s", post.prefix, o.path)
+		}
+	}
+	if review, err := o.object("review"); err != nil {
+		return Repo{}, err
+	} else if review.keys != nil {
+		if r.Review.Mode, err = review.str("mode"); err != nil { return Repo{}, err }
+		if r.Review.Mode != "" && r.Review.Mode != "pr" && r.Review.Mode != "local" { return Repo{}, fmt.Errorf("key %s must be pr or local in %s", review.key("mode"), o.path) }
+		if r.Review.AssetRoot, err = review.str("asset_root"); err != nil { return Repo{}, err }
+		if root := r.Review.AssetRoot; root != "" && (filepath.IsAbs(root) || filepath.ToSlash(filepath.Clean(root)) != root || root == ".." || strings.HasPrefix(root, "../") || strings.ContainsAny(root, "\\\n\r")) { return Repo{}, fmt.Errorf("key %s needs a clean repo-relative directory in %s", review.key("asset_root"), o.path) }
+		if err := json.Unmarshal(review.keys["paths"], &r.Review.Paths); err != nil || len(r.Review.Paths) == 0 {
+			return Repo{}, fmt.Errorf("key %s needs nonempty repo-relative file paths or directory prefixes in %s", review.key("paths"), o.path)
+		}
+		for _, prefix := range r.Review.Paths {
+			clean := strings.TrimSuffix(prefix, "/")
+			if clean == "" || clean == "." || filepath.IsAbs(clean) || filepath.ToSlash(filepath.Clean(clean)) != clean || strings.ContainsAny(clean, "\\\n\r*?[]") || clean == ".." || strings.HasPrefix(clean, "../") {
+				return Repo{}, fmt.Errorf("key %s needs clean repo-relative paths in %s", review.key("paths"), o.path)
+			}
+		}
+		if r.Review.Port, err = review.wholeNumber("port", 1); err != nil {
+			return Repo{}, err
+		}
+		if r.Review.Port < 1 || r.Review.Port > 65535 || r.Review.Mode != "local" && !r.Test.Enabled() {
+			return Repo{}, fmt.Errorf("key %s needs a port from 1 to 65535 and a configured repo test in %s", review.prefix, o.path)
+		}
 	}
 	if r.QAMemoryMB, err = o.wholeNumber(QAMemoryKey, 1); err != nil {
 		return Repo{}, err

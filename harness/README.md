@@ -15,6 +15,9 @@ Each harness injects its own file the same way it injects the router:
 
 So no detection is needed: whichever file is in context is the harness you are in.
 
+Maintain Claude Code and OpenCode behavior together. Update both runtime implementations and verify both
+in the same task. Keep shared instructions shared; use native equivalents for different runtime mechanisms.
+
 ## The contract
 
 A skill refers to these capability names. Each harness file answers all of them, or says

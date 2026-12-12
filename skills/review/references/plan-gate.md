@@ -59,4 +59,7 @@ before opening the plan gate.
 **Approval is explicit, never inferred (MUST FOLLOW).** `Resolved: PLAN.md`, a closed
 window, an empty annotation set, or a completed background notification only mean the
 session ended. Approved = the tool reports an explicit Approve, or the user says so in
-chat ("approved", "lgtm", "go", "implement"). Unsure → it was not approved; ask.
+chat ("approved", "lgtm", "implement"). "Go" or "go ahead" is not approval, and a reply
+that answers an open question approves nothing (ENG-3108: "skil last question go ahead"
+was taken as approval, and code was written on an unapproved plan). Unsure → it was not
+approved; ask.

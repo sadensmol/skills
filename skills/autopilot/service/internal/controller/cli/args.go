@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -20,6 +21,8 @@ type verbSpec struct {
 }
 
 var errArgs = errors.New("wrong arguments")
+
+var historyThreadTS = regexp.MustCompile(`^\d{10}\.\d{6}$`)
 
 func exactly(n int) func(pos []string) error {
 	return func(pos []string) error {
@@ -40,6 +43,87 @@ func required(flags map[string][]string, names ...string) error {
 }
 
 var specs = map[string]verbSpec{
+	socket.VerbLocalReviewStatus: reviewSpec(socket.VerbLocalReviewStatus),
+	socket.VerbLocalReviewStop: reviewSpec(socket.VerbLocalReviewStop),
+	socket.VerbLocalReviewCheck: repoSHASpec(socket.VerbLocalReviewCheck),
+	socket.VerbLocalReview: {
+		usage: "autopilot local-review <KEY> --repo <repo> --file <repo-relative document> --sha <local HEAD>",
+		valueFlags: []string{"repo", "file", "sha"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 { return socket.Request{}, errArgs }
+			if err := required(flags, "repo", "file", "sha"); err != nil { return socket.Request{}, err }
+			return socket.Request{Verb: socket.VerbLocalReview, Key: pos[0], Repo: flags["repo"][0], File: flags["file"][0], SHA: flags["sha"][0]}, nil
+		},
+	},
+	socket.VerbManualPolicyRefresh: manualPolicySpec(),
+	socket.VerbPostDeploy: {
+		usage: "autopilot post-deploy",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			return socket.Request{Verb: socket.VerbPostDeploy}, exactly(0)(pos)
+		},
+	},
+	socket.VerbPostDeployDone: {
+		usage: "autopilot post-deploy-done <handoff id>",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 || len(pos[0]) != 64 || strings.IndexFunc(pos[0], func(r rune) bool { return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') }) >= 0 { return socket.Request{}, errArgs }
+			return socket.Request{Verb: socket.VerbPostDeployDone, Key: pos[0]}, nil
+		},
+	},
+	socket.VerbPRReview: reviewSpec(socket.VerbPRReview),
+	socket.VerbPRReviewStatus: reviewSpec(socket.VerbPRReviewStatus),
+	socket.VerbPRTest: {
+		usage: "autopilot pr-test <KEY> --repo <repo>",
+		valueFlags: []string{"repo"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+				return socket.Request{}, errArgs
+			}
+			if err := required(flags, "repo"); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbPRTest, Key: pos[0], Repo: flags["repo"][0]}, nil
+		},
+	},
+	socket.VerbTestStop: {
+		usage: "autopilot test-stop",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			return socket.Request{Verb: socket.VerbTestStop}, exactly(0)(pos)
+		},
+	},
+	socket.VerbChannelHistory: {
+		usage: "autopilot channel-history <project> [--limit <1-200>] [--cursor <cursor>] [--thread <ts>]",
+		valueFlags: []string{"limit", "cursor", "thread"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+				return socket.Request{}, errArgs
+			}
+			req := socket.Request{Verb: socket.VerbChannelHistory, Key: strings.TrimPrefix(pos[0], "#")}
+			for _, name := range []string{"limit", "cursor", "thread"} {
+				if len(flags[name]) > 0 {
+					if err := required(flags, name); err != nil {
+						return socket.Request{}, err
+					}
+				}
+			}
+			if len(flags["limit"]) == 1 {
+				limit, err := strconv.Atoi(flags["limit"][0])
+				if err != nil || limit < 1 || limit > 200 {
+					return socket.Request{}, fmt.Errorf("--limit must be between 1 and 200: %w", errArgs)
+				}
+				req.Limit = limit
+			}
+			if len(flags["cursor"]) == 1 {
+				req.Cursor = flags["cursor"][0]
+			}
+			if len(flags["thread"]) == 1 {
+				if !historyThreadTS.MatchString(flags["thread"][0]) {
+					return socket.Request{}, fmt.Errorf("--thread needs a Slack timestamp: %w", errArgs)
+				}
+				req.ThreadTS = flags["thread"][0]
+			}
+			return req, nil
+		},
+	},
 	socket.VerbInbox: {
 		usage:      "autopilot inbox wait [--run <KEY>]",
 		valueFlags: []string{"run"},
@@ -323,6 +407,18 @@ var specs = map[string]verbSpec{
 			return socket.Request{Verb: socket.VerbResume, Key: pos[0]}, nil
 		},
 	},
+}
+
+func reviewSpec(verb string) verbSpec {
+	return verbSpec{
+		usage: fmt.Sprintf("autopilot %s <KEY> --repo <repo>", verb),
+		valueFlags: []string{"repo"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" { return socket.Request{}, errArgs }
+			if err := required(flags, "repo"); err != nil { return socket.Request{}, err }
+			return socket.Request{Verb: verb, Key: pos[0], Repo: flags["repo"][0]}, nil
+		},
+	}
 }
 
 func repoSHASpec(verb string) verbSpec {

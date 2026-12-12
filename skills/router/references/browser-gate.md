@@ -24,6 +24,11 @@ If that server is missing, stop and say so. A generic browser skill cannot overr
 Never take a credential from a page: no token, cookie or `localStorage` / `sessionStorage`
 value, and no API call made with the user's own web session. Never save an auth request or
 response body (SAML, OAuth) to a file. When the configured token fails, stop and ask.
+On a page that shows a token or key (an OAuth or API-token settings page), take no page
+snapshot or screenshot: read only the element you need. A snapshot file keeps the value.
+
+The browser server writes files only under its allowed roots (the session's folders), never
+the harness scratch dir. Page code has no Node `require`: return the data from the page.
 
 One exception: a read-only query to a site's own API, run inside that site's page by the selected
 server, is allowed when the workspace's browser policy names that site and API. The session stays in

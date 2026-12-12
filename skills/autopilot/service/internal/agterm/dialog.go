@@ -61,6 +61,8 @@ var busyMarkers = []string{"esc to interrupt", "esc interrupt"}
 // openCodeUsage is the context size in the OpenCode footer, such as `45.2K (23%)`.
 var openCodeUsage = regexp.MustCompile(`([\d.,]+)([KM]?) \(\d+%\)`)
 
+var openCodeDeviceFooter = regexp.MustCompile(`^[\p{L}\p{N}_-]+(?: auto)? · \S[^\n]*\n[\p{L}\p{N}][\p{L}\p{N}._-]*\n(?:cpu|gpu|mem|disk) \d+%(?: +(?:cpu|gpu|mem|disk) \d+%)*$`)
+
 // Draft returns the text in the input box of a Claude Code or OpenCode screen: what a person types there and has not
 // sent yet. It is empty for an empty box, and for a screen with no input box.
 func Draft(screen string) string {
@@ -131,8 +133,7 @@ func claudeBox(screen string) (string, bool) {
 	return text, true
 }
 
-// openCodeBox finds the bar lines right above the last foot rule and what the screen shows below it. The last bar line
-// names the agent and the model; the sidebar right of the rule is cut off.
+// the device footer adds hostname and metric rows below the model; other bar rows remain input.
 func openCodeBox(screen string) (string, string, bool) {
 	lines := strings.Split(screen, "\n")
 	foot := -1
@@ -145,7 +146,14 @@ func openCodeBox(screen string) (string, string, bool) {
 	if foot < 0 {
 		return "", "", false
 	}
-	width := len([]rune(strings.TrimRight(lines[foot], " ")))
+	width := 0
+	for i, char := range []rune(lines[foot]) {
+		if char == '▀' {
+			width = i + 1
+		} else if width > 0 {
+			break
+		}
+	}
 	var bars []string
 	for i := foot - 1; i >= 0 && strings.HasPrefix(strings.TrimSpace(lines[i]), openCodeBar); i-- {
 		line := []rune(lines[i])
@@ -155,7 +163,11 @@ func openCodeBox(screen string) (string, string, bool) {
 	if len(bars) == 0 {
 		return "", "", false
 	}
-	text := strings.TrimSpace(strings.Join(bars[:len(bars)-1], "\n"))
+	footer := len(bars) - 1
+	if footer >= 2 && openCodeDeviceFooter.MatchString(strings.Join(bars[footer-2:], "\n")) {
+		footer -= 2
+	}
+	text := strings.TrimSpace(strings.Join(bars[:footer], "\n"))
 	if strings.HasPrefix(text, openCodePlaceholder) {
 		text = ""
 	}

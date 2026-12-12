@@ -9,17 +9,18 @@ import { readFile, writeFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 
 const here = (name) => fileURLToPath(new URL(name, import.meta.url))
-const source = here("codex-resets.tsx")
-
-const result = await transformAsync(await readFile(source, "utf8"), {
-  filename: source,
-  babelrc: false,
-  configFile: false,
-  presets: [
-    ["@babel/preset-typescript", { isTSX: true, allExtensions: true }],
-    ["babel-preset-solid", { generate: "universal", moduleName: "@opentui/solid" }],
-  ],
-})
-if (!result?.code) throw new Error(`babel returned no code for ${source}`)
-await writeFile(here("index.js"), result.code)
-console.log("built index.js")
+for (const [input, output] of [["codex-resets.tsx", "index.js"], ["device-stats.ts", "device-stats.js"]]) {
+  const source = here(input)
+  const result = await transformAsync(await readFile(source, "utf8"), {
+    filename: source,
+    babelrc: false,
+    configFile: false,
+    presets: [
+      ["@babel/preset-typescript", { isTSX: true, allExtensions: true }],
+      ["babel-preset-solid", { generate: "universal", moduleName: "@opentui/solid" }],
+    ],
+  })
+  if (!result?.code) throw new Error(`babel returned no code for ${source}`)
+  await writeFile(here(output), result.code)
+  console.log(`built ${output}`)
+}

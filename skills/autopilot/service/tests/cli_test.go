@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/slack-go/slack"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/sadensmol/autopilot/internal/config"
@@ -22,6 +26,8 @@ import (
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/repository"
+	"github.com/sadensmol/autopilot/internal/slackpost"
+	"github.com/sadensmol/autopilot/internal/usecase"
 )
 
 type CLISuite struct {
@@ -111,6 +117,270 @@ func (s *CLISuite) TestPingRoundTrip() {
 	code, out, errOut := s.viaEnv("ping")
 	s.Equal(0, code, errOut)
 	s.Equal("pong", strings.TrimSpace(out))
+}
+
+func (s *CLISuite) TestManualPolicyRefreshRefusesRunWorktreeBeforeSocket() {
+	code, out, errOut := s.cliRun(nil, filepath.Join(s.workspace, domain.RunsFolder, "ABC-123", "acme"),
+		"manual-policy-refresh", "ABC-123", "--repo", "acme", "--sha", strings.Repeat("a", 40), "--reason", "Owner changed the review delivery policy")
+	s.Equal(cli.ExitError, code, errOut)
+	s.Empty(out)
+	s.Contains(errOut, "control room")
+}
+
+func (s *CLISuite) TestManualPolicyRefreshRoundTripAndRequiredReason() {
+	const reason = "Owner changed staging review to local review"
+	sha, receipt := strings.Repeat("a", 40), strings.Repeat("b", 64)
+	mux := s.store()
+	var requests []socket.Request
+	mux.Register(socket.VerbManualPolicyRefresh, socket.HandlerFunc(func(_ context.Context, req socket.Request) socket.Response {
+		requests = append(requests, req)
+		return socket.Response{Output: "receipt bound"}
+	}))
+	s.start(mux)
+	for _, token := range []string{"", receipt} {
+		args := []string{socket.VerbManualPolicyRefresh, "ABC-123", "--repo", "docs-site", "--sha", sha, "--reason", reason}
+		if token != "" { args = append(args, "--receipt", token) }
+		code, out, errOut := s.viaEnv(args...)
+		s.Equal(cli.ExitOK, code, errOut)
+		s.Equal("receipt bound", strings.TrimSpace(out))
+	}
+	s.stop()
+	s.Require().Len(requests, 2)
+	for _, req := range requests {
+		s.Equal("ABC-123", req.Key)
+		s.Equal("docs-site", req.Repo)
+		s.Equal(sha, req.SHA)
+		s.Equal(reason, req.Text)
+	}
+	s.Empty(requests[0].Body)
+	s.Equal(receipt, requests[1].Body)
+	for _, extra := range [][]string{nil, {"--reason", " "}, {"--reason", reason, "--receipt", "stale"}} {
+		args := append([]string{socket.VerbManualPolicyRefresh, "ABC-123", "--repo", "docs-site", "--sha", sha}, extra...)
+		code, _, _ := s.viaEnv(args...)
+		s.Equal(cli.ExitUsage, code)
+	}
+}
+
+func (s *CLISuite) TestChannelHistoryRoundTrip() {
+	const project = "widgets"
+	const response = `{"ok":true,"has_more":true,"response_metadata":{"next_cursor":"older"},"messages":[
+		{"ts":"1796979000.000001","user":"U1","subtype":"file_share","text":"","thread_ts":"1796979000.000001","reply_count":2,"latest_reply":"1796980000.000002","files":[{"id":"F1","name":"voice.ogg","mimetype":"audio/ogg","url_private":"private-file-url","url_private_download":"private-download-url"}]},
+		{"ts":"1796978999.000001","user":"UBOT","bot_id":"B1","text":"bot"},
+		{"ts":"1796978998.000001","user":"U2","subtype":"channel_join","text":"joined"},
+		{"ts":"1796978997.000001","text":"system"},
+		{"ts":"1796978996.000001","user":"U2","text":"earlier request"}
+	]}`
+	var reads int
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		s.Require().NoError(r.ParseForm())
+		switch r.URL.Path {
+		case "/conversations.list":
+			s.Require().NoError(json.NewEncoder(w).Encode(json.RawMessage(`{"ok":true,"channels":[{"id":"C1","name":"widgets","is_member":true}]}`)))
+		case "/conversations.history":
+			reads++
+			s.Equal("C1", r.Form.Get("channel"))
+			if reads == 1 {
+				s.Equal("100", r.Form.Get("limit"))
+				s.Empty(r.Form.Get("cursor"))
+				s.Require().NoError(json.NewEncoder(w).Encode(json.RawMessage(response)))
+			} else {
+				s.Equal("2", r.Form.Get("limit"))
+				s.Equal("older", r.Form.Get("cursor"))
+				s.Require().NoError(json.NewEncoder(w).Encode(json.RawMessage(`{"ok":true,"messages":[]}`)))
+			}
+		default:
+			s.Fail("history must not write or download", r.URL.Path)
+			http.Error(w, "unexpected method", http.StatusBadRequest)
+		}
+	}))
+	defer api.Close()
+	mux := socket.NewMux()
+	mux.Register(socket.VerbChannelHistory, socket.NewChannelHistoryHandler(
+		slackpost.NewPoster(slack.New("test-token", slack.OptionAPIURL(fmt.Sprintf("%s/", api.URL)))),
+		config.Registry{Projects: []config.Project{{SlackChannel: project}}},
+	))
+	s.start(mux)
+
+	code, out, errOut := s.viaEnv("channel-history", project)
+
+	s.Equal(0, code, errOut)
+	s.JSONEq(`{"channel_id":"C1","has_more":true,"next_cursor":"older","messages":[
+		{"ts":"1796979000.000001","thread_ts":"1796979000.000001","user_id":"U1","text":"","reply_count":2,"latest_reply":"1796980000.000002","files":[{"id":"F1","name":"voice.ogg","mimetype":"audio/ogg","audio":true}]},
+		{"ts":"1796978996.000001","user_id":"U2","text":"earlier request","files":[]}
+	]}`, out)
+	s.NotContains(out, "private-")
+	s.NotContains(out, "test-token")
+	code, out, errOut = s.viaEnv("channel-history", project, "--limit", "2", "--cursor", "older")
+	s.Equal(0, code, errOut)
+	s.JSONEq(`{"channel_id":"C1","has_more":false,"next_cursor":"","messages":[]}`, out)
+	s.Equal(2, reads)
+}
+
+func (s *CLISuite) TestChannelHistoryReadsThreadRepliesAndPropagatesSlackErrors() {
+	const project = "widgets"
+	const threadTS = "1796979000.000001"
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		s.Require().NoError(r.ParseForm())
+		switch r.URL.Path {
+		case "/conversations.list":
+			s.Require().NoError(json.NewEncoder(w).Encode(json.RawMessage(`{"ok":true,"channels":[{"id":"C1","name":"widgets","is_member":true}]}`)))
+		case "/conversations.replies":
+			s.Equal("C1", r.Form.Get("channel"))
+			s.Equal(threadTS, r.Form.Get("ts"))
+			s.Equal("2", r.Form.Get("limit"))
+			switch r.Form.Get("cursor") {
+			case "next":
+				s.Require().NoError(json.NewEncoder(w).Encode(json.RawMessage(`{"ok":true,"messages":[{"ts":"1796980000.000002","thread_ts":"1796979000.000001","user":"U2","text":"reply"}],"has_more":true,"response_metadata":{"next_cursor":"last"}}`)))
+			case "last":
+				s.Require().NoError(json.NewEncoder(w).Encode(json.RawMessage(`{"ok":false,"error":"missing_scope"}`)))
+			default:
+				s.Fail("unexpected cursor", r.Form.Get("cursor"))
+			}
+		default:
+			s.Fail("history must only read the requested thread", r.URL.Path)
+			http.Error(w, "unexpected method", http.StatusBadRequest)
+		}
+	}))
+	defer api.Close()
+	mux := socket.NewMux()
+	mux.Register(socket.VerbChannelHistory, socket.NewChannelHistoryHandler(
+		slackpost.NewPoster(slack.New("test-token", slack.OptionAPIURL(fmt.Sprintf("%s/", api.URL)))),
+		config.Registry{Projects: []config.Project{{SlackChannel: project}}},
+	))
+	s.start(mux)
+
+	code, out, errOut := s.viaEnv("channel-history", project, "--thread", threadTS, "--cursor", "next", "--limit", "2")
+
+	s.Equal(0, code, errOut)
+	s.JSONEq(`{"channel_id":"C1","has_more":true,"next_cursor":"last","messages":[{"ts":"1796980000.000002","thread_ts":"1796979000.000001","user_id":"U2","text":"reply","files":[]}]}`, out)
+	code, out, errOut = s.viaEnv("channel-history", project, "--thread", threadTS, "--cursor", "last", "--limit", "2")
+	s.Equal(1, code)
+	s.Empty(out)
+	s.Contains(errOut, "missing_scope")
+	s.NotContains(errOut, "test-token")
+}
+
+func (s *CLISuite) TestChannelHistoryRefusesUnservedProjectsWithoutSlackCalls() {
+	mux := socket.NewMux()
+	mux.Register(socket.VerbChannelHistory, socket.NewChannelHistoryHandler(nil, config.Registry{}))
+	s.start(mux)
+
+	code, out, errOut := s.viaEnv("channel-history", "other")
+
+	s.Equal(1, code)
+	s.Empty(out)
+	s.Contains(errOut, "not served")
+}
+
+func (s *CLISuite) TestChannelHistoryFromRunIsRefusedWithoutCallingService() {
+	code, _, errOut := s.cliRun(map[string]string{}, "/ws/.autopilot-runs/ACM-7/api", "channel-history", "widgets")
+
+	s.Equal(1, code)
+	s.Contains(errOut, "owner")
+}
+
+func (s *CLISuite) TestPreviewControlsRoundTrip() {
+	rec := new(recorder)
+	s.start(rec)
+
+	code, _, errOut := s.viaEnv("pr-test", "ACM-7", "--repo", "acme-api")
+
+	s.Require().Equal(0, code, errOut)
+	s.Equal(socket.Request{Verb: "pr-test", Key: "ACM-7", Repo: "acme-api"}, rec.last())
+	code, _, errOut = s.viaEnv("test-stop")
+	s.Require().Equal(0, code, errOut)
+	s.Equal(socket.Request{Verb: "test-stop"}, rec.last())
+}
+
+func (s *CLISuite) TestDocumentReviewControlsRoundTrip() {
+	rec := new(recorder)
+	s.start(rec)
+	for _, verb := range []string{"pr-review", "pr-review-status"} {
+		code, _, errOut := s.viaEnv(verb, "ACM-7", "--repo", "acme-api")
+
+		s.Require().Equal(0, code, errOut)
+		s.Equal(socket.Request{Verb: verb, Key: "ACM-7", Repo: "acme-api"}, rec.last())
+	}
+}
+
+func (s *CLISuite) TestLocalReviewControlsRoundTrip() {
+	rec := new(recorder)
+	s.start(rec)
+	head := strings.Repeat("a", 40)
+	code, _, errOut := s.viaEnv("local-review", "ACM-7", "--repo", "acme-api", "--file", "content/article.md", "--sha", head)
+	s.Require().Equal(0, code, errOut)
+	body, err := json.Marshal(rec.last())
+	s.Require().NoError(err)
+	s.JSONEq(fmt.Sprintf(`{"verb":"local-review","key":"ACM-7","repo":"acme-api","file":"content/article.md","sha":%q}`, head), string(body))
+	for _, verb := range []string{"local-review-status", "local-review-stop"} {
+		code, _, errOut = s.viaEnv(verb, "ACM-7", "--repo", "acme-api")
+		s.Require().Equal(0, code, errOut)
+		s.Equal(socket.Request{Verb: verb, Key: "ACM-7", Repo: "acme-api"}, rec.last())
+	}
+	code, _, errOut = s.viaEnv("local-review-check", "ACM-7", "--repo", "acme-api", "--sha", head)
+	s.Require().Equal(0, code, errOut)
+	s.Equal(socket.Request{Verb: "local-review-check", Key: "ACM-7", Repo: "acme-api", SHA: head}, rec.last())
+}
+
+func (s *CLISuite) TestPostDeployControlsRoundTrip() {
+	rec := new(recorder)
+	s.start(rec)
+	code, _, errOut := s.viaEnv("post-deploy")
+	s.Require().Equal(0, code, errOut)
+	s.Equal(socket.Request{Verb: "post-deploy"}, rec.last())
+	id := strings.Repeat("a", 64)
+	code, _, errOut = s.viaEnv("post-deploy-done", id)
+	s.Require().Equal(0, code, errOut)
+	s.Equal(socket.Request{Verb: "post-deploy-done", Key: id}, rec.last())
+}
+
+func (s *CLISuite) TestPostDeployAcknowledgementSurvivesServiceRestart() {
+	registry := deployRegistry(config.RepoDeploy{Check: "true", Timeout: time.Hour})
+	registry.Projects[0].Repos[0].PostDeploy = config.RepoPostDeploy{Handoff: "draft-text"}
+	dir := s.T().TempDir()
+	handoffs := usecase.NewPostDeploy(usecase.PostDeployData{Dir: dir, Registry: registry, Now: s.Clock.Now})
+	run := domain.Run{IssueKey: statusRunKey, Product: "widgets", ChannelID: statusChannelID, ThreadTS: statusThreadTS}
+	repo := domain.RunRepo{Repo: prRepo, PRURL: prURL, Watch: domain.PRWatch{State: "merged"}, Merge: domain.Merge{SHA: mergeSHA}}
+	event, err := handoffs.Plan(run, repo)
+	s.Require().NoError(err)
+	mux := socket.NewMux()
+	mux.Register(socket.VerbPostDeploy, socket.NewPostDeployHandler(handoffs, false))
+	mux.Register(socket.VerbPostDeployDone, socket.NewPostDeployHandler(handoffs, true))
+	s.start(mux)
+	code, _, errOut := s.viaEnv("post-deploy-done", event.ID)
+	s.Equal(1, code)
+	s.Contains(errOut, "before deployment")
+	s.Require().NoError(handoffs.Confirm(run, repo, mergeSHA))
+	code, _, errOut = s.viaEnv("post-deploy-done", event.ID)
+	s.Require().Equal(0, code, errOut)
+	s.stop()
+	recovered := usecase.NewPostDeploy(usecase.PostDeployData{Dir: dir, Registry: registry, Now: s.Clock.Now})
+	mux = socket.NewMux()
+	mux.Register(socket.VerbPostDeploy, socket.NewPostDeployHandler(recovered, false))
+	s.start(mux)
+
+	code, out, errOut := s.viaEnv("post-deploy")
+
+	s.Require().Equal(0, code, errOut)
+	var events []domain.PostDeploy
+	s.Require().NoError(json.Unmarshal([]byte(out), &events))
+	s.Require().Len(events, 1)
+	s.True(events[0].Acknowledged)
+	s.Equal(mergeSHA, events[0].DeployedSHA)
+}
+
+func (s *CLISuite) TestPreviewControlsRefuseRunWorktreesWithoutCallingService() {
+	rec := new(recorder)
+	s.start(rec)
+	for _, args := range [][]string{{"pr-test", "ACM-7", "--repo", "acme-api"}, {"test-stop"}, {"pr-review", "ACM-7", "--repo", "acme-api"}, {"pr-review-status", "ACM-7", "--repo", "acme-api"}, {"post-deploy"}, {"post-deploy-done", strings.Repeat("a", 64)}} {
+		code, _, errOut := s.cliRun(map[string]string{"AUTOPILOT_SOCKET": s.sockPath}, "/ws/.autopilot-runs/ACM-7/acme-api", args...)
+
+		s.Equal(1, code, errOut)
+		s.Contains(errOut, "control room")
+	}
+	s.Empty(rec.reqs)
 }
 
 func (s *CLISuite) TestRunsRoundTrip() {
@@ -364,6 +634,35 @@ func (s *CLISuite) TestBadArgumentsExit2WithoutCallingService() {
 	file := filepath.Join(s.workspace, "note.md")
 	s.Require().NoError(os.WriteFile(file, []byte("x"), 0o600))
 	bad := [][]string{
+		{"local-review", "ACM-7", "--repo", "api", "--file", "content/article.md"},
+		{"local-review", "ACM-7", "--repo", "api", "--sha", "head"},
+		{"local-review-check", "ACM-7", "--repo", "api"},
+		{"post-deploy", "extra"},
+		{"post-deploy-done"},
+		{"post-deploy-done", "../not-an-id"},
+		{"post-deploy-done", strings.Repeat("a", 64), "extra"},
+		{"pr-review"},
+		{"pr-review", "ACM-7"},
+		{"pr-review", "ACM-7", "--repo", "api", "--sha", "untrusted"},
+		{"pr-review-status", "ACM-7"},
+		{"pr-review-status", "ACM-7", "--repo", "api", "--decision", "approved"},
+		{"pr-test"},
+		{"pr-test", "ACM-7"},
+		{"pr-test", "ACM-7", "--repo", ""},
+		{"pr-test", "ACM-7", "--repo", "acme-api", "--repo", "other"},
+		{"pr-test", "ACM-7", "--repo", "acme-api", "--sha", "untrusted"},
+		{"pr-test", "ACM-7", "--repo", "acme-api", "extra"},
+		{"test-stop", "extra"},
+		{"test-stop", "--repo", "other"},
+		{"channel-history"},
+		{"channel-history", "widgets", "extra"},
+		{"channel-history", "widgets", "--limit", "0"},
+		{"channel-history", "widgets", "--limit", "201"},
+		{"channel-history", "widgets", "--limit", "no"},
+		{"channel-history", "widgets", "--limit", "2", "--limit", "3"},
+		{"channel-history", "widgets", "--cursor", ""},
+		{"channel-history", "widgets", "--cursor", "a", "--cursor", "b"},
+		{"channel-history", "widgets", "--thread", "12:50"},
 		{"ping", "extra"},
 		{"runs", "extra"},
 		{"post"},

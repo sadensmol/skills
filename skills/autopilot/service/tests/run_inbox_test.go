@@ -2,6 +2,8 @@ package tests
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,10 +28,16 @@ type runRoom struct {
 	mu     sync.Mutex
 	screen string
 	typed  []string
+	harness string
 }
 
 func (r *runRoom) Realized(context.Context, string) (bool, error) { return true, nil }
-func (r *runRoom) Harness(context.Context, string) (string, error) { return "claude", nil }
+func (r *runRoom) Harness(context.Context, string) (string, error) {
+	if r.harness != "" {
+		return r.harness, nil
+	}
+	return "claude", nil
+}
 
 func (r *runRoom) Text(context.Context, string) (string, error) {
 	r.mu.Lock()
@@ -110,6 +118,30 @@ func TestRunInbox_TheOwnersDraftInARunSessionHoldsTheWakeLine(t *testing.T) {
 	f.inbox.Pump(context.Background())
 
 	require.Empty(t, f.room.lines())
+}
+
+func TestRunInbox_OpenCodeDeviceFooterPreservesTheDraftGuard(t *testing.T) {
+	t.Parallel()
+	for _, draft := range []string{"", "stop after the gate", "cpu 99%"} {
+		t.Run(fmt.Sprintf("draft %q", draft), func(t *testing.T) {
+			t.Parallel()
+			f := newRunInboxFixture(t)
+			f.room.harness = "opencode"
+			f.room.screen = strings.Replace(openCodeDeviceScreen, "\n  ┃\n  ┃\n  ┃\n", fmt.Sprintf("\n  ┃\n  ┃  %s\n  ┃\n", draft), 1)
+			require.NoError(t, f.inbox.Put(f.run, "owner message"))
+			f.now = f.now.Add(2 * time.Minute)
+
+			f.inbox.Pump(context.Background())
+
+			if draft == "" {
+				require.Len(t, f.room.lines(), 1)
+				require.Contains(t, f.room.lines()[0], "autopilot inbox wait --run ACM-5")
+			} else {
+				require.Empty(t, f.room.lines())
+			}
+			require.Equal(t, []string{"owner message"}, inboxLines(t, f.run.WorktreeBase))
+		})
+	}
 }
 
 func TestInboxHandler_AWaitThatEndsWithNoLineAsksTheWaiterToAskAgain(t *testing.T) {

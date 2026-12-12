@@ -1,6 +1,7 @@
 package tests_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -244,6 +245,801 @@ func (s *GateTestSuite) TestGate_PassBindsToTheHeadSHA() {
 	s.Equal(verdict.Manual, stored.Manual)
 	s.Equal([]string{s.mainSHA}, s.stub.CompareRefs())
 	s.Equal([][]string{{".stub/coverage.xml", ".stub/diff-cover.json", ".stub/mutation.json", "src/add.txt", addTestFile}}, s.stub.MutationFiles())
+}
+
+const mixedProofCriteria = `{"criteria":[
+{"id":"AC1","text":"new behavior","has_inputs":true,"tests":[
+{"id":"T1","level":"unit","kind":"happy","file":"tests/add_test.stub","junit_name":"acme.add.TestAdd"},
+{"id":"T2","level":"unit","kind":"negative","file":"tests/add_test.stub","junit_name":"acme.add.TestAddRejectsNegative"}]},
+{"id":"AC2","text":"recognizable pictures","has_inputs":true,"manual":"Owner checks the actual pictures",
+"manual_cases":[{"kind":"happy","check":"Identify each picture without its label"},{"kind":"edge","check":"Rotate with the longest translated labels"}]},
+{"id":"AC3","text":"retained behavior","has_inputs":true,"tests":[
+{"id":"R1","proof":"retained","level":"unit","kind":"happy","file":"tests/old_test.stub","junit_name":"acme.core.TestOld"},
+{"id":"R2","proof":"retained","level":"unit","kind":"edge","file":"tests/old_test.stub","junit_name":"acme.core.TestOld2"}]},
+{"id":"AC4","text":"real parallel integration","has_inputs":true,"pending":"Requires the actual parallel implementation"}
+]}`
+
+const manualOnlyCriteria = `{"criteria":[{"id":"AC1","text":"English article and running owner preview","has_inputs":true,"manual":"Owner reviews the running article before publication","manual_cases":[{"kind":"happy","check":"Read the English article at the reviewed SHA"},{"kind":"negative","check":"Reject publication before review or a stopped preview"}]}]}`
+
+func (s *GateTestSuite) manualOnlySetup() string {
+	s.useManualQARepo()
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"), []byte(manualOnlyCriteria), 0o600))
+	s.writeQATests()
+	return s.commit("existing regression tooling", map[string]string{
+		".stub/coverage.xml": "<coverage line-rate=\"0.9\"></coverage>\n",
+		".stub/diff-cover.json": `{"lines":0,"missing":0,"percent":0}`,
+	})
+}
+
+func (s *GateTestSuite) TestManualOnlyCheckpointUsesCurrentHeadWithoutATestsCommit() {
+	baseline := s.manualOnlySetup()
+
+	proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+
+	s.Require().NoError(err)
+	s.Equal(baseline, proof.BaseSHA)
+	s.Equal(baseline, proof.TestsSHA)
+	s.Empty(proof.TestIDs)
+	s.Empty(proof.QAFiles)
+	s.Empty(s.stub.TestOuts(), "manual acceptance metadata is not automated test execution")
+	s.Require().Len(proof.CriteriaTests, 1)
+	s.Equal("manual", proof.CriteriaTests[0].Requirement)
+	s.Equal("AC1", proof.CriteriaTests[0].CriterionID)
+	head := s.commit("article content", map[string]string{"content/article.md": "English article\n"})
+	verdict := s.runGate(head)
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	s.Equal(domain.CheckNotApplicable, checkOf(verdict, gate.CheckRedGreen).Status)
+	s.Contains(checkOf(verdict, gate.CheckRedGreen).Detail, "manual-only")
+	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckTestsPass).Status)
+	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckTestCount).Status)
+	s.Contains(checkOf(verdict, gate.CheckTestCount).Detail, "3 tests on the head")
+	s.Contains(strings.Join(verdict.Manual, "\n"), "Reject publication before review or a stopped preview")
+}
+
+func (s *GateTestSuite) TestManualOnlyCheckpointRefreshesDuringPlanningWithoutATestsCommit() {
+	baseline := s.manualOnlySetup()
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+	s.Require().NoError(err)
+	_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+	s.Require().NoError(err)
+	head := s.commit("article content", map[string]string{"content/article.md": "English article\n"})
+
+	proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+	s.Require().NoError(err)
+	s.Equal(baseline, proof.BaseSHA)
+	s.Equal(head, proof.TestsSHA)
+	s.Len(proof.ReProofs, 2)
+	s.Contains(proof.ReProofs[1], "manual-only acceptance checkpoint refreshed")
+	s.Empty(proof.TestIDs)
+	s.Empty(proof.QAFiles)
+	s.Empty(s.stub.TestOuts())
+	s.Equal(head, s.git(s.checkout, "rev-parse", "HEAD"))
+	stored, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Require().Len(stored, 1)
+	s.Equal(proof.CriteriaTests, stored[0].RedCriteriaTests)
+	s.Equal(baseline, stored[0].RedBaseSHA)
+	s.Equal(head, stored[0].RedTestsSHA)
+}
+
+func (s *GateTestSuite) TestManualOnlyCheckpointNewAutomatedEvidenceRequiresQA() {
+	baseline := s.manualOnlySetup()
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+	s.Require().NoError(err)
+	var c engine.Criteria
+	s.Require().NoError(json.Unmarshal([]byte(manualOnlyCriteria), &c))
+	c.Criteria = append(c.Criteria, engine.Criterion{ID: "AC2", Text: "new automated behavior", HasInputs: true, Tests: []engine.TestRef{
+		{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
+		{ID: "T2", Level: engine.LevelUnit, Kind: engine.KindNegative, File: addTestFile, JUnitName: testAddNeg},
+	}})
+	s.writeCriteria(c)
+	s.writeQATests(addTestFile)
+	head := s.commitQA(qaTestsAdded, nil)
+
+	_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+	s.Require().ErrorIs(err, gate.ErrRefused)
+	stored, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Require().Len(stored, 1)
+	s.Equal(baseline, stored[0].RedTestsSHA)
+	s.Empty(stored[0].RedTestIDs)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+	s.Require().NoError(err)
+	s.Equal([]string{testAdd, testAddNeg}, proof.TestIDs)
+	s.Equal(baseline, proof.BaseSHA)
+	s.Contains(proof.CriteriaTests, stored[0].RedCriteriaTests[0])
+}
+
+func (s *GateTestSuite) TestManualOnlyCheckpointRefreshRequiresPlanningOrQA() {
+	for _, phase := range []domain.Phase{"implementing", "review", "pr", "blocked"} {
+		s.proofScenario(string(phase), func(s *GateTestSuite) {
+			baseline := s.manualOnlySetup()
+			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+			s.Require().NoError(err)
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, phase, s.Clock.Now()))
+
+			_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+
+			s.Require().ErrorIs(err, gate.ErrRefused)
+			stored, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Require().Len(stored, 1)
+			s.Equal(baseline, stored[0].RedTestsSHA)
+			s.Empty(stored[0].RedReProofs)
+		})
+	}
+}
+
+func (s *GateTestSuite) TestManualOnlyCheckpointKeepsCleanHeadAndAncestryGuards() {
+	for _, invalid := range []string{"dirty tree", "not HEAD", "unrelated head"} {
+		s.proofScenario(invalid, func(s *GateTestSuite) {
+			baseline := s.manualOnlySetup()
+			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+			s.Require().NoError(err)
+			head := baseline
+			switch invalid {
+			case "dirty tree":
+				s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "src/core.txt"), []byte("dirty\n"), 0o600))
+			case "not HEAD":
+				s.commit("article content", map[string]string{"content/article.md": "English article\n"})
+			case "unrelated head":
+				s.git(s.checkout, "checkout", "--quiet", "-b", "other-content", s.mainSHA)
+				head = s.commit("other article", map[string]string{"content/article.md": "Different history\n"})
+			}
+
+			_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+			s.Require().ErrorIs(err, gate.ErrRefused)
+			stored, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Require().Len(stored, 1)
+			s.Equal(baseline, stored[0].RedTestsSHA)
+			s.Empty(stored[0].RedReProofs)
+		})
+	}
+}
+
+func (s *GateTestSuite) TestManualOnlyCheckpointCannotLoseObligationsOrBecomeAPendingWaiver() {
+	for _, change := range []string{"criterion", "summary", "happy", "adversarial", "inputs", "pending", "owned files"} {
+		s.proofScenario(change, func(s *GateTestSuite) {
+			baseline := s.manualOnlySetup()
+			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+			s.Require().NoError(err)
+			head := s.commit("article content", map[string]string{"content/article.md": "English article\n"})
+			var c engine.Criteria
+			s.Require().NoError(json.Unmarshal([]byte(manualOnlyCriteria), &c))
+			switch change {
+			case "criterion":
+				c.Criteria[0].ID = "AC2"
+			case "summary":
+				c.Criteria[0].Manual = "Review anything"
+			case "happy":
+				c.Criteria[0].ManualCases = c.Criteria[0].ManualCases[1:]
+			case "adversarial":
+				c.Criteria[0].ManualCases = c.Criteria[0].ManualCases[:1]
+			case "inputs":
+				c.Criteria[0].HasInputs = false
+				c.Criteria[0].ManualCases = c.Criteria[0].ManualCases[:1]
+			case "pending":
+				c.Criteria[0].Pending = "Required actual integration is missing"
+			case "owned files":
+				s.writeQATests(oldTestFile)
+			}
+			s.writeCriteria(c)
+
+			s.False(s.runGate(head).Passed())
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+			_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+			s.Require().ErrorIs(err, gate.ErrRefused)
+			stored, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Require().Len(stored, 1)
+			s.Equal(baseline, stored[0].RedTestsSHA)
+		})
+	}
+}
+
+func (s *GateTestSuite) TestManualOnlyCheckpointAllowsAdditionsOnlyAfterRefreshingTheCheckpoint() {
+	baseline := s.manualOnlySetup()
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+	s.Require().NoError(err)
+	head := s.commit("article content", map[string]string{"content/article.md": "English article\n"})
+	var c engine.Criteria
+	s.Require().NoError(json.Unmarshal([]byte(manualOnlyCriteria), &c))
+	c.Criteria[0].ManualCases = append(c.Criteria[0].ManualCases, engine.ManualCase{Kind: engine.KindEdge, Check: "Review the added source fact without dropping original requirements"})
+	s.writeCriteria(c)
+	s.requireOnlyFailing(s.runGate(head), gate.CheckCriteria, "refresh the proof checkpoint")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+
+	proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+	s.Require().NoError(err)
+	s.Equal(baseline, proof.BaseSHA)
+	s.Equal(head, proof.TestsSHA)
+	s.Empty(proof.TestIDs)
+	s.Empty(proof.QAFiles)
+	s.True(s.runGate(head).Passed())
+	s.NotEmpty(proof.ReProofs)
+	s.NotContains(strings.Join(proof.ReProofs, "\n"), "red re-proven")
+}
+
+func (s *GateTestSuite) manualPolicySetup() (string, string) {
+	baseline := s.manualOnlySetup()
+	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
+		{ID: "AC1", Text: "Review the docs before publishing", HasInputs: true, Manual: "Review the docs in the staging preview", ManualCases: []engine.ManualCase{
+			{Kind: engine.KindHappy, Check: "Read the complete reference page"},
+			{Kind: engine.KindEdge, Check: "Check the longest Unicode label"},
+			{Kind: engine.KindNegative, Check: "Reject an unreviewed revision"},
+		}},
+		{ID: "AC2", Text: "Keep all diagrams", Manual: "Compare all supplied diagrams", ManualCases: []engine.ManualCase{
+			{Kind: engine.KindHappy, Check: "Match every diagram with its source"},
+		}},
+	}})
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+	s.Require().NoError(err)
+	head := s.commit("docs revision", map[string]string{"docs/reference.md": "Synthetic reference page\n"})
+	criteria, err := engine.LoadCriteria(filepath.Join(engine.RunFolder(s.base), "criteria.json"))
+	s.Require().NoError(err)
+	criteria.Criteria[0].Manual = "Review the local docs before any remote publication"
+	criteria.Criteria[0].ManualCases[0].Check = "Read the complete local reference page at this revision"
+	s.writeCriteria(criteria)
+	return baseline, head
+}
+
+func (s *GateTestSuite) TestManualPolicyRefreshArchivesBothPoliciesAndEnablesNativeGate() {
+	baseline, head := s.manualPolicySetup()
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+	s.Require().ErrorIs(err, gate.ErrRefused)
+	d := usecase.ManualPolicyRefreshData{Key: gateKey, Repo: gateRepo, SHA: head, Reason: "Owner changed staging review to local review before publication"}
+	response := socket.NewManualPolicyHandler(s.uc)(s.Ctx, socket.Request{Key: string(d.Key), Repo: d.Repo, SHA: d.SHA, Text: d.Reason})
+	s.Require().Equal(socket.CodeOK, response.Code, response.Error)
+	var preview usecase.ManualPolicyRefreshResult
+	s.Require().NoError(json.Unmarshal([]byte(response.Output), &preview))
+	s.NotContains(response.Output, "staging")
+	s.NotContains(response.Output, "local docs")
+	s.Len(preview.Receipt, 64)
+	s.False(preview.Applied)
+	stored, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Equal(baseline, stored[0].RedTestsSHA)
+	d.Receipt = preview.Receipt
+	applied, err := s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().NoError(err)
+	s.True(applied.Applied)
+	body, err := os.ReadFile(applied.Audit)
+	s.Require().NoError(err)
+	var audit domain.ManualPolicyAudit
+	s.Require().NoError(json.Unmarshal(body, &audit))
+	s.Equal(d.Reason, audit.Change.Reason)
+	s.Equal(gateKey, audit.Change.IssueKey)
+	s.Equal(gateRepo, audit.Change.Repo)
+	s.Equal(head, audit.Change.SHA)
+	s.Equal(baseline, audit.Change.Previous.BaseSHA)
+	s.Equal("Review the docs in the staging preview", audit.Change.Previous.CriteriaTests[0].Manual)
+	s.Contains(string(audit.Change.Criteria), "Review the local docs before any remote publication")
+	s.Equal(preview.Receipt, audit.Receipt)
+	s.True(audit.Checkpoint.ManualOnly())
+	s.Equal(baseline, audit.Checkpoint.BaseSHA)
+	s.Equal(head, audit.Checkpoint.TestsSHA)
+	s.Empty(s.stub.TestOuts())
+	stored, err = s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Equal(audit.Checkpoint.CriteriaTests, stored[0].RedCriteriaTests)
+	s.Equal(audit.Checkpoint.ReProofs, stored[0].RedReProofs)
+	s.NotContains(stored[0].RedCriteriaTests[0].Manual, "staging")
+	info, err := os.Stat(applied.Audit)
+	s.Require().NoError(err)
+	s.Equal(os.FileMode(0o600), info.Mode().Perm())
+	folder, err := os.Stat(filepath.Dir(applied.Audit))
+	s.Require().NoError(err)
+	s.Equal(os.FileMode(0o700), folder.Mode().Perm())
+	var formatted bytes.Buffer
+	s.Require().NoError(json.Indent(&formatted, audit.Change.Criteria, "", "  "))
+	audit.Change.Criteria = json.RawMessage(formatted.String())
+	path, err := repository.NewManualPolicy(filepath.Dir(applied.Audit)).Save(audit)
+	s.Require().NoError(err)
+	s.Equal(applied.Audit, path)
+	unchanged, err := os.ReadFile(path)
+	s.Require().NoError(err)
+	s.Equal(body, unchanged)
+	s.True(s.runGate(head).Passed())
+	_, err = s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().ErrorIs(err, gate.ErrRefused)
+}
+
+func (s *GateTestSuite) TestManualPolicyRefreshCannotChangeCheckpointWithoutAnAudit() {
+	_, head := s.manualPolicySetup()
+	d := usecase.ManualPolicyRefreshData{Key: gateKey, Repo: gateRepo, SHA: head, Reason: "Owner changed review delivery"}
+	preview, err := s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().NoError(err)
+	d.Receipt = preview.Receipt
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "manual-policy-audit"), []byte("blocked"), 0o600))
+	before, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	_, err = s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().ErrorContains(err, "audit")
+	after, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Equal(before, after)
+}
+
+func (s *GateTestSuite) TestManualPolicyRefreshSerializesConcurrentReceipts() {
+	_, head := s.manualPolicySetup()
+	d := usecase.ManualPolicyRefreshData{Key: gateKey, Repo: gateRepo, SHA: head, Reason: "Owner changed review delivery"}
+	preview, err := s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().NoError(err)
+	d.Receipt = preview.Receipt
+	results := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			_, err := s.uc.RefreshManualPolicy(s.Ctx, d)
+			results <- err
+		}()
+	}
+	first, second := <-results, <-results
+	if first == nil { s.ErrorIs(second, gate.ErrRefused) } else {
+		s.ErrorIs(first, gate.ErrRefused)
+		s.NoError(second)
+	}
+	files, err := filepath.Glob(filepath.Join(engine.RunFolder(s.base), "manual-policy-audit", "*.json"))
+	s.Require().NoError(err)
+	s.Len(files, 1)
+}
+
+func (s *GateTestSuite) TestManualPolicyRefreshRefusesUnsafeTransitionsAndStaleReceipts() {
+	for _, change := range []string{"old automated", "old pending", "no proof", "current automated", "current pending", "owned files", "supplementary files", "dropped id", "inputs downgrade", "edge downgrade", "negative downgrade", "empty reason", "wrong run", "wrong repo", "wrong head", "dirty checkout", "stale criteria", "stale checkpoint", "stale head", "stale reason", "unrelated head"} {
+		s.proofScenario(change, func(s *GateTestSuite) {
+			_, head := s.manualPolicySetup()
+			d := usecase.ManualPolicyRefreshData{Key: gateKey, Repo: gateRepo, SHA: head, Reason: "Owner changed the review delivery policy"}
+			preview, err := s.uc.RefreshManualPolicy(s.Ctx, d)
+			s.Require().NoError(err)
+			d.Receipt = preview.Receipt
+			criteria, err := engine.LoadCriteria(filepath.Join(engine.RunFolder(s.base), "criteria.json"))
+			s.Require().NoError(err)
+			repos, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			old := domain.RedBase{Repo: gateRepo, BaseSHA: repos[0].RedBaseSHA, TestsSHA: repos[0].RedTestsSHA, CriteriaTests: repos[0].RedCriteriaTests}
+			switch change {
+			case "old automated": old.TestIDs = []string{"acme.TestReference"}
+			case "old pending": old.CriteriaTests[0].Requirement = "pending"
+			case "no proof": old.TestsSHA = ""
+			case "current automated": criteria.Criteria[0].Tests = []engine.TestRef{{ID: "T1", File: oldTestFile, JUnitName: "acme.TestReference"}}
+			case "current pending": criteria.Criteria[0].Pending = "Required integration is missing"
+			case "owned files": s.writeQATests(oldTestFile)
+			case "supplementary files": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(`{"files":[],"supplementary_files":["tests/reference.stub"]}`), 0o600))
+			case "dropped id": criteria.Criteria = criteria.Criteria[:1]
+			case "inputs downgrade": criteria.Criteria[0].HasInputs = false
+			case "edge downgrade": criteria.Criteria[0].ManualCases = append(criteria.Criteria[0].ManualCases[:1], criteria.Criteria[0].ManualCases[2:]...)
+			case "negative downgrade": criteria.Criteria[0].ManualCases = criteria.Criteria[0].ManualCases[:2]
+			case "empty reason": d.Reason = " "
+			case "wrong run": d.Key = "ABC-999"
+			case "wrong repo": d.Repo = "other"
+			case "wrong head": d.SHA = s.mainSHA
+			case "dirty checkout": s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "src/core.txt"), []byte("dirty\n"), 0o600))
+			case "stale criteria": criteria.Criteria[1].Manual = "A later policy changed this criterion too"
+			case "stale checkpoint": old.ReProofs = []string{"another refresh happened"}
+			case "stale head": d.SHA = s.commit("later docs revision", map[string]string{"docs/reference.md": "Later synthetic reference page\n"})
+			case "stale reason": d.Reason = "A different owner action"
+			case "unrelated head":
+				s.git(s.checkout, "checkout", "--quiet", "-b", "unrelated-policy", s.mainSHA)
+				d.SHA = s.commit("other history", map[string]string{"docs/reference.md": "Other synthetic history\n"})
+			}
+			if strings.HasPrefix(change, "old ") || change == "no proof" || change == "stale checkpoint" {
+				s.Require().NoError(s.runs.SetRedBase(s.Ctx, gateKey, old, s.Clock.Now()))
+			}
+			s.writeCriteria(criteria)
+			before, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			_, err = s.uc.RefreshManualPolicy(s.Ctx, d)
+			s.Require().Error(err)
+			after, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(before, after)
+			files, err := filepath.Glob(filepath.Join(engine.RunFolder(s.base), "manual-policy-audit", "*.json"))
+			s.Require().NoError(err)
+			s.Empty(files)
+		})
+	}
+}
+
+func (s *GateTestSuite) TestManualOnlyCheckpointCannotReplaceStoredAutomatedOrPendingProofs() {
+	for _, previous := range []string{"red", "retained", "pending"} {
+		s.proofScenario(previous, func(s *GateTestSuite) {
+			baseline := s.manualOnlySetup()
+			old := domain.RedBase{Repo: gateRepo, BaseSHA: baseline, TestsSHA: baseline}
+			switch previous {
+			case "red":
+				old.TestIDs = []string{"acme.core.TestOld"}
+			case "retained":
+				old.CriteriaTests = []domain.CriterionTest{{ID: "R1", JUnitName: "acme.core.TestOld", File: oldTestFile, Proof: "retained", BaselineSHA: baseline}}
+			case "pending":
+				old.CriteriaTests = []domain.CriterionTest{{CriterionID: "AC1", Requirement: "pending", HasInputs: true}}
+			}
+			s.Require().NoError(s.runs.SetRedBase(s.Ctx, gateKey, old, s.Clock.Now()))
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+
+			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+
+			s.Require().ErrorIs(err, gate.ErrRefused)
+			stored, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Require().Len(stored, 1)
+			s.Equal(old.TestIDs, stored[0].RedTestIDs)
+			s.Equal(old.CriteriaTests, stored[0].RedCriteriaTests)
+		})
+	}
+}
+
+func (s *GateTestSuite) TestManualOnlyCheckpointStillRequiresExistingRegressions() {
+	baseline := s.manualOnlySetup()
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+	s.Require().NoError(err)
+	head := s.commit("content cannot mask a failed regression", map[string]string{oldTestFile: "acme.core TestOld fail\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n"})
+
+	verdict := s.runGate(head)
+
+	s.False(verdict.Passed())
+	s.Equal(domain.CheckFail, checkOf(verdict, gate.CheckTestsPass).Status)
+	s.Contains(checkOf(verdict, gate.CheckTestsPass).Detail, "acme.core.TestOld")
+}
+
+func (s *GateTestSuite) TestManualOnlyCheckpointCLIClaimsNoAutomatedRedProof() {
+	baseline := s.manualOnlySetup()
+
+	response := socket.NewRedHandler(s.uc)(s.Ctx, socket.Request{Key: string(gateKey), Repo: gateRepo, SHA: baseline})
+
+	s.Equal(socket.CodeOK, response.Code, response.Error)
+	s.Contains(response.Output, "manual-only acceptance checkpoint")
+	s.Contains(response.Output, "no automated red proof")
+	s.NotContains(response.Output, "red proven")
+	s.Contains(response.Output, "manual\tAC1")
+	stored, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Require().Len(stored, 1)
+	s.Require().Len(stored[0].RedCriteriaTests, 1)
+	s.Equal("Owner reviews the running article before publication", stored[0].RedCriteriaTests[0].Manual)
+	s.Equal([]string{"Reject publication before review or a stopped preview"}, stored[0].RedCriteriaTests[0].ManualCases["negative"])
+}
+
+func (s *GateTestSuite) TestManualOnlyCheckpointIsNotAZeroTestCatchAll() {
+	for _, invalid := range []string{"pending", "retained", "missing red file", "missing human cases", "supplementary files"} {
+		s.proofScenario(invalid, func(s *GateTestSuite) {
+			baseline := s.manualOnlySetup()
+			var c engine.Criteria
+			s.Require().NoError(json.Unmarshal([]byte(manualOnlyCriteria), &c))
+			switch invalid {
+			case "pending":
+				c.Criteria[0].Manual = ""
+				c.Criteria[0].ManualCases = nil
+				c.Criteria[0].Pending = "Required implementation is not present"
+			case "retained":
+				c.Criteria[0].Tests = []engine.TestRef{
+					{ID: "R1", Proof: "retained", Level: engine.LevelUnit, Kind: engine.KindHappy, File: oldTestFile, JUnitName: "acme.core.TestOld"},
+					{ID: "R2", Proof: "retained", Level: engine.LevelUnit, Kind: engine.KindEdge, File: oldTestFile, JUnitName: "acme.core.TestOld2"},
+				}
+				s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(`{"files":[],"supplementary_files":["tests/old_test.stub"]}`), 0o600))
+			case "missing red file":
+				c.Criteria[0].Tests = []engine.TestRef{
+					{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: "tests/missing.stub", JUnitName: "acme.future.TestHappy"},
+					{ID: "T2", Level: engine.LevelUnit, Kind: engine.KindNegative, File: "tests/missing.stub", JUnitName: "acme.future.TestRefusal"},
+				}
+				s.writeQATests("tests/missing.stub")
+			case "missing human cases":
+				c.Criteria[0].ManualCases = nil
+			case "supplementary files":
+				s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(`{"files":[],"supplementary_files":["tests/old_test.stub"]}`), 0o600))
+			}
+			s.writeCriteria(c)
+
+			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+
+			s.Require().ErrorIs(err, gate.ErrRefused)
+			stored, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Empty(stored)
+		})
+	}
+}
+
+func (s *GateTestSuite) mixedProofSetup() {
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"), []byte(mixedProofCriteria), 0o600))
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(`{"files":["tests/add_test.stub"],"supplementary_files":["tests/old_test.stub"]}`), 0o600))
+}
+
+func (s *GateTestSuite) proofScenario(name string, run func(*GateTestSuite)) {
+	s.Run(name, func() {
+		child := new(GateTestSuite)
+		child.SetT(s.T())
+		child.SetupTest()
+		defer child.TearDownTest()
+		run(child)
+	})
+}
+
+func (s *GateTestSuite) TestProofClassesKeepNewRedRetainedGreenAndManualSeparate() {
+	s.mixedProofSetup()
+	s.commitQA(qaTestsAdded, nil)
+
+	proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+
+	s.Require().NoError(err)
+	s.Equal([]string{testAdd, testAddNeg}, proof.TestIDs)
+	s.Equal([]string{addTestFile}, proof.QAFiles)
+	repos, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	encoded, err := json.Marshal(repos[0].RedCriteriaTests)
+	s.Require().NoError(err)
+	s.Contains(string(encoded), `"proof":"retained"`)
+	s.Contains(string(encoded), s.mainSHA)
+	head := s.commitImpl(nil)
+	verdict := s.runGate(head)
+	s.requireOnlyFailing(verdict, gate.CheckCriteria, "pending")
+	s.Contains(strings.Join(verdict.Manual, "\n"), "Identify each picture without its label")
+	s.Contains(strings.Join(verdict.Manual, "\n"), "Rotate with the longest translated labels")
+}
+
+func (s *GateTestSuite) TestProofClassesPendingCannotBeDroppedOrDowngraded() {
+	for _, change := range []string{"drop", "manual", "retained", "inputs"} {
+		s.proofScenario(change, func(s *GateTestSuite) {
+			s.mixedProofSetup()
+			s.commitQA(qaTestsAdded, nil)
+			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+			s.Require().NoError(err)
+			head := s.commitImpl(nil)
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+			var c engine.Criteria
+			s.Require().NoError(json.Unmarshal([]byte(mixedProofCriteria), &c))
+			switch change {
+			case "drop":
+				c.Criteria = c.Criteria[:3]
+			case "manual":
+				c.Criteria[3].Pending = ""
+				c.Criteria[3].Manual = c.Criteria[1].Manual
+				c.Criteria[3].ManualCases = c.Criteria[1].ManualCases
+			case "retained":
+				c.Criteria[3].Pending = ""
+				c.Criteria[3].Tests = append([]engine.TestRef(nil), c.Criteria[2].Tests...)
+				c.Criteria[3].Tests[0].ID = "I1"
+				c.Criteria[3].Tests[1].ID = "I2"
+			case "inputs":
+				c.Criteria[3].HasInputs = false
+			}
+			s.writeCriteria(c)
+
+			s.requireOnlyFailing(s.runGate(head), gate.CheckCriteria, "AC4")
+			_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+			s.Require().ErrorIs(err, gate.ErrRefused)
+			s.Contains(err.Error(), "AC4")
+		})
+	}
+}
+
+func (s *GateTestSuite) TestProofClassesRedCannotBecomeRetainedOrManual() {
+	for _, change := range []string{"retained", "manual"} {
+		s.proofScenario(change, func(s *GateTestSuite) {
+			head := s.provenRed(nil)
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+			var c engine.Criteria
+			s.Require().NoError(json.Unmarshal([]byte(mixedProofCriteria), &c))
+			c.Criteria = c.Criteria[:2]
+			if change == "retained" {
+				for i := range c.Criteria[0].Tests {
+					c.Criteria[0].Tests[i].Proof = "retained"
+				}
+			} else {
+				c.Criteria[0].Tests = nil
+				c.Criteria[0].Manual = c.Criteria[1].Manual
+				c.Criteria[0].ManualCases = c.Criteria[1].ManualCases
+			}
+			s.writeCriteria(c)
+
+			s.requireOnlyFailing(s.runGate(head), gate.CheckCriteria, "T1")
+			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+			s.Require().ErrorIs(err, gate.ErrRefused)
+			s.Contains(err.Error(), "T1")
+		})
+	}
+}
+
+func (s *GateTestSuite) TestProofClassesRetainedMustPassOnUntouchedBaseline() {
+	for _, rule := range []string{"fail", "skip", "error", "missing", "edited"} {
+		s.proofScenario(rule, func(s *GateTestSuite) {
+			s.mixedProofSetup()
+			var extra map[string]string
+			if rule == "edited" {
+				extra = map[string]string{oldTestFile: "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n\n"}
+			} else {
+				content := fmt.Sprintf("acme.core TestOld %s\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n", rule)
+				if rule == "missing" {
+					content = "acme.core TestOld2 pass\nacme.core TestOld3 pass\n"
+				}
+				s.commit("baseline with unproven retained case", map[string]string{oldTestFile: content})
+			}
+			s.commitQA(qaTestsAdded, extra)
+
+			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+
+			s.Require().ErrorIs(err, gate.ErrRefused)
+			s.Contains(err.Error(), "retained")
+		})
+	}
+}
+
+func (s *GateTestSuite) TestProofClassesRetainedFileMustAlreadyExist() {
+	s.mixedProofSetup()
+	body := strings.ReplaceAll(mixedProofCriteria, oldTestFile, "tests/invented_test.stub")
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"), []byte(body), 0o600))
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(`{"files":["tests/add_test.stub"],"supplementary_files":["tests/invented_test.stub"]}`), 0o600))
+	s.commitQA(qaTestsAdded, map[string]string{"tests/invented_test.stub": "acme.core TestOld pass\nacme.core TestOld2 pass\n"})
+
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+
+	s.Require().ErrorIs(err, gate.ErrRefused)
+	s.Contains(err.Error(), "does not exist on baseline")
+}
+
+func (s *GateTestSuite) TestProofClassesRetainedHeadCannotWeakenBaselineTests() {
+	s.mixedProofSetup()
+	s.commitQA(qaTestsAdded, nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	head := s.commitImpl(map[string]string{oldTestFile: "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n\n"})
+
+	s.requireOnlyFailing(s.runGate(head), gate.CheckCriteria, "retained QA file")
+}
+
+func (s *GateTestSuite) TestProofClassesRetainedCanOnlyPromoteWithRealRedProof() {
+	s.mixedProofSetup()
+	s.commitQA(qaTestsAdded, nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	s.commitImpl(nil)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	var c engine.Criteria
+	s.Require().NoError(json.Unmarshal([]byte(mixedProofCriteria), &c))
+	for i := range c.Criteria[2].Tests {
+		c.Criteria[2].Tests[i].Proof = "red"
+	}
+	s.writeCriteria(c)
+	s.writeQATests(addTestFile, oldTestFile)
+	_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, s.git(s.checkout, "rev-parse", "HEAD"))
+	s.Require().ErrorIs(err, gate.ErrNotRed)
+	promoted := s.commit("QA adds changed-behavior assertions without dropping identities", map[string]string{oldTestFile: "acme.core TestOld needs:src/retained-new.txt\nacme.core TestOld2 needs:src/retained-new.txt\nacme.core TestOld3 pass\n"})
+
+	proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, promoted)
+
+	s.Require().NoError(err)
+	s.Equal([]string{testAdd, testAddNeg, "acme.core.TestOld", "acme.core.TestOld2"}, proof.TestIDs)
+}
+
+func (s *GateTestSuite) TestProofClassesRetainedBaselineCanFollowVerifiedMainMerge() {
+	s.mixedProofSetup()
+	s.commitQA(qaTestsAdded, nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	s.commitImpl(nil)
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	main := s.commit("upstream fixture change keeps test identities", map[string]string{oldTestFile: "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n\n"})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
+	head := s.git(s.checkout, "rev-parse", "HEAD")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+
+	proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+	s.Require().NoError(err)
+	s.Equal(main, proof.BaseSHA)
+	s.Equal([]string{testAdd, testAddNeg}, proof.TestIDs)
+	encoded, err := json.Marshal(proof.CriteriaTests)
+	s.Require().NoError(err)
+	s.Contains(string(encoded), fmt.Sprintf(`"baseline_sha":%q`, main))
+	s.requireOnlyFailing(s.runGate(head), gate.CheckCriteria, "pending")
+}
+
+func (s *GateTestSuite) TestProofClassesPendingResolutionNeedsNewRedProof() {
+	s.mixedProofSetup()
+	s.commitQA(qaTestsAdded, nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	s.commitImpl(nil)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	var c engine.Criteria
+	s.Require().NoError(json.Unmarshal([]byte(mixedProofCriteria), &c))
+	c.Criteria[3].Pending = ""
+	c.Criteria[3].Tests = []engine.TestRef{
+		{ID: "I1", Level: engine.LevelIntegration, Kind: engine.KindHappy, File: "tests/integration_test.stub", JUnitName: "acme.integration.TestReady"},
+		{ID: "I2", Level: engine.LevelIntegration, Kind: engine.KindNegative, File: "tests/integration_test.stub", JUnitName: "acme.integration.TestReject"},
+	}
+	s.writeCriteria(c)
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(`{"files":["tests/add_test.stub","tests/integration_test.stub"],"supplementary_files":["tests/old_test.stub"]}`), 0o600))
+	testsSHA := s.commit("QA tests actual integration", map[string]string{"tests/integration_test.stub": "acme.integration TestReady needs:src/integration.txt\nacme.integration TestReject needs:src/integration.txt\n"})
+	before := s.runGate(testsSHA)
+	s.Equal(domain.CheckFail, checkOf(before, gate.CheckCriteria).Status)
+	s.Contains(checkOf(before, gate.CheckCriteria).Detail, "AC4")
+
+	proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, testsSHA)
+
+	s.Require().NoError(err)
+	s.Equal([]string{testAdd, testAddNeg, "acme.integration.TestReady", "acme.integration.TestReject"}, proof.TestIDs)
+	head := s.commit("implement actual integration", map[string]string{"src/integration.txt": "integrated\n"})
+	verdict := s.runGate(head)
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+}
+
+func (s *GateTestSuite) TestProofClassesManualObligationsCannotDisappear() {
+	s.mixedProofSetup()
+	s.commitQA(qaTestsAdded, nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	head := s.commitImpl(nil)
+	var c engine.Criteria
+	s.Require().NoError(json.Unmarshal([]byte(mixedProofCriteria), &c))
+	c.Criteria = append(c.Criteria[:1], c.Criteria[2:]...)
+	s.writeCriteria(c)
+
+	s.requireOnlyFailing(s.runGate(head), gate.CheckCriteria, "AC2")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+	s.Require().ErrorIs(err, gate.ErrRefused)
+	s.Contains(err.Error(), "manual criterion AC2")
+}
+
+func (s *GateTestSuite) TestProofClassesManualInputsCannotBeRelabeledToDropAdversarialChecks() {
+	s.mixedProofSetup()
+	s.commitQA(qaTestsAdded, nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	head := s.commitImpl(nil)
+	var c engine.Criteria
+	s.Require().NoError(json.Unmarshal([]byte(mixedProofCriteria), &c))
+	c.Criteria[1].HasInputs = false
+	c.Criteria[1].ManualCases = c.Criteria[1].ManualCases[:1]
+	s.writeCriteria(c)
+
+	s.requireOnlyFailing(s.runGate(head), gate.CheckCriteria, "AC2")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+	s.Require().ErrorIs(err, gate.ErrRefused)
+	s.Contains(err.Error(), "manual criterion AC2")
+}
+func (s *GateTestSuite) TestProofClassesRetainedMustStillPassOnHead() {
+	s.commit("baseline behavioral evidence", map[string]string{oldTestFile: "acme.core TestOld needs:src/core.txt\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n"})
+	s.mixedProofSetup()
+	s.commitQA(qaTestsAdded, nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	head := s.commitImpl(map[string]string{"src/core.txt": ""})
+
+	verdict := s.runGate(head)
+
+	s.Equal(domain.CheckFail, checkOf(verdict, gate.CheckTestsPass).Status)
+	s.Equal(domain.CheckFail, checkOf(verdict, gate.CheckCriteria).Status)
+	s.Contains(checkOf(verdict, gate.CheckCriteria).Detail, "test R1")
+}
+
+func (s *GateTestSuite) TestProofClassesCLISeparatesRedRetainedManualAndPending() {
+	s.mixedProofSetup()
+	s.commitQA(qaTestsAdded, nil)
+	response := socket.NewRedHandler(s.uc)(s.Ctx, socket.Request{Key: string(gateKey), Repo: gateRepo, SHA: s.qaSHA})
+	s.Equal(socket.CodeOK, response.Code, response.Error)
+	s.Contains(response.Output, "for 2 tests:")
+	s.Contains(response.Output, "retained\tR1\tacme.core.TestOld\tbaseline ")
+	s.Contains(response.Output, "manual\tAC2")
+	s.Contains(response.Output, "pending\tAC4")
+	head := s.commitImpl(nil)
+	response = socket.NewGateHandler(s.uc)(s.Ctx, socket.Request{Key: string(gateKey), Repo: gateRepo, SHA: head})
+	s.Equal(socket.CodeError, response.Code)
+	s.Contains(response.Output, "gate FAIL")
+	s.Contains(response.Output, "manual\tAC2:")
+	s.Contains(response.Output, "happy: Identify each picture without its label")
+	s.Contains(response.Output, "edge: Rotate with the longest translated labels")
+	stored, err := s.verdicts.Latest(s.Ctx, gateKey, gateRepo)
+	s.Require().NoError(err)
+	s.Contains(strings.Join(stored.Manual, "\n"), "edge: Rotate with the longest translated labels")
 }
 
 func (s *GateTestSuite) TestGate_MutationGetsTheCompareCommitAndTheTestRunTime() {
@@ -1168,6 +1964,48 @@ func (s *GateTestSuite) TestGate_NewQAFileAfterRedKeepsRedGreen() {
 
 	s.True(verdict.Passed(), "%+v", verdict.Checks)
 	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckRedGreen).Status)
+}
+
+func (s *GateTestSuite) TestRed_ReProofKeepsSupplementaryFilesOutOfProof() {
+	const regression = "tests/settings-return_test.stub"
+	const helper = "tests/settings-fixture.stub"
+	s.provenRed(nil)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(`{"files":["tests/add_test.stub"],"supplementary_files":["tests/settings-return_test.stub","tests/settings-fixture.stub"]}`), 0o644))
+	head := s.commit("qa regression", map[string]string{
+		regression: "acme.add TestSettingsReturn compiles-with:src/add.txt\n",
+		helper:     "fixture for the implemented API\n",
+	})
+
+	proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+	s.Require().NoError(err)
+	s.Equal(s.mainSHA, proof.BaseSHA)
+	s.Equal([]string{addTestFile}, proof.QAFiles)
+	s.Equal([]string{testAdd, testAddNeg}, proof.TestIDs)
+	report, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "red", gateRepo, "red", "junit.xml"))
+	s.Require().NoError(err)
+	s.NotContains(string(report), "TestSettingsReturn")
+	verdict := s.runGate(head)
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+
+	head = s.commit("regression fails", map[string]string{regression: "acme.add TestSettingsReturn fail\n"})
+	s.requireOnlyFailing(s.runGate(head), gate.CheckTestsPass, "TestSettingsReturn")
+}
+
+func (s *GateTestSuite) TestRed_StoredFilesCannotBecomeSupplementary() {
+	head := s.provenRed(nil)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(`{"files":[],"supplementary_files":["tests/add_test.stub"]}`), 0o644))
+
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+	s.Require().ErrorIs(err, gate.ErrRefused)
+	s.Contains(err.Error(), "not a QA test file")
+	verdict := s.runGate(head)
+	s.Equal(domain.CheckFail, checkOf(verdict, gate.CheckRedGreen).Status)
+	s.Contains(checkOf(verdict, gate.CheckRedGreen).Detail, "no longer lists")
+	s.Equal(domain.CheckFail, checkOf(verdict, gate.CheckCriteria).Status)
 }
 
 func (s *GateTestSuite) TestGate_DotSlashPathsInTheRunFilesPass() {

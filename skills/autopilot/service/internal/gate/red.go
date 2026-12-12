@@ -39,8 +39,8 @@ type RedResult struct {
 	Kept bool
 }
 
-// Red applies only QA's test files of SHA onto the red base and runs the tests there. Every criterion test in
-// those files must fail by assertion: an error, a skip, a pass or a missing testcase is ErrNotRed. A re-proof must
+// Red applies only QA's red-input files of SHA onto the red base. Red refs must fail by assertion; retained refs
+// must pass independently on an untouched baseline. An error, skip, pass or missing red testcase is ErrNotRed. A re-proof must
 // keep every QA test file, red test and criterion test of the previous proof. A re-proof after a merge of newer
 // default branch commits proves the whole criteria set again, on the merged default branch commit plus the contract.
 func (g *Gate) Red(ctx context.Context, d RedData) (RedResult, error) {
@@ -66,7 +66,28 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 	}
 	files, tests := redTests(criteria, qaFiles, tracked)
 	ids := junitNames(tests)
+	if d.Previous.TestsSHA != "" && (extendedEvidence(criteria) || hasExtendedProof(d.Previous.CriteriaTests)) {
+		if problems := droppedFromProof(d.Previous, files, tests); len(problems) > 0 {
+			return domain.RedBase{}, nil, false, fmt.Errorf("%w: a re-proof keeps every stored proof identity and requirement:\n  - %s", ErrRefused, strings.Join(problems, "\n  - "))
+		}
+	}
 	if len(ids) == 0 {
+		if manualCriteriaOnly(criteria, qaFiles) {
+			if d.Previous.TestsSHA != "" && !d.Previous.ManualOnly() {
+				return domain.RedBase{}, nil, false, fmt.Errorf("%w: a manual-only checkpoint cannot replace a stored automated or pending proof", ErrRefused)
+			}
+			if problems := engine.ValidateCriteria(criteria, ""); len(problems) > 0 {
+				return domain.RedBase{}, nil, false, fmt.Errorf("%w: run/criteria.json:\n  - %s", ErrRefused, strings.Join(problems, "\n  - "))
+			}
+			baseline := sha
+			if d.Previous.TestsSHA != "" {
+				if _, err := git(ctx, d.Checkout, "merge-base", "--is-ancestor", "--end-of-options", d.Previous.TestsSHA, sha); err != nil {
+					return domain.RedBase{}, nil, false, fmt.Errorf("%w: manual-only checkpoint is not an ancestor of the current head: %w", ErrRefused, err)
+				}
+				baseline = d.Previous.BaseSHA
+			}
+			return domain.RedBase{BaseSHA: baseline, TestsSHA: sha, CriteriaTests: tests}, nil, false, nil
+		}
 		return domain.RedBase{}, nil, false, fmt.Errorf("%w: no criterion test of run/criteria.json is in a QA test file of %s at %s", ErrRefused, d.Checkout, sha)
 	}
 	base := d.Previous.BaseSHA
@@ -89,6 +110,7 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 	if err != nil {
 		return domain.RedBase{}, nil, false, err
 	}
+	retainedParent := parent
 	var changed []string
 	if d.Previous.TestsSHA != "" {
 		if changed, err = changedQAFiles(ctx, d.Checkout, d.Previous.TestsSHA, sha, union(d.Previous.QAFiles, files)); err != nil {
@@ -133,6 +155,9 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 	case err != nil:
 		return domain.RedBase{}, nil, false, err
 	}
+	if err := g.proveRetained(boxCtx, trees, retainedData{checkout: d.Checkout, sha: sha, parent: retainedParent, previousBase: d.Previous.BaseSHA, previous: d.Previous.CriteriaTests, tests: tests, overrides: d.Overrides, out: out}); err != nil {
+		return domain.RedBase{}, nil, false, err
+	}
 	if problems := engine.ValidateCriteria(criteria, det.Language); len(problems) > 0 {
 		return domain.RedBase{}, nil, false, fmt.Errorf("%w: run/criteria.json:\n  - %s", ErrRefused, strings.Join(problems, "\n  - "))
 	}
@@ -161,7 +186,20 @@ func droppedFromProof(previous domain.RedBase, files []string, tests []domain.Cr
 		}
 	}
 	for _, old := range previous.CriteriaTests {
+		if old.Requirement != "" {
+			if !keepsRequirement(old, tests) {
+				problems = append(problems, fmt.Sprintf("required %s criterion %s is dropped or downgraded", old.Requirement, old.CriterionID))
+			}
+			continue
+		}
 		if !slices.ContainsFunc(tests, func(t domain.CriterionTest) bool { return sameCriterionTest(t, old) }) {
+			if old.Proof == "retained" && slices.ContainsFunc(tests, func(t domain.CriterionTest) bool {
+				copy := old
+				copy.Proof = ""
+				return sameCriterionTest(t, copy)
+			}) {
+				continue
+			}
 			problems = append(problems, fmt.Sprintf("criterion test %s (%s in %s) is dropped or changed", old.ID, old.JUnitName, old.File))
 		}
 	}
@@ -169,12 +207,18 @@ func droppedFromProof(previous domain.RedBase, files []string, tests []domain.Cr
 }
 
 func sameCriterionTest(a, b domain.CriterionTest) bool {
-	return a.ID == b.ID && a.JUnitName == b.JUnitName && engine.SameFile(a.File, b.File)
+	return a.Requirement == b.Requirement && (a.Proof == "retained") == (b.Proof == "retained") &&
+		(!b.HasInputs || a.HasInputs) &&
+		(b.CriterionID == "" || a.CriterionID == b.CriterionID) &&
+		a.ID == b.ID && a.JUnitName == b.JUnitName && engine.SameFile(a.File, b.File)
 }
 
 func junitNames(tests []domain.CriterionTest) []string {
 	var ids []string
 	for _, t := range tests {
+		if t.Requirement != "" || t.Proof == "retained" {
+			continue
+		}
 		if !slices.Contains(ids, t.JUnitName) {
 			ids = append(ids, t.JUnitName)
 		}
@@ -348,18 +392,33 @@ func (g *Gate) redRun(ctx context.Context, trees *scratch, d redRunData) (Detect
 }
 
 // redTests picks QA's test files that the commit holds, with their real spelling, and the criterion tests in them.
-func redTests(criteria engine.Criteria, qaFiles, tracked []string) ([]string, []domain.CriterionTest) {
+func redTests(criteria engine.Criteria, qa engine.QATests, tracked []string) ([]string, []domain.CriterionTest) {
 	var files []string
-	for _, f := range qaFiles {
+	for _, f := range qa.Files {
 		if real, ok := trackedPath(tracked, f); ok {
 			files = append(files, real)
 		}
 	}
 	var tests []domain.CriterionTest
+	owned := append(slices.Clone(qa.Files), qa.SupplementaryFiles...)
 	for _, cr := range criteria.Criteria {
+		if cr.Pending != "" {
+			tests = append(tests, domain.CriterionTest{CriterionID: cr.ID, Requirement: "pending", HasInputs: cr.HasInputs})
+		}
+		if len(cr.ManualCases) > 0 {
+			tests = append(tests, manualRequirement(cr))
+		}
 		for _, t := range cr.Tests {
-			if real, ok := trackedPath(files, t.File); ok {
-				tests = append(tests, domain.CriterionTest{ID: t.ID, JUnitName: t.JUnitName, File: real})
+			allowed := files
+			if t.Proof == "retained" {
+				allowed = owned
+			}
+			if _, ok := trackedPath(allowed, t.File); !ok {
+				continue
+			}
+			if real, ok := trackedPath(tracked, t.File); ok {
+				ref := domain.CriterionTest{ID: t.ID, JUnitName: t.JUnitName, File: real, Proof: t.Proof, CriterionID: cr.ID, HasInputs: cr.HasInputs}
+				tests = append(tests, ref)
 			}
 		}
 	}
@@ -424,7 +483,7 @@ func (r *gateRun) redGreenCheck(ctx context.Context, results junitResults) domai
 		if err != nil {
 			return stepResult(ctx, CheckRedGreen, err)
 		}
-		if _, tests := redTests(criteria, qaFiles, here); len(tests) == 0 {
+		if _, tests := redTests(criteria, qaFiles, here); !slices.ContainsFunc(tests, func(t domain.CriterionTest) bool { return t.Requirement == "" }) {
 			return domain.CheckResult{Name: CheckRedGreen, Status: domain.CheckNotApplicable, Detail: "no criterion test of the run is in this repo"}
 		}
 		check.Detail = "no red proof for this repo: run `autopilot red` on the commit with QA's tests"
@@ -437,6 +496,18 @@ func (r *gateRun) redGreenCheck(ctx context.Context, results junitResults) domai
 			return check
 		}
 		return stepResult(ctx, CheckRedGreen, err)
+	}
+	if red.ManualOnly() {
+		criteria, qa, err := loadRunTests(r.d.RunBase)
+		if err != nil {
+			check.Detail = err.Error()
+			return check
+		}
+		if !manualCriteriaOnly(criteria, qa) {
+			check.Detail = "manual-only checkpoint requires explicit manual criteria and empty QA file lists; new automated evidence needs its own proof"
+			return check
+		}
+		return domain.CheckResult{Name: CheckRedGreen, Status: domain.CheckNotApplicable, Detail: fmt.Sprintf("manual-only acceptance checkpoint at %s; no automated red proof", red.TestsSHA)}
 	}
 	qaFiles, err := engine.LoadQATests(r.d.RunBase)
 	if err != nil {

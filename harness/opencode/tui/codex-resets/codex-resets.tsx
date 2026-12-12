@@ -1,8 +1,9 @@
-import { createEffect, createSignal } from "solid-js"
+import { For, Show, createEffect, createSignal } from "solid-js"
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import type { TuiPlugin } from "@opencode-ai/plugin/tui"
+import { deviceStats, type DeviceStats } from "./device-stats.js"
 
 // Codex limit reset info from codex-resets.com and the weekly Codex usage of the
 // OpenCode ChatGPT login, shown next to the prompt. The session prompt also shows
@@ -15,6 +16,7 @@ const WEEK_S = 7 * 24 * 3600
 const FETCH_MS = 10 * 60 * 1000
 const USAGE_MS = 5 * 60 * 1000
 const TICK_MS = 60 * 1000
+const DEVICE_MS = 15 * 1000
 const FRESH_MS = 6 * 3600 * 1000
 
 type Window = { used_percent: number; limit_window_seconds: number; reset_at: number }
@@ -99,6 +101,10 @@ export const tui: TuiPlugin = async (api) => {
   }
 
   const [usage, setUsage] = createSignal<Window>()
+  const [device, setDevice] = createSignal<DeviceStats>()
+  const refreshDevice = async () => {
+    setDevice(await deviceStats(process.cwd()))
+  }
   const refreshUsage = async () => {
     try {
       setUsage(await weekly())
@@ -107,14 +113,16 @@ export const tui: TuiPlugin = async (api) => {
     }
   }
 
-  await Promise.all([refresh(), refreshUsage()])
+  await Promise.all([refresh(), refreshUsage(), refreshDevice()])
   const fetchTimer = setInterval(refresh, FETCH_MS)
   const usageTimer = setInterval(refreshUsage, USAGE_MS)
   const tickTimer = setInterval(() => setNow(Date.now()), TICK_MS)
+  const deviceTimer = setInterval(refreshDevice, DEVICE_MS)
   api.lifecycle.onDispose(() => {
     clearInterval(fetchTimer)
     clearInterval(usageTimer)
     clearInterval(tickTimer)
+    clearInterval(deviceTimer)
   })
 
   const view = (ctx: { theme: { current: Record<string, unknown> } }) => {
@@ -126,9 +134,25 @@ export const tui: TuiPlugin = async (api) => {
       return tone === "warn" ? t.warning : tone === "ok" ? t.success : t.textMuted
     }
     return (
-      <box flexDirection="row" gap={2}>
-        <text fg={ctx.theme.current.textMuted as never}>{usageLine(usage())}</text>
-        <text fg={color() as never}>{current().text}</text>
+      // one line when the width allows; each group wraps whole, so a number never parts from its label
+      <box flexDirection="row" flexWrap="wrap" justifyContent="flex-end" columnGap={2}>
+        <box flexDirection="row" gap={2}>
+          <text fg={ctx.theme.current.textMuted as never}>{usageLine(usage())}</text>
+          <text fg={color() as never}>{current().text}</text>
+        </box>
+        <Show when={device()}>
+          {(stats) => (
+            <box flexDirection="row" gap={1}>
+              <For each={stats().values}>
+                {(value) => (
+                  <text fg={(value.percent >= 90 ? ctx.theme.current.error : value.percent >= 70 ? ctx.theme.current.warning : ctx.theme.current.textMuted) as never}>
+                    {`${value.label} ${value.percent}%`}
+                  </text>
+                )}
+              </For>
+            </box>
+          )}
+        </Show>
       </box>
     )
   }

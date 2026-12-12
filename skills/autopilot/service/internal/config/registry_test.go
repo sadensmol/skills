@@ -203,6 +203,95 @@ func TestLoadRegistry(t *testing.T) {
 	}
 }
 
+func TestLoadRegistryDocumentReviewPolicy(t *testing.T) {
+	t.Parallel()
+	for _, invalid := range []string{"", "empty paths", "absolute", "parent", "dot", "glob", "missing port", "large port", "missing test"} {
+		t.Run(invalid, func(t *testing.T) {
+			t.Parallel()
+			project := validProject("docs")
+			repo := repoOf(project)
+			repo["test"] = map[string]any{"start": "make preview", "stop": "make preview-stop", "url": "http://127.0.0.1:8000"}
+			review := map[string]any{"paths": []string{"content/", "README.md"}, "port": 19432}
+			repo["review"] = review
+			switch invalid {
+			case "empty paths": review["paths"] = []string{}
+			case "absolute": review["paths"] = []string{"/content/"}
+			case "parent": review["paths"] = []string{"../content/"}
+			case "dot": review["paths"] = []string{"."}
+			case "glob": review["paths"] = []string{"content/**/*.md"}
+			case "missing port": delete(review, "port")
+			case "large port": review["port"] = 65536
+			case "missing test": delete(repo, "test")
+			}
+			folder := writeRegistry(t, validRegistrySettings(), map[string]map[string]any{"docs": project})
+
+			registry, err := config.LoadRegistry(folder)
+
+			if invalid != "" {
+				if err == nil || !strings.Contains(err.Error(), "review") { t.Fatalf("invalid review policy was accepted: %v", err) }
+				return
+			}
+			if err != nil { t.Fatal(err) }
+			policy := registry.Projects[0].Repos[0].Review
+			if !policy.Enabled() || policy.Port != 19432 || !policy.Includes("content/posts/article.md") || !policy.Includes("README.md") || policy.Includes("content-other/article.md") || policy.Includes("content/photo.png") {
+				t.Fatal("review policy did not preserve its exact paths and directory boundaries")
+			}
+		})
+	}
+}
+
+func TestLoadRegistryPostDeployHandoff(t *testing.T) {
+	t.Parallel()
+	for _, invalid := range []string{"", "manual deploy", "blank name", "multiline name"} {
+		t.Run(invalid, func(t *testing.T) {
+			t.Parallel()
+			project := validProject("docs")
+			repo := repoOf(project)
+			name := "draft-text"
+			switch invalid {
+			case "manual deploy": repo["deploy"] = map[string]any{"manual": "publish by hand"}
+			case "blank name": name = " "
+			case "multiline name": name = "first\nsecond"
+			}
+			repo["post_deploy"] = map[string]any{"handoff": name}
+			folder := writeRegistry(t, validRegistrySettings(), map[string]map[string]any{"docs": project})
+
+			registry, err := config.LoadRegistry(folder)
+
+			if invalid != "" {
+				if err == nil || !strings.Contains(err.Error(), "post_deploy") { t.Fatalf("invalid post-deploy policy was accepted: %v", err) }
+				return
+			}
+			if err != nil { t.Fatal(err) }
+			if registry.Projects[0].Repos[0].PostDeploy.Handoff != "draft-text" { t.Fatal("post-deploy handoff was not loaded") }
+		})
+	}
+}
+
+func TestOptionalRuntimeModesDefaultOff(t *testing.T) {
+	t.Parallel()
+	folder := writeRegistry(t, validRegistrySettings(), map[string]map[string]any{"docs": validProject("docs")})
+
+	registry, err := config.LoadRegistry(folder)
+
+	if err != nil { t.Fatal(err) }
+	repo := registry.Projects[0].Repos[0]
+	if repo.Review.Enabled() || repo.PostDeploy.Handoff != "" { t.Fatal("optional review and post-deploy modes must default off") }
+}
+
+func TestLocalReviewPolicyNeedsNoTestRecipe(t *testing.T) {
+	t.Parallel()
+	project := validProject("docs")
+	repoOf(project)["review"] = map[string]any{"mode": "local", "paths": []string{"content/"}, "asset_root": "static", "port": 19432}
+	folder := writeRegistry(t, validRegistrySettings(), map[string]map[string]any{"docs": project})
+
+	registry, err := config.LoadRegistry(folder)
+
+	if err != nil { t.Fatal(err) }
+	repo := registry.Projects[0].Repos[0]
+	if repo.Test.Enabled() || repo.Review.Mode != "local" || repo.Review.AssetRoot != "static" { t.Fatal("local reviews must not depend on an app test recipe") }
+}
+
 func TestLoadRegistry_ProjectValues(t *testing.T) {
 	blog := validProject("blog")
 	blog["repos"] = []any{

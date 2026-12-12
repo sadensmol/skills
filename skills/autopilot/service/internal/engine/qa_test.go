@@ -47,3 +47,24 @@ func TestLoadQATests_RejectsEntriesThatAreNotCleanFilePaths(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadQATests_RejectsInvalidSupplementaryFiles(t *testing.T) {
+	for _, entry := range []string{"tests/", "tests/**", "../x_test.go", "", "./PKG/A_TEST.GO"} {
+		t.Run(entry, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			require.NoError(t, os.MkdirAll(engine.RunFolder(base), 0o755))
+			body := fmt.Sprintf(`{"files":["pkg/a_test.go"],"supplementary_files":[%q]}`, entry)
+			require.NoError(t, os.WriteFile(filepath.Join(engine.RunFolder(base), "qa-tests.json"), []byte(body), 0o644))
+
+			_, err := engine.LoadQATests(base)
+
+			require.Error(t, err)
+			if entry == "./PKG/A_TEST.GO" {
+				require.Contains(t, err.Error(), "both files and supplementary_files")
+			} else {
+				require.Contains(t, err.Error(), "not a clean repo-relative file path")
+			}
+		})
+	}
+}

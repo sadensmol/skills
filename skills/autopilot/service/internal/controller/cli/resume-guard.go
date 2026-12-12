@@ -10,8 +10,8 @@ import (
 )
 
 // ownerVerbs are the verbs only the owner runs, from the control room; a run's own agents work in a run worktree.
-var ownerVerbs = []string{socket.VerbResume, socket.VerbCancel, socket.VerbFix, socket.VerbTestAnswer, socket.VerbTestBug,
-	socket.VerbRequestAnswer, socket.VerbRequestTest, socket.VerbRequestIssue, socket.VerbRequestIssues, socket.VerbRequestReopen, socket.VerbStart, socket.VerbPriority, socket.VerbRelate, socket.VerbProjectPriority, socket.VerbRestart, socket.VerbTell}
+var ownerVerbs = []string{socket.VerbLocalReviewStop, socket.VerbLocalReview, socket.VerbLocalReviewStatus, socket.VerbManualPolicyRefresh, socket.VerbPostDeploy, socket.VerbPostDeployDone, socket.VerbPRReview, socket.VerbPRReviewStatus, socket.VerbResume, socket.VerbCancel, socket.VerbFix, socket.VerbTestAnswer, socket.VerbTestBug,
+	socket.VerbRequestAnswer, socket.VerbRequestTest, socket.VerbRequestIssue, socket.VerbRequestIssues, socket.VerbRequestReopen, socket.VerbChannelHistory, socket.VerbStart, socket.VerbPriority, socket.VerbRelate, socket.VerbProjectPriority, socket.VerbRestart, socket.VerbTell, socket.VerbPRTest, socket.VerbTestStop}
 
 // refuseInRunWorktree stops an owner verb in the worktree of a run. It is a guard against a mistake, not against a
 // caller outside the worktree; the service also bounds the resumes of one run.

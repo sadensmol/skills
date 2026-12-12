@@ -9,6 +9,10 @@ Every review the user does in Plannotator runs through this skill: what opens, h
 launches, and how its result comes back. The task flow (`sadensmol-task`) decides when a
 review happens; this skill does the review.
 
+For service-owned Slack document reviews, follow `references/plannotator.md` → *Service-owned Slack document review*.
+Use the service's headless process and feedback delivery. Post its verified link in Slack; never open, reopen, or reload a page automatically.
+The companion helper and interactive version-choice rules below govern task-flow reviews, not this service-owned delivery mode.
+
 `<sadensmol-review-skill-dir>` is this skill's base directory ("Base directory for this
 skill" in the loaded header). `<sadensmol-task-skill-dir>` is `sadensmol-task`'s; the
 stage, the decision logs, the Q&A log and `pair.py` belong to it.
@@ -17,7 +21,7 @@ stage, the decision logs, the Q&A log and `pair.py` belong to it.
 
 | You need to… | Read |
 |---|---|
-| launch plannotator at all (`review`, `annotate`, a gate): version check, helper, one instance per worktree, result delivery, approval, review documents, theme | `references/plannotator.md` — before every launch |
+| launch plannotator (`review`, `annotate`, a gate), including service-owned Slack delivery | `references/plannotator.md` — before every launch; select the correct delivery section |
 | open `PLAN.md` for approval (the plan gate), with the plan baseline and its delta | `references/plan-gate.md` |
 | show a code diff or a docs change (`task review`, the pre-PR diff gate), the delta since the last review, its Guided Review | `references/diff.md` |
 | review the logged decisions (`task reviewd`) | `references/decisions.md` |
@@ -31,7 +35,7 @@ stage, the decision logs, the Q&A log and `pair.py` belong to it.
   release exists, ask the user: update now, keep the installed version, or skip that
   release for the whole workspace (`references/plannotator.md` → *Version check before
   launch*).
-- **Only through the helper.** Every launch goes through
+- **Task-flow launches use the helper.** Each task-flow launch goes through
   `bash <sadensmol-review-skill-dir>/scripts/plannotator-session.sh <args…>` from the
   worktree base, with a result path back to the main session. Never a bare binary.
 - **Own the gate through its result.** Opening the page is not completion. Read the whole

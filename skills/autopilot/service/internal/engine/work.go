@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 )
 
 // WorkRole is who did the work that CheckWork judges.
@@ -27,7 +30,8 @@ type WorkData struct {
 	SHA  string
 	Role WorkRole
 	// Zones is the write zone of RoleQA: file paths, or directory prefixes that end in "/**".
-	Zones []string
+	Zones    []string
+	Baseline string
 }
 
 // CheckWork returns what is wrong with the work; an empty list means the run session may commit it.
@@ -49,24 +53,46 @@ func CheckWork(ctx context.Context, d WorkData) ([]string, error) {
 	if head != d.SHA {
 		problems = append(problems, fmt.Sprintf("HEAD moved (%s -> %s): a subagent must not commit", d.SHA, head))
 	}
-	changed, err := changedSince(ctx, d.Repo, d.SHA)
+	var changed []string
+	if d.Baseline != "" {
+		changed, err = mergeWorkChanges(ctx, d)
+	} else {
+		mergePath, pathErr := gitOutput(ctx, d.Repo, "rev-parse", "--git-path", "MERGE_HEAD")
+		if pathErr != nil {
+			return nil, pathErr
+		}
+		path := strings.TrimSpace(mergePath)
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(d.Repo, path)
+		}
+		if _, statErr := os.Stat(path); !errors.Is(statErr, os.ErrNotExist) {
+			return nil, errors.New("active merge requires the parent's work merge handoff and a QA baseline")
+		}
+		changed, err = changedSince(ctx, d.Repo, d.SHA)
+	}
 	if err != nil {
 		return nil, err
 	}
 	var forbidden []string
 	switch d.Role {
-	case RoleBuilder:
-		qaFiles, err := LoadQATests(d.Base)
+	case RoleBuilder, RoleQA:
+		qa, err := LoadQATestManifest(d.Base)
 		if err != nil {
 			return nil, err
 		}
+		qaFiles := append(qa.Files, qa.SupplementaryFiles...)
 		for _, f := range changed {
-			if slices.ContainsFunc(qaFiles, func(q string) bool { return SameFile(q, f) }) {
+			owned := slices.ContainsFunc(qaFiles, func(q string) bool { return SameFile(q, f) })
+			if d.Role == RoleBuilder && owned {
 				problems = append(problems, fmt.Sprintf("QA test file edited: %s", f))
 			}
+			if d.Role == RoleQA && !owned {
+				problems = append(problems, fmt.Sprintf("QA file is not listed in run/qa-tests.json: %s", f))
+			}
 		}
-	case RoleQA:
-		forbidden = OutsideZones(changed, d.Zones)
+		if d.Role == RoleQA {
+			forbidden = OutsideZones(changed, d.Zones)
+		}
 	case RoleReader:
 		forbidden = changed
 	default:

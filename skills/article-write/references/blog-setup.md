@@ -35,7 +35,10 @@ tags = ['tag1', 'tag2']
 - Store in: `/static/images/posts/`
 - Reference in article: `![alt text](/images/posts/filename.ext)`
 - Formats: PNG, JPEG
-- Hero images: every article should have one — a real photograph (not generated), placed after the opening paragraph
+- Opening illustration: use a relevant supplied photograph or screenshot after the opening paragraph; search for a photograph only when needed
+- Preserve full gameplay/interface screenshots and natural aspect ratios. Resize proportionally; do not cut off characters, rooms, controls, or other useful content.
+- Render with responsive width and intrinsic height. Avoid fixed-height or cover crops unless the user requested one.
+- Review derivative pixels before handoff. If personal data needs masking, target that data instead of removing the main subject.
 - All images are auto-centered via CSS (`display: block; margin: auto`)
 - Dark theme auto-inverts only PNG images (`img[src$=".png"]`) via CSS `filter: invert(0.88) hue-rotate(180deg)` — so diagrams (PNG) are readable on dark theme, while hero photos (JPG) keep natural colors. Save monochrome diagrams as `.png`, colored diagrams as `.jpg` (to skip the inversion), and photos as `.jpg`
 

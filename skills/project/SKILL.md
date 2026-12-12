@@ -32,9 +32,10 @@ No subcommand, or an unknown one: show this table and stop.
   its repo, so an issue of the project starts a run (Step 7).
 
 Do every step yourself with the servers, `gh`, ssh and the browser you have. Never end with
-a "left for you" list. Only these stay with the user, each with the reason: a secret value
-that only the user can paste, a product decision, and a step that needs the user's payment
-or legal consent. A step that failed is not done: fix it, or stop and name the blocker.
+a "left for you" list. Only these stay with the user, each with the reason: a secret only
+the user knows (their own password, a 2FA code), a product decision, and a step that needs
+the user's payment or legal consent. Move every other token yourself, unseen
+(`sadensmol-slack` → *Set up a Slack app for a bot*, step 5). A step that failed is not done: fix it, or stop and name the blocker.
 
 ## Registry
 

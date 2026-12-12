@@ -941,6 +941,21 @@ func (s *StartRunTestSuite) TestReviveStuck_RunOfAnotherHarnessThatWaitsForAPers
 	s.Len(s.callsOf("session", "new"), 1)
 }
 
+func (s *StartRunTestSuite) TestRevive_ARunThatAnotherCallerStartedMeanwhile_IsNotStartedTwice() {
+	s.Require().NoError(s.start())
+	listed := s.stored()
+	s.writeFake("tree.json", treeRevived)
+	_, err := s.starter.Revive(s.Ctx, listed, s.product)
+	s.Require().NoError(err)
+
+	revived, err := s.starter.Revive(s.Ctx, listed, s.product)
+	s.starter.Wait()
+
+	s.Require().NoError(err)
+	s.False(revived)
+	s.Len(s.callsOf("session", "new"), 2, "the first start and one start again")
+}
+
 func (s *StartRunTestSuite) TestRevive_LiveSession_DoesNothing() {
 	s.Require().NoError(s.start())
 

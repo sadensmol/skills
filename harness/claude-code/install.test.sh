@@ -94,8 +94,8 @@ printf 'MemTotal:        1000 kB\nMemAvailable:     250 kB\n' > "$d/proc/meminfo
 echo 420 > "$d/sys/devices/platform/gpu.0/load"
 dev="$(CLAUDE_STATUSLINE_DEVICE=1 CLAUDE_STATUSLINE_ROOT="$d" line x /tmp "Opus 5.5" high)"
 case "$dev" in
-  "Main · Opus 5.5 · high · $(hostname -s) cpu 75% gpu 42% mem 75% disk "*%) ok "remote device: host, cpu, gpu, memory and disk" ;;
-  *) bad "remote device: host, cpu, gpu, memory and disk" "$dev" ;;
+  "Main · Opus 5.5 · high · cpu 75% gpu 42% mem 75% disk "*%) ok "remote device: cpu, gpu, memory and disk" ;;
+  *) bad "remote device: cpu, gpu, memory and disk" "$dev" ;;
 esac
 eq "$(CLAUDE_STATUSLINE_DEVICE=0 CLAUDE_STATUSLINE_ROOT="$d" line x /tmp "Opus 5.5" high)" "Main · Opus 5.5 · high" "device part off: the line is as before"
 eq "$(CLAUDE_STATUSLINE_DEVICE=1 CLAUDE_STATUSLINE_ROOT="$d/none" line x /nowhere "Opus 5.5" high 2>&1 | grep -c 'No such file')" "0" "device part with nothing to read: no error on the line"

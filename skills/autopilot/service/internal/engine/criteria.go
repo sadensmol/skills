@@ -37,11 +37,18 @@ type Criteria struct {
 type Criterion struct {
 	ID   string `json:"id"`
 	Text string `json:"text"`
-	// HasInputs is set by the QA plan when the criterion takes input; such a criterion needs an edge or negative test.
+	// input-bearing evidence keeps adversarial checks in its own proof class, including explicit human cases.
 	HasInputs bool      `json:"has_inputs"`
 	Tests     []TestRef `json:"tests,omitempty"`
 	// Manual is what a human must check, for a criterion no automated test can prove.
 	Manual string `json:"manual,omitempty"`
+	ManualCases []ManualCase `json:"manual_cases,omitempty"`
+	Pending string `json:"pending,omitempty"`
+}
+
+type ManualCase struct {
+	Kind Kind `json:"kind"`
+	Check string `json:"check"`
 }
 
 // TestRef is one test of a criterion. JUnitName is the id the gate finds in the JUnit report.
@@ -51,6 +58,7 @@ type TestRef struct {
 	Kind      Kind   `json:"kind"`
 	File      string `json:"file"`
 	JUnitName string `json:"junit_name"`
+	Proof string `json:"proof,omitempty"`
 }
 
 // LoadCriteria reads a criteria file.
@@ -91,19 +99,51 @@ func criterionProblems(cr Criterion, language profile.Language, seenTests map[st
 	if cr.Text == "" {
 		problems = append(problems, fmt.Sprintf("%s: no text", cr.ID))
 	}
-	if len(cr.Tests) == 0 && cr.Manual == "" {
+	if len(cr.Tests) == 0 && cr.Manual == "" && cr.Pending == "" {
 		problems = append(problems, fmt.Sprintf("%s: no test and no manual check", cr.ID))
 	}
-	proves := false
+	proves, retainedEdge, retainedHappy, hasRed, hasRetained := false, false, false, false, false
 	for _, t := range cr.Tests {
 		problems = append(problems, testProblems(cr.ID, t, language)...)
 		if t.ID != "" && seenTests[t.ID] {
 			problems = append(problems, fmt.Sprintf("%s: duplicate test id %q", cr.ID, t.ID))
 		}
 		seenTests[t.ID] = true
-		proves = proves || t.Kind == KindEdge || t.Kind == KindNegative
+		if t.Proof == "retained" {
+			hasRetained = true
+			retainedEdge = retainedEdge || t.Kind == KindEdge || t.Kind == KindNegative
+			retainedHappy = retainedHappy || t.Kind == KindHappy
+		} else {
+			hasRed = true
+			proves = proves || t.Kind == KindEdge || t.Kind == KindNegative
+		}
 	}
-	if cr.HasInputs && !proves {
+	if cr.Pending != "" {
+		if strings.TrimSpace(cr.Pending) == "" || cr.Manual != "" || len(cr.ManualCases) > 0 || hasRed {
+			problems = append(problems, fmt.Sprintf("%s: pending needs a concrete integration reason and may contain only retained evidence", cr.ID))
+		}
+	}
+	manualHappy, manualEdge := false, false
+	for _, check := range cr.ManualCases {
+		if strings.TrimSpace(check.Check) == "" {
+			problems = append(problems, fmt.Sprintf("%s: manual case has no check", cr.ID))
+		}
+		switch check.Kind {
+		case KindHappy:
+			manualHappy = true
+		case KindEdge, KindNegative:
+			manualEdge = true
+		default:
+			problems = append(problems, fmt.Sprintf("%s: manual case kind must be happy, edge or negative", cr.ID))
+		}
+	}
+	if len(cr.ManualCases) > 0 && (strings.TrimSpace(cr.Manual) == "" || !manualHappy || cr.HasInputs && !manualEdge) {
+		problems = append(problems, fmt.Sprintf("%s: manual cases need a manual summary, a happy check and an edge or negative check for inputs", cr.ID))
+	}
+	if hasRetained && (!retainedHappy || cr.HasInputs && !retainedEdge) {
+		problems = append(problems, fmt.Sprintf("%s: retained evidence needs a happy test and an edge or negative test for inputs", cr.ID))
+	}
+	if cr.HasInputs && !proves && (hasRed || !hasRetained && len(cr.ManualCases) == 0 && cr.Pending == "") {
 		problems = append(problems, fmt.Sprintf("%s: has inputs but no edge or negative test", cr.ID))
 	}
 	return problems
@@ -116,6 +156,9 @@ func testProblems(criterion string, t TestRef, language profile.Language) []stri
 	}
 	if t.ID == "" {
 		problems = append(problems, fmt.Sprintf("%s: a test has no id", criterion))
+	}
+	if t.Proof != "" && t.Proof != "red" && t.Proof != "retained" {
+		add("proof %q is not red or retained", t.Proof)
 	}
 	switch t.Level {
 	case LevelUnit, LevelIntegration, LevelE2E:
@@ -139,6 +182,12 @@ func testProblems(criterion string, t TestRef, language profile.Language) []stri
 		add("has no JUnit name")
 	case !junitNameShapeOK(t.JUnitName, language):
 		add("JUnit name %q is not %s", t.JUnitName, junitShape(language))
+	}
+	if t.Proof == "retained" && language == profile.LanguageNode && junitNameShapeOK(t.JUnitName, language) {
+		reported := strings.Split(t.JUnitName, nodeIDSeparator)[0]
+		if normalize(t.File) != reported && !strings.HasSuffix(normalize(t.File), fmt.Sprintf("/%s", reported)) {
+			add("JUnit file does not match the retained file")
+		}
 	}
 	return problems
 }
