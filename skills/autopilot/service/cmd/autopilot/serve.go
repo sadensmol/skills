@@ -161,9 +161,12 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbInbox, socket.NewInboxHandler(controlQueue, runInbox))
 	mux.Register(socket.VerbFault, socket.NewFaultHandler(repository.NewRun(db), controlQueue))
 	starterCtx, stopStarter := context.WithCancel(ctx)
+	fixtureStore := repository.NewFixture(db)
 	starter := usecase.NewRunStarter(usecase.RunStarterData{
+		FixtureBranch: fixtureStore.Branch,
 		WorkspaceFolder:  settings.WorkspaceFolder,
 		Registry:         registry,
+		Projects:         projects,
 		RepoPath:         settings.RepoPath,
 		AgtermWorkspace:  registry.AgtermWorkspace,
 		OwnerID:          settings.Owner.SlackUserID,
@@ -246,10 +249,11 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Steps:       steps,
 		Sessions:    agtermClient,
 		Guard:       asks,
+		Status:      status,
 		Now:         timeNow,
 		Sleep:       sleepContext,
 	})
-	mux.Register(socket.VerbStatus, socket.PauseGuard(repository.NewRun(db), asks, timeNow,
+	mux.Register(socket.VerbStatus, socket.PlanningStatus(resourceWatch,
 		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewStatusHandler(status))))
 	steps.OnCalledOff(func(keys []domain.IssueKey) {
 		for _, key := range keys {
@@ -273,18 +277,26 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbResume, socket.NewResumeHandler(status))
 	mux.Register(socket.VerbPost, socket.NewPostHandler(status))
 	gates := usecase.NewGate(usecase.GateData{
+		OwnerAsks: repository.NewAsk(db),
+		Fixtures: fixtureStore,
+		FixtureGit: git.New(),
+		Review: (transcript.Activity{ClaudeProjects:claudeProjects()}).VerifyReview,
+		Guard: asks,
+		Audits: (transcript.Activity{ClaudeProjects: claudeProjects()}).VerifyAudits,
 		Registry: registry,
 		Runs:     repository.NewRun(db),
 		Verdicts: repository.NewVerdict(db),
 		Checker:  gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: time.Duration(settings.GateTimeoutMinutes) * time.Minute}),
 		Now:      timeNow,
 	})
-	mux.Register(socket.VerbRed, socket.PauseGuard(repository.NewRun(db), asks, timeNow,
+	mux.Register(socket.VerbRed, socket.InitialProofStage(status, repository.NewRun(db),
 		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewRedHandler(gates))))
-	mux.Register(socket.VerbGate, socket.PauseGuard(repository.NewRun(db), asks, timeNow,
-		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates))))
-	mux.Register(socket.VerbManualPolicyRefresh, socket.PauseGuard(repository.NewRun(db), asks, timeNow,
-		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewManualPolicyHandler(gates))))
+	mux.Register(socket.VerbFixtureAccept, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewFixtureHandler(gates)))
+	for _, verb := range []string{socket.VerbFixtureReplace, socket.VerbFixturePrepare, socket.VerbFixtureReview} {
+		mux.Register(verb, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewFixtureGenerationHandler(gates)))
+	}
+	mux.Register(socket.VerbGate, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates)))
+	mux.Register(socket.VerbManualPolicyRefresh, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewManualPolicyHandler(gates)))
 	ghClient := gh.New("gh", ghTimeout)
 	pageURL, appURLs := openTunnels(ctx, settings, registry)
 	testPages := usecase.NewLiveTestPages(pageURL, registry)
@@ -331,11 +343,22 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		PollInterval:    testPollInterval,
 		Sleep:           sleepContext,
 		Now:             timeNow,
+		Control:         controlQueue,
 	})
 	defer prTest.Wait()
+	expiryCtx, stopExpiry := context.WithCancel(ctx)
+	expiryDone := make(chan error, 1)
+	go func() { expiryDone <- prTest.RunExpiry(expiryCtx) }()
+	defer func() {
+		stopExpiry()
+		if err := <-expiryDone; err != nil && !errors.Is(err, context.Canceled) {
+			log.Error().Err(err).Msg("test expiry watch stopped with an error")
+		}
+	}()
 	mux.Register(socket.VerbPRTest, socket.NewPRTestHandler(prTest))
 	mux.Register(socket.VerbTestStop, socket.NewTestStopHandler(prTest))
 	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
+		FixtureCheck: gates.RequireCurrentGate,
 		Verdicts:  repository.NewVerdict(db),
 		Reviews:   reviews,
 		GH:        ghClient,
@@ -347,6 +370,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbMerge, socket.NewMergeRequestHandler(prMerge))
 	prOpen := usecase.NewPROpen(usecase.PROpenData{
+		FixtureCheck: gates.RequireCurrentGate,
 		Reviews:   reviews,
 		Registry:  registry,
 		GH:        ghClient,
@@ -375,6 +399,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:      timeNow,
 		Sleep:    sleepContext,
 	})
+	if err := heartbeat.RefreshIssueCreatedAt(ctx); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msg("cannot backfill tracker issue creation dates at startup; heartbeat will retry")
+	}
 	heartbeatCtx, stopHeartbeat := context.WithCancel(ctx)
 	heartbeatDone := make(chan error, 1)
 	go func() { heartbeatDone <- heartbeat.Run(heartbeatCtx) }()
@@ -410,7 +437,16 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			}
 		}()
 	}
+	cards := usecase.NewCardReconciliation(usecase.CardReconciliationData{
+		Runs:  repository.NewRun(db),
+		Slack: poster,
+		GH:    ghClient,
+		Guard: asks,
+		Now:   timeNow,
+	})
+	mux.Register(socket.VerbCardsReconcile, socket.NewCardReconciliationHandler(cards))
 	prWatch := usecase.NewPRWatch(usecase.PRWatchData{
+		Cards:      cards,
 		PostDeploy: postDeploy,
 		Reviews:   reviews,
 		Registry:  registry,
@@ -464,6 +500,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbTestBug, socket.NewTestBugHandler(testReplies))
 	mux.Register(socket.VerbRequestAnswer, socket.NewRequestAnswerHandler(testReplies))
 	mux.Register(socket.VerbRequestTest, socket.NewRequestTestHandler(testReplies))
+	mux.Register(socket.VerbRequestTestRetry, socket.NewRequestTestRetryHandler(testReplies))
 	mux.Register(socket.VerbRequestIssue, socket.NewRequestIssueHandler(testReplies))
 	mux.Register(socket.VerbRequestIssues, socket.NewRequestIssuesHandler(testReplies))
 	mux.Register(socket.VerbIssue, socket.NewIssueHandler(testReplies))
@@ -578,6 +615,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Starter:         starter,
 		Replies:         asks,
 		Tests:           prTest,
+		TestSlots:       testSlots,
 		Board:           board,
 		Usable:          profile.Usable,
 		AgtermWorkspace: registry.AgtermWorkspace,
@@ -651,20 +689,36 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Board:      board,
 	})
 	starter.ReviveStuck(ctx, served)
-	// a run session that makes no progress starts again from its transcript
 	stallWatch := usecase.NewStallWatch(usecase.StallWatchData{
 		Runs:           repository.NewRun(db),
-		Sessions:       agtermClient,
-		Processes:      proc.New(),
 		Steps:          steps,
 		Asks:           repository.NewAsk(db),
-		Starter:        starter,
-		ClaudeProjects: claudeProjects(),
-		Products:       served,
+		Inbox:          runInbox,
+		Control:        controlQueue,
+		Progress:       (transcript.Activity{ClaudeProjects: claudeProjects()}).Progress,
+		Waiting: func(run domain.Run) (bool, error) {
+			product, ok := served[run.ChannelID]
+			if !ok {
+				return false, fmt.Errorf("channel %s is not served", run.ChannelID)
+			}
+			for _, repo := range product.Repos {
+				review, err := reviews.State(run.IssueKey, repo.Name)
+				if errors.Is(err, domain.ErrNotFound) {
+					continue
+				}
+				if err != nil {
+					return false, fmt.Errorf("cannot check owner review wait: %w", err)
+				}
+				if review.Decision == "starting" || review.Decision == "open" {
+					return true, nil
+				}
+			}
+			return false, nil
+		},
 		Tick:           stallTick,
 		Quiet:          stallQuiet,
-		CPUBudget:      stallCPUBudget,
-		MaxRestarts:    stallMaxRestarts,
+		Recovery:       5 * time.Minute,
+		MaxNudges:      2,
 		Now:            timeNow,
 		Sleep:          sleepContext,
 	})
@@ -774,6 +828,14 @@ func (s *startingIntake) DecideTest(ctx context.Context, id int64, repo string) 
 	return intake.DecideTest(ctx, id, repo)
 }
 
+func (s *startingIntake) RetryFailedTest(ctx context.Context, originalTS, repo string) error {
+	intake := s.intake.Load()
+	if intake == nil {
+		return errIntakeStarting
+	}
+	return intake.RetryFailedTest(ctx, originalTS, repo)
+}
+
 func (s *startingIntake) DecideIssue(ctx context.Context, id int64, d usecase.IssueDecision) (domain.IntakeIssue, error) {
 	intake := s.intake.Load()
 	if intake == nil {
@@ -825,13 +887,7 @@ const (
 	testMarksTick = 5 * time.Second
 	// stallTick is the pause between two looks for run sessions that make no progress.
 	stallTick = time.Minute
-	// stallQuiet is how long a working run may show no change of its screen, its files and its cpu time before its
-	// session starts again.
-	stallQuiet = 30 * time.Minute
-	// stallCPUBudget is the cpu time the processes of a working run use in stallQuiet at least.
-	stallCPUBudget = 30 * time.Second
-	// stallMaxRestarts is how many restarts in a row with no progress come before the owner is asked.
-	stallMaxRestarts = 3
+	stallQuiet = 10 * time.Minute
 	// heardFile, in the settings folder, holds when the service last listened to Slack.
 	heardFile = "slack-heard"
 	// missedTick is the pause between two records of it.

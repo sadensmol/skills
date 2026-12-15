@@ -180,7 +180,7 @@ func (p *Poster) PRCard(ctx context.Context, channelID, threadTS string, c PRCar
 		return "", fmt.Errorf("cannot build the PR card of %s: %w", c.IssueKey, err)
 	}
 	opts := []slack.MsgOption{
-		slack.MsgOptionText(prCardLine(c), false),
+		slack.MsgOptionText(prCardFallback(c), false),
 		slack.MsgOptionBlocks(blocks...),
 		slack.MsgOptionDisableLinkUnfurl(),
 		slack.MsgOptionDisableMediaUnfurl(),
@@ -200,7 +200,7 @@ func (p *Poster) UpdatePRCard(ctx context.Context, channelID, ts string, c PRCar
 		return fmt.Errorf("cannot build the PR card of %s: %w", c.IssueKey, err)
 	}
 	if _, _, _, err := p.api.UpdateMessageContext(ctx, channelID, ts,
-		slack.MsgOptionText(prCardLine(c), false),
+		slack.MsgOptionText(prCardFallback(c), false),
 		slack.MsgOptionBlocks(blocks...),
 	); err != nil {
 		return fmt.Errorf("cannot update the PR card of %s in slack: %w", c.IssueKey, err)
@@ -214,6 +214,14 @@ func prCardLine(c PRCard) string {
 		line = fmt.Sprintf("<@%s> %s", c.UserID, line)
 	}
 	return line
+}
+
+func prCardFallback(c PRCard) string {
+	line := prCardLine(c)
+	if utf8.RuneCountInString(line) <= 4000 {
+		return line
+	}
+	return fmt.Sprintf("PR card. %s Full acceptance checklist in the message blocks.", Escape(c.State))
 }
 
 func prCardBlocks(c PRCard) ([]slack.Block, error) {

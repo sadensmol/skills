@@ -39,6 +39,58 @@ session (`autopilot-builder`, `autopilot-qa`, `autopilot-reviewer`), each starte
 continued for the whole run (`references/run.md`). The rows under the run session, one per
 problem or fix, are viewers with no agent behind them. Never use the task planner.
 
+**Monitor progress, not just session existence (MUST FOLLOW).** The control room owns the
+health of every active run, including its workers. Keep the service's periodic stall watch
+running. Handle its health alerts through `references/control-room.md` → *Run health*.
+Run coordinators handle health nudges through `references/run.md` → *Recover a stalled mission*.
+A delivered ping, changing status line or waiting process does not prove recovery.
+
+**Owner tests expire after one hour (MUST FOLLOW).** Every PR or default-branch test has
+one hour from its original start. The service stops it and releases its resources through
+the normal lifecycle without another approval. Restarting the service or showing another
+test card never extends that deadline. See `references/control-room.md` → *Test lifetime*.
+
+## Planning stays active (MUST FOLLOW)
+
+Never pause model-only planning in Claude Code or OpenCode for ordinary local memory or CPU pressure.
+Reserve no QA memory for it. Never queue it behind local builds, tests, proofs, or owner tests.
+Only a verified critical device emergency, such as imminent out-of-memory failure, permits a temporary planning pause.
+Record that emergency and resume planning when the critical condition clears.
+Before local execution, use native resource admission and record the actual execution phase (`references/run.md` → *Resource pause*).
+A local proof wait belongs to `qa`, never paused `planning`.
+
+## Scheduling order (MUST FOLLOW)
+
+Apply configured project priority first, then issue priority.
+Within equal priority, process the oldest eligible issue first by its tracker creation timestamp.
+Never substitute issue number, phase, QA state, run start, restart, or resume time for issue creation date.
+Fetch missing creation timestamps through the normal tracker path; record unavailable dates rather than claiming a guessed order.
+Pause or stop newer eligible local execution first; start or resume older eligible work first.
+A verified dependency, owner, or technical wait makes work unavailable; it does not change its priority.
+Preserve running proofs, owner-test protections, and the critical-only exception in *Planning stays active*.
+Use this order for admission, resource pauses, recovery, and every control-room choice of the next task.
+
+## Resolve dependencies and complete handoffs (MUST FOLLOW)
+
+Monitor every active session each minute and after completion, checkpoint, dependency, resource, or restart events.
+Follow each blocked task to its first actionable prerequisite. Record its cause, responsible actor, and exact release condition.
+Repair technical blockers through the control room; preserve real approval, proof, dependency, and resource guards.
+When a release condition clears, release the next eligible task through native admission in the same handling turn.
+A safe checkpoint must not leave both the yielding worker and its successor waiting for another reminder.
+Verify the same worker starts its saved step. A sent message or accepted queue entry is not that proof.
+If admission refuses, resolve its exact cause and next retry event; never leave a cleared dependency as an indefinite wait.
+Keep the fault open until actual continuation or a newly verified external wait explains it.
+Do not invent a read-only restriction from earlier assistant messages; follow current harness instructions and actual permission errors.
+
+## One-minute control-room heartbeat (MUST FOLLOW)
+
+Keep one native background reminder active beside the inbox waiter throughout control-room work.
+Every sixty seconds, its completion must wake this session with `AUTOPILOT_CONTROL_ROOM_HEARTBEAT`.
+Restart the reminder first, then inspect active runs and act on cleared handoffs or actionable blockers.
+Verify actual continuation or record the exact remaining cause; a heartbeat receipt is not progress.
+Preserve busy checks and notifying background jobs; never poll or restart them merely because the reminder fired.
+Follow `references/control-room.md` → *One-minute heartbeat* in both Claude Code and OpenCode.
+
 ## Pick the mode
 
 The arguments are the text after `/autopilot`, or the message that loaded this skill.
@@ -49,11 +101,14 @@ mode (empty, `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `pr-tes
 Say in one line: "Control-room verbs run only in the `auto main` session, not in a run
 worktree." Then stop and do nothing else.
 
+The same run-worktree restriction applies to `manual-policy-refresh`.
+
 | Arguments or message | Mode | Read |
 |---|---|---|
 | empty | control room: start | `references/control-room.md` → *Start* |
 | `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `priority <KEY> <level>`, `relate <KEY> <blocked-by\|related> <KEY>`, `project-priority [<project> <level>]`, `cancel <KEY>`, `resume <KEY>` | control room: verb | `references/control-room.md` → *Verbs* |
 | `pr-test <KEY> --repo <repo>`, `test-stop` | control room: test control | `references/control-room.md` → *PR preview and test stop* |
+| `manual-policy-refresh …` | control room: audited obligation-text correction | `references/testing.md` → *Source-bound obligation-text correction* |
 | `channel-post <project> --thread <ts> --file <path>` | control room: deliver a thread follow-up, including after run closure | `references/control-room.md` → *Deliver after a run ends* |
 | `local-review …`, `local-review-status …`, `local-review-check …`, `merge …`, `post-deploy`, `post-deploy-done …` | local review, approved publication, and durable follow-ups | `references/control-room.md` → *Local document review before GitHub* |
 | `remote [--harness claude\|opencode] [--size SIZE]`, or "start the remote on OpenCode" | remote box: check every step, fix what is missing, show `auto main` | `references/remote.md` → *Remote* |
@@ -66,10 +121,13 @@ worktree." Then stop and do nothing else.
 | `autopilot restarted <KEY>: continue the run` | run engine | `references/run.md` → *Inputs and setup*, step 9 |
 | `autopilot owner message on <KEY>: …` | run engine | `references/run.md` → *Owner message* |
 | `autopilot fault <KEY>: <text>` (a run's fault, from the inbox of `auto main`) | control room: fault | `references/control-room.md` → *Faults* |
+| `autopilot test expiry fault <repo>: …` (a default-branch test whose stop failed) | control room: fault | `references/control-room.md` → *Test lifetime*, then *Faults* |
+| `autopilot test startup fault <test>: …` (a requested test waiting for safe startup resources) | control room: fault | `references/control-room.md` → *PR preview and test stop*, then *Faults* |
 | `autopilot request <id> …` (from the inbox of `auto main`) | control room: request | `references/control-room.md` → *Requests* |
 | `autopilot test reply <id> …` (from the inbox of `auto main`) | control room: test reply | `references/control-room.md` → *Test replies* |
 | `control room: <text>; continue the run` (from a run session's inbox) | run engine | `references/run.md` → the step that sent the fault |
 | `autopilot inbox: lines wait for the control room …` | control room: start the inbox waiter | `references/control-room.md` → *Inbox* |
+| Native reminder completion containing `AUTOPILOT_CONTROL_ROOM_HEARTBEAT` | control room: mandatory minute check | `references/control-room.md` → *One-minute heartbeat* |
 | `autopilot inbox <KEY>: lines wait for this run …` | run engine: start the inbox waiter | `references/run.md` → *Inbox* |
 
 **No one types into a session (MUST FOLLOW).** Not the service, not a run, not a session

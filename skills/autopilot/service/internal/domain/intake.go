@@ -52,7 +52,22 @@ type IntakeRequest struct {
 	Issue     IntakeIssue
 	// TestRepo, when set, makes the message a test command of this repo: its thread collects bugs in Issue.
 	TestRepo string
+	ReplyThreadTS string
+	ReplyID int64
+	ReplyAcknowledged bool
+	ReplyAnswer string
+	ReplyCardTS string
+	ReplyCardText string
+	FixRequested FixAuthorization
 }
+
+type FixAuthorization int
+
+const (
+	FixNone FixAuthorization = iota
+	FixAutomatic
+	FixExplicit
+)
 
 // CollectsBugs reports whether an owner reply in the thread is a test reply: the message is a test command and no run
 // fixes its bugs yet. A command that found the device busy counts too: the owner may test the app that runs already.

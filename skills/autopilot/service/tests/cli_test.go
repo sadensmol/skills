@@ -25,6 +25,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/controller/cli"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/gh"
 	"github.com/sadensmol/autopilot/internal/repository"
 	"github.com/sadensmol/autopilot/internal/slackpost"
 	"github.com/sadensmol/autopilot/internal/usecase"
@@ -119,6 +120,74 @@ func (s *CLISuite) TestPingRoundTrip() {
 	s.Equal("pong", strings.TrimSpace(out))
 }
 
+func (s *CLISuite) TestFixtureAcceptanceCLIRequiresAnExplicitPinnedRequest() {
+	s.start(socket.HandlerFunc(func(_ context.Context, req socket.Request) socket.Response {
+		s.Equal(socket.VerbFixtureAccept, req.Verb)
+		s.Equal("ABC-1", req.Key)
+		s.Equal("repo", req.Repo)
+		s.Equal("after", req.SHA)
+		s.Equal("before", req.Before)
+		s.Equal("qa.json", req.QAAudit)
+		s.Equal("reviewer.json", req.ReviewerAudit)
+		return socket.Response{Output:"fixture-migration acceptance checkpoint"}
+	}))
+	code, out, errOut := s.viaEnv("fixture-accept", "ABC-1", "--repo", "repo", "--sha", "after", "--before", "before", "--qa-audit", "qa.json", "--reviewer-audit", "reviewer.json")
+	s.Equal(0, code, errOut)
+	s.Contains(out, "fixture-migration acceptance checkpoint")
+	code, _, _ = s.viaEnv("fixture-accept", "ABC-1", "--repo", "repo", "--sha", "after")
+	s.Equal(2, code)
+	code, _, _ = s.viaEnv("fixture-accept", "ABC-1", "--repo", "repo", "--sha", "after", "--before", "before", "--qa-audit", "qa.json", "--reviewer-audit", "reviewer.json", "--role", "qa")
+	s.Equal(2, code)
+}
+
+func (s *CLISuite) TestCardsReconcileNativeRoundTripForBothHarnesses() {
+	const key = domain.IssueKey("ABC-123")
+	const ts = "1700002000.000100"
+	const threadTS = "1700002000.000001"
+	runs := repository.NewRun(s.DB)
+	_, err := runs.Create(s.Ctx, domain.Run{IssueKey: key, ChannelID: "C1", ThreadTS: threadTS, RequestTS: threadTS, Phase: "done"}, s.Clock.Now())
+	s.Require().NoError(err)
+	s.Require().NoError(runs.SetPR(s.Ctx, key, "acme-api", prURL, s.Clock.Now()))
+	s.Require().NoError(runs.SetPRCard(s.Ctx, key, "acme-api", domain.PRCard{TS: ts, Text: "Complete manual acceptance obligations."}, s.Clock.Now()))
+	s.Require().NoError(runs.End(s.Ctx, key, s.Clock.Now()))
+	dir := s.T().TempDir()
+	s.T().Setenv("FAKE_GH_DIR", dir)
+	s.Require().NoError(os.WriteFile(filepath.Join(dir, "view-7.json"), []byte(`{"state":"MERGED"}`), 0o600))
+	bin, err := filepath.Abs(filepath.Join("testdata", "fake-gh.sh"))
+	s.Require().NoError(err)
+	fake := newCardReconciliationSlack(s.T(), []SlackPost{{Channel: "C1", TS: ts, ThreadTS: threadTS, Text: "Complete manual acceptance obligations.", Blocks: `[]`}})
+	cards := usecase.NewCardReconciliation(usecase.CardReconciliationData{
+		Runs: runs, Slack: slackpost.NewPoster(fake.API()), GH: gh.New(bin, time.Second), Guard: usecase.NewAsk(usecase.AskData{}), Now: s.Clock.Now,
+	})
+	mux := s.store()
+	mux.Register(socket.VerbCardsReconcile, socket.NewCardReconciliationHandler(cards))
+	s.start(mux)
+	for _, harness := range []string{"claude", "opencode"} {
+		var requestedBefore, receiptBefore, requestedAfter, receiptAfter string
+		s.Require().NoError(s.DB.QueryRowContext(s.Ctx, `SELECT COALESCE(cards_reconciliation_requested_at, ''), COALESCE(cards_reconciled_at, '') FROM run WHERE issue_key = ?`, key).Scan(&requestedBefore, &receiptBefore))
+		code, diagnostic, errOut := s.cliRun(map[string]string{"AUTOPILOT_SOCKET": s.sockPath, "AUTOPILOT_HARNESS": harness}, s.workspace, "cards-reconcile", string(key), "--diagnose")
+		s.Equal(cli.ExitOK, code, errOut)
+		s.Contains(diagnostic, "PR card 0: source=")
+		s.NotContains(diagnostic, "manual acceptance obligations")
+		s.Require().NoError(s.DB.QueryRowContext(s.Ctx, `SELECT COALESCE(cards_reconciliation_requested_at, ''), COALESCE(cards_reconciled_at, '') FROM run WHERE issue_key = ?`, key).Scan(&requestedAfter, &receiptAfter))
+		s.Equal(requestedBefore, requestedAfter)
+		s.Equal(receiptBefore, receiptAfter)
+		code, out, errOut := s.cliRun(map[string]string{"AUTOPILOT_SOCKET": s.sockPath, "AUTOPILOT_HARNESS": harness}, s.workspace, "cards-reconcile", string(key))
+		s.Equal(cli.ExitOK, code, errOut)
+		s.Contains(out, "1 cards; readback verified final states, zero action buttons, and complete retained text")
+		s.T().Logf("%s: %s", harness, strings.TrimSpace(out))
+		s.NotContains(out, "manual acceptance obligations")
+	}
+	code, out, errOut := s.cliRun(nil, filepath.Join(s.workspace, domain.RunsFolder, string(key)), "cards-reconcile", string(key))
+	s.Equal(cli.ExitError, code)
+	s.Empty(out)
+	s.Contains(errOut, "control room")
+	for _, args := range [][]string{{"cards-reconcile"}, {"cards-reconcile", "bad/key"}, {"cards-reconcile", string(key), "extra"}} {
+		code, _, _ := s.viaEnv(args...)
+		s.Equal(cli.ExitUsage, code)
+	}
+}
+
 func (s *CLISuite) TestBugCorrectionIsControlRoomOnlyAndBindsItsArguments() {
 	const source = "https://acme.slack.com/archives/CWIDGETS/p1700005000000200"
 	const reason = "Owner confirmed this was a question"
@@ -192,6 +261,40 @@ func (s *CLISuite) TestManualPolicyRefreshRoundTripAndRequiredReason() {
 	for _, extra := range [][]string{nil, {"--reason", " "}, {"--reason", reason, "--receipt", "stale"}} {
 		args := append([]string{socket.VerbManualPolicyRefresh, "ABC-123", "--repo", "docs-site", "--sha", sha}, extra...)
 		code, _, _ := s.viaEnv(args...)
+		s.Equal(cli.ExitUsage, code)
+	}
+}
+
+func (s *CLISuite) TestMixedManualScopeCorrectionKeepsBothHarnessControlRoomBoundary() {
+	mux := s.store()
+	var requests []socket.Request
+	mux.Register(socket.VerbManualPolicyRefresh, socket.HandlerFunc(func(_ context.Context, req socket.Request) socket.Response {
+		requests = append(requests, req)
+		return socket.Response{Output: "source-bound preview"}
+	}))
+	s.start(mux)
+	args := []string{"manual-policy-refresh", "ABC-123", "--repo", "acme-api", "--sha", strings.Repeat("a", 40), "--reason", "Explicit provenance adjudication",
+		"--owner-ask", "7", "--qa-proposal", "run/qa.md", "--corrections", "run/corrections.json"}
+	for _, harness := range []string{"claude", "opencode"} {
+		env := map[string]string{"AUTOPILOT_SOCKET": s.sockPath, "AUTOPILOT_HARNESS": harness}
+		code, _, errOut := s.cliRun(env, filepath.Join(s.workspace, domain.RunsFolder, "ABC-123", "acme-api"), args...)
+		s.Equal(cli.ExitError, code)
+		s.Contains(errOut, "control room")
+		s.Len(requests, 0)
+		code, out, errOut := s.cliRun(env, s.workspace, args...)
+		s.Equal(cli.ExitOK, code, errOut)
+		s.Contains(out, "source-bound preview")
+		last := requests[len(requests)-1]
+		s.Equal(int64(7), last.ID)
+		s.Equal("run/qa.md", last.QAAudit)
+		s.Equal("run/corrections.json", last.File)
+		requests = nil
+	}
+	for _, suffix := range [][]string{
+		{"--owner-ask", "7"}, {"--owner-ask", "0", "--qa-proposal", "run/qa.md", "--corrections", "run/patch.json"},
+		{"--qa-proposal", "run/qa.md", "--corrections", "run/patch.json"},
+	} {
+		code, _, _ := s.viaEnv(append(args[:8:8], suffix...)...)
 		s.Equal(cli.ExitUsage, code)
 	}
 }

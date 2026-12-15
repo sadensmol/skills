@@ -172,6 +172,85 @@ started again): start it. The service types that wake line only when its
 input box is empty and the control room is idle, or busy for 3 minutes, at most once in 5 minutes. The only other
 thing it types is `/compact` (*A small session*).
 
+## One-minute heartbeat (MUST FOLLOW)
+
+On entry or restart, start this one-shot timer through the harness's native background-shell capability:
+
+```bash
+python3 -c 'import threading; threading.Event().wait(60); print("AUTOPILOT_CONTROL_ROOM_HEARTBEAT: ACT NOW. Restart the reminder, check every active session, resolve cleared handoffs and actionable blockers, and verify real worker progress.")'
+```
+
+Keep exactly one timer and one independent inbox waiter. Record their current native job IDs.
+Its native completion notification wakes the control room without typing into the owner's input or posting to Slack.
+When it fires, restart the timer immediately, then apply *Run health* and *Dependency resolution and handoff closure*.
+Check actual pending commands, completed checkpoints, dependency release conditions and verified worker activity.
+Release cleared holds in the same handling turn and verify the same worker starts, or resolve the precise admission refusal.
+Do not answer the reminder with only an acknowledgement, status explanation, or unsupported mode claim.
+Preserve legitimate owner approvals, running work, and the critical-only planning exception.
+An already-running notified test or repair stays pending until its own completion; do not poll it for this timer.
+Record the bounded check and concrete action or remaining verified wait in private scratch; send owner updates only when useful.
+After compaction or restoration, recover the recorded job IDs before starting another timer.
+If the actual background capability fails, record its exact error and repair the monitor; never silently omit the next minute.
+
+## Run health (MUST FOLLOW)
+
+The service checks every active run periodically, even when this session waits for inbox
+messages. Keep that watcher enabled in both harnesses. Do not depend on an owner asking for
+status. At startup, after a service upgrade, and after a stall alert, audit all active runs:
+
+The scan runs each minute. Ten minutes without meaningful progress triggers a native inbox
+nudge. Two attempts, five minutes apart, precede control-room escalation. Unchanged native
+shell records trigger a read-only liveness audit after thirty minutes; they never justify
+killing a command. Unresolved faults receive reminders at least thirty minutes apart;
+failed delivery retries use the recovery cooldown. Meaningful progress or a verified valid
+wait resolves the fault, not inbox receipt. Active service proofs and valid pauses keep their existing protection.
+The service logs each scan's active, inspected and per-run checked/waiting/failed states.
+
+1. Read `autopilot runs`. Match each run to its recorded session id, phase and pause reason.
+   Read its run log and current mission report. Check worker activity through the calling
+   harness's native state. Sidebar viewer rows are not workers.
+   Review available work using `SKILL.md` → *Scheduling order*: higher priority first, then the tracker issue creation timestamp.
+   Fetch missing dates through the normal tracker path; never use issue numbers or run-start timestamps as substitutes.
+   Verify exclusions for dependencies, owner decisions, technical waits and protected running work before choosing the next task.
+   Never promote a newer task because it reached QA or another phase first.
+2. Distinguish real progress from a valid wait. A running proof, owner test, resource pause,
+   dependency, open product question or owner PR approval is a wait with a named cause.
+   Never restart it merely because it is old. Confirm the cause still exists.
+   Apply `SKILL.md` → *Planning stays active*: an ordinary resource pause is not valid for model-only planning.
+   Record critical-emergency evidence before accepting a planning pause; otherwise repair it through the normal service lifecycle.
+   Keep actual local proof waits in `qa`, with their original admission order and evidence.
+3. For a working run with no meaningful progress, send one `autopilot tell <KEY>` health
+   nudge. Name the stale mission and its evidence. Require the coordinator to reconcile its
+   report, continue the same worker when safe, and record the next step. Do not type into
+   sessions, launch a duplicate worker, or kill a running proof or test.
+4. Confirm recovery through a completed mission report, resumed worker action or a real
+    phase transition. Delivery of the nudge, inbox reads, UI animation, elapsed counters,
+    status statistics, acknowledgments in the run log and idle harness CPU are not recovery. Do not repeatedly ping a busy
+    worker. Let the periodic watcher enforce its cooldown and escalate an unanswered nudge.
+5. Handle failed recovery as a fault. Read the evidence, fix the cause, and confirm that the
+    run proceeds. Never leave an unconfirmed recovery waiting only for a lost notification.
+
+Keep an escalation open until meaningful progress or a verified valid wait resolves it.
+Taking its inbox line does not resolve it. Record the failed step and the next bounded
+check; inspect actual child processes when native shell records outlive an interruption.
+
+Record audit results and recovery evidence in local workspace scratch. Keep private run
+identifiers out of the public skill source. Report only the requested results to the owner.
+
+### Dependency resolution and handoff closure (MUST FOLLOW)
+
+Apply `SKILL.md` → *Resolve dependencies and complete handoffs* to every active session, including valid waits.
+For each dependency, inspect its prerequisite and identify the next available action, actor, and exact pending command.
+Track approval, implementation, proof, resource, and control-room waits separately; a phase label alone explains none of them.
+Read completion and checkpoint evidence before accepting a handoff as safe; preserve actual busy workers and tests.
+When that evidence clears a control-room hold, send the explicit release during the same event handling.
+Do not wait for another health alert or owner complaint. Native resource admission still controls local execution.
+Verify a resumed command, native worker action, or completed mission; a release receipt alone does not close the handoff.
+If a released command refuses before reaching admission, repair that queueing fault instead of waiting for an impossible wake.
+Recheck dependents immediately after a verified merge or prerequisite completion, using their actual release requirements.
+Preserve same-worker continuity, original proofs, owner approvals, and real main-merge requirements throughout.
+On a genuine permission denial, record the exact command and error; never replace available actions with an assumed mode restriction.
+
 ## A small session (MUST FOLLOW)
 
 A finished request or fault never stays in this session for the next one. When this session waits
@@ -189,6 +268,10 @@ code or the rule, see the new test pass, run `make test`, rebuild, restart the s
 run. Then report what was wrong and what you changed. Never ask the owner whether to fix a
 fault, and never answer a run's question for it: fix the rule that made it ask. Only the
 ask rule of `run.md` (*Ask the owner*) names what still needs the owner.
+
+Keep a repair worker's objective and report obligation when adding context or preferences.
+An acknowledgement does not finish the repair. Integrate all concurrent source edits before
+the final suite; unset caller harness overrides and verify an unchanged source fingerprint.
 
 A run reports a fault it cannot fix with `autopilot fault <KEY> "<what fails>; proof: …;
 fix: …"`, and the line `autopilot fault <KEY>: …` reaches this session through the inbox.
@@ -280,8 +363,8 @@ additions of `request-duplicate` and `test-duplicate`, and every line in this se
      card must show the repo's `trycloudflare.com` tunnel. After `request-test`, read the `test of <repo> … is up at
      <url>` line of the service log. A `localhost` or other box-only address there is a fault: the tunnel of that
      repo did not open (`supervise.log`: `cannot open the tunnel of <repo>`). The service retries every tunnel
-     until it opens; when it still has none, fix the cause, restart the service (*Restart*), then reopen the
-     owner's message (`request-reopen`, step 8) and start the test again on the tunnel. Never post a link you did
+      until it opens; when it still has none, fix the cause through the guarded lifecycle.
+      Use *Retry a failed owner test* for an actual failed attempt. Never post a link you did
      not open first, and never stop or start the owner's test by hand.
 6. Work: follow *Work requests* below. Only work creates an issue.
 7. Not clear: ask the owner one short question with `autopilot request-answer <id> "<question>"`, for example
@@ -370,6 +453,8 @@ of the project (`autopilot runs`, `request-issues`, `autopilot issue <KEY>` for 
   for it now, or `main` is broken. `high`: another issue waits for it, or it is a bug that the owner hits. `medium`:
   other work. `low`: the owner says that it can wait. The owner's own words win. An issue that waits has no run: set
   its priority after it starts.
+- Within equal project and issue priority, use `SKILL.md` → *Scheduling order*: oldest eligible task first, irrespective of phase.
+  Pause newer eligible local execution first and start or resume older eligible work first.
 - `autopilot relate <KEY> blocked-by <KEY>` corrects an issue that waits already. A run that works goes on: never
   stop it to change the order.
 - A blocker that ends, or an issue that is canceled, changes the plan too: look again.
@@ -388,6 +473,19 @@ Example: "add Russian, including Russian voice; voice is a separate task, run th
 ABC-94`. Never answer "reply go when ABC-94 is merged".
 
 ## Test replies (MUST FOLLOW)
+
+Answer reported failures promptly in the original chat. Do not delay the answer while
+investigating unrelated work. The service's receipt acknowledgement is not the substantive
+answer: record each bug or answer each question through the native decision commands.
+Process every pending report in a thread before its queued Fix starts. Pending reports
+and Fix authorization survive restart; replay must not discard a second finding.
+Never say that no bug exists while the owner's reports await classification. Never ask
+the owner to repeat a message that the service already holds. A failed delivery stays
+pending, and an unrelated thread must still make progress.
+
+Automatic fixes wait while an owner test is active. Only an explicit Fix, stop or
+replacement request, or the one-hour expiry, authorizes ending that test. Retain each
+original source quote and link in its bug entry before changing the thread to a run.
 
 The thread of an owner's `test` message (`feed.md` → *Test the default branch*) holds questions and bugs. The
 service hands each reply other than `fix` to this session's inbox as one line: `autopilot test reply <id> in the test of
@@ -434,12 +532,14 @@ Run each verb from this session only. Never run a control-room verb from a run w
 | `project-priority [<project> <level>]` | `autopilot project-priority` lists each project with its priority; `autopilot project-priority <project> <highest\|high\|normal\|low>` sets one in its project file and lists them all. `<project>` is the project's Slack channel. Use it when the owner asks to see or change a project priority. Report its answer. |
 | `logs` | Show the last 40 lines of `<settings>/supervise.log` (or the number the owner gives). |
 | `start <KEY>` | `autopilot start <KEY>` starts a run on an existing issue with no Slack message of the owner. The service finds the project by the issue's team and Linear project, posts `▶️ <KEY> <title>: started from the control room.` in the project's channel and runs the issue in that line's thread. Use it when the owner asks a session to hand an issue to autopilot. A key that runs or ran already is refused. A start ends the wait of a waiting issue (*Work requests*). Report its answer. |
-| `priority <KEY> <level>` | `autopilot priority <KEY> <urgent\|high\|medium\|low\|none>` sets the Linear priority of a run's issue and of the run at once. When memory is short, the waiting QA steps go in order of project priority, then this issue priority (urgent, high, medium, low, then none), then the oldest run. The service also copies the Linear priority of every run each minute, so a priority the owner sets in Linear counts too. Use it when the owner asks to prioritize an issue, or to start a waiting run now. Report its answer. Never kill the processes of a gate or red proof to free the device: a signal makes the tool end with no result, and the run loses the step. |
+| `priority <KEY> <level>` | `autopilot priority <KEY> <urgent\|high\|medium\|low\|none>` sets the Linear priority of a run's issue and of the run at once. Waiting execution follows project priority, issue priority (urgent, high, medium, low, then none), then tracker issue creation timestamp, oldest first. Never substitute phase, issue number or run-start time. The service also copies the Linear priority of every run each minute, so a priority the owner sets in Linear counts too. Use it when the owner asks to prioritize an issue, or to start a waiting run now. Report its answer. Never kill the processes of a gate or red proof to free the device: a signal makes the tool end with no result, and the run loses the step. |
 | `relate <KEY> <blocked-by\|related> <KEY>` | `autopilot relate …` marks the relation of two issues in Linear (*Order the tasks*). It refuses two issues that would wait for each other. Report its answer. |
 | `cancel <KEY>` | `autopilot cancel <KEY>`. The service cancels the issue, closes the run's sessions and keeps the worktree. Report its answer. |
 | `resume <KEY>` | See *Resume a blocked run*. |
 | `pr-test <KEY> --repo <repo>` | Start the registered, open PR head through the service. See *PR preview and test stop*. |
 | `test-stop` | Stop the current owner's test through the service and release its device slot. See *PR preview and test stop*. |
+| `cards-reconcile <KEY>` | Repair stored cards of an ended run through the service. Verify readback; do not reopen the issue or run. See *Ended-run card repair*. |
+| `manual-policy-refresh …` | Follow `testing.md` → *Source-bound obligation-text correction*. Use an existing answered owner source, exact QA proposal, preview/apply receipt and fresh gate; never rewrite stored proof directly. |
 | `stop` | See *Stop*. |
 | `restart` | Rebuild the binary when it is old (`make build`), then `autopilot restart`. It refuses while the owner tests an app of this workspace on the device, since `serve` would stop the test: report it and restart after the test ends. It waits until each owner message that is read now and each open test reply has its answer, because a restart loses them: answer them first. It also waits until no red proof or gate runs and starts none meanwhile, then `serve` exits and the supervisor starts the new binary at once. Wait for `autopilot ping`, then report. A `serve` that answers `unknown verb "restart"` predates the verb: use *Stop*, then *Start* from step 5. |
 
@@ -447,13 +547,22 @@ Run each verb from this session only. Never run a control-room verb from a run w
 
 Both Claude Code and OpenCode use the same native CLI and service-owned tester:
 
+**An owner test request comes first.** Defer other local development and QA execution as needed to
+make room. Keep model-only planning active under `SKILL.md` → *Planning stays active*.
+Preserve files and checkpoints, but do not make the owner wait for that
+work or ask them to stop infrastructure. Start the requested test, verify its actual
+public app address, then deliver the working link. A failed start is unfinished
+control-room work: repair the cause and retry under the existing owner authorization.
+Do not report mere request acceptance as a running test. Resume deferred local execution only when
+it can coexist with the requested test or after that test ends.
+
 ```bash
 autopilot test-stop
 autopilot pr-test <KEY> --repo <repo>
 ```
 
-Run these only from the control room, outside `.autopilot-runs`. Use `test-stop` only
-after an explicit owner stop/replacement request. It calls `StopCurrent`, including for
+Run these only from the control room, outside `.autopilot-runs`. Use `test-stop` after
+an explicit owner stop/replacement request, or to enforce the one-hour maximum below. It calls `StopCurrent`, including for
 a restored default-branch test. A failed stop keeps the slot and the restart guard.
 An empty slot returns `no test holds the device slot`; repeating a stop is safe.
 Never run the recipe, kill the app processes, delete the slot file or bypass the restart guard.
@@ -478,6 +587,64 @@ releases the slot after success, and closes persisted cards. It refuses incomple
 Keep the restart guard. A refusal names a real bootstrap blocker; never remove the slot or kill app processes by hand.
 No new Slack scope or harness permission is needed.
 
+### Test lifetime
+
+Every owner-test stack expires one hour after its original start. This includes PR
+previews, default-branch tests, automatic tests and tests still building or starting.
+The service enforces the deadline in Claude Code and OpenCode without asking again.
+Service restarts, restored sessions, repeated cards and reused test requests cannot
+renew the original deadline. Expired saved tests stop instead of starting again.
+
+Use the normal stop lifecycle: stop the actual stack, close its cards and test markers,
+then release its device reservation so queued development can resume. A failed stop keeps
+the slot and restart guard, retries safely and escalates; never delete the reservation or
+claim that the stack stopped without proof. This rule does not cancel running QA gates,
+red proofs or local article-review pages.
+
+### Retry a failed owner test
+
+```bash
+autopilot request-test-retry <original-owner-message-ts> <repo>
+```
+
+Use the actual original Slack message timestamp, not a closed intake id or another thread.
+The service loads its persisted authorization and attempt state; it accepts only FAILED
+attempts within their original one-hour deadline. It preserves the thread, source and start.
+An accepted retry is asynchronous, not a ready app; verify the public app and requested version.
+Repeated retry requests reuse that attempt. Never pass a start time, reopen an old status
+message, replace an active test or restart a stopped/expired test to work around a refusal.
+Legacy failures without trusted attempt history fail closed. Report that specific blocker;
+do not manufacture new authorization or renew the deadline.
+
+### Measured memory budgets
+
+Measure the application's owned processes separately from build/startup and QA. Use
+process-scoped PSS where available; label RSS, shared pages and swapped memory correctly.
+Host free-memory changes include unrelated work and cannot establish an application's use.
+Record the source revision, command, phase, duration and sampled peak for each measurement.
+Keep QA figures explicit about coordinator and worker memory included in their scope.
+
+A small steady server does not prove a small compiler or QA peak. Keep conservative
+startup and QA admission until those peaks have real evidence. After startup succeeds,
+use the separately measured runtime budget instead of holding the build peak indefinitely.
+Rebaseline contaminated historical figures only after correcting attribution and measuring
+the applicable phase. Keep workspace numbers in the private registry, never this skill.
+The private repo keys `test_startup_memory_mb` and `test_runtime_memory_mb` hold separate
+phase measurements. `test_memory_mb` remains the legacy conservative fallback. Do not
+copy a server-only measurement into startup or QA. Runtime admission requires confirmed
+test readiness and a readable live process scope, including after service restoration.
+
+### Ended-run card repair
+
+`autopilot cards-reconcile <KEY>` reads the stored card locations and real PR state,
+removes obsolete actions, and verifies Slack readback with the complete retained details.
+It applies to ended runs, without changing their issue state, approvals or merge history.
+Use `autopilot cards-reconcile <KEY> --diagnose` for a read-only block-size/type summary
+before repair. It changes neither cards nor reconciliation markers and prints no card text.
+Treat a failed readback as pending repair, not success. Automatic retries process bounded
+batches after watching current PRs. Historical cards remain untouched unless explicitly
+requested; only successful readback creates a reconciliation receipt.
+
 ### Deliver after a run ends
 
 Completion does not cancel a promised follow-up. A request for that follow-up is not a product bug.
@@ -499,6 +666,12 @@ Use the repo's private registry policy, for example:
 "review": {"mode": "local", "paths": ["content/posts/"], "asset_root": "static", "port": 19432},
 "post_deploy": {"handoff": "article-write"}
 ```
+
+The service derives approval applicability from the verified changed scope against the
+default branch. Protected document changes, referenced assets and configured asset-root
+changes keep current-content approval. Maintenance outside that scope needs no article approval. Mixed changes stay
+protected; missing diff evidence is an error, never an exemption. Do not disable the policy
+or fabricate a review to unblock unrelated maintenance.
 
 Start the actual local file at its clean local revision. No pushed branch, PR, or running PR test is required:
 

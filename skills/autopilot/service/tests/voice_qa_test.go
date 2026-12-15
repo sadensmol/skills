@@ -177,9 +177,9 @@ func (s *IntakeTestSuite) TestVoice_VoiceReplyInATestThreadThatCannotBeTranscrib
 
 	s.Empty(s.handedReplies())
 	posts := s.plainPosts()
-	s.Require().Len(posts, 1)
-	s.Equal(testThreadTS, posts[0].ThreadTS)
-	s.Contains(posts[0].Text, "model file is corrupt")
+	s.Require().Len(posts, 2)
+	s.Equal(testThreadTS, posts[1].ThreadTS)
+	s.Contains(posts[1].Text, "model file is corrupt")
 	s.Empty(s.created)
 }
 

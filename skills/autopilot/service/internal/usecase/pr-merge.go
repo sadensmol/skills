@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -38,6 +39,7 @@ type IPRMergeSlack interface {
 }
 
 type PRMergeData struct {
+	FixtureCheck func(context.Context, domain.IssueKey, string, string) error
 	GH IPRMergeGit
 	// OwnerID is mentioned on the PR card, as when it was posted.
 	OwnerID string
@@ -128,6 +130,13 @@ func (m *PRMerge) Request(ctx context.Context, key domain.IssueKey, name, sha st
 // MergeRepo merges the PR of a repo of an active run, as a click on its Merge button does: its card, when it has
 // one, shows the merge. Auto merge calls it when the PR is ready, with no card.
 func (m *PRMerge) MergeRepo(ctx context.Context, run domain.Run, repo domain.RunRepo) error {
+	if m.d.FixtureCheck != nil {
+		pr, err := m.d.GH.View(ctx, repo.PRURL)
+		if err != nil { return fmt.Errorf("cannot verify fixture merge head: %w", err) }
+		if repo.MergeWantedSHA != "" && repo.MergeWantedSHA != pr.HeadRefOID { return errors.New("fixture merge head changed after authorization") }
+		if err := m.d.FixtureCheck(ctx, run.IssueKey, repo.Repo, pr.HeadRefOID); err != nil { return err }
+		repo.MergeWantedSHA = pr.HeadRefOID
+	}
 	if m.d.Reviews != nil && m.d.Reviews.Enabled(run, repo.Repo) {
 		pr, err := m.d.GH.View(ctx, repo.PRURL)
 		if err != nil {
@@ -147,7 +156,7 @@ func (m *PRMerge) MergeRepo(ctx context.Context, run domain.Run, repo domain.Run
 		}
 		repo.MergeWantedSHA = pr.HeadRefOID
 	}
-	cards := prCards{slack: m.d.Slack, ownerID: m.d.OwnerID, testPages: m.d.TestPages}
+	cards := prCards{slack: m.d.Slack, ownerID: m.d.OwnerID, testPages: m.d.TestPages, runs: m.d.Runs, gh: m.d.GH}
 	cards.redraw(ctx, run, repo, prCardMerging, "")
 	prURL := repo.PRURL
 	ref, err := gh.ParsePRURL(prURL)
@@ -201,7 +210,30 @@ func (m *PRMerge) RefreshCards(ctx context.Context) error {
 			if repo.PRURL == "" || (repo.Watch.State != "" && repo.Watch.State != prOpen) {
 				continue
 			}
-			cards.redraw(ctx, run, repo, "", "")
+			if m.d.GH == nil {
+				return errors.New("cannot refresh PR controls without a GitHub state reader")
+			}
+			pr, err := m.d.GH.View(ctx, repo.PRURL)
+			if err != nil {
+				return fmt.Errorf("cannot verify the PR state before refreshing its controls: %w", err)
+			}
+			state := ""
+			switch strings.ToLower(pr.State) {
+			case prOpen:
+			case prMerged:
+				state = prCardMerged
+			case prClosed:
+				state = prCardClosed
+			default:
+				return errors.New("cannot refresh controls for an unknown PR state")
+			}
+			current, err := m.d.Runs.FindByKey(ctx, run.IssueKey)
+			if err != nil {
+				return fmt.Errorf("cannot verify the run before refreshing its controls: %w", err)
+			}
+			if err := cards.update(ctx, current, repo, state, ""); err != nil {
+				return fmt.Errorf("cannot refresh the PR card: %w", err)
+			}
 		}
 	}
 	return nil

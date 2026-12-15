@@ -120,6 +120,16 @@ canceled, or whose fix runs already, does nothing and says so on the card. From 
 
 ## Status board
 
+Merged, closed and ended runs must not retain actionable Merge or Test controls.
+Keep their review details available when shortening a Slack control card. If Slack rejects
+an update, retain a retryable repair path; never reopen completed work merely to refresh
+its message. Reconciliation must use the real PR state and preserve issue and approval state.
+
+PR and default-branch test stacks have a one-hour maximum lifetime, including automatic
+tests and startup time. The service stops them through the normal lifecycle when time
+runs out. Reopening a card or restarting the service never extends the original deadline.
+This limit releases the test's device reservation; QA proofs keep their own time limits.
+
 An owner's top-level message `status` (or `@autopilot status`) in `#<project>` gets one reply in its thread: the
 status board of that project. It goes to no control room and changes no run. The board has these parts:
 
@@ -134,6 +144,9 @@ status board of that project. It goes to no control room and changes no run. The
   and an urgent or high priority are shown too.
 
 - **Waiting issues** stand under **In progress** too, with the issues they wait for.
+
+Apply `SKILL.md` → *Planning stays active*: show model-only planning as active except during a verified critical device emergency.
+Show queued local proofs under `qa`; never present their memory wait as paused planning.
 
 Every task shows about how long it still takes until it is live, such as `about 40m left`. The service takes it from
 the latest finished runs of the project: how long they took from the same phase to the end. A run that waits shows the

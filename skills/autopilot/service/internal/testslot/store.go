@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/sadensmol/autopilot/internal/domain"
 )
@@ -37,6 +38,9 @@ func (s *Store) Claim(slot domain.TestSlot) (domain.TestSlot, bool, error) {
 		if err != nil || ok {
 			holder = current
 			return err
+		}
+		if slot.AttemptID != "" {
+			if err := s.writeAttempt(domain.TestAttempt{Slot: slot, State: domain.TestAttemptStarting}); err != nil { return err }
 		}
 		if err := s.write(slot); err != nil {
 			return err
@@ -69,6 +73,13 @@ func (s *Store) Save(slot domain.TestSlot) error {
 		if err != nil || !ok || !current.SameTest(slot) {
 			return err
 		}
+		slot.At = current.At
+		if current.AttemptID != "" {
+			if slot.AttemptID != "" && slot.AttemptID != current.AttemptID || slot.CardChannel != current.CardChannel {
+				return errors.New("cannot change an owner-test attempt identity or source")
+			}
+			slot.AttemptID = current.AttemptID
+		}
 		return s.write(slot)
 	})
 }
@@ -92,6 +103,13 @@ func (s *Store) Release(workspace string, key domain.IssueKey, repo string) erro
 		if err != nil || !ok || !current.Of(workspace, key, repo) {
 			return err
 		}
+		if current.AttemptID != "" {
+			a, found, err := s.readAttempt(current)
+			if err != nil { return err }
+			if !found || a.Slot.AttemptID != current.AttemptID || (a.State != domain.TestAttemptFailed && a.State != domain.TestAttemptUserStopped && a.State != domain.TestAttemptExpired) {
+				return errors.New("owner-test terminal state must persist before releasing its slot")
+			}
+		}
 		if err := os.Remove(filepath.Join(s.dir, slotFile)); err != nil {
 			return fmt.Errorf("cannot free the test slot: %w", err)
 		}
@@ -108,8 +126,18 @@ func (s *Store) read() (domain.TestSlot, bool, error) {
 		return domain.TestSlot{}, false, fmt.Errorf("cannot read the test slot: %w", err)
 	}
 	var slot domain.TestSlot
-	if err := json.Unmarshal(raw, &slot); err != nil {
+	type storedSlot domain.TestSlot
+	decoded := struct {
+		*storedSlot
+		At json.RawMessage
+	}{storedSlot: (*storedSlot)(&slot)}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
 		return domain.TestSlot{}, false, fmt.Errorf("cannot decode the test slot %s: %w", filepath.Join(s.dir, slotFile), err)
+	}
+	if len(decoded.At) != 0 {
+		if err := json.Unmarshal(decoded.At, &slot.At); err != nil {
+			slot.At = time.Time{}
+		}
 	}
 	return slot, true, nil
 }

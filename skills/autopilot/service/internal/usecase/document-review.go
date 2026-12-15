@@ -68,7 +68,7 @@ func (r *DocumentReviews) Enabled(run domain.Run, name string) bool {
 	project, ok := r.d.Registry.Project(run.Product)
 	if !ok { return false }
 	repo, ok := project.Repo(name)
-	return ok && repo.Review.Enabled()
+	return ok && (repo.Review.Enabled() || repo.Review.Mode == "local")
 }
 
 func (r *DocumentReviews) Start(ctx context.Context, key domain.IssueKey, name string) (domain.DocumentReview, error) {
@@ -423,12 +423,12 @@ func (r *DocumentReviews) Prepare(ctx context.Context, run domain.Run, repo doma
 	if err != nil { return true, err }
 	configured, ok := project.Repo(repo.Repo)
 	if !ok { return true, errors.New("review repo is outside the project") }
-	if !configured.Review.Enabled() { return false, nil }
 	if configured.Review.Mode == "local" {
-		if err := r.RequireLocal(ctx, run.IssueKey, repo.Repo, head); err != nil { return true, err }
+		if err := r.Require(ctx, run, repo, head); err != nil { return true, err }
 		if err := r.d.GH.SetDocumentReviewStatus(ctx, repo.PRURL, head, "success"); err != nil { return true, err }
 		return false, nil
 	}
+	if !configured.Review.Enabled() { return false, nil }
 	files, err := r.requiredFiles(ctx, configured, repo.PRURL)
 	if err != nil { return true, err }
 	state := "pending"
@@ -446,10 +446,26 @@ func (r *DocumentReviews) Require(ctx context.Context, run domain.Run, repo doma
 	if !ok {
 		return errors.New("cannot authorize review for a repo outside the project")
 	}
+	if configured.Review.Mode == "local" {
+		current, policy, checkout, sha, err := r.localTarget(ctx, run.IssueKey, repo.Repo, head)
+		if err != nil {
+			return err
+		}
+		if r.d.GH == nil {
+			return errors.New("cannot verify local publication scope without the PR reader")
+		}
+		pr, err := r.d.GH.View(ctx, repo.PRURL)
+		if err != nil {
+			return fmt.Errorf("cannot pin local publication scope: %w", err)
+		}
+		if pr.State != "OPEN" || pr.HeadRefOID != sha || pr.BaseRefName != policy.DefaultBranch || pr.BaseRefOID == "" {
+			return errors.New("local publication requires the current open PR head and configured base branch")
+		}
+		return r.requireLocalScope(ctx, localReviewScopeData{Run: current, Repo: policy, Checkout: checkout, Head: sha, Base: pr.BaseRefOID})
+	}
 	if !configured.Review.Enabled() {
 		return nil
 	}
-	if configured.Review.Mode == "local" { return r.RequireLocal(ctx, run.IssueKey, repo.Repo, head) }
 	files, err := r.requiredFiles(ctx, configured, repo.PRURL)
 	if err != nil {
 		return err

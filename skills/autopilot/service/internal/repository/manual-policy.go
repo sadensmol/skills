@@ -2,6 +2,7 @@ package repository
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,19 @@ type ManualPolicy struct {
 
 func NewManualPolicy(dir string) *ManualPolicy {
 	return &ManualPolicy{dir: dir}
+}
+
+func (s *ManualPolicy) Load(receipt string) (domain.ManualPolicyAudit, error) {
+	if raw, err := hex.DecodeString(receipt); err != nil || len(raw) != 32 { return domain.ManualPolicyAudit{}, errors.New("invalid scope audit receipt") }
+	body, err := os.ReadFile(filepath.Join(s.dir, fmt.Sprintf("%s.json", receipt)))
+	if err != nil { return domain.ManualPolicyAudit{}, fmt.Errorf("cannot read immutable scope preview: %w", err) }
+	var audit domain.ManualPolicyAudit
+	if err := json.Unmarshal(body, &audit); err != nil { return domain.ManualPolicyAudit{}, fmt.Errorf("cannot decode scope preview: %w", err) }
+	if audit.Receipt != receipt { return domain.ManualPolicyAudit{}, errors.New("scope preview receipt mismatch") }
+	change, err := json.Marshal(audit.Change)
+	if err != nil { return domain.ManualPolicyAudit{}, fmt.Errorf("cannot verify scope preview binding: %w", err) }
+	if fmt.Sprintf("%x", sha256.Sum256(change)) != receipt { return domain.ManualPolicyAudit{}, errors.New("scope preview contents do not match their receipt") }
+	return audit, nil
 }
 
 func (s *ManualPolicy) Save(audit domain.ManualPolicyAudit) (string, error) {

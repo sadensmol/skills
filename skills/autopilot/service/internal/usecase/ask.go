@@ -116,6 +116,15 @@ func (a *Ask) LockRun(key domain.IssueKey) func() {
 	return a.lockRun(key)
 }
 
+func (a *Ask) TryLockRun(key domain.IssueKey) (func(), bool) {
+	m, _ := a.locks.LoadOrStore(key, &sync.Mutex{})
+	mu := m.(*sync.Mutex)
+	if !mu.TryLock() {
+		return nil, false
+	}
+	return mu.Unlock, true
+}
+
 func NewAsk(d AskData) *Ask {
 	return &Ask{d: d}
 }

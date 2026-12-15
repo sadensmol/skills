@@ -361,6 +361,27 @@ func (s *StartRunTestSuite) TestStart_MakesOneWorktreePerRepoOnTheLinearBranch()
 	s.DirExists(filepath.Join(s.base(), "run"))
 }
 
+func (s *StartRunTestSuite) TestIssueCreatedAtComesFromTrackerOnStartForBothHarnesses() {
+	created := s.Clock.Now().Add(-96*time.Hour).Add(123456789*time.Nanosecond)
+	s.linear.On("IssueByKey", func(vars map[string]any) LinearReply {
+		return LinearReply{Data:map[string]any{"issue":map[string]any{
+			"id":"iss-1", "identifier":vars["id"], "branchName":"kim/acm-7-add-a-health-endpoint",
+			"createdAt":created.Format(time.RFC3339Nano),
+		}}}
+	})
+	for _, harness := range []string{"claude", "opencode"} {
+		s.Run(harness, func() {
+			s.T().Setenv("AUTOPILOT_HARNESS", harness)
+			s.Require().NoError(s.start())
+			run := s.stored()
+			s.Equal(created, run.IssueCreatedAt)
+			s.Equal(s.run.CreatedAt, run.CreatedAt)
+			s.NotEqual(run.CreatedAt, run.IssueCreatedAt)
+			s.Equal(s.run.Phase, run.Phase)
+		})
+	}
+}
+
 func (s *StartRunTestSuite) TestStart_WritesIssueMdVerbatim() {
 	s.Require().NoError(s.start())
 
@@ -906,6 +927,48 @@ func (s *StartRunTestSuite) TestRevive_OpenCodeRunWithASession_ResumesItAndPutsT
 	s.Equal([]string{restartLine}, inboxLines(s.T(), s.base()))
 }
 
+func (s *StartRunTestSuite) TestRevivePreservesTheStoredFixtureGenerationBranchForBothHarnesses() {
+	for _, harness := range []string{"claude", "opencode"} {
+		s.Run(harness, func() {
+			child := new(StartRunTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			child.T().Setenv("AUTOPILOT_HARNESS", harness)
+			if harness == "opencode" { child.openCode = "ses_fixture" }
+			child.Require().NoError(child.start())
+			child.writeTranscript(agentSession1)
+			checkout := filepath.Join(child.base(), "api")
+			head := child.git(checkout, "rev-parse", "HEAD")
+			rejected := child.git(checkout, "symbolic-ref", "--short", "HEAD")
+			const branch = "autopilot/fixture/replacement"
+			child.git(checkout, "switch", "-c", branch, head)
+			proof := domain.RedBase{Repo:"api", BaseSHA:head, TestsSHA:head, CriteriaTests:[]domain.CriterionTest{{Fixture:&domain.FixtureCheckpoint{Receipt:strings.Repeat("a", 64)}}}}
+			child.Require().NoError(child.runs.SetRedBase(child.Ctx, child.run.IssueKey, proof, child.Clock.Now()))
+			store := repository.NewFixture(child.DB)
+			generation, err := store.Append(child.Ctx, repository.AppendFixtureData{Run:child.stored(), Repo:"api", Next:domain.FixtureGeneration{ID:strings.Repeat("b", 64), Stage:"reserved", Before:head, Branch:branch, RejectedBranch:rejected, Predecessor:proof}, Now:child.Clock.Now()})
+			child.Require().NoError(err)
+			generation.Stage = "prepared"
+			_, err = store.Append(child.Ctx, repository.AppendFixtureData{Run:child.stored(), Repo:"api", Expected:generation.Revision, Next:generation, Now:child.Clock.Now()})
+			child.Require().NoError(err)
+			child.starter = child.newStarterWith(func(d *usecase.RunStarterData) { d.FixtureBranch = store.Branch })
+			kept := filepath.Join(checkout, "wip.txt")
+			child.Require().NoError(os.WriteFile(kept, []byte("QA work in progress"), 0o600))
+			child.writeFake("tree.json", treeRevived)
+			revived, err := child.revive()
+			child.Require().NoError(err)
+			child.True(revived)
+			child.Equal(branch, child.git(checkout, "symbolic-ref", "--short", "HEAD"))
+			child.Equal(head, child.git(checkout, "rev-parse", rejected))
+			child.FileExists(kept)
+			news := child.callsOf("session", "new")
+			child.Require().Len(news, 2)
+			command := news[1][len(news[1])-1]
+			if harness == "opencode" { child.Contains(command, "opencode --auto --session ses_fixture") } else { child.Contains(command, fmt.Sprintf("--resume %s", agentSession1)); child.Equal(agentSession1, child.stored().AgentSession) }
+		})
+	}
+}
+
 func (s *StartRunTestSuite) TestReviveStuck_RunOfAnotherHarness_StartsAgainInTheHarnessOfTheControlRoom() {
 	s.Require().NoError(s.start())
 	mixed := strings.Replace(treeRealized, `"id":"ctl-1"`, `"id":"ctl-1","foreground":["opencode"]`, 1)
@@ -1020,6 +1083,44 @@ func (s *StartRunTestSuite) TestReviveStuck_LiveSessionAtItsPrompt_GetsTheContin
 	s.Equal([]string{restartLine}, inboxLines(s.T(), s.base()))
 	s.Len(s.callsOf("session", "new"), 1)
 	s.Empty(s.slack.Posts())
+}
+
+type schedulingInbox struct {
+	keys []domain.IssueKey
+}
+
+func (b *schedulingInbox) Put(run domain.Run, _ string) error {
+	b.keys = append(b.keys, run.IssueKey)
+	return nil
+}
+
+func (s *StartRunTestSuite) TestSchedulingRecoveryUsesProjectPriorityThenTrackerDate() {
+	s.Require().NoError(s.runs.End(s.Ctx, s.run.IssueKey, s.Clock.Now()))
+	s.writeFake("text.txt", readyScreen)
+	s.writeFake("tree.json", `{"ok":true,"result":{"windows":[{"workspaces":[{"name":"acme","sessions":[{"id":"ctl-1","name":"auto main","realized":true},{"id":"sess-100","realized":true},{"id":"sess-99","realized":true},{"id":"sess-101","realized":true}]}]}]}}`)
+	for i, run := range []domain.Run{
+		{IssueKey: "ACM-100", Product: "widgets", ChannelID: "C1", Phase: "qa", IssueCreatedAt: StartTime.AddDate(0, -2, 0)},
+		{IssueKey: "ACM-99", Product: "widgets", ChannelID: "C1", Phase: "planning", IssueCreatedAt: StartTime.AddDate(0, -1, 0)},
+		{IssueKey: "ACM-101", Product: "gadgets", ChannelID: "C2", Phase: "review", IssueCreatedAt: StartTime},
+	} {
+		run.RequestTS = fmt.Sprintf("recovery.%d", i)
+		_, err := s.runs.Create(s.Ctx, run, s.Clock.Now().Add(time.Duration(i)*time.Minute))
+		s.Require().NoError(err)
+		s.Require().NoError(s.runs.SetSession(s.Ctx, run.IssueKey, fmt.Sprintf("sess-%s", strings.TrimPrefix(string(run.IssueKey), "ACM-")), s.T().TempDir(), s.Clock.Now()))
+	}
+	gadgets := s.product
+	gadgets.SlackChannel, gadgets.Priority = "gadgets", domain.ProjectHigh
+	inbox := &schedulingInbox{}
+	starter := s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.Registry.Projects = []config.Project{s.product, gadgets}
+		d.Inbox = inbox
+	})
+
+	starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product, "C2": gadgets})
+	starter.Wait()
+
+	s.Equal([]domain.IssueKey{"ACM-101", "ACM-100", "ACM-99"}, inbox.keys)
+	s.Empty(s.callsOf("session", "new"))
 }
 
 func (s *StartRunTestSuite) TestReviveStuck_LiveSessionWithAnOpenDialog_TypesNothing() {

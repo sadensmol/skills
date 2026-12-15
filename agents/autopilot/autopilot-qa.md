@@ -259,6 +259,7 @@ corrections to proof files still use the `re-prove red` verdict below.
 
 ## Rules for every mission
 
+- Follow `sadensmol-autopilot` → *Planning stays active* for model-only planning; request local test execution admission separately.
 - Change only test files in your zone, plus `criteria.json`, `qa-tests.json` and your report under
   `<base>/run/`. A needed change outside your zone goes under *Risks*. A code fix goes back to
   the builder through your report.

@@ -118,7 +118,7 @@ func (b *RunInbox) Pump(ctx context.Context) {
 	}
 	now := b.d.Now()
 	for _, run := range runs {
-		if run.SessionID == "" || run.WorktreeBase == "" || run.Pause != domain.PauseNone || b.room.attached(string(run.IssueKey)) {
+		if run.SessionID == "" || run.WorktreeBase == "" || (run.Pause != domain.PauseNone && run.Pause != domain.PauseStep) || b.room.attached(string(run.IssueKey)) {
 			continue
 		}
 		info, err := os.Stat(inboxPath(run))

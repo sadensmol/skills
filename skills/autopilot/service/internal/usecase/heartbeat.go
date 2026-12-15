@@ -18,6 +18,7 @@ type IHeartbeatRuns interface {
 	ListActive(ctx context.Context) ([]domain.Run, error)
 	SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error
 	SetPriority(ctx context.Context, key domain.IssueKey, priority domain.Priority, now time.Time) error
+	SetIssueCreatedAt(ctx context.Context, key domain.IssueKey, createdAt, now time.Time) error
 }
 
 // IHeartbeatLinear reads the Linear status and the priority of the runs' issues.
@@ -82,6 +83,9 @@ func (h *Heartbeat) Tick(ctx context.Context) error {
 		return fmt.Errorf("cannot list runs: %w", err)
 	}
 	h.syncPriorities(ctx, runs)
+	if err := h.RefreshIssueCreatedAt(ctx); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msg("cannot refresh tracker issue creation dates; retrying next tick")
+	}
 	var firstErr error
 	for _, run := range runs {
 		h.showPhase(ctx, run)
@@ -96,6 +100,38 @@ func (h *Heartbeat) Tick(ctx context.Context) error {
 		}
 	}
 	return firstErr
+}
+
+func (h *Heartbeat) RefreshIssueCreatedAt(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	runs, err := h.d.Runs.ListActive(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot list runs missing tracker dates: %w", err)
+	}
+	for _, run := range runs {
+		if !run.IssueCreatedAt.IsZero() {
+			continue
+		}
+		if ctx.Err() != nil {
+			return fmt.Errorf("tracker date refresh ended: %w", ctx.Err())
+		}
+		itemCtx, stop := context.WithTimeout(ctx, 5*time.Second)
+		issue, err := h.d.Linear.IssueByKey(itemCtx, string(run.IssueKey))
+		stop()
+		if err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot read creation date of issue %s; date remains unknown and will retry", run.IssueKey)
+			continue
+		}
+		if issue.Key != string(run.IssueKey) || issue.CreatedAt.IsZero() {
+			log.Warn().Ctx(ctx).Msgf("tracker creation date of issue %s is missing or mismatched; date remains unknown and will retry", run.IssueKey)
+			continue
+		}
+		if err := h.d.Runs.SetIssueCreatedAt(ctx, run.IssueKey, issue.CreatedAt, h.d.Now()); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot store tracker creation date of issue %s; will retry", run.IssueKey)
+		}
+	}
+	return nil
 }
 
 // syncPriorities copies the Linear priority of each run's issue to the run, so the owner orders the QA lane in Linear.

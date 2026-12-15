@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -252,12 +253,18 @@ func TestControlQueue_TheSameLineWaitsOnce(t *testing.T) {
 	require.Equal(t, []string{"request 1"}, f.taken(t))
 }
 
-func TestControlQueue_AControlRoomThatStaysBusyWithNoWaiterGetsTheWakeLine(t *testing.T) {
+func TestControlQueue_AControlRoomWithNoWaiterNeedsAnIdleInputEvenAfterTheBusyWait(t *testing.T) {
 	f := newQueueFixture()
 	f.room.set("active")
 	require.NoError(t, f.queue.Send(context.Background(), "blog", "request"))
 
 	f.later(3 * time.Minute)
 
-	require.Len(t, f.room.lines(), 1, "a long turn must not hold the owner's message")
+	require.Empty(t, f.room.lines(), "an unknown screen must hold the wake line")
+	f.room.show(fmt.Sprintf("%s\nesc to interrupt", screenWithInput("")))
+	f.later(time.Second)
+	require.Empty(t, f.room.lines(), "a busy turn must hold the wake line")
+	f.room.show(screenWithInput(""))
+	f.later(time.Second)
+	require.Len(t, f.room.lines(), 1, "a stale active status may recover only at an idle empty input")
 }

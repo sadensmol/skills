@@ -12,6 +12,10 @@ const (
 	VerbAsk     = "ask"
 	VerbAskWait = "ask-wait"
 	VerbRed     = "red"
+	VerbFixtureAccept = "fixture-accept"
+	VerbFixtureReplace = "fixture-replace"
+	VerbFixturePrepare = "fixture-prepare"
+	VerbFixtureReview = "fixture-review"
 	VerbGate    = "gate"
 	VerbBugCorrect = "bug-correct"
 	VerbManualPolicyRefresh = "manual-policy-refresh"
@@ -19,6 +23,7 @@ const (
 	// VerbSubtask creates a child issue under the issue of a run.
 	VerbSubtask = "subtask"
 	VerbPR      = "pr"
+	VerbCardsReconcile = "cards-reconcile"
 	VerbManual  = "manual"
 	VerbRework  = "rework"
 	VerbPRTest  = "pr-test"
@@ -45,6 +50,7 @@ const (
 	// VerbRequestAnswer, VerbRequestTest and VerbRequestIssue are the control room's decision on one owner message.
 	VerbRequestAnswer = "request-answer"
 	VerbRequestTest   = "request-test"
+	VerbRequestTestRetry = "request-test-retry"
 	VerbRequestIssue  = "request-issue"
 	// VerbRequestIssues lists the issues of an open request's project, so the control room finds work it repeats.
 	VerbRequestIssues = "request-issues"
@@ -73,6 +79,10 @@ const (
 
 // Verbs lists every verb the service knows; a verb without a handler answers "not implemented yet".
 var Verbs = []string{
+	VerbFixtureReplace, VerbFixturePrepare, VerbFixtureReview,
+	VerbFixtureAccept,
+	VerbRequestTestRetry,
+	VerbCardsReconcile,
 	VerbBugCorrect,
 	VerbLocalReviewAdopt, VerbMerge,
 	VerbLocalReview, VerbLocalReviewStatus, VerbLocalReviewCheck, VerbLocalReviewStop,
@@ -99,6 +109,13 @@ type Option struct {
 
 // Request carries the arguments of every verb; each verb reads only its own fields.
 type Request struct {
+	Generation string `json:"generation,omitempty"`
+	Receipt string `json:"receipt,omitempty"`
+	Review string `json:"review,omitempty"`
+	Verdict string `json:"verdict,omitempty"`
+	Before string `json:"before,omitempty"`
+	QAAudit string `json:"qa_audit,omitempty"`
+	ReviewerAudit string `json:"reviewer_audit,omitempty"`
 	Verb    string   `json:"verb"`
 	Key     string   `json:"key,omitempty"`
 	Text    string   `json:"text,omitempty"`

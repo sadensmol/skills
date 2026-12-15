@@ -318,7 +318,17 @@ type upgradeChangingShell struct {
 func (s upgradeChangingShell) RunIn(context.Context, string, string, string) error {
 	changed := s.slot
 	changed.At = changed.At.Add(time.Second)
-	return s.slots.Save(changed)
+	if err := s.slots.Release(s.slot.Workspace, s.slot.IssueKey, s.slot.Repo); err != nil {
+		return err
+	}
+	_, claimed, err := s.slots.Claim(changed)
+	if err != nil {
+		return err
+	}
+	if !claimed {
+		return errors.New("cannot replace the fixture slot during the stop")
+	}
+	return nil
 }
 
 func TestTestStopUpgrade_DoesNotReleaseAChangedSlot(t *testing.T) {

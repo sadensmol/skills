@@ -2,18 +2,29 @@ package tests
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"github.com/slack-go/slack"
+	"github.com/pressly/goose/v3"
 
 	"github.com/stretchr/testify/suite"
 
 	"github.com/sadensmol/autopilot/internal/agterm"
+	"github.com/sadensmol/autopilot/db"
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
@@ -1059,4 +1070,470 @@ func (s *PRWatchTestSuite) TestPRWatch_NewFeedbackStopsAWantedMerge() {
 	s.NotContains(s.ghLog(), "pr\tmerge")
 	s.Equal(1, strings.Count(s.inboxText(), pointer))
 	s.Contains(s.lastPost(), "new review feedback")
+}
+
+type cardReconciliationSlack struct {
+	mu sync.Mutex
+	cards map[string]SlackPost
+	updates []SlackPost
+	reject string
+	stale bool
+	hang bool
+	started chan struct{}
+	reads int
+	server *httptest.Server
+}
+
+func newCardReconciliationSlack(t *testing.T, cards []SlackPost) *cardReconciliationSlack {
+	t.Helper()
+	f := &cardReconciliationSlack{cards: map[string]SlackPost{}, started: make(chan struct{})}
+	for _, card := range cards {
+		f.cards[card.TS] = card
+	}
+	f.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "invalid form", http.StatusBadRequest)
+			return
+		}
+		if f.hang {
+			f.reads++
+			select {
+			case <-f.started:
+			default:
+				close(f.started)
+			}
+			<-r.Context().Done()
+			return
+		}
+		switch r.URL.Path {
+		case "/api/chat.update":
+			if f.reject != "" {
+				fmt.Fprintf(w, `{"ok":false,"error":%q}`, f.reject)
+				return
+			}
+			if utf8.RuneCountInString(r.Form.Get("text")) > 4000 {
+				fmt.Fprint(w, `{"ok":false,"error":"msg_too_long"}`)
+				return
+			}
+			card, ok := f.cards[r.Form.Get("ts")]
+			if !ok || card.Channel != r.Form.Get("channel") {
+				fmt.Fprint(w, `{"ok":false,"error":"message_not_found"}`)
+				return
+			}
+			updated := postFrom(r.Form, card.TS)
+			updated.ThreadTS = card.ThreadTS
+			f.updates = append(f.updates, updated)
+			if !f.stale {
+				f.cards[card.TS] = updated
+			}
+			fmt.Fprintf(w, `{"ok":true,"channel":%q,"ts":%q}`, card.Channel, card.TS)
+		case "/api/conversations.history", "/api/conversations.replies":
+			f.reads++
+			card, ok := f.cards[r.Form.Get("latest")]
+			if !ok || card.Channel != r.Form.Get("channel") || r.Form.Get("oldest") != card.TS || r.Form.Get("inclusive") != "1" {
+				fmt.Fprint(w, `{"ok":true,"messages":[]}`)
+				return
+			}
+			if r.URL.Path == "/api/conversations.replies" && r.Form.Get("ts") != card.ThreadTS {
+				fmt.Fprint(w, `{"ok":false,"error":"thread_not_found"}`)
+				return
+			}
+			fmt.Fprintf(w, `{"ok":true,"messages":[{"type":"message","bot_id":"B1","ts":%q,"text":%q,"blocks":%s}]}`, card.TS, card.Text, card.Blocks)
+		default:
+			t.Errorf("card reconciliation must not call %s", r.URL.Path)
+			fmt.Fprint(w, `{"ok":false,"error":"unknown_method"}`)
+		}
+	}))
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+func (f *cardReconciliationSlack) API() *slack.Client {
+	return slack.New("fake-token", slack.OptionAPIURL(fmt.Sprintf("%s/api/", f.server.URL)))
+}
+
+func (s *PRWatchTestSuite) reconciliation(ask *usecase.Ask, fake *cardReconciliationSlack) *usecase.CardReconciliation {
+	return usecase.NewCardReconciliation(usecase.CardReconciliationData{
+		Runs: s.runs, Slack: slackpost.NewPoster(fake.API()), GH: gh.New(s.fakeBin("fake-gh.sh"), time.Second), Guard: ask, Now: s.Clock.Now,
+	})
+}
+
+func (s *PRWatchTestSuite) endedCards() *cardReconciliationSlack {
+	poster := slackpost.NewPoster(s.slack.API())
+	const acceptance = "\n• Manual case: Open the reference page. Check happy, negative, and edge cases. Keep 👩‍💻 界 <section> & literal examples."
+	text := strings.Repeat(acceptance, 100)
+	cardTS, err := poster.PRCard(s.Ctx, statusChannelID, statusThreadTS, slackpost.PRCard{
+		IssueKey: string(statusRunKey), Repo: prRepo, PRURL: prURL, UserID: statusOwnerID, Text: text, TestURL: "https://test.example/preview",
+	})
+	s.Require().NoError(err)
+	s.Require().NoError(s.runs.SetPR(s.Ctx, statusRunKey, prRepo, prURL, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPRCard(s.Ctx, statusRunKey, prRepo, domain.PRCard{TS: cardTS, Text: text}, s.Clock.Now()))
+	runTS, err := poster.Card(s.Ctx, statusChannelID, statusThreadTS, slackpost.Card{IssueKey: string(statusRunKey), Title: "Review the reference page"})
+	s.Require().NoError(err)
+	s.Require().NoError(s.runs.SetCardTS(s.Ctx, statusRunKey, runTS, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "done", s.Clock.Now()))
+	s.Require().NoError(s.runs.End(s.Ctx, statusRunKey, s.Clock.Now()))
+	s.T().Setenv("FAKE_GH_DIR", s.ghDir)
+	s.view("MERGED", mergedView)
+	return newCardReconciliationSlack(s.T(), s.slack.Posts())
+}
+
+func (s *PRWatchTestSuite) TestEndedCards_ReconcileFromNativeReadbackWithoutMutatingTheRunOrApprovals() {
+	fake := s.endedCards()
+	before, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Require().NoError(s.verdicts.Save(s.Ctx, domain.Verdict{IssueKey: statusRunKey, Repo: prRepo, SHA: "approved-head"}, s.Clock.Now()))
+	verdict, err := s.verdicts.Latest(s.Ctx, statusRunKey, prRepo)
+	s.Require().NoError(err)
+	linearRequests := len(s.linear.Requests())
+	ask := s.newAsk()
+	handler := socket.NewCardReconciliationHandler(s.reconciliation(ask, fake))
+
+	for range 2 {
+		response := handler(s.Ctx, socket.Request{Verb: socket.VerbCardsReconcile, Key: string(statusRunKey)})
+		s.Require().Equal(socket.CodeOK, response.Code, response.Error)
+		s.Contains(response.Output, "2 cards; readback verified final states, zero action buttons, and complete retained text")
+	}
+
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Empty(keys)
+	after, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Equal(before, after)
+	afterRepos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Equal(repos, afterRepos)
+	afterVerdict, err := s.verdicts.Latest(s.Ctx, statusRunKey, prRepo)
+	s.Require().NoError(err)
+	s.Equal(verdict, afterVerdict)
+	s.Len(s.linear.Requests(), linearRequests)
+	s.NotContains(s.ghLog(), "pr\tmerge")
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	s.Len(fake.updates, 4)
+	s.Equal(8, fake.reads)
+	for _, update := range fake.updates {
+		s.NotContains(update.Blocks, `"type":"actions"`)
+		s.NotContains(update.Blocks, `"type":"button"`)
+		s.LessOrEqual(utf8.RuneCountInString(update.Text), 4000)
+	}
+	var original, updated []map[string]any
+	s.Require().NoError(json.Unmarshal([]byte(s.slack.Posts()[0].Blocks), &original))
+	s.Require().NoError(json.Unmarshal([]byte(fake.updates[1].Blocks), &updated))
+	var beforeText, afterText strings.Builder
+	for _, block := range original {
+		if block["type"] == "section" {
+			beforeText.WriteString(block["text"].(map[string]any)["text"].(string))
+		}
+	}
+	for _, block := range updated {
+		if block["type"] == "section" {
+			afterText.WriteString(block["text"].(map[string]any)["text"].(string))
+		}
+	}
+	s.Equal(beforeText.String(), afterText.String())
+	s.Contains(fake.updates[1].Blocks, `"text":"Merged."`)
+}
+
+func (s *PRWatchTestSuite) TestEndedCards_FailedUpdateRemainsDurableAcrossReconstructionAndPRWatchTicks() {
+	fake := s.endedCards()
+	fake.reject = "ratelimited"
+	ask := s.newAsk()
+	watch := usecase.NewPRWatch(usecase.PRWatchData{
+		Runs: s.runs, Cards: s.reconciliation(ask, fake),
+	})
+
+	s.Error(watch.Tick(s.Ctx))
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Equal([]domain.IssueKey{statusRunKey}, keys)
+	s.Require().NoError(s.DB.Close())
+	reopened, err := repository.Open(s.Ctx, s.DBPath)
+	s.Require().NoError(err)
+	s.DB = reopened
+	s.runs = repository.NewRun(reopened)
+	fake.mu.Lock()
+	fake.reject = ""
+	fake.mu.Unlock()
+	watch = usecase.NewPRWatch(usecase.PRWatchData{Runs: s.runs, Cards: s.reconciliation(ask, fake)})
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.Require().NoError(watch.Tick(s.Ctx))
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	s.Len(fake.updates, 2, "the receipt prevents repeated automatic updates")
+	s.Equal(6, fake.reads)
+}
+
+func (s *PRWatchTestSuite) TestEndedCards_StaleReadbackRefusesAReceiptAndRemainsRetryable() {
+	fake := s.endedCards()
+	fake.stale = true
+	cards := s.reconciliation(s.newAsk(), fake)
+
+	_, err := cards.Reconcile(s.Ctx, statusRunKey)
+	s.ErrorContains(err, "readback")
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Equal([]domain.IssueKey{statusRunKey}, keys)
+	fake.mu.Lock()
+	fake.stale = false
+	fake.mu.Unlock()
+	_, err = cards.Reconcile(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+}
+
+func (s *PRWatchTestSuite) TestEndedCards_FailedExplicitReconciliationInvalidatesThePreviousReceipt() {
+	fake := s.endedCards()
+	cards := s.reconciliation(s.newAsk(), fake)
+	_, err := cards.Reconcile(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	fake.mu.Lock()
+	fake.reject = "ratelimited"
+	fake.mu.Unlock()
+
+	_, err = cards.Reconcile(s.Ctx, statusRunKey)
+
+	s.Require().Error(err)
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Equal([]domain.IssueKey{statusRunKey}, keys)
+}
+
+func (s *PRWatchTestSuite) TestEndedCards_OpenPRStaysFailClosedAndActiveRunRefusesRepair() {
+	fake := s.endedCards()
+	s.view("OPEN", `"reviews":[],"comments":[],"statusCheckRollup":[]`)
+	cards := s.reconciliation(s.newAsk(), fake)
+	_, err := cards.Reconcile(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	fake.mu.Lock()
+	s.Contains(fake.updates[1].Blocks, `"text":"Run ended. PR remains open."`)
+	s.NotContains(fake.updates[1].Blocks, `"type":"actions"`)
+	fake.mu.Unlock()
+	s.Require().NoError(s.runs.Reopen(s.Ctx, statusRunKey, "planning", s.Clock.Now()))
+
+	_, err = cards.Reconcile(s.Ctx, statusRunKey)
+
+	s.ErrorContains(err, "requires an ended run")
+}
+
+func (s *PRWatchTestSuite) TestEndedCards_GitHubFailureStillClosesActionsButKeepsReconciliationPending() {
+	fake := s.endedCards()
+	s.writeGH("view-fails", "unavailable")
+	cards := s.reconciliation(s.newAsk(), fake)
+
+	_, err := cards.Reconcile(s.Ctx, statusRunKey)
+
+	s.ErrorContains(err, "verify the PR state")
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Equal([]domain.IssueKey{statusRunKey}, keys)
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	s.Require().Len(fake.updates, 2)
+	s.Contains(fake.updates[1].Blocks, `"text":"Run ended. PR state unverified."`)
+	s.NotContains(fake.updates[1].Blocks, `"type":"actions"`)
+}
+
+func (s *PRWatchTestSuite) TestEndedCards_MigratedHistoricalCardsStayUnknownUntilExplicitlyRequested() {
+	fake := s.endedCards()
+	before, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	path := filepath.Join(s.T().TempDir(), repository.DBFileName)
+	legacyDB, err := sql.Open("sqlite", path)
+	s.Require().NoError(err)
+	migrations, err := fs.Sub(db.Migrations, "migrations")
+	s.Require().NoError(err)
+	provider, err := goose.NewProvider(goose.DialectSQLite3, legacyDB, migrations)
+	s.Require().NoError(err)
+	_, err = provider.UpTo(s.Ctx, 18)
+	s.Require().NoError(err)
+	stamp := s.Clock.Now().UTC().Format(time.RFC3339)
+	_, err = legacyDB.ExecContext(s.Ctx, `INSERT INTO run
+		(issue_key, product, channel_id, request_ts, thread_ts, card_ts, session_id, worktree_base,
+		phase, previous_phase, created_at, updated_at, ended_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		before.IssueKey, before.Product, before.ChannelID, before.RequestTS, before.ThreadTS,
+		before.CardTS, before.SessionID, before.WorktreeBase, before.Phase, before.PreviousPhase,
+		stamp, stamp, before.EndedAt.Format(time.RFC3339))
+	s.Require().NoError(err)
+	_, err = legacyDB.ExecContext(s.Ctx, `INSERT INTO run_repo
+		(issue_key, repo, pr_url, pr_card_ts, pr_card_text, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		statusRunKey, prRepo, prURL, repos[0].PRCard.TS, repos[0].PRCard.Text, stamp, stamp)
+	s.Require().NoError(err)
+	s.Require().NoError(legacyDB.Close())
+	s.Require().NoError(s.DB.Close())
+	s.DB, err = repository.Open(s.Ctx, path)
+	s.Require().NoError(err)
+	s.runs = repository.NewRun(s.DB)
+	cards := s.reconciliation(s.newAsk(), fake)
+	s.Require().NoError(s.runs.End(s.Ctx, statusRunKey, s.Clock.Now()))
+
+	s.Require().NoError(cards.Tick(s.Ctx))
+
+	fake.mu.Lock()
+	s.Zero(fake.reads)
+	s.Zero(len(fake.updates))
+	fake.mu.Unlock()
+	s.NoFileExists(filepath.Join(s.ghDir, "argv.log"))
+	var receipt, requested sql.NullString
+	s.Require().NoError(s.DB.QueryRowContext(s.Ctx, `SELECT cards_reconciled_at, cards_reconciliation_requested_at FROM run WHERE issue_key = ?`, statusRunKey).Scan(&receipt, &requested))
+	s.False(receipt.Valid, "unknown historical cards must not get a false readback receipt")
+	s.False(requested.Valid, "migration and repeated End calls must not schedule historical cards")
+	_, err = cards.Reconcile(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	fake.mu.Lock()
+	s.Equal(2, len(fake.updates))
+	fake.mu.Unlock()
+}
+
+func (s *PRWatchTestSuite) TestEndedCards_AutomaticReconciliationUsesABoundedBatch() {
+	fake := s.endedCards()
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	for _, key := range []domain.IssueKey{"ACM-10", "ACM-11"} {
+		_, err := s.runs.Create(s.Ctx, domain.Run{IssueKey: key, ChannelID: run.ChannelID, ThreadTS: run.ThreadTS,
+			RequestTS: string(key), CardTS: run.CardTS, Phase: "done"}, s.Clock.Now())
+		s.Require().NoError(err)
+		s.Require().NoError(s.runs.End(s.Ctx, key, s.Clock.Now()))
+	}
+	cards := s.reconciliation(s.newAsk(), fake)
+
+	s.Require().NoError(cards.Tick(s.Ctx))
+
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Len(keys, 1)
+	fake.mu.Lock()
+	s.LessOrEqual(len(fake.updates), 3, "two repairs cannot redraw all three runs")
+	fake.mu.Unlock()
+	s.Require().NoError(cards.Tick(s.Ctx))
+	keys, err = s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Empty(keys)
+}
+
+func (s *PRWatchTestSuite) TestEndedCards_HungSlackRepairHasADeadlineAfterCurrentPRsWereWatched() {
+	fake := s.endedCards()
+	fake.hang = true
+	const activeKey = domain.IssueKey("ACM-12")
+	const activePR = "https://github.com/acme/acme-api/pull/8"
+	_, err := s.runs.Create(s.Ctx, domain.Run{IssueKey: activeKey, Product: "widgets", ChannelID: statusChannelID,
+		ThreadTS: statusThreadTS, RequestTS: "1700003000.000001", Phase: "pr"}, s.Clock.Now())
+	s.Require().NoError(err)
+	s.Require().NoError(s.runs.SetPR(s.Ctx, activeKey, prRepo, activePR, s.Clock.Now()))
+	s.writeGH("view-8.json", `{"state":"OPEN","createdAt":"2026-11-14T04:30:00Z"}`)
+	ask := s.newAsk()
+	cards := usecase.NewCardReconciliation(usecase.CardReconciliationData{
+		Runs: s.runs, Slack: slackpost.NewPoster(fake.API()), GH: gh.New(s.fakeBin("fake-gh.sh"), time.Second),
+		Guard: ask, Now: s.Clock.Now, RepairTimeout: 100 * time.Millisecond,
+	})
+	watchWithCards := usecase.NewPRWatch(usecase.PRWatchData{
+		Runs: s.runs, GH: gh.New(s.fakeBin("fake-gh.sh"), time.Second), Cards: cards, Now: s.Clock.Now,
+	})
+	done := make(chan error, 1)
+	go func() { done <- watchWithCards.Tick(s.Ctx) }()
+
+	select {
+	case <-fake.started:
+	case <-time.After(2 * time.Second):
+		s.FailNow("the pending repair never reached Slack")
+	}
+	s.Contains(s.ghLog(), fmt.Sprintf("pr\tview\t%s", activePR))
+	select {
+	case err = <-done:
+	case <-time.After(2 * time.Second):
+		s.FailNow("the hung Slack repair blocked the PR watch")
+	}
+	s.ErrorIs(err, context.DeadlineExceeded)
+	s.NoError(s.Ctx.Err())
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Equal([]domain.IssueKey{statusRunKey}, keys)
+	fake.mu.Lock()
+	fake.hang = false
+	fake.mu.Unlock()
+	s.Require().NoError(s.reconciliation(ask, fake).Tick(s.Ctx))
+}
+
+func (s *PRWatchTestSuite) TestEndedCards_HungGitHubRepairKeepsItsPendingRetry() {
+	fake := s.endedCards()
+	s.writeGH("hang-7", "")
+	ask := s.newAsk()
+	cards := usecase.NewCardReconciliation(usecase.CardReconciliationData{
+		Runs: s.runs, Slack: slackpost.NewPoster(fake.API()), GH: gh.New(s.fakeBin("fake-gh.sh"), 30*time.Second),
+		Guard: ask, Now: s.Clock.Now, RepairTimeout: 100 * time.Millisecond,
+	})
+	done := make(chan error, 1)
+	go func() { done <- cards.Tick(s.Ctx) }()
+
+	select {
+	case err := <-done:
+		s.Require().Error(err)
+	case <-time.After(2 * time.Second):
+		s.FailNow("the hung GitHub repair exceeded its deadline")
+	}
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Equal([]domain.IssueKey{statusRunKey}, keys)
+	s.Require().NoError(os.Remove(filepath.Join(s.ghDir, "hang-7")))
+	s.Require().NoError(s.reconciliation(ask, fake).Tick(s.Ctx))
+}
+
+func (s *PRWatchTestSuite) TestEndedCards_BusyRunDoesNotBlockReconciliationAndRemainsPending() {
+	fake := s.endedCards()
+	ask := s.newAsk()
+	cards := s.reconciliation(ask, fake)
+	unlock := ask.LockRun(statusRunKey)
+
+	_, err := cards.Reconcile(s.Ctx, statusRunKey)
+
+	unlock()
+	s.Require().ErrorContains(err, "busy")
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Equal([]domain.IssueKey{statusRunKey}, keys)
+	fake.mu.Lock()
+	s.Zero(fake.reads)
+	fake.mu.Unlock()
+	s.Require().NoError(cards.Tick(s.Ctx))
+}
+
+func (s *PRWatchTestSuite) TestEndedCards_FailedBatchStaysPendingAndRotatesBehindOlderRequests() {
+	fake := s.endedCards()
+	fake.reject = "ratelimited"
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	for _, key := range []domain.IssueKey{"ACM-10", "ACM-11"} {
+		_, err := s.runs.Create(s.Ctx, domain.Run{IssueKey: key, ChannelID: run.ChannelID, ThreadTS: run.ThreadTS,
+			RequestTS: string(key), CardTS: run.CardTS, Phase: "done"}, s.Clock.Now())
+		s.Require().NoError(err)
+		s.Require().NoError(s.runs.End(s.Ctx, key, s.Clock.Now()))
+	}
+	cards := s.reconciliation(s.newAsk(), fake)
+	s.Clock.Advance(time.Second)
+
+	s.Error(cards.Tick(s.Ctx))
+
+	fake.mu.Lock()
+	s.Equal(2, fake.reads, "a failed batch must attempt only two runs")
+	fake.reject = ""
+	fake.mu.Unlock()
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Require().Len(keys, 2)
+	s.Equal(statusRunKey, keys[0], "failed attempts must not starve an older unattempted request")
+	s.Require().NoError(cards.Tick(s.Ctx))
+	s.Require().NoError(cards.Tick(s.Ctx))
+	keys, err = s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Empty(keys)
 }

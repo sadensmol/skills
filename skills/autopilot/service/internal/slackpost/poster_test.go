@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/slack-go/slack"
@@ -194,6 +196,11 @@ func limitedPRPoster(t *testing.T) (*slackpost.Poster, *tests.FakeSlack, *slack.
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		if r.URL.Path == "/api/chat.update" && utf8.RuneCountInString(r.PostForm.Get("text")) > 4000 {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"ok":false,"error":"msg_too_long"}`)
+			return
+		}
 		var blocks []struct {
 			Type string `json:"type"`
 			Text struct {
@@ -266,7 +273,12 @@ func requirePRText(t *testing.T, post tests.SlackPost, card slackpost.PRCard) {
 	}
 	require.Equal(t, expected, escaped.String(), "every escaped acceptance character must survive in order")
 	require.Equal(t, original, rendered.String(), "section boundaries must not split escaped entities")
-	require.Equal(t, expected, post.Text)
+	if utf8.RuneCountInString(expected) <= 4000 {
+		require.Equal(t, expected, post.Text)
+	} else {
+		require.LessOrEqual(t, utf8.RuneCountInString(post.Text), 4000)
+		require.Contains(t, post.Text, "Full acceptance checklist in the message blocks.")
+	}
 }
 
 func TestPRCard_CompleteManualCasesFitSlackSections(t *testing.T) {
@@ -341,6 +353,9 @@ func TestPRCard_UnicodeAndEscapingSurviveSectionBoundaries(t *testing.T) {
 		"exact section": strings.Repeat("a", 2994),
 		"one character over": strings.Repeat("a", 2995),
 		"entity across boundary": fmt.Sprintf("%s<&>", strings.Repeat("a", 2993)),
+		"exact fallback": strings.Repeat("界", 3994),
+		"fallback one character over": strings.Repeat("界", 3995),
+		"entity expansion crosses fallback": strings.Repeat("&", 800),
 		"unicode without newlines": strings.Repeat("👩‍💻界<&>", 1000),
 		"maximum message": strings.Repeat("界", 39994),
 	} {
@@ -388,4 +403,206 @@ func TestPRCard_OverflowFailsBeforePostingOrRedrawing(t *testing.T) {
 			require.Empty(t, fake.Updates())
 		})
 	}
+}
+
+func TestCloseCard_RebuildsSlackNormalizedSectionsWithoutLosingText(t *testing.T) {
+	t.Parallel()
+	for _, returnedMetadata := range []bool{false, true} {
+		t.Run(fmt.Sprintf("returned metadata %t", returnedMetadata), func(t *testing.T) {
+			t.Parallel()
+			const url = "https://docs.example/acceptance"
+			const ts = "1700000000.000002"
+			var mu sync.Mutex
+			var saved []map[string]any
+			var normalized string
+			updates := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if err := r.ParseForm(); err != nil {
+					t.Error(err)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				switch r.URL.Path {
+				case "/api/chat.postMessage":
+					if err := json.Unmarshal([]byte(r.Form.Get("blocks")), &saved); err != nil {
+						t.Error(err)
+						return
+					}
+					text := saved[0]["text"].(map[string]any)
+					normalized = strings.ReplaceAll(text["text"].(string), url, fmt.Sprintf("<%s>", url))
+					text["text"] = normalized
+					if returnedMetadata {
+						text["emoji"] = false
+					}
+					fmt.Fprintf(w, `{"ok":true,"channel":"C1","ts":%q}`, ts)
+				case "/api/conversations.replies":
+					blocks, err := json.Marshal(saved)
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					fmt.Fprintf(w, `{"ok":true,"messages":[{"ts":%q,"text":"PR acceptance checklist","blocks":%s}]}`, ts, blocks)
+				case "/api/chat.update":
+					var blocks []map[string]any
+					if err := json.Unmarshal([]byte(r.Form.Get("blocks")), &blocks); err != nil {
+						t.Error(err)
+						return
+					}
+					for _, block := range blocks {
+						if text, ok := block["text"].(map[string]any); ok {
+							_, emoji := text["emoji"]
+							if len(utf16.Encode([]rune(text["text"].(string)))) > 3000 || (text["type"] == "mrkdwn" && emoji) {
+								fmt.Fprint(w, `{"ok":false,"error":"invalid_blocks","response_metadata":{"messages":["[ERROR] invalid text [json-pointer:/blocks/0/text/text]"]}}`)
+								return
+							}
+						}
+					}
+					updates++
+					saved = blocks
+					fmt.Fprintf(w, `{"ok":true,"channel":"C1","ts":%q}`, ts)
+				default:
+					t.Errorf("unexpected native card call: %s", r.URL.Path)
+				}
+			}))
+			t.Cleanup(server.Close)
+			p := slackpost.NewPoster(slack.New("fake-token", slack.OptionAPIURL(fmt.Sprintf("%s/api/", server.URL))))
+			repetitions := 90
+			if returnedMetadata {
+				repetitions = 2
+			}
+			card := slackpost.PRCard{IssueKey: "ABC-123", PRURL: "https://github.com/acme/reference/pull/1",
+				Text: fmt.Sprintf("%sΩ & <section> 👩‍💻", strings.Repeat(fmt.Sprintf("%s ", url), repetitions))}
+			posted, err := p.PRCard(t.Context(), "C1", "1700000000.000001", card)
+			require.NoError(t, err)
+			require.Equal(t, ts, posted)
+			if !returnedMetadata {
+				require.Greater(t, utf8.RuneCountInString(normalized), 3000)
+			}
+
+			err = p.CloseCard(t.Context(), slackpost.CardLocation{ChannelID: "C1", ThreadTS: "1700000000.000001", TS: ts}, "Merged.")
+
+			require.NoError(t, err)
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, 1, updates)
+			var retained strings.Builder
+			for _, block := range saved {
+				require.NotEqual(t, "actions", block["type"])
+				if block["type"] == "section" {
+					text := block["text"].(map[string]any)
+					retained.WriteString(text["text"].(string))
+					require.True(t, text["verbatim"].(bool))
+				}
+			}
+			require.Equal(t, normalized, retained.String())
+		})
+	}
+}
+
+func TestCloseCard_RetainsReturnedFieldsAndContextWithSafeValidationDiagnostics(t *testing.T) {
+	t.Parallel()
+	const privateText = "synthetic-private-card-marker"
+	const state = "Merged."
+	const ts = "1700000000.000002"
+	field := strings.Repeat("界", 2001)
+	text := fmt.Sprintf("%s &amp; &lt;section&gt; <https://docs.example/check|check>", privateText)
+	contextText := "Keep every manual edge case."
+	saved := []map[string]any{
+		{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": text, "emoji": false},
+			"fields": []any{map[string]any{"type": "plain_text", "text": field, "emoji": true, "verbatim": true}}},
+		{"type": "context", "elements": []any{map[string]any{"type": "mrkdwn", "text": contextText, "emoji": false}}},
+		{"type": "actions", "elements": []any{map[string]any{"type": "button", "action_id": "merge-pr", "text": map[string]any{"type": "plain_text", "text": "Merge"}}}},
+	}
+	var mu sync.Mutex
+	reject := true
+	accepted := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/conversations.replies":
+			blocks, err := json.Marshal(saved)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			fmt.Fprintf(w, `{"ok":true,"messages":[{"ts":%q,"text":"Acceptance checklist","blocks":%s}]}`, ts, blocks)
+		case "/api/chat.update":
+			if reject {
+				fmt.Fprintf(w, `{"ok":false,"error":"invalid_blocks","response_metadata":{"messages":[%q]}}`, fmt.Sprintf("invalid value %s [json-pointer:/blocks/0/text/text]", privateText))
+				return
+			}
+			var blocks []map[string]any
+			if err := json.Unmarshal([]byte(r.Form.Get("blocks")), &blocks); err != nil {
+				t.Error(err)
+				return
+			}
+			for _, block := range blocks {
+				if raw, ok := block["text"].(map[string]any); ok {
+					_, emoji := raw["emoji"]
+					_, verbatim := raw["verbatim"]
+					if len(utf16.Encode([]rune(raw["text"].(string)))) > 3000 ||
+						(raw["type"] == "mrkdwn" && emoji) || (raw["type"] == "plain_text" && verbatim) {
+						fmt.Fprint(w, `{"ok":false,"error":"invalid_blocks"}`)
+						return
+					}
+				}
+				if fields, ok := block["fields"].([]any); ok {
+					for _, value := range fields {
+						if utf8.RuneCountInString(value.(map[string]any)["text"].(string)) > 2000 {
+							fmt.Fprint(w, `{"ok":false,"error":"invalid_blocks"}`)
+							return
+						}
+					}
+				}
+			}
+			accepted++
+			saved = blocks
+			fmt.Fprintf(w, `{"ok":true,"channel":"C1","ts":%q}`, ts)
+		default:
+			t.Errorf("unexpected card call: %s", r.URL.Path)
+		}
+	}))
+	t.Cleanup(server.Close)
+	p := slackpost.NewPoster(slack.New("fake-token", slack.OptionAPIURL(fmt.Sprintf("%s/api/", server.URL))))
+	location := slackpost.CardLocation{ChannelID: "C1", ThreadTS: "1700000000.000001", TS: ts}
+	diagnostic, err := p.CardSummary(t.Context(), location)
+	require.NoError(t, err)
+	require.Contains(t, diagnostic, `"runes":2001`)
+	require.NotContains(t, diagnostic, privateText)
+	require.NotContains(t, diagnostic, "https://docs.example")
+	err = p.CloseCard(t.Context(), location, state)
+	require.Equal(t, "invalid_blocks", slackpost.ErrorCode(err))
+	require.Contains(t, err.Error(), `validation_paths=["/blocks/0/text/text"]`)
+	require.NotContains(t, err.Error(), privateText)
+	mu.Lock()
+	reject = false
+	mu.Unlock()
+	require.NoError(t, p.CloseCard(t.Context(), location, state))
+	mu.Lock()
+	var retained strings.Builder
+	for _, block := range saved {
+		require.NotEqual(t, "actions", block["type"])
+		if block["type"] == "section" {
+			retained.WriteString(block["text"].(map[string]any)["text"].(string))
+		}
+	}
+	require.Equal(t, fmt.Sprintf("%s%s%s", text, field, contextText), retained.String())
+	require.Equal(t, 1, accepted)
+	saved = []map[string]any{{"type": "future_card_block", "text": privateText}}
+	mu.Unlock()
+	err = p.CloseCard(t.Context(), location, state)
+	require.ErrorContains(t, err, "unsupported retained block")
+	require.NotContains(t, err.Error(), privateText)
+	mu.Lock()
+	require.Equal(t, 1, accepted, "unknown content must not be silently dropped by an update")
+	mu.Unlock()
 }

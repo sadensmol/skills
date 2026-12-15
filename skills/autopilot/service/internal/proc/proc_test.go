@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -213,6 +214,92 @@ func TestMemoryCountsTheProcessesAndSkipsAGoneOne(t *testing.T) {
 	}
 	if withGone < own {
 		t.Fatalf("a gone process lowered the sum: %d < %d", withGone, own)
+	}
+}
+
+func TestMemoryCountsEachPIDOnce(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS != "linux" {
+		t.Skip("memory is read from /proc on Linux only")
+	}
+	sys := proc.New()
+	own, err := sys.Memory(context.Background(), []int{os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicates, err := sys.Memory(context.Background(), []int{os.Getpid(), os.Getpid(), os.Getpid()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if duplicates > own*3/2+4<<20 {
+		t.Fatalf("duplicate PIDs inflated PSS: own=%d duplicate=%d", own, duplicates)
+	}
+}
+
+func TestDetachedTestProcessesStayScopedForBothHarnesses(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("setsid and PSS require Linux")
+	}
+	for _, harness := range []string{"claude", "opencode"} {
+		t.Run(harness, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			outside := t.TempDir()
+			program := fmt.Sprintf("%s/%s", outside, harness)
+			if out, err := exec.Command("cp", "/bin/sleep", program).CombinedOutput(); err != nil {
+				t.Fatalf("cannot copy the harness helper: %v: %s", err, out)
+			}
+			agent := exec.Command(program, "60")
+			agent.Dir = outside
+			if err := agent.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := agent.Process.Signal(syscall.SIGTERM); err != nil {
+					t.Errorf("cannot stop the harness helper: %v", err)
+				}
+				if err := agent.Wait(); err != nil {
+					t.Logf("harness helper exited: %v", err)
+				}
+			}()
+			starter := exec.Command("sh", "-c", "setsid sleep 60 </dev/null >/dev/null 2>&1 & echo $!")
+			starter.Dir = dir
+			out, err := starter.Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+					t.Errorf("cannot stop the detached helper: %v", err)
+				}
+			}()
+			sys := proc.New()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				pids, err := sys.Under(context.Background(), dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if slices.Contains(pids, agent.Process.Pid) {
+					t.Fatal("unrelated harness entered the test scope")
+				}
+				if slices.Contains(pids, pid) {
+					used, err := sys.Memory(context.Background(), pids)
+					if err != nil || used == 0 {
+						t.Fatalf("detached process PSS unavailable: %d, %v", used, err)
+					}
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("detached server left the checkout scope")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		})
 	}
 }
 

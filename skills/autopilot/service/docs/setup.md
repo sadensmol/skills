@@ -39,12 +39,16 @@ The service refuses to start when the folder `.workspace/autopilot` has a mode o
    - `voice` (optional): the two speech commands of voice messages, see section 4a. Without it, voice messages are off.
    - Timings, all whole numbers above zero. Defaults: `heartbeat_minutes` 30, `loop_cap` 3, `pr_poll_minutes` 5, `gate_timeout_minutes` 45.
    - `resources` (optional): the limits of the resource watch. Every minute it reads the free memory (`/proc/meminfo`;
-     on macOS memory counts as free) and the one-minute load per CPU. Above the limits it pauses the newest working
-     run, one per minute, and keeps the oldest working run going. A run in phase `pr` or `blocked` never pauses.
+      on macOS memory counts as free) and the one-minute load per CPU. Ordinary pressure defers local execution,
+      one eligible run per minute. Order by project priority, issue priority, then the tracker issue creation timestamp.
+      Pause newer eligible local execution first; start or resume older eligible work first, without phase preference.
+      Issue number, restart and run-start time never substitute for that timestamp. Model-only planning stays active in both harnesses.
+      Reserve no QA memory for planning. Only a verified critical device emergency permits pausing it.
+      Record local proof waits in phase `qa`. A run in phase `pr` or `blocked` never pauses.
      Defaults: `memory_critical_percent` 5 (below it a run freezes: SIGSTOP on every process in its worktrees),
-     `memory_high_percent` 12 and `load_high` 1.5 (beyond them a run pauses after its current step),
-     `memory_resume_percent` 25 and `load_resume` 0.9 (within both for `resume_ticks` 3 minutes in a row, the oldest
-     paused run goes on). The memory limits must rise, and `load_resume` must stay below `load_high`.
+      `memory_high_percent` 12 and `load_high` 1.5 (beyond them local execution waits after its current step),
+      `memory_resume_percent` 25 and `load_resume` 0.9 (within both for `resume_ticks` 3 minutes in a row,
+      the oldest eligible task in that priority order resumes). The memory limits must rise, and `load_resume` must stay below `load_high`.
    Unknown keys are an error.
 
 ## 4. Slack app
@@ -148,6 +152,15 @@ A repo in a project file can set `profile_overrides` (values are strings, number
 | `mutation_timeout_minutes` | whole minutes above 0; mutation runs last, in this time box after `gate_timeout_minutes`. For Python the box also gets two times the gate's test run, for the two test runs mutmut makes before its first mutant | 30 |
 
 An unknown key is an error.
+
+## 8a. Source-backed obligation-text corrections
+
+`manual-policy-refresh` supports an audited correction path for ordinary mixed proofs in both harnesses.
+Supply `--owner-ask`, `--qa-proposal` and `--corrections` together with the existing repo, SHA and reason flags.
+The control room previews; the same QA installs exact returned criteria; the control room applies the bound receipt.
+The service retains automated evidence and requires a fresh actual gate before publication.
+See [the complete protocol](../../references/testing.md#source-bound-obligation-text-correction).
+The command retains its all-manual-only behavior when the source flags are absent.
 
 ## 9. Check and run
 

@@ -161,9 +161,13 @@ func (s *PRMergeTestSuite) TestMerge_ConflictWaitsForTheRunInsteadOfFailing() {
 }
 
 func (s *PRMergeTestSuite) refreshCards() {
+	bin, err := filepath.Abs(filepath.Join("testdata", "fake-gh.sh"))
+	s.Require().NoError(err)
+	s.writeGH("view-7.json", `{"state":"OPEN"}`)
 	registry := testRegistry()
 	registry.Projects[0].Repos[0].Test = config.RepoTest{Start: "true", Stop: "true", URL: "http://box.example:18000"}
 	m := usecase.NewPRMerge(usecase.PRMergeData{
+		GH:        gh.New(bin, time.Second),
 		OwnerID:   statusOwnerID,
 		Slack:     slackpost.NewPoster(s.slack.API()),
 		Runs:      s.runs,
@@ -189,4 +193,32 @@ func (s *PRMergeTestSuite) TestRefreshCards_LeavesASettledCardAsItIs() {
 	s.refreshCards()
 
 	s.Empty(s.slack.Updates())
+}
+
+func (s *PRMergeTestSuite) TestRefreshCards_VerifiesGitHubBeforeRestoringButtons() {
+	bin, err := filepath.Abs(filepath.Join("testdata", "fake-gh.sh"))
+	s.Require().NoError(err)
+	s.writeGH("view-7.json", `{"state":"MERGED"}`)
+	m := usecase.NewPRMerge(usecase.PRMergeData{
+		GH: gh.New(bin, time.Second), OwnerID: statusOwnerID, Slack: slackpost.NewPoster(s.slack.API()), Runs: s.runs,
+	})
+
+	s.Require().NoError(m.RefreshCards(s.Ctx))
+
+	s.Require().Len(s.slack.Updates(), 1)
+	s.NotContains(s.slack.Updates()[0].Blocks, `"type":"actions"`)
+	s.Contains(s.slack.Updates()[0].Blocks, `"text":"Merged."`)
+	s.Contains(s.ghLog(), "pr\tview")
+}
+
+func (s *PRMergeTestSuite) TestRefreshCards_ReturnsUpdateFailure() {
+	bin, err := filepath.Abs(filepath.Join("testdata", "fake-gh.sh"))
+	s.Require().NoError(err)
+	s.writeGH("view-7.json", `{"state":"OPEN"}`)
+	s.slack.RejectWith = "ratelimited"
+	m := usecase.NewPRMerge(usecase.PRMergeData{
+		GH: gh.New(bin, time.Second), OwnerID: statusOwnerID, Slack: slackpost.NewPoster(s.slack.API()), Runs: s.runs,
+	})
+
+	s.Error(m.RefreshCards(s.Ctx))
 }

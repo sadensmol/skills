@@ -81,6 +81,7 @@ type Issue struct {
 	Title  string
 	URL    string
 	Branch string
+	CreatedAt time.Time
 	State  string
 	// StateType is the type of the status: triage, backlog, unstarted, started, completed or canceled.
 	StateType string
@@ -169,7 +170,7 @@ func (c *Client) do(ctx context.Context, operation, query string, vars map[strin
 	return nil
 }
 
-const issueFields = `id identifier title url branchName description state { name type } project { name }`
+const issueFields = `id identifier title url branchName description createdAt state { name type } project { name }`
 
 type issueNode struct {
 	ID          string `json:"id"`
@@ -178,6 +179,7 @@ type issueNode struct {
 	URL         string `json:"url"`
 	BranchName  string `json:"branchName"`
 	Description string `json:"description"`
+	CreatedAt time.Time `json:"createdAt"`
 	State       *struct {
 		Name string `json:"name"`
 		Type string `json:"type"`
@@ -188,7 +190,7 @@ type issueNode struct {
 }
 
 func (n issueNode) toIssue() Issue {
-	issue := Issue{ID: n.ID, Key: n.Identifier, Title: n.Title, URL: n.URL, Branch: stripUserPrefix(n.BranchName), Description: n.Description}
+	issue := Issue{ID: n.ID, Key: n.Identifier, Title: n.Title, URL: n.URL, Branch: stripUserPrefix(n.BranchName), Description: n.Description, CreatedAt: n.CreatedAt}
 	if n.State != nil {
 		issue.State = n.State.Name
 		issue.StateType = n.State.Type

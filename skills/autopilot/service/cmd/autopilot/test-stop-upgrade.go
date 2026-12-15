@@ -179,7 +179,7 @@ func stopTestForUpgrade(ctx context.Context, settingsDir string, d testStopUpgra
 		d.Shell = shell.New()
 	}
 	guard := &upgradeTestGuard{ITestSlots: d.Slots, shell: d.Shell, slot: slot}
-	poster := &upgradeTestPoster{Poster: d.Slack}
+	poster := &upgradeTestPoster{Poster: d.Slack, primaryTS: slot.CardTS}
 	tests := usecase.NewPRTest(usecase.PRTestData{Workspace: registry.AgtermWorkspace, Slots: guard, Shell: guard, Slack: poster})
 	stopped, err := tests.StopCurrent(ctx)
 	if err != nil {
@@ -193,9 +193,8 @@ func stopTestForUpgrade(ctx context.Context, settingsDir string, d testStopUpgra
 	} else if held {
 		return true, fmt.Errorf("stop command completed, but the device slot is not free")
 	}
-	if err := d.Slack.CloseTestCard(ctx, slot.CardChannel, slot.CardTS,
-		fmt.Sprintf("Test of %s", slot.Label()), fmt.Sprintf("Stopped the test of %s.", slot.Repo)); err != nil {
-		return true, fmt.Errorf("test stopped and slot released, but cannot close the persisted card: %w", err)
+	if poster.primaryErr != nil {
+		return true, fmt.Errorf("test stopped and slot released, but cannot close the persisted card: %w", poster.primaryErr)
 	}
 	if poster.err != nil {
 		return true, fmt.Errorf("test stopped and slot released, but cannot close a repeated card: %w", poster.err)
@@ -205,15 +204,19 @@ func stopTestForUpgrade(ctx context.Context, settingsDir string, d testStopUpgra
 
 type upgradeTestPoster struct {
 	*slackpost.Poster
-	err error
+	primaryTS  string
+	primaryErr error
+	err        error
 }
 
 func (p *upgradeTestPoster) UpdateTestCard(ctx context.Context, channelID, ts string, card slackpost.TestCard) error {
 	if err := p.Poster.UpdateTestCard(ctx, channelID, ts, card); err != nil {
-		if p.err == nil {
+		if ts == p.primaryTS && p.primaryErr == nil {
+			p.primaryErr = err
+		} else if ts != p.primaryTS && p.err == nil {
 			p.err = err
 		}
-		return fmt.Errorf("cannot close the persisted repeat: %w", err)
+		return fmt.Errorf("cannot close the persisted test card: %w", err)
 	}
 	return nil
 }

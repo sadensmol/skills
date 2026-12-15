@@ -23,6 +23,31 @@ type IPublicationRequests interface {
 	Request(ctx context.Context, key domain.IssueKey, repo, sha string) error
 }
 
+type ICardReconciliation interface {
+	Reconcile(ctx context.Context, key domain.IssueKey) (string, error)
+	Diagnose(ctx context.Context, key domain.IssueKey) (string, error)
+}
+
+func NewCardReconciliationHandler(cards ICardReconciliation) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		if req.Key == "" {
+			return Response{Code: CodeError, Error: "cards-reconcile requires an ended run key"}
+		}
+		if req.Text == "diagnose" {
+			output, err := cards.Diagnose(ctx, domain.IssueKey(req.Key))
+			if err != nil {
+				return Response{Code: CodeError, Error: err.Error()}
+			}
+			return Response{Output: output}
+		}
+		output, err := cards.Reconcile(ctx, domain.IssueKey(req.Key))
+		if err != nil {
+			return Response{Code: CodeError, Error: err.Error()}
+		}
+		return Response{Output: output}
+	}
+}
+
 func NewMergeRequestHandler(merger IPublicationRequests) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {
 		if req.Key == "" || req.Repo == "" || req.SHA == "" { return Response{Code: CodeError, Error: "merge requires a run, registered repo and authorized head SHA"} }

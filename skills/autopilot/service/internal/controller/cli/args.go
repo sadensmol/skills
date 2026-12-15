@@ -43,6 +43,62 @@ func required(flags map[string][]string, names ...string) error {
 }
 
 var specs = map[string]verbSpec{
+	socket.VerbFixtureReplace: {
+		usage: "autopilot fixture-replace <KEY> --repo <repo> --receipt <rejected receipt> --review <run-relative full review.md>",
+		valueFlags: []string{"repo", "receipt", "review"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 { return socket.Request{}, errArgs }
+			if err := required(flags, "repo", "receipt", "review"); err != nil { return socket.Request{}, err }
+			return socket.Request{Verb:socket.VerbFixtureReplace, Key:pos[0], Repo:flags["repo"][0], Receipt:flags["receipt"][0], Review:flags["review"][0]}, nil
+		},
+	},
+	socket.VerbFixturePrepare: {
+		usage: "autopilot fixture-prepare <KEY> --repo <repo> --generation <service generation ID>",
+		valueFlags: []string{"repo", "generation"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 { return socket.Request{}, errArgs }
+			if err := required(flags, "repo", "generation"); err != nil { return socket.Request{}, err }
+			return socket.Request{Verb:socket.VerbFixturePrepare, Key:pos[0], Repo:flags["repo"][0], Generation:flags["generation"][0]}, nil
+		},
+	},
+	socket.VerbFixtureReview: {
+		usage: "autopilot fixture-review <KEY> --repo <repo> --generation <service generation ID> --review <run-relative full review.md> --verdict <PASS|FAIL>",
+		valueFlags: []string{"repo", "generation", "review", "verdict"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 { return socket.Request{}, errArgs }
+			if err := required(flags, "repo", "generation", "review", "verdict"); err != nil { return socket.Request{}, err }
+			if flags["verdict"][0] != "PASS" && flags["verdict"][0] != "FAIL" { return socket.Request{}, errArgs }
+			return socket.Request{Verb:socket.VerbFixtureReview, Key:pos[0], Repo:flags["repo"][0], Generation:flags["generation"][0], Review:flags["review"][0], Verdict:flags["verdict"][0]}, nil
+		},
+	},
+	socket.VerbFixtureAccept: {
+		usage: "autopilot fixture-accept <KEY> --repo <repo> --sha <head> --before <default-branch SHA> --qa-audit <run-relative report.json> --reviewer-audit <run-relative report.json> [--generation <service generation ID>]",
+		valueFlags: []string{"repo", "sha", "before", "qa-audit", "reviewer-audit", "generation"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 { return socket.Request{}, errArgs }
+			if err := required(flags, "repo", "sha", "before", "qa-audit", "reviewer-audit"); err != nil { return socket.Request{}, err }
+			req := socket.Request{Verb: socket.VerbFixtureAccept, Key: pos[0], Repo: flags["repo"][0], SHA: flags["sha"][0], Before: flags["before"][0], QAAudit: flags["qa-audit"][0], ReviewerAudit: flags["reviewer-audit"][0]}
+			if len(flags["generation"]) > 0 {
+				if err := required(flags, "generation"); err != nil { return socket.Request{}, err }
+				req.Generation = flags["generation"][0]
+			}
+			return req, nil
+		},
+	},
+	socket.VerbCardsReconcile: {
+		usage: "autopilot cards-reconcile <KEY> [--diagnose]",
+		boolFlags: []string{"diagnose"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 || !regexp.MustCompile(`^[A-Za-z]+-[0-9]+$`).MatchString(pos[0]) {
+				return socket.Request{}, errArgs
+			}
+			req := socket.Request{Verb: socket.VerbCardsReconcile, Key: pos[0]}
+			if len(flags["diagnose"]) > 0 {
+				req.Text = "diagnose"
+			}
+			return req, nil
+		},
+	},
 	socket.VerbBugCorrect: bugCorrectionSpec(),
 	socket.VerbMerge: repoSHASpec(socket.VerbMerge),
 	socket.VerbLocalReviewAdopt: {
@@ -346,6 +402,18 @@ var specs = map[string]verbSpec{
 				req.Repo = strings.TrimSpace(pos[1])
 			}
 			return req, nil
+		},
+	},
+	socket.VerbRequestTestRetry: {
+		usage: "autopilot request-test-retry <original message timestamp> <repo>",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if err := exactly(2)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			if strings.TrimSpace(pos[1]) == "" {
+				return socket.Request{}, fmt.Errorf("retry needs the original repo: %w", errArgs)
+			}
+			return socket.Request{Verb: socket.VerbRequestTestRetry, ThreadTS: pos[0], Repo: pos[1]}, nil
 		},
 	},
 	socket.VerbCancel: {

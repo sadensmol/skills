@@ -10,7 +10,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/gate/profile"
+	"github.com/sadensmol/autopilot/internal/usecase"
 	"github.com/sadensmol/autopilot/tests"
 )
 
@@ -32,6 +34,20 @@ func TestRun_ExitCodes(t *testing.T) {
 				t.Fatalf("run(%v) = %d, want %d", tc.args, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestStartingIntake_RetryUsesTheReadyIntake(t *testing.T) {
+	t.Parallel()
+	intake := new(startingIntake)
+	handler := socket.NewRequestTestRetryHandler(intake)
+	request := socket.Request{ThreadTS: "invalid-source", Repo: "app"}
+	if response := handler(t.Context(), request); response.Code != socket.CodeError || !strings.Contains(response.Error, "service is still starting") {
+		t.Fatalf("startup retry response: %+v", response)
+	}
+	intake.intake.Store(&usecase.Intake{})
+	if response := handler(t.Context(), request); response.Code != socket.CodeError || !strings.Contains(response.Error, "original owner-message timestamp") {
+		t.Fatalf("ready retry did not reach intake source validation: %+v", response)
 	}
 }
 

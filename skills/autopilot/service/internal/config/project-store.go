@@ -20,6 +20,8 @@ import (
 const (
 	QAMemoryKey        = "qa_memory_mb"
 	TestMemoryKey      = "test_memory_mb"
+	TestStartupMemoryKey = "test_startup_memory_mb"
+	TestRuntimeMemoryKey = "test_runtime_memory_mb"
 	ProjectPriorityKey = "priority"
 )
 
@@ -103,10 +105,17 @@ func (m *ProjectStore) Figure(repo string, kind domain.MemoryKind) int {
 	defer m.mu.Unlock()
 	for _, p := range m.projects {
 		if r, ok := p.Repo(repo); ok {
-			if kind == domain.MemoryTest {
+			switch kind {
+			case domain.MemoryTest:
 				return r.TestMemoryMB
+			case domain.MemoryTestStartup:
+				return r.TestStartupMemoryMB
+			case domain.MemoryTestRuntime:
+				return r.TestRuntimeMemoryMB
+			case domain.MemoryQA:
+				return r.QAMemoryMB
 			}
-			return r.QAMemoryMB
+			return 0
 		}
 	}
 	return 0
@@ -114,9 +123,21 @@ func (m *ProjectStore) Figure(repo string, kind domain.MemoryKind) int {
 
 // Store writes the figure of a repo into its project file and keeps it for Figure.
 func (m *ProjectStore) Store(repo string, kind domain.MemoryKind, mb int) error {
-	key := QAMemoryKey
-	if kind == domain.MemoryTest {
+	if mb <= 0 {
+		return errors.New("memory figure must be positive")
+	}
+	var key string
+	switch kind {
+	case domain.MemoryQA:
+		key = QAMemoryKey
+	case domain.MemoryTest:
 		key = TestMemoryKey
+	case domain.MemoryTestStartup:
+		key = TestStartupMemoryKey
+	case domain.MemoryTestRuntime:
+		key = TestRuntimeMemoryKey
+	default:
+		return errors.New("unknown memory kind")
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -130,9 +151,14 @@ func (m *ProjectStore) Store(repo string, kind domain.MemoryKind, mb int) error 
 		}
 		// the projects share their slices with the registry, so the change gets its own copies
 		repos := slices.Clone(p.Repos)
-		if kind == domain.MemoryTest {
+		switch kind {
+		case domain.MemoryTest:
 			repos[ri].TestMemoryMB = mb
-		} else {
+		case domain.MemoryTestStartup:
+			repos[ri].TestStartupMemoryMB = mb
+		case domain.MemoryTestRuntime:
+			repos[ri].TestRuntimeMemoryMB = mb
+		case domain.MemoryQA:
 			repos[ri].QAMemoryMB = mb
 		}
 		m.projects = slices.Clone(m.projects)

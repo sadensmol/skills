@@ -98,7 +98,7 @@ func QAOwnershipProblems(c Criteria, qa QATests) []string {
 				continue
 			}
 			files := qa.Files
-			if t.Proof == "retained" {
+			if t.Proof == "retained" || t.Proof == "fixture" {
 				files = append(slices.Clone(files), qa.SupplementaryFiles...)
 			}
 			if !slices.ContainsFunc(files, func(f string) bool { return SameFile(f, t.File) }) {

@@ -2,7 +2,11 @@ package tests
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -12,15 +16,18 @@ import (
 
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/proc"
 	"github.com/sadensmol/autopilot/internal/usecase"
+	"github.com/sadensmol/autopilot/internal/transcript"
 )
 
 const (
 	stallKey     domain.IssueKey = "ACM-9"
 	stallChannel                 = "C1"
-	stallQuiet                   = 30 * time.Minute
+	stallQuiet                   = 10 * time.Minute
 	stallSession                 = "S1"
 	stallAgent                   = "agent-1"
+	stallCompleteReport          = "### Status\ndone\n### Summary\nCompleted the worker action.\n### Files Modified\nrepo/source.go\n### Tests\ngo test ./... exit=0\n### Risks\nnone\n### Verdict\nPASS\n### Completion\nAC1 done\n### Blocking\nnone\n"
 )
 
 // stallFakes are the fakes the stall watch reads and acts on.
@@ -35,6 +42,11 @@ type stallFakes struct {
 	unstuck  []domain.IssueKey
 	stuckWhy []string
 	tools    []int
+	nudged   []domain.IssueKey
+	lines    []string
+	faults   []string
+	nudgeErr error
+	faultErr error
 }
 
 func (f *stallFakes) ListActive(context.Context) ([]domain.Run, error) { return f.runs, nil }
@@ -69,6 +81,21 @@ func (f *stallFakes) Stuck(_ context.Context, _ domain.Run, cause string) {
 	f.stuckWhy = append(f.stuckWhy, cause)
 }
 
+func (f *stallFakes) Put(run domain.Run, line string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nudged = append(f.nudged, run.IssueKey)
+	f.lines = append(f.lines, line)
+	return f.nudgeErr
+}
+
+func (f *stallFakes) Send(_ context.Context, _ string, line string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.faults = append(f.faults, line)
+	return f.faultErr
+}
+
 type stallFixture struct {
 	t        *testing.T
 	fakes    *stallFakes
@@ -76,6 +103,7 @@ type stallFixture struct {
 	projects string
 	now      time.Time
 	watch    *usecase.StallWatch
+	data     usecase.StallWatchData
 }
 
 func newStallFixture(t *testing.T) *stallFixture {
@@ -93,13 +121,13 @@ func newStallFixture(t *testing.T) *stallFixture {
 				WorktreeBase: base, Phase: "implementing"}},
 		},
 	}
-	f.watch = usecase.NewStallWatch(usecase.StallWatchData{
-		Runs: f.fakes, Sessions: f.fakes, Processes: f.fakes, Steps: f.fakes, Asks: f.fakes, Starter: f.fakes,
-		ClaudeProjects: f.projects,
-		Products:       map[string]config.Project{stallChannel: {SlackChannel: "widgets"}},
-		Tick:           time.Minute, Quiet: stallQuiet, CPUBudget: 30 * time.Second, MaxRestarts: 2,
+	f.data = usecase.StallWatchData{
+		Runs: f.fakes, Steps: f.fakes, Asks: f.fakes, Inbox: f.fakes, Control: f.fakes,
+		Progress: (transcript.Activity{ClaudeProjects: f.projects, OpenCodeDB: filepath.Join(t.TempDir(), "absent.db")}).Progress,
+		Tick: time.Minute, Quiet: stallQuiet, Recovery: 5 * time.Minute, MaxNudges: 2,
 		Now: func() time.Time { return f.now },
-	})
+	}
+	f.watch = usecase.NewStallWatch(f.data)
 	return f
 }
 
@@ -116,17 +144,19 @@ func (f *stallFixture) touch(path string) {
 	require.NoError(f.t, os.Chtimes(path, f.now, f.now))
 }
 
-func TestStallWatch_ARunWithNoProgressStartsAgainAndItsProcessesEnd(t *testing.T) {
+func TestStallWatch_ARunWithNoProgressGetsANativeNudgeWithoutRestart(t *testing.T) {
 	f := newStallFixture(t)
 	f.fakes.tools = []int{12}
 	f.look(0)
 
 	f.look(stallQuiet - time.Minute)
-	require.Empty(t, f.fakes.unstuck, "not quiet long enough yet")
+	require.Empty(t, f.fakes.nudged, "not quiet long enough yet")
 	f.look(time.Minute)
 
-	require.Equal(t, []domain.IssueKey{stallKey}, f.fakes.unstuck)
-	require.Equal(t, []int{11}, f.fakes.killed, "a detached tool stays")
+	require.Equal(t, []domain.IssueKey{stallKey}, f.fakes.nudged)
+	require.Contains(t, f.fakes.lines[0], "Keep the same worker IDs")
+	require.Empty(t, f.fakes.unstuck)
+	require.Empty(t, f.fakes.killed)
 }
 
 func TestStallWatch_NewDigitsOnTheScreenAreNoProgress(t *testing.T) {
@@ -136,17 +166,51 @@ func TestStallWatch_NewDigitsOnTheScreenAreNoProgress(t *testing.T) {
 
 	f.look(stallQuiet)
 
-	require.Equal(t, []domain.IssueKey{stallKey}, f.fakes.unstuck)
+	require.Equal(t, []domain.IssueKey{stallKey}, f.fakes.nudged)
+}
+
+func TestStallWatch_InboxAndStatusChurnCannotHideAStall(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{"inbox", "status", "renderer", "cpu", "cpu reset"} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			f.fakes.cpu = time.Minute
+			f.look(0)
+			f.look(stallQuiet / 2)
+			switch name {
+			case "inbox":
+				f.touch(filepath.Join(f.base, "run", "inbox.md"))
+			case "status":
+				f.touch(filepath.Join(f.base, "run", "status.json"))
+			case "renderer":
+				f.fakes.text = "Waiting for builder notification\nGPU unavailable · cpu 15% · updated"
+			case "cpu":
+				f.fakes.cpu += time.Minute
+			case "cpu reset":
+				f.fakes.cpu = 0
+			}
+
+			f.look(stallQuiet / 2)
+
+			require.NotEmpty(t, f.fakes.nudged, "housekeeping must not hide a stalled run")
+		})
+	}
 }
 
 func TestStallWatch_EachKindOfProgressKeepsTheSession(t *testing.T) {
 	cases := map[string]func(f *stallFixture){
-		"new words on the screen": func(f *stallFixture) { f.fakes.text = "✶ Reading the gate report…" },
-		"a changed file":          func(f *stallFixture) { f.touch(filepath.Join(f.base, "run", "builder-2.md")) },
-		"a grown transcript": func(f *stallFixture) {
-			f.touch(filepath.Join(f.projects, "-runs-ACM-9", stallAgent, "subagents", "agent-a1.jsonl"))
+		"a completed report": func(f *stallFixture) {
+			path := filepath.Join(f.base, "run", "builder-2.md")
+			f.touch(path)
+			require.NoError(t, os.WriteFile(path, []byte(stallCompleteReport), 0o644))
 		},
-		"cpu time": func(f *stallFixture) { f.fakes.cpu += time.Minute },
+		"a product file":          func(f *stallFixture) { f.touch(filepath.Join(f.base, "repo", "source.go")) },
+		"a working child transcript": func(f *stallFixture) {
+			path := filepath.Join(f.projects, "project", stallAgent, "subagents", "agent-a1.jsonl")
+			f.touch(path)
+			require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"content":[{"type":"tool_use","id":"edit-1","name":"Edit","input":{"file_path":"repo/source.go"}}]}}`, f.now.Format(time.RFC3339Nano))), 0o644))
+		},
 	}
 	for name, progress := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -158,7 +222,7 @@ func TestStallWatch_EachKindOfProgressKeepsTheSession(t *testing.T) {
 			f.look(stallQuiet / 2)
 			f.look(stallQuiet/2 + time.Minute)
 
-			require.Empty(t, f.fakes.unstuck)
+			require.Empty(t, f.fakes.nudged)
 		})
 	}
 }
@@ -169,6 +233,13 @@ func TestStallWatch_ARunThatWaitsByDesignNeverStartsAgain(t *testing.T) {
 		"it is paused":               func(f *stallFixture) { f.fakes.runs[0].Pause = domain.PauseLane },
 		"its gate runs":              func(f *stallFixture) { f.fakes.running = []domain.IssueKey{stallKey} },
 		"it asked the owner":         func(f *stallFixture) { f.fakes.askOpen = true },
+		"resource freeze":           func(f *stallFixture) { f.fakes.runs[0].Pause = domain.PauseFrozen },
+		"owner test pause":          func(f *stallFixture) { f.fakes.runs[0].Pause = domain.PauseTest },
+		"dependency wait":           func(f *stallFixture) { f.fakes.runs[0].Phase = "blocked" },
+		"owner document approval": func(f *stallFixture) {
+			f.data.Waiting = func(domain.Run) (bool, error) { return true, nil }
+			f.watch = usecase.NewStallWatch(f.data)
+		},
 	}
 	for name, wait := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -178,21 +249,539 @@ func TestStallWatch_ARunThatWaitsByDesignNeverStartsAgain(t *testing.T) {
 
 			f.look(stallQuiet * 3)
 
+			require.Empty(t, f.fakes.nudged)
+			require.Empty(t, f.fakes.faults)
+		})
+	}
+}
+
+func TestStallWatch_NudgesHaveCooldownAndEscalateOnceWithoutAResponse(t *testing.T) {
+	f := newStallFixture(t)
+	f.look(0)
+
+	f.look(stallQuiet)
+	f.look(4 * time.Minute)
+	require.Len(t, f.fakes.nudged, 1)
+	f.look(time.Minute)
+	require.Len(t, f.fakes.nudged, 2)
+	require.Empty(t, f.fakes.faults)
+	f.look(5 * time.Minute)
+	f.look(stallQuiet)
+	require.Len(t, f.fakes.faults, 1)
+	require.Contains(t, f.fakes.faults[0], "no meaningful work after 2 health nudges")
+	require.Empty(t, f.fakes.unstuck)
+	require.Empty(t, f.fakes.killed)
+}
+
+func TestStallWatch_DeliveryAndHealthTranscriptChurnDoNotConfirmRecovery(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	f.look(0)
+	f.look(stallQuiet)
+	for range 2 {
+		f.touch(filepath.Join(f.base, "run", "inbox.md"))
+		path := filepath.Join(f.projects, "project", fmt.Sprintf("%s.jsonl", stallAgent))
+		f.touch(path)
+		require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"content":[{"type":"text","text":"Health message received"},{"type":"tool_use","id":"health","name":"Bash","input":{"command":"autopilot inbox wait --run ACM-9"}}]}}`, f.now.Format(time.RFC3339Nano))), 0o644))
+		f.fakes.cpu += time.Minute
+		f.look(5 * time.Minute)
+	}
+	require.Len(t, f.fakes.nudged, 2)
+	require.Len(t, f.fakes.faults, 1)
+}
+
+func TestStallWatch_TakenFaultWithoutProgressGetsBoundedReminders(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"stalled worker", "unchanged busy shell", "failed activity read", "failed wait read"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			const reminder = 30 * time.Minute
+			f := newStallFixture(t)
+			queue := newQueueFixture()
+			f.data.Control = queue.queue
+			switch kind {
+			case "unchanged busy shell":
+				f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+					return transcript.Progress{Busy: true}, nil
+				}
+			case "failed activity read":
+				f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+					return transcript.Progress{}, errors.New("native store unavailable")
+				}
+			case "failed wait read":
+				f.data.Waiting = func(domain.Run) (bool, error) {
+					return false, errors.New("wait state unavailable")
+				}
+			}
+			f.watch = usecase.NewStallWatch(f.data)
+			f.look(0)
+			if kind == "stalled worker" {
+				f.look(stallQuiet)
+				f.look(5 * time.Minute)
+				f.look(5 * time.Minute)
+				require.Len(t, f.fakes.nudged, 2)
+			} else if kind == "unchanged busy shell" {
+				f.look(30 * time.Minute)
+			} else {
+				f.look(stallQuiet)
+			}
+			first := queue.taken(t)
+			require.Len(t, first, 1)
+			require.Contains(t, first[0], "autopilot fault ACM-9:")
+
+			for range 2 {
+				for range 10 {
+					f.touch(filepath.Join(f.base, "run", "inbox.md"))
+					f.look(time.Second)
+				}
+				f.look(reminder - 11*time.Second)
+				require.Empty(t, queue.taken(t), "receipt and quick ticks must not cause another fault")
+				f.look(time.Second)
+				lines := queue.taken(t)
+				require.Len(t, lines, 1, "taking a fault without meaningful work must not suppress later reminders")
+				if kind == "unchanged busy shell" {
+					require.Contains(t, lines[0], "read-only liveness audit")
+					require.Contains(t, lines[0], "Do not interrupt or restart")
+				}
+			}
+			require.LessOrEqual(t, len(f.fakes.nudged), 2)
+			require.Empty(t, f.fakes.killed)
 			require.Empty(t, f.fakes.unstuck)
 		})
 	}
 }
 
-func TestStallWatch_AfterTheRestartsTheOwnerIsAskedOnce(t *testing.T) {
+func TestStallWatch_ProgressOrValidWaitResolvesAnEscalatedFault(t *testing.T) {
+	t.Parallel()
+	for _, recovery := range []string{"product work", "completed report", "native activity", "owner test", "proof", "owner question", "valid wait"} {
+		t.Run(recovery, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			var activity time.Time
+			waiting := false
+			f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+				return transcript.Progress{At: activity}, nil
+			}
+			f.data.Waiting = func(domain.Run) (bool, error) { return waiting, nil }
+			f.watch = usecase.NewStallWatch(f.data)
+			f.look(0)
+			f.look(stallQuiet)
+			f.look(5 * time.Minute)
+			f.look(5 * time.Minute)
+			require.Len(t, f.fakes.faults, 1)
+
+			f.now = f.now.Add(30 * time.Minute)
+			switch recovery {
+			case "product work":
+				f.touch(filepath.Join(f.base, "repo", "source.go"))
+			case "completed report":
+				require.NoError(t, os.WriteFile(filepath.Join(f.base, "run", "builder-1.md"), []byte(stallCompleteReport), 0o644))
+			case "native activity":
+				activity = f.now
+			case "owner test":
+				f.fakes.runs[0].Pause = domain.PauseTest
+			case "proof":
+				f.fakes.running = []domain.IssueKey{stallKey}
+			case "owner question":
+				f.fakes.askOpen = true
+			case "valid wait":
+				waiting = true
+			}
+			f.look(0)
+			require.Len(t, f.fakes.faults, 1, "recovery must stop the due reminder")
+			require.Len(t, f.fakes.nudged, 2)
+			if recovery == "owner test" || recovery == "proof" || recovery == "owner question" || recovery == "valid wait" {
+				f.look(time.Hour)
+				require.Len(t, f.fakes.faults, 1)
+				f.fakes.runs[0].Pause = domain.PauseNone
+				f.fakes.running = nil
+				f.fakes.askOpen = false
+				waiting = false
+				f.look(0)
+			}
+			f.look(stallQuiet - time.Second)
+			require.Len(t, f.fakes.nudged, 2)
+			f.look(time.Second)
+			require.Len(t, f.fakes.nudged, 3)
+			require.Contains(t, f.fakes.lines[2], "health check 1")
+			require.Len(t, f.fakes.faults, 1)
+		})
+	}
+}
+
+func TestStallWatch_HealthyReadsWithoutProgressDoNotResolveAFault(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"activity", "wait"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			failed := true
+			f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+				if failed && kind == "activity" {
+					return transcript.Progress{}, errors.New("activity unavailable")
+				}
+				return transcript.Progress{}, nil
+			}
+			f.data.Waiting = func(domain.Run) (bool, error) {
+				if failed && kind == "wait" {
+					return false, errors.New("wait state unavailable")
+				}
+				return false, nil
+			}
+			f.watch = usecase.NewStallWatch(f.data)
+			f.look(0)
+			f.look(stallQuiet)
+			require.Len(t, f.fakes.faults, 1)
+
+			failed = false
+			f.look(0)
+			f.look(30*time.Minute - time.Second)
+			require.Len(t, f.fakes.faults, 1)
+			require.Empty(t, f.fakes.nudged)
+			f.look(time.Second)
+			require.Len(t, f.fakes.faults, 2, "a readable store is not proof of useful work")
+			require.Empty(t, f.fakes.nudged)
+		})
+	}
+}
+
+func TestStallWatch_FailedReminderRetriesAtRecoveryAndSuccessRestartsBackoff(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"stalled worker", "unchanged busy shell", "failed activity read"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			switch kind {
+			case "unchanged busy shell":
+				f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+					return transcript.Progress{Busy: true}, nil
+				}
+			case "failed activity read":
+				f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+					return transcript.Progress{}, errors.New("activity unavailable")
+				}
+			}
+			f.watch = usecase.NewStallWatch(f.data)
+			f.look(0)
+			if kind == "stalled worker" {
+				f.look(stallQuiet)
+				f.look(5 * time.Minute)
+				f.look(5 * time.Minute)
+			} else {
+				f.look(30 * time.Minute)
+			}
+			require.Len(t, f.fakes.faults, 1)
+			f.fakes.faultErr = errors.New("control room unavailable")
+			f.look(30 * time.Minute)
+			require.Len(t, f.fakes.faults, 2)
+			f.fakes.faultErr = nil
+			f.look(5*time.Minute - time.Second)
+			require.Len(t, f.fakes.faults, 2)
+			f.look(time.Second)
+			require.Len(t, f.fakes.faults, 3)
+			f.look(30*time.Minute - time.Second)
+			require.Len(t, f.fakes.faults, 3)
+			f.look(time.Second)
+			require.Len(t, f.fakes.faults, 4)
+		})
+	}
+}
+
+func TestStallWatch_RemindersRespectLongerRecoveryCooldown(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	f.data.Recovery = time.Hour
+	f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+		return transcript.Progress{Busy: true}, nil
+	}
+	f.watch = usecase.NewStallWatch(f.data)
+	f.look(0)
+	f.look(30 * time.Minute)
+	require.Len(t, f.fakes.faults, 1)
+	f.look(time.Hour - time.Second)
+	require.Len(t, f.fakes.faults, 1)
+	f.look(time.Second)
+	require.Len(t, f.fakes.faults, 2)
+}
+
+func TestStallWatch_MeaningfulWorkConfirmsRecoveryAndStartsANewQuietWindow(t *testing.T) {
+	t.Parallel()
 	f := newStallFixture(t)
 	f.look(0)
+	f.look(stallQuiet)
+	f.touch(filepath.Join(f.base, "repo", "source.go"))
+	f.look(time.Minute)
+	f.look(stallQuiet - time.Minute)
+	require.Len(t, f.fakes.nudged, 1)
+	require.Empty(t, f.fakes.faults)
+	f.look(time.Minute)
+	require.Len(t, f.fakes.nudged, 2)
+	require.Contains(t, f.fakes.lines[1], "health check 1")
+}
 
-	for range 4 {
-		f.look(stallQuiet)
-		f.look(time.Minute) // the new session is the next look's start
+func TestStallWatch_FailedNudgesRetryThenEscalateAndFailedEscalationRetries(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	f.fakes.nudgeErr = errors.New("inbox unavailable")
+	f.fakes.faultErr = errors.New("control room unavailable")
+	f.look(0)
+	f.look(stallQuiet)
+	f.look(time.Minute)
+	require.Len(t, f.fakes.nudged, 1)
+	f.look(4 * time.Minute)
+	require.Len(t, f.fakes.nudged, 2)
+	f.look(5 * time.Minute)
+	require.Len(t, f.fakes.faults, 1)
+	f.fakes.faultErr = nil
+	f.look(5 * time.Minute)
+	f.look(stallQuiet)
+	require.Len(t, f.fakes.faults, 2)
+}
+
+func TestStallWatch_OneTimedOutWorkerCheckDoesNotHoldOtherRuns(t *testing.T) {
+	t.Parallel()
+	const otherKey domain.IssueKey = "ACM-10"
+	f := newStallFixture(t)
+	other := f.fakes.runs[0]
+	other.IssueKey = otherKey
+	other.WorktreeBase = t.TempDir()
+	f.fakes.runs = append(f.fakes.runs, other)
+	f.data.CheckTimeout = 50 * time.Millisecond
+	f.data.Progress = func(ctx context.Context, dir, _ string) (transcript.Progress, error) {
+		if dir == f.base {
+			<-ctx.Done()
+			return transcript.Progress{}, ctx.Err()
+		}
+		return transcript.Progress{}, nil
 	}
+	f.watch = usecase.NewStallWatch(f.data)
+	f.look(0)
+	f.look(stallQuiet)
+	require.Equal(t, []domain.IssueKey{otherKey}, f.fakes.nudged)
+	require.Len(t, f.fakes.faults, 1)
+	require.Contains(t, f.fakes.faults[0], "health checks keep failing or timing out")
+}
 
-	require.Equal(t, []domain.IssueKey{stallKey, stallKey}, f.fakes.unstuck)
-	require.Len(t, f.fakes.stuckWhy, 1)
-	require.Contains(t, f.fakes.stuckWhy[0], "after 2 restarts")
+func TestStallWatch_NativeInboxWakesTheParentInBothHarnessesButReceiptIsNotRecovery(t *testing.T) {
+	t.Parallel()
+	for _, harness := range []string{"claude", "opencode"} {
+		t.Run(harness, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			room := &runRoom{harness: harness, screen: "bypass permissions on\n" + screenWithInput("")}
+			if harness == "opencode" {
+				room.screen = openCodeDeviceScreen
+			}
+			inbox := usecase.NewRunInbox(usecase.RunInboxData{Runs: inboxRuns{run: f.fakes.runs[0]}, Sessions: room, Now: func() time.Time { return f.now }})
+			f.data.Inbox = inbox
+			f.watch = usecase.NewStallWatch(f.data)
+			f.look(0)
+			f.look(stallQuiet)
+
+			inbox.Pump(t.Context())
+			require.Len(t, room.lines(), 1)
+			require.Contains(t, room.lines()[0], "autopilot inbox wait --run ACM-9")
+			line, err := inbox.Take(t.Context(), stallKey)
+			require.NoError(t, err)
+			require.Contains(t, line, "health check 1")
+			f.look(5 * time.Minute)
+			line, err = inbox.Take(t.Context(), stallKey)
+			require.NoError(t, err)
+			require.Contains(t, line, "health check 2")
+			f.look(5 * time.Minute)
+			require.Len(t, f.fakes.faults, 1)
+			require.Empty(t, f.fakes.unstuck)
+			require.Empty(t, f.fakes.killed)
+		})
+	}
+}
+
+func TestStallWatch_NativeBusyMetadataGetsAnAuditWithoutInterruptingTests(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+		return transcript.Progress{Busy: true}, nil
+	}
+	f.watch = usecase.NewStallWatch(f.data)
+	f.look(0)
+	f.look(4 * stallQuiet)
+	require.Empty(t, f.fakes.nudged)
+	require.Len(t, f.fakes.faults, 1)
+	require.Contains(t, f.fakes.faults[0], "read-only liveness audit")
+	require.Empty(t, f.fakes.killed)
+	require.Empty(t, f.fakes.unstuck)
+}
+
+func TestStallWatch_ProductWorkPreventsEscalationDuringNativeStoreFailure(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+		return transcript.Progress{}, errors.New("store unavailable")
+	}
+	f.watch = usecase.NewStallWatch(f.data)
+	f.look(0)
+	for range 3 {
+		f.now = f.now.Add(stallQuiet)
+		f.touch(filepath.Join(f.base, "repo", "source.go"))
+		f.look(0)
+	}
+	require.Empty(t, f.fakes.nudged)
+	require.Empty(t, f.fakes.faults)
+}
+
+func TestStallWatch_UnchangedNativeShellRecordsRequireBoundedLivenessAudit(t *testing.T) {
+	t.Parallel()
+	for _, harness := range []string{"claude", "opencode"} {
+		for _, state := range []string{"process exited", "long test running", "explicit proof running"} {
+			t.Run(fmt.Sprintf("%s/%s", harness, state), func(t *testing.T) {
+				t.Parallel()
+				f := newStallFixture(t)
+				testFile := filepath.Join(f.base, "repo", "long-test")
+				require.NoError(t, os.MkdirAll(filepath.Dir(testFile), 0o755))
+				require.NoError(t, os.WriteFile(testFile, []byte("#!/bin/sh\nread line || true\n"), 0o755))
+				command := exec.Command("sh", testFile)
+				command.Dir = f.base
+				input, err := command.StdinPipe()
+				require.NoError(t, err)
+				require.NoError(t, command.Start())
+				if state == "process exited" {
+					require.NoError(t, input.Close())
+					require.NoError(t, command.Wait())
+					require.True(t, command.ProcessState.Exited())
+				} else {
+					defer func() {
+						require.NoError(t, input.Close())
+						require.NoError(t, command.Wait())
+					}()
+				}
+				if state == "explicit proof running" {
+					f.fakes.running = []domain.IssueKey{stallKey}
+				}
+				at := f.now.Add(-time.Hour)
+				if harness == "claude" {
+					path := filepath.Join(f.projects, "project", stallAgent, "subagents", "child.jsonl")
+					require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+					record := fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"content":[{"type":"tool_use","id":"long-test","name":"Bash","input":{"command":%q}}]}}`, at.Format(time.RFC3339Nano), testFile)
+					require.NoError(t, os.WriteFile(path, []byte(record), 0o644))
+				} else {
+					dbPath := filepath.Join(t.TempDir(), "native.db")
+					db, err := sql.Open("sqlite", dbPath)
+					require.NoError(t, err)
+					defer db.Close()
+					_, err = db.Exec(`create table session(id text primary key, directory text, parent_id text, time_archived integer, time_created integer);
+						create table part(id text primary key, session_id text, time_updated integer, data text);`)
+					require.NoError(t, err)
+					_, err = db.Exec(`insert into session values ('parent', ?, null, null, 1), ('child', ?, 'parent', null, 2)`, f.base, f.base)
+					require.NoError(t, err)
+					record := fmt.Sprintf(`{"type":"tool","tool":"bash","state":{"status":"running","input":{"command":%q}}}`, testFile)
+					_, err = db.Exec(`insert into part values ('long-test', 'child', ?, ?)`, at.UnixMilli(), record)
+					require.NoError(t, err)
+					f.fakes.runs[0].AgentSession = ""
+					f.data.Progress = (transcript.Activity{OpenCodeDB: dbPath}).Progress
+				}
+				f.watch = usecase.NewStallWatch(f.data)
+
+				f.look(0)
+				f.look(29 * time.Minute)
+				require.Empty(t, f.fakes.faults)
+				f.look(time.Minute)
+				for range 9 {
+					f.look(10 * time.Minute)
+				}
+
+				if state == "explicit proof running" {
+					require.Empty(t, f.fakes.faults)
+				} else {
+					require.Len(t, f.fakes.faults, 4, "unchanged busy metadata must receive read-only reminders every 30 minutes")
+				}
+				require.Empty(t, f.fakes.nudged)
+				require.Empty(t, f.fakes.killed)
+				require.Empty(t, f.fakes.unstuck)
+				pids, err := proc.New().Under(t.Context(), f.base)
+				require.NoError(t, err)
+				if state == "process exited" {
+					require.NotContains(t, pids, command.Process.Pid)
+				} else {
+					require.Contains(t, pids, command.Process.Pid, "the health audit must leave the real long test alive")
+				}
+			})
+		}
+	}
+}
+
+func TestStallWatch_CompleteWorkerReportsConfirmRecoveryButTimestampChurnDoesNot(t *testing.T) {
+	t.Parallel()
+	for _, role := range []string{"builder", "qa", "reviewer"} {
+		t.Run(role, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			f.look(0)
+			f.look(stallQuiet)
+			path := filepath.Join(f.base, "run", fmt.Sprintf("%s-1.md", role))
+			require.NoError(t, os.WriteFile(path, []byte(stallCompleteReport), 0o644))
+			f.look(time.Minute)
+			f.look(stallQuiet - time.Minute)
+			require.Len(t, f.fakes.nudged, 1)
+			require.NoError(t, os.Chtimes(path, f.now, f.now))
+			f.look(time.Minute)
+			require.Len(t, f.fakes.nudged, 2)
+			require.Contains(t, f.fakes.lines[1], "health check 1")
+			f.look(5 * time.Minute)
+			f.look(5 * time.Minute)
+			require.Len(t, f.fakes.faults, 1)
+		})
+	}
+}
+
+func TestStallWatch_ReplacingACompletedReportWithAnAcknowledgementCannotConfirmRecovery(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	path := filepath.Join(f.base, "run", "builder-1.md")
+	require.NoError(t, os.WriteFile(path, []byte(stallCompleteReport), 0o644))
+	f.look(0)
+	f.look(stallQuiet)
+	require.NoError(t, os.WriteFile(path, []byte("Health nudge received; checking the worker."), 0o644))
+	f.look(5 * time.Minute)
+	require.NoError(t, os.WriteFile(path, []byte(stallCompleteReport), 0o644))
+	f.look(5 * time.Minute)
+
+	require.Len(t, f.fakes.nudged, 2)
+	require.Len(t, f.fakes.faults, 1)
+}
+
+func TestStallWatch_AdministrativeAcknowledgementsCannotConfirmRecovery(t *testing.T) {
+	t.Parallel()
+	for _, administrative := range []string{"run-log.md", "qa-output.log", "builder-1.md", "Skill", "Read run log", "Read mission report", "Write run log", "TodoWrite"} {
+		t.Run(administrative, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			f.look(0)
+			f.look(stallQuiet)
+			for range 2 {
+				f.now = f.now.Add(5 * time.Minute)
+				switch administrative {
+				case "run-log.md", "qa-output.log", "builder-1.md":
+					f.touch(filepath.Join(f.base, "run", administrative))
+				default:
+					tool, path := administrative, ""
+					switch administrative {
+					case "Read run log":
+						tool, path = "Read", filepath.Join(f.base, "run", "run-log.md")
+					case "Read mission report":
+						tool, path = "Read", filepath.Join(f.base, "run", "builder-1.md")
+					case "Write run log":
+						tool, path = "Write", filepath.Join(f.base, "run", "run-log.md")
+					}
+					native := filepath.Join(f.projects, "project", fmt.Sprintf("%s.jsonl", stallAgent))
+					require.NoError(t, os.MkdirAll(filepath.Dir(native), 0o755))
+					record := fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"content":[{"type":"tool_use","id":"ack","name":%q,"input":{"file_path":%q}}]}}`, f.now.Format(time.RFC3339Nano), tool, path)
+					require.NoError(t, os.WriteFile(native, []byte(record), 0o644))
+				}
+				f.look(0)
+			}
+
+			require.Len(t, f.fakes.nudged, 2, "an acknowledgement must not reset the nudge count")
+			require.Len(t, f.fakes.faults, 1)
+		})
+	}
 }

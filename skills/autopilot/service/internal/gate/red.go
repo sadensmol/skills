@@ -49,6 +49,11 @@ func (g *Gate) Red(ctx context.Context, d RedData) (RedResult, error) {
 }
 
 func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bool, error) {
+	for _, old := range d.Previous.CriteriaTests {
+		if old.Fixture != nil || old.Proof == "fixture" || old.Requirement == "fixture-migration" {
+			return domain.RedBase{}, nil, false, fmt.Errorf("%w: a fixture-migration checkpoint cannot switch proof modes", ErrRefused)
+		}
+	}
 	sha, err := refuseUnlessAt(ctx, d.Checkout, d.SHA)
 	if err != nil {
 		return domain.RedBase{}, nil, false, err
@@ -56,6 +61,13 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 	criteria, qaFiles, err := loadRunTests(d.RunBase)
 	if err != nil {
 		return domain.RedBase{}, nil, false, fmt.Errorf("%w: %w", ErrRefused, err)
+	}
+	for _, cr := range criteria.Criteria {
+		for _, test := range cr.Tests {
+			if test.Proof == "fixture" {
+				return domain.RedBase{}, nil, false, fmt.Errorf("%w: fixture references require explicit fixture-accept, never assertion-red proof", ErrRefused)
+			}
+		}
 	}
 	if problems := engine.QAOwnershipProblems(criteria, qaFiles); len(problems) > 0 {
 		return domain.RedBase{}, nil, false, fmt.Errorf("%w: run/criteria.json:\n  - %s", ErrRefused, strings.Join(problems, "\n  - "))
@@ -207,7 +219,7 @@ func droppedFromProof(previous domain.RedBase, files []string, tests []domain.Cr
 }
 
 func sameCriterionTest(a, b domain.CriterionTest) bool {
-	return a.Requirement == b.Requirement && (a.Proof == "retained") == (b.Proof == "retained") &&
+	return a.Requirement == b.Requirement && (a.Proof == "fixture") == (b.Proof == "fixture") && (a.Proof == "retained") == (b.Proof == "retained") &&
 		(!b.HasInputs || a.HasInputs) &&
 		(b.CriterionID == "" || a.CriterionID == b.CriterionID) &&
 		a.ID == b.ID && a.JUnitName == b.JUnitName && engine.SameFile(a.File, b.File)
@@ -216,7 +228,7 @@ func sameCriterionTest(a, b domain.CriterionTest) bool {
 func junitNames(tests []domain.CriterionTest) []string {
 	var ids []string
 	for _, t := range tests {
-		if t.Requirement != "" || t.Proof == "retained" {
+		if t.Requirement != "" || t.Proof == "retained" || t.Proof == "fixture" {
 			continue
 		}
 		if !slices.Contains(ids, t.JUnitName) {
@@ -410,7 +422,7 @@ func redTests(criteria engine.Criteria, qa engine.QATests, tracked []string) ([]
 		}
 		for _, t := range cr.Tests {
 			allowed := files
-			if t.Proof == "retained" {
+			if t.Proof == "retained" || t.Proof == "fixture" {
 				allowed = owned
 			}
 			if _, ok := trackedPath(allowed, t.File); !ok {
@@ -472,6 +484,13 @@ func notRed(ids []string, results junitResults) []string {
 // test has nothing to prove, which is n/a.
 func (r *gateRun) redGreenCheck(ctx context.Context, results junitResults) domain.CheckResult {
 	check := domain.CheckResult{Name: CheckRedGreen, Status: domain.CheckFail}
+	if fixture, present := fixtureCheckpoint(r.d.Red); present {
+		if err := r.fixtureHead(ctx, fixture, results); err != nil {
+			check.Detail = err.Error()
+			return check
+		}
+		return domain.CheckResult{Name: CheckRedGreen, Status: domain.CheckPass, Detail: fmt.Sprintf("fixture-migration acceptance checkpoint at %s; untouched baseline %s; no assertion-red proof", r.sha, fixture.Binding.Before)}
+	}
 	checkout, sha, red := r.d.Checkout, r.sha, r.d.Red
 	if red.TestsSHA == "" {
 		criteria, qaFiles, err := loadRunTests(r.d.RunBase)

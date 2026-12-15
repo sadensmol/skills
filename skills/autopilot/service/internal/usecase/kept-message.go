@@ -31,7 +31,7 @@ func (i *Intake) keeping(ctx context.Context, m controllerslack.Message, handle 
 		log.Error().Ctx(ctx).Err(err).Msgf("message %s in %s is not safe from a restart", m.TS, m.ChannelID)
 	}
 	err = handle()
-	if fresh && !i.isOpen(m) {
+	if err == nil && fresh && !i.isOpen(m) {
 		i.forget(ctx, m)
 	}
 	return err
@@ -87,11 +87,23 @@ func (i *Intake) recoverKept(ctx context.Context) error {
 		if _, ok := i.d.ChannelProducts[k.ChannelID]; !ok {
 			continue
 		}
-		if err := i.recoverMessage(ctx, k); err != nil {
+		itemCtx, cancel := context.WithTimeout(ctx, recoveryItemTimeout)
+		err := i.recoverKeptMessage(itemCtx, k)
+		cancel()
+		if err != nil {
 			errs = append(errs, fmt.Errorf("cannot take in message %s of %s again: %w", k.TS, k.ChannelID, err))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (i *Intake) recoverKeptMessage(ctx context.Context, k domain.TakenMessage) error {
+	if k.ThreadTS != "" {
+		parent, err := i.d.Requests.Find(ctx, k.ChannelID, k.ThreadTS)
+		if err != nil && !errors.Is(err, domain.ErrNotFound) { return fmt.Errorf("cannot read kept message thread: %w", err) }
+		if err == nil && parent.TestRepo != "" { return nil }
+	}
+	return i.recoverMessage(ctx, k)
 }
 
 func (i *Intake) recoverMessage(ctx context.Context, k domain.TakenMessage) error {

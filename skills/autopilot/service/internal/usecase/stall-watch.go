@@ -9,140 +9,151 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog/log"
 
-	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/transcript"
 )
 
-// heavyFolders are skipped when the stall watch looks for changed files: they are big, and a change in them alone is
-// a build or an install, which also shows as cpu time.
-var heavyFolders = []string{".git", "node_modules", ".venv", "venv", "vendor", "target", "build", "dist", "__pycache__", ".gradle", ".cache"}
+var heavyFolders = []string{".git", "node_modules", ".venv", "venv", "vendor", "target", "build", "dist", "__pycache__", ".gradle", ".cache", ".scratch", ".opencode", ".claude", ".agterm"}
 
-// stallFileLimit bounds the files one look reads in a run base.
-const stallFileLimit = 50000
+const (
+	stallFileLimit = 50000
+	stallBusyQuiet = 30 * time.Minute
+	stallFaultReminder = 30 * time.Minute
+	stallReportLimit = 1 << 20
+)
 
-// IStallRuns lists the runs the stall watch looks at.
 type IStallRuns interface {
 	ListActive(ctx context.Context) ([]domain.Run, error)
 }
 
-// IStallSessions reads the screen of a run session.
-type IStallSessions interface {
-	Text(ctx context.Context, sessionID string) (string, error)
-}
-
-// IStallProcesses finds the processes of a run, their cpu time and its detached tools, and ends them.
-type IStallProcesses interface {
-	Under(ctx context.Context, dir string) ([]int, error)
-	Tools(ctx context.Context, dir string) ([]int, error)
-	CPUTime(ctx context.Context, pids []int) (time.Duration, error)
-	Kill(pids []int) error
-}
-
-// IStallSteps names the runs whose red proof or gate runs now.
 type IStallSteps interface {
 	Running() []domain.IssueKey
 }
 
-// IStallAsks finds the open question of a run to the owner.
 type IStallAsks interface {
 	FindOpen(ctx context.Context, key domain.IssueKey) (domain.Ask, error)
 }
 
-// IUnsticker starts a stalled run session again, or asks the owner for help with it.
-type IUnsticker interface {
-	Unstick(ctx context.Context, run domain.Run, product config.Project) error
-	Stuck(ctx context.Context, run domain.Run, cause string)
-}
-
 type StallWatchData struct {
-	Runs      IStallRuns
-	Sessions  IStallSessions
-	Processes IStallProcesses
-	Steps     IStallSteps
-	Asks      IStallAsks
-	Starter   IUnsticker
-	// ClaudeProjects is the folder of the Claude Code transcripts: a transcript that grows is progress, also of a
-	// subagent; empty in OpenCode.
-	ClaudeProjects string
-	// Products maps a Slack channel id to its project.
-	Products map[string]config.Project
-	// Tick is the pause between two looks at the runs.
-	Tick time.Duration
-	// Quiet is how long a run may show no progress before its session starts again.
-	Quiet time.Duration
-	// CPUBudget is the cpu time that the processes of a run use in Quiet at least while they work.
-	CPUBudget time.Duration
-	// MaxRestarts is how many times in a row a run starts again with no progress before the owner is asked.
-	MaxRestarts int
-	Now         func() time.Time
-	// Sleep pauses between two looks; it returns the context's error when the context ends.
-	Sleep func(ctx context.Context, d time.Duration) error
+	Runs         IStallRuns
+	Steps        IStallSteps
+	Asks         IStallAsks
+	Inbox        IRunLines
+	Control      IControlRoom
+	Progress     func(context.Context, string, string) (transcript.Progress, error)
+	Waiting      func(domain.Run) (bool, error)
+	Tick         time.Duration
+	Quiet        time.Duration
+	Recovery     time.Duration
+	MaxNudges    int
+	CheckTimeout time.Duration
+	Now          func() time.Time
+	Sleep        func(context.Context, time.Duration) error
 }
 
-// StallWatch starts a run session again when its run makes no progress: its screen, the files in its run base, its
-// Claude Code transcripts and the cpu time of its processes all stay the same for Quiet. A run that waits by design (for a person, for the QA
-// lane, or for its own red proof or gate) is never stalled.
 type StallWatch struct {
 	d    StallWatchData
+	mu   sync.Mutex
 	seen map[domain.IssueKey]*stallState
 }
 
-// stallState is what the last look saw of a run, and since when it has not changed.
 type stallState struct {
-	screen   [sha256.Size]byte
-	files    time.Time
-	cpu      time.Duration
-	since    time.Time
-	restarts int
-	gaveUp   bool
-	// restarted is set by a restart: the next look takes the new session as its start, not as progress
-	restarted bool
+	files       [sha256.Size]byte
+	reports     map[string][sha256.Size]byte
+	activity    time.Time
+	since       time.Time
+	attempted   time.Time
+	nudges      int
+	escalatedAt time.Time
+	initialized bool
+	failedSince time.Time
+	failedAt    time.Time
 }
 
 func NewStallWatch(d StallWatchData) *StallWatch {
+	if d.Recovery <= 0 {
+		d.Recovery = 5 * time.Minute
+	}
+	if d.MaxNudges <= 0 {
+		d.MaxNudges = 2
+	}
+	if d.CheckTimeout <= 0 {
+		d.CheckTimeout = 15 * time.Second
+	}
 	return &StallWatch{d: d, seen: map[domain.IssueKey]*stallState{}}
 }
 
-// Run looks at the runs every tick until the context ends; it returns the context's error then.
 func (w *StallWatch) Run(ctx context.Context) error {
 	for {
 		if err := w.Tick(ctx); err != nil && ctx.Err() == nil {
 			log.Error().Ctx(ctx).Err(err).Msg("stall watch failed")
 		}
 		if err := w.d.Sleep(ctx, w.d.Tick); err != nil {
-			return err
+			return fmt.Errorf("cannot wait for the next health check: %w", err)
 		}
 	}
 }
 
-// Tick looks at every working run once. A run that fails to read does not stop the others.
 func (w *StallWatch) Tick(ctx context.Context) error {
-	runs, err := w.d.Runs.ListActive(ctx)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	listCtx, cancel := context.WithTimeout(ctx, w.d.CheckTimeout)
+	runs, err := w.d.Runs.ListActive(listCtx)
+	cancel()
 	if err != nil {
 		return fmt.Errorf("cannot list the runs: %w", err)
 	}
 	running := w.d.Steps.Running()
 	now := w.d.Now()
 	watched := map[domain.IssueKey]bool{}
-	for _, run := range runs {
-		waits, err := w.waits(ctx, run, running)
-		if err != nil {
-			log.Warn().Ctx(ctx).Err(err).Msgf("cannot tell whether run %s waits", run.IssueKey)
-			continue
-		}
-		if waits {
+	summary := make([]string, len(runs))
+	var checks sync.WaitGroup
+	for n, run := range runs {
+		if watched[run.IssueKey] {
 			continue
 		}
 		watched[run.IssueKey] = true
-		if err := w.look(ctx, run, now); err != nil {
-			log.Warn().Ctx(ctx).Err(err).Msgf("cannot watch the progress of run %s", run.IssueKey)
+		last := w.seen[run.IssueKey]
+		if last == nil {
+			last = &stallState{}
+			w.seen[run.IssueKey] = last
 		}
+		checks.Add(1)
+		go func() {
+			defer checks.Done()
+			checkCtx, stop := context.WithTimeout(ctx, w.d.CheckTimeout)
+			defer stop()
+			summary[n] = fmt.Sprintf("%s:checked", run.IssueKey)
+			waits, err := w.waits(checkCtx, run, running)
+			if err != nil {
+				summary[n] = fmt.Sprintf("%s:failed", run.IssueKey)
+				log.Warn().Ctx(checkCtx).Err(err).Msgf("cannot tell whether run %s waits", run.IssueKey)
+				w.failed(ctx, run, last, now)
+				return
+			}
+			if waits {
+				summary[n] = fmt.Sprintf("%s:waiting", run.IssueKey)
+				*last = stallState{}
+				return
+			}
+			if err := w.look(checkCtx, run, last, now); err != nil {
+				summary[n] = fmt.Sprintf("%s:failed", run.IssueKey)
+				log.Warn().Ctx(checkCtx).Err(err).Msgf("cannot watch the progress of run %s", run.IssueKey)
+				w.failed(ctx, run, last, now)
+			} else {
+				last.failedSince = time.Time{}
+			}
+		}()
 	}
+	checks.Wait()
+	log.Info().Ctx(ctx).Msgf("run health scan: active=%d inspected=%d runs=%s", len(runs), len(watched), strings.Join(slices.DeleteFunc(summary, func(s string) bool { return s == "" }), ","))
 	for key := range w.seen {
 		if !watched[key] {
 			delete(w.seen, key)
@@ -151,151 +162,212 @@ func (w *StallWatch) Tick(ctx context.Context) error {
 	return nil
 }
 
-// waits says whether the run waits by design: for a person, for a pause to end, or for its own red proof or gate.
+func (w *StallWatch) failed(ctx context.Context, run domain.Run, last *stallState, now time.Time) {
+	if last.failedSince.IsZero() {
+		last.failedSince = now
+	}
+	if (!last.escalatedAt.IsZero() && now.Sub(last.escalatedAt) < max(stallFaultReminder, w.d.Recovery)) || now.Sub(last.failedSince) < w.d.Quiet || (!last.failedAt.IsZero() && now.Sub(last.failedAt) < w.d.Recovery) {
+		return
+	}
+	last.failedAt = now
+	ctx, cancel := context.WithTimeout(ctx, w.d.CheckTimeout)
+	defer cancel()
+	if err := w.d.Control.Send(ctx, run.Product, fmt.Sprintf("autopilot fault %s: periodic worker health checks keep failing or timing out. Inspect the native coordinator and worker activity; preserve busy agents, proofs, tests and valid waits.", run.IssueKey)); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot escalate failed health checks of run %s", run.IssueKey)
+		return
+	}
+	last.escalatedAt = now
+}
+
 func (w *StallWatch) waits(ctx context.Context, run domain.Run, running []domain.IssueKey) (bool, error) {
-	if run.SessionID == "" || run.WorktreeBase == "" || slices.Contains(idlePhases, run.Phase) ||
+	if run.SessionID == "" || run.WorktreeBase == "" || !run.EndedAt.IsZero() || slices.Contains(idlePhases, run.Phase) ||
 		run.Pause != domain.PauseNone || slices.Contains(running, run.IssueKey) {
 		return true, nil
 	}
 	_, err := w.d.Asks.FindOpen(ctx, run.IssueKey)
-	switch {
-	case err == nil:
+	if err == nil {
 		return true, nil
-	case errors.Is(err, domain.ErrNotFound):
-		return false, nil
 	}
-	return false, fmt.Errorf("cannot find the open question of run %s: %w", run.IssueKey, err)
+	if !errors.Is(err, domain.ErrNotFound) {
+		return false, fmt.Errorf("cannot find the open question of run %s: %w", run.IssueKey, err)
+	}
+	if w.d.Waiting != nil {
+		return w.d.Waiting(run)
+	}
+	return false, nil
 }
 
-// look compares the run with the last look, and starts its session again when it made no progress for Quiet.
-func (w *StallWatch) look(ctx context.Context, run domain.Run, now time.Time) error {
-	text, err := w.d.Sessions.Text(ctx, run.SessionID)
-	if err != nil {
-		return fmt.Errorf("cannot read session %s: %w", run.SessionID, err)
-	}
-	pids, err := w.d.Processes.Under(ctx, run.WorktreeBase)
-	if err != nil {
-		return fmt.Errorf("cannot find the processes: %w", err)
-	}
-	cpu, err := w.d.Processes.CPUTime(ctx, pids)
-	if err != nil {
-		return fmt.Errorf("cannot read the cpu time: %w", err)
-	}
-	screen := screenPrint(text)
-	files, err := newestFile(run.WorktreeBase)
+func (w *StallWatch) look(ctx context.Context, run domain.Run, last *stallState, now time.Time) error {
+	files, reports, err := workFiles(ctx, run.WorktreeBase)
 	if err != nil {
 		return fmt.Errorf("cannot read the files of the run base: %w", err)
 	}
-	if talk := w.newestTranscript(ctx, run.AgentSession); talk.After(files) {
-		files = talk
+	if last.reports == nil {
+		last.reports = map[string][sha256.Size]byte{}
 	}
-	last, ok := w.seen[run.IssueKey]
-	if !ok {
-		w.seen[run.IssueKey] = &stallState{screen: screen, files: files, cpu: cpu, since: now}
+	reportChanged := false
+	for path, digest := range reports {
+		if previous, ok := last.reports[path]; !ok || digest != previous {
+			reportChanged = true
+			last.reports[path] = digest
+		}
+	}
+	var progress transcript.Progress
+	if w.d.Progress != nil {
+		progress, err = w.d.Progress(ctx, run.WorktreeBase, run.AgentSession)
+		if err != nil && last.initialized && files == last.files && !reportChanged {
+			return fmt.Errorf("cannot read worker activity of run %s: %w", run.IssueKey, err)
+		}
+		if err != nil && last.initialized {
+			log.Warn().Ctx(ctx).Err(err).Msgf("run %s changed work files or completed reports but its native activity could not be read", run.IssueKey)
+		}
+	}
+	if !last.initialized {
+		last.files = files
+		last.activity = progress.At
+		last.since = now
+		last.initialized = true
+		if err != nil {
+			return fmt.Errorf("cannot read initial worker activity: %w", err)
+		}
 		return nil
 	}
-	if last.restarted {
-		*last = stallState{screen: screen, files: files, cpu: cpu, since: last.since, restarts: last.restarts}
+	if files != last.files || reportChanged || progress.At.After(last.activity) {
+		if last.nudges > 0 {
+			log.Info().Ctx(ctx).Msgf("run %s recovered: meaningful work advanced after its health nudge", run.IssueKey)
+		}
+		*last = stallState{files: files, reports: last.reports, activity: progress.At, since: now, initialized: true}
 		return nil
 	}
-	// the cpu time counts from the start of the quiet span, so slow steady work adds up; a restart lowers it
-	if screen != last.screen || files.After(last.files) || cpu < last.cpu || cpu-last.cpu >= w.d.CPUBudget {
-		*last = stallState{screen: screen, files: files, cpu: cpu, since: now}
+	if !last.escalatedAt.IsZero() && now.Sub(last.escalatedAt) < max(stallFaultReminder, w.d.Recovery) {
 		return nil
 	}
-	if now.Sub(last.since) < w.d.Quiet || last.gaveUp {
+	// a native running record can outlive its process, so unchanged records get a read-only audit, never a kill.
+	if progress.Busy {
+		if now.Sub(last.since) < stallBusyQuiet || (!last.attempted.IsZero() && now.Sub(last.attempted) < w.d.Recovery) {
+			return nil
+		}
+		last.attempted = now
+		line := fmt.Sprintf("autopilot fault %s: native shell records stayed unchanged for %s; process liveness is unverified. Perform a read-only liveness audit of the coordinator and existing worker IDs. Preserve genuinely running tests, proofs, busy agents and valid waits. Do not interrupt or restart them; recover a dead worker only after checking its real process.", run.IssueKey, now.Sub(last.since).Round(time.Minute))
+		if err := w.d.Control.Send(ctx, run.Product, line); err != nil {
+			return fmt.Errorf("cannot request a shell liveness audit for run %s: %w", run.IssueKey, err)
+		}
+		last.escalatedAt = now
+		log.Warn().Ctx(ctx).Msgf("run %s has unchanged native shell records: queued a read-only liveness audit", run.IssueKey)
 		return nil
 	}
-	quiet := now.Sub(last.since).Round(time.Minute)
-	if last.restarts >= w.d.MaxRestarts {
-		last.gaveUp = true
-		log.Warn().Ctx(ctx).Msgf("run %s made no progress for %s after %d restarts: the owner is asked", run.IssueKey, quiet, last.restarts)
-		w.d.Starter.Stuck(ctx, run, fmt.Sprintf("its session made no progress for %s, also after %d restarts", quiet, last.restarts))
+	if now.Sub(last.since) < w.d.Quiet {
 		return nil
 	}
-	product, ok := w.d.Products[run.ChannelID]
-	if !ok {
-		return fmt.Errorf("channel %s is not served", run.ChannelID)
+	if !last.attempted.IsZero() && now.Sub(last.attempted) < w.d.Recovery {
+		return nil
 	}
-	log.Warn().Ctx(ctx).Msgf("run %s made no progress for %s: its session starts again", run.IssueKey, quiet)
-	w.endProcesses(ctx, run, pids)
-	if err := w.d.Starter.Unstick(ctx, run, product); err != nil {
-		return fmt.Errorf("cannot start the stalled session again: %w", err)
+	last.attempted = now
+	if !last.escalatedAt.IsZero() || last.nudges >= w.d.MaxNudges {
+		line := fmt.Sprintf("autopilot fault %s: no meaningful work after %d health nudges. Check the coordinator inbox and existing worker IDs; recover the same workers and confirm real progress. Preserve running proofs, tests and valid waits; do not blindly restart.", run.IssueKey, last.nudges)
+		if err := w.d.Control.Send(ctx, run.Product, line); err != nil {
+			return fmt.Errorf("cannot escalate stalled run %s: %w", run.IssueKey, err)
+		}
+		last.escalatedAt = now
+		log.Warn().Ctx(ctx).Msgf("run %s failed health recovery after %d nudges: queued a control-room fault", run.IssueKey, last.nudges)
+		return nil
 	}
-	last.restarts++
-	last.since = now
-	last.restarted = true
+	last.nudges++
+	line := fmt.Sprintf("control room: health check %d: no meaningful work for %s. Check your current workers by their existing IDs. Resume a stale worker or handle its missing completion notification; confirm recovery with product work or a completed report. Keep the same worker IDs. Preserve busy agents, proofs, tests and valid owner, QA, resource or dependency waits; continue the run", last.nudges, now.Sub(last.since).Round(time.Minute))
+	if err := w.d.Inbox.Put(run, line); err != nil {
+		return fmt.Errorf("cannot nudge stalled run %s: %w", run.IssueKey, err)
+	}
+	log.Warn().Ctx(ctx).Msgf("run %s stalled: queued health nudge %d, awaiting meaningful work", run.IssueKey, last.nudges)
 	return nil
 }
 
-// endProcesses ends what the stalled session left in the run base, such as a hung test; a detached tool stays.
-func (w *StallWatch) endProcesses(ctx context.Context, run domain.Run, pids []int) {
-	tools, err := w.d.Processes.Tools(ctx, run.WorktreeBase)
-	if err != nil {
-		log.Warn().Ctx(ctx).Err(err).Msgf("cannot find the tools of run %s", run.IssueKey)
-	}
-	left := slices.DeleteFunc(slices.Clone(pids), func(pid int) bool { return slices.Contains(tools, pid) })
-	if err := w.d.Processes.Kill(left); err != nil {
-		log.Warn().Ctx(ctx).Err(err).Msgf("cannot end the processes of stalled run %s", run.IssueKey)
-	}
-}
-
-// screenPrint is a print of the screen without its digits: clocks, counters and the status line change digits while
-// nothing works, and a working session changes its words or its spinner.
-func screenPrint(text string) [sha256.Size]byte {
-	return sha256.Sum256([]byte(strings.Map(func(r rune) rune {
-		if r >= '0' && r <= '9' {
-			return -1
-		}
-		return r
-	}, text)))
-}
-
-// newestTranscript is the newest change time of the Claude Code transcript of the agent session and of its
-// subagents; zero when there is none.
-func (w *StallWatch) newestTranscript(ctx context.Context, agentSession string) time.Time {
-	var newest time.Time
-	if w.d.ClaudeProjects == "" || agentSession == "" {
-		return newest
-	}
-	for _, pattern := range []string{fmt.Sprintf("%s.jsonl", agentSession), filepath.Join(agentSession, "subagents", "*.jsonl")} {
-		found, err := filepath.Glob(filepath.Join(w.d.ClaudeProjects, "*", pattern))
-		if err != nil {
-			log.Warn().Ctx(ctx).Err(err).Msgf("cannot look for the transcripts of agent session %s", agentSession)
-			continue
-		}
-		for _, path := range found {
-			if info, err := os.Stat(path); err == nil && info.ModTime().After(newest) {
-				newest = info.ModTime()
-			}
-		}
-	}
-	return newest
-}
-
-// newestFile is the newest change time of a file or folder in the run base, without the heavy folders. A file that
-// goes away while it is read is skipped.
-func newestFile(base string) (time.Time, error) {
-	var newest time.Time
+func workFiles(ctx context.Context, base string) ([sha256.Size]byte, map[string][sha256.Size]byte, error) {
+	hash := sha256.New()
+	reports := map[string][sha256.Size]byte{}
 	count := 0
 	err := filepath.WalkDir(base, func(path string, d fs.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			if path == base {
 				return err
 			}
 			return nil
 		}
-		if d.IsDir() && path != base && slices.Contains(heavyFolders, d.Name()) {
-			return filepath.SkipDir
+		if d.IsDir() {
+			if path != base && slices.Contains(heavyFolders, d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		count++
 		if count > stallFileLimit {
-			return filepath.SkipAll
+			return errors.New("run file scan exceeded its limit")
 		}
-		if info, err := d.Info(); err == nil && info.ModTime().After(newest) {
-			newest = info.ModTime()
+		rel, err := filepath.Rel(base, path)
+		if err != nil {
+			return err
+		}
+		if filepath.Ext(d.Name()) == ".log" || slices.Contains([]string{"run-log.md", "inbox.md", "status.json", "health.json"}, d.Name()) {
+			return nil
+		}
+		if filepath.Dir(rel) == "." && d.Name() != "PLAN.md" {
+			return nil
+		}
+		if strings.HasPrefix(rel, fmt.Sprintf("run%c", filepath.Separator)) {
+			name := d.Name()
+			if filepath.Dir(rel) != runFolder {
+				return nil
+			}
+			if !slices.Contains([]string{"plan.json", "criteria.json", "qa-tests.json", "review-findings.json"}, name) {
+				role, number, ok := strings.Cut(strings.TrimSuffix(name, ".md"), "-")
+				if !ok || filepath.Ext(name) != ".md" || !slices.Contains([]string{"builder", "qa", "reviewer"}, role) {
+					return nil
+				}
+				if n, err := strconv.Atoi(number); err != nil || n <= 0 {
+					return nil
+				}
+				info, err := d.Info()
+				if err != nil || !info.Mode().IsRegular() || info.Size() > stallReportLimit {
+					return nil
+				}
+				body, err := os.ReadFile(path)
+				if err != nil {
+					return fmt.Errorf("cannot read the worker report: %w", err)
+				}
+				sections := map[string]string{}
+				var section string
+				for _, line := range strings.Split(string(body), "\n") {
+					if heading, ok := strings.CutPrefix(strings.TrimSpace(line), "### "); ok {
+						section = heading
+						continue
+					}
+					sections[section] = fmt.Sprintf("%s\n%s", sections[section], line)
+				}
+				status := strings.TrimSpace(sections["Status"])
+				if status != "done" && !strings.HasPrefix(status, "blocked: ") {
+					return nil
+				}
+				required := []string{"Summary", "Files Modified", "Tests", "Risks"}
+				if role == "reviewer" {
+					required = []string{"Summary", "Verdict", "Completion", "Blocking"}
+				}
+				for _, heading := range required {
+					if strings.TrimSpace(sections[heading]) == "" {
+						return nil
+					}
+				}
+				reports[rel] = sha256.Sum256(body)
+				return nil
+			}
+		}
+		if info, err := d.Info(); err == nil && info.Mode().IsRegular() {
+			fmt.Fprintf(hash, "%s\x00%d\x00%d\n", rel, info.Size(), info.ModTime().UnixNano())
 		}
 		return nil
 	})
-	return newest, err
+	var digest [sha256.Size]byte
+	copy(digest[:], hash.Sum(nil))
+	return digest, reports, err
 }

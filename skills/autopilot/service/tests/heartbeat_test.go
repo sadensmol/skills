@@ -81,6 +81,82 @@ func (s *HeartbeatTestSuite) TestTickCopiesTheLinearPriorityToTheRun() {
 	s.Equal(domain.PriorityHigh, run.Priority)
 }
 
+func (s *HeartbeatTestSuite) TestIssueCreatedAtBackfillsWithoutChangingTheRunOrProofs() {
+	before, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	created := s.Clock.Now().Add(-72*time.Hour).Add(987654321*time.Nanosecond)
+	s.Require().NoError(s.runs.SetPriority(s.Ctx, statusRunKey, domain.PriorityHigh, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPause(s.Ctx, statusRunKey, domain.PauseLane, nil, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetRedBase(s.Ctx, statusRunKey, domain.RedBase{Repo:"acme-api",BaseSHA:"original",TestsSHA:"tests"}, s.Clock.Now()))
+	_, err = s.runs.IncLoop(s.Ctx, statusRunKey, domain.LoopGate, s.Clock.Now())
+	s.Require().NoError(err)
+	s.linear.On("IssueByKey", func(vars map[string]any) LinearReply {
+		return LinearReply{Data:map[string]any{"issue":map[string]any{"id":"issue","identifier":vars["id"],"createdAt":created.Format(time.RFC3339Nano)}}}
+	})
+	hb := s.newHeartbeat(s.newAsk())
+	s.Require().NoError(hb.Tick(s.Ctx))
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Equal(created, run.IssueCreatedAt)
+	s.Equal(before.CreatedAt, run.CreatedAt)
+	s.Equal(before.Phase, run.Phase)
+	s.Equal(domain.PriorityHigh, run.Priority)
+	s.Equal(domain.PauseLane, run.Pause)
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Require().Len(repos, 1)
+	s.Equal("original", repos[0].RedBaseSHA)
+	loops, err := s.runs.Loops(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Equal(1, loops[domain.LoopGate])
+}
+
+func (s *HeartbeatTestSuite) TestMissingIssueCreatedAtStaysUnknownAndRetries() {
+	hb := s.newHeartbeat(s.newAsk())
+	s.Require().NoError(hb.Tick(s.Ctx))
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.True(run.IssueCreatedAt.IsZero())
+	created := s.Clock.Now().Add(-time.Hour)
+	s.linear.On("IssueByKey", func(vars map[string]any) LinearReply {
+		return LinearReply{Data:map[string]any{"issue":map[string]any{"id":"issue","identifier":vars["id"],"createdAt":created.Format(time.RFC3339Nano)}}}
+	})
+	s.Require().NoError(hb.Tick(s.Ctx))
+	run, err = s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Equal(created, run.IssueCreatedAt)
+}
+
+func (s *HeartbeatTestSuite) TestStartupIssueDateRefreshRetriesErrorsAndRejectsWrongIssues() {
+	hb := s.newHeartbeat(s.newAsk())
+	s.linear.On("IssueByKey", func(map[string]any) LinearReply { return LinearReply{Status:503} })
+	s.Require().NoError(hb.RefreshIssueCreatedAt(s.Ctx))
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.True(run.IssueCreatedAt.IsZero())
+	created := s.Clock.Now().Add(-time.Hour)
+	s.linear.On("IssueByKey", func(map[string]any) LinearReply {
+		return LinearReply{Data:map[string]any{"issue":map[string]any{"identifier":"ACM-404","createdAt":created.Format(time.RFC3339Nano)}}}
+	})
+	s.Require().NoError(hb.RefreshIssueCreatedAt(s.Ctx))
+	run, err = s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.True(run.IssueCreatedAt.IsZero())
+	s.linear.On("IssueByKey", func(vars map[string]any) LinearReply {
+		return LinearReply{Data:map[string]any{"issue":map[string]any{"identifier":vars["id"],"createdAt":created.Format(time.RFC3339Nano)}}}
+	})
+	s.Require().NoError(hb.RefreshIssueCreatedAt(s.Ctx))
+	run, err = s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Equal(created, run.IssueCreatedAt)
+	reads := len(s.linear.Requests())
+	s.Require().NoError(hb.RefreshIssueCreatedAt(s.Ctx))
+	s.Len(s.linear.Requests(), reads)
+	for _, request := range s.linear.Requests() {
+		s.Equal("IssueByKey", request.Operation)
+	}
+}
+
 func (s *HeartbeatTestSuite) TestPhaseLineIsSkippedWhenAgtermServesNoInfoLine() {
 	s.Require().NoError(os.WriteFile(filepath.Join(os.Getenv("FAKE_AGTERM_DIR"), "info-unavailable"), nil, 0o600))
 

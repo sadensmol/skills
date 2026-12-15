@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"fmt"
 	"net/http"
@@ -363,6 +364,24 @@ func (s *PRTestTestSuite) TestControlTestStopFailureKeepsSlotAndRestartGuard() {
 	restart := socket.NewRestartHandler(socket.RestartData{
 		Steps: socket.NewSteps(), Tests: testslot.New(s.slots), Messages: new(unanswered), Workspace: "acme", Limit: time.Second,
 		Restart: func() { s.Fail("a failed stop cannot permit a restart") },
+	})
+	s.Equal(socket.CodeError, restart(s.Ctx, socket.Request{}).Code)
+}
+
+func (s *PRTestTestSuite) TestFailedStartWithFailedStopKeepsSlotAndRestartProtection() {
+	test := s.appTest()
+	test.Start = "exit 1"
+	test.Stop = "exit 1"
+	tester := s.newTester(s.registry(test))
+	s.click(tester)
+	tester.Wait()
+
+	_, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.True(held, "a failed stop must retain the test's device reservation")
+	restart := socket.NewRestartHandler(socket.RestartData{
+		Steps: socket.NewSteps(), Tests: testslot.New(s.slots), Messages: new(unanswered), Workspace: "acme", Limit: time.Second,
+		Restart: func() { s.Fail("a failed cleanup must not permit a restart") },
 	})
 	s.Equal(socket.CodeError, restart(s.Ctx, socket.Request{}).Code)
 }
@@ -1029,7 +1048,7 @@ func (s *PRTestTestSuite) TestResume_PostsANewCardForADefaultBranchTestWithAnUnk
 	const newURL = "https://new-address.trycloudflare.com"
 	registry := s.registry(s.appTest())
 	_, claimed, err := testslot.New(s.slots).Claim(domain.TestSlot{Workspace: "acme", Repo: prRepo, ThreadTS: mainThreadTS,
-		Dir: s.checkout(), Stop: s.appTest().Stop, At: time.Now()})
+		Dir: s.checkout(), Stop: s.appTest().Stop, At: s.Clock.Now()})
 	s.Require().NoError(err)
 	s.Require().True(claimed)
 
@@ -1211,4 +1230,548 @@ func (s *PRTestTestSuite) TestRework_RefusesAnotherPRAndAnEmptySummary() {
 	s.Contains(resp.Error, "is not a PR of run")
 	s.Equal(socket.CodeError, s.reworked(nil, prURL, "  ").Code)
 	s.Empty(s.slack.Posts())
+}
+
+type expiryAlarm struct {
+	at      time.Time
+	channel chan time.Time
+	stopped bool
+	fired   bool
+}
+
+type expiryClock struct {
+	mu     sync.Mutex
+	now    time.Time
+	alarms []*expiryAlarm
+}
+
+func (c *expiryClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+func (c *expiryClock) Timer(delay time.Duration) (<-chan time.Time, func()) {
+	c.mu.Lock()
+	alarm := &expiryAlarm{at: c.now.Add(delay), channel: make(chan time.Time, 1)}
+	c.alarms = append(c.alarms, alarm)
+	if delay <= 0 {
+		alarm.fired = true
+		alarm.channel <- c.now
+	}
+	c.mu.Unlock()
+	return alarm.channel, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		alarm.stopped = true
+	}
+}
+
+func (c *expiryClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
+	for _, alarm := range c.alarms {
+		if !alarm.stopped && !alarm.fired && !c.now.Before(alarm.at) {
+			alarm.fired = true
+			alarm.channel <- c.now
+		}
+	}
+}
+
+func (c *expiryClock) scheduled(at time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.ContainsFunc(c.alarms, func(a *expiryAlarm) bool { return !a.stopped && !a.fired && a.at.Equal(at) })
+}
+
+type expiryFixture struct {
+	tester  *usecase.PRTest
+	clock   *expiryClock
+	control *usecase.ControlQueue
+	data    usecase.PRTestData
+	cancel  context.CancelFunc
+	done    chan error
+	once    sync.Once
+}
+
+func (f *expiryFixture) close() {
+	f.once.Do(func() {
+		f.cancel()
+		<-f.done
+		f.tester.Wait()
+	})
+}
+
+func (s *PRTestTestSuite) newExpiryFixture(registry config.Registry, customize func(*usecase.PRTestData)) *expiryFixture {
+	ctx, cancel := context.WithCancel(s.Ctx)
+	clock := &expiryClock{now: s.Clock.Now()}
+	control := usecase.NewControlQueue(usecase.ControlQueueData{Sessions: new(queuedRoom), Projects: priorities{}, Now: clock.Now})
+	d := s.testerData("acme", registry)
+	d.Now, d.Timer, d.Background, d.Control = clock.Now, clock.Timer, ctx, control
+	d.GH = &documentReviewGit{}
+	if customize != nil {
+		customize(&d)
+	}
+	f := &expiryFixture{tester: usecase.NewPRTest(d), clock: clock, control: control, data: d, cancel: cancel, done: make(chan error, 1)}
+	go func() { f.done <- f.tester.RunExpiry(ctx) }()
+	return f
+}
+
+func (s *PRTestTestSuite) waitExpiryTimer(f *expiryFixture, at time.Time) {
+	s.Require().Eventually(func() bool { return f.clock.scheduled(at) }, 5*time.Second, 5*time.Millisecond)
+}
+
+func (s *PRTestTestSuite) TestExpiry_StopsPRManualAndAutoTestsAtTheOriginalHour() {
+	for _, kind := range []string{"PR", "manual default", "auto default"} {
+		s.Run(kind, func() {
+			child := new(PRTestTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			registry := child.registry(child.appTest())
+			registry.Projects[0].AutoTest = kind == "auto default"
+			f := child.newExpiryFixture(registry, nil)
+			defer f.close()
+			if kind == "PR" {
+				child.click(f.tester)
+				child.settled(f.tester)
+			} else {
+				child.True(child.testMain(f.tester, registry))
+				child.eventuallyTestCard()
+			}
+			f.tester.Wait()
+			slot, held, err := testslot.New(child.slots).Current()
+			child.Require().NoError(err)
+			child.Require().True(held)
+			marks := usecase.NewTestMarks(usecase.TestMarksData{Workspace: "acme", Slots: testslot.New(child.slots), Runs: child.runs, Slack: slackpost.NewPoster(child.slack.API()), File: filepath.Join(child.T().TempDir(), "marks.json")})
+			child.Require().NoError(marks.Update(child.Ctx))
+			deadline := slot.At.Add(time.Hour)
+			child.waitExpiryTimer(f, deadline)
+			f.clock.Advance(time.Hour - time.Nanosecond)
+			_, held, err = testslot.New(child.slots).Current()
+			child.Require().NoError(err)
+			child.True(held)
+			child.NoFileExists(filepath.Join(child.workspace, "stops.log"))
+
+			f.clock.Advance(time.Nanosecond)
+			child.waitExpiryTimer(f, deadline.Add(time.Minute))
+
+			child.requireSlotFree()
+			stops, err := os.ReadFile(filepath.Join(child.workspace, "stops.log"))
+			child.Require().NoError(err)
+			child.Equal(1, strings.Count(string(stops), "\n"))
+			child.Require().NoError(marks.Update(child.Ctx))
+			child.True(slices.ContainsFunc(child.slack.Reactions(), func(r SlackReaction) bool { return r.Method == "remove" && r.Name == slackpost.ReactionTesting }))
+			if kind == "PR" {
+				state, ok := f.tester.State(statusRunKey, prRepo)
+				child.True(ok)
+				child.Equal(usecase.TestStopped, state.Phase)
+				child.NotContains(child.lastUpdate(prCardTS).Blocks, slackpost.StopTestAction)
+			} else {
+				child.NotContains(child.lastUpdate(slot.CardTS).Blocks, slackpost.StopMainTestAction)
+			}
+		})
+	}
+}
+
+func (s *PRTestTestSuite) TestExpiry_RepeatReuseAndRestorationCannotResetTheDeadline() {
+	const repeatedThread = "1700002999.000100"
+	registry := s.registry(s.appTest())
+	f := s.newExpiryFixture(registry, nil)
+	defer f.close()
+	s.True(s.testMain(f.tester, registry))
+	f.tester.Wait()
+	original := s.storedCard()
+	f.clock.Advance(20 * time.Minute)
+	started, err := f.tester.TestMain(s.Ctx, usecase.MainTest{ChannelID: statusChannelID, ThreadTS: repeatedThread, Repo: registry.Projects[0].Repos[0]})
+	s.Require().NoError(err)
+	s.False(started)
+	s.True(s.testMain(f.tester, registry))
+	current, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.Require().True(held)
+	s.Equal(original.At, current.At)
+	s.Require().Len(current.Repeats, 1)
+	current.At = f.clock.Now()
+	s.Require().NoError(testslot.New(s.slots).Save(current))
+	current, _, err = testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.Equal(original.At, current.At, "persisted card updates cannot move the original start")
+	f.close()
+	ctx, cancel := context.WithCancel(s.Ctx)
+	defer cancel()
+	d := f.data
+	d.Background = ctx
+	restored := usecase.NewPRTest(d)
+	restored.Resume(ctx, s.channels(registry))
+	done := make(chan error, 1)
+	go func() { done <- restored.RunExpiry(ctx) }()
+			defer func() {
+				cancel()
+				<-done
+				restored.Wait()
+			}()
+	s.waitExpiryTimer(f, original.At.Add(time.Hour))
+
+	f.clock.Advance(40 * time.Minute)
+	s.waitExpiryTimer(f, original.At.Add(time.Hour+time.Minute))
+
+	s.requireSlotFree()
+	s.NotContains(s.lastUpdate(original.CardTS).Blocks, slackpost.StopMainTestAction)
+	s.NotContains(s.lastUpdate(current.Repeats[0].TS).Blocks, slackpost.StopMainTestAction)
+}
+
+func (s *PRTestTestSuite) TestExpiry_StartupStopsOldTestsBeforeAnyRelaunch() {
+	for _, kind := range []string{"PR", "default", "starting PR", "starting default"} {
+		s.Run(kind, func() {
+			child := new(PRTestTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			test := child.appTest()
+			launches := filepath.Join(child.workspace, "launches.log")
+			test.Start = fmt.Sprintf("echo launch >> %s", launches)
+			registry := child.registry(test)
+			f := child.newExpiryFixture(registry, nil)
+			defer f.close()
+			if strings.Contains(kind, "PR") {
+				child.click(f.tester)
+			} else {
+				child.True(child.testMain(f.tester, registry))
+			}
+			f.tester.Wait()
+			f.close()
+			if strings.HasPrefix(kind, "starting") {
+				slot, _, err := testslot.New(child.slots).Current()
+				child.Require().NoError(err)
+				slot.SHA, slot.CardTS = "", ""
+				child.Require().NoError(testslot.New(child.slots).Save(slot))
+				child.app.Close()
+			}
+			f.clock.Advance(2 * time.Hour)
+			d := f.data
+			d.Background = child.Ctx
+			restored := usecase.NewPRTest(d)
+
+			restored.Resume(child.Ctx, child.channels(registry))
+
+			restored.Wait()
+			child.requireSlotFree()
+			body, err := os.ReadFile(launches)
+			child.Require().NoError(err)
+			child.Equal("launch\n", string(body))
+		})
+	}
+}
+
+func (s *PRTestTestSuite) TestExpiry_DeadTestRecoveryKeepsTheOriginalStart() {
+	for _, kind := range []string{"PR resume", "default resume", "default reused request"} {
+		s.Run(kind, func() {
+			child := new(PRTestTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			test, kill := child.markedApp()
+			registry := child.registry(test)
+			f := child.newExpiryFixture(registry, nil)
+			defer f.close()
+			if kind == "PR resume" {
+				child.click(f.tester)
+			} else {
+				child.True(child.testMain(f.tester, registry))
+			}
+			f.tester.Wait()
+			original, held, err := testslot.New(child.slots).Current()
+			child.Require().NoError(err)
+			child.Require().True(held)
+			f.clock.Advance(45 * time.Minute)
+			kill()
+			if kind == "default reused request" {
+				_, err = f.tester.TestMain(child.Ctx, usecase.MainTest{ChannelID: statusChannelID, ThreadTS: "1700002999.000100", Repo: registry.Projects[0].Repos[0]})
+				child.Require().NoError(err)
+				f.tester.Wait()
+			} else {
+				f.close()
+				ctx, cancel := context.WithCancel(child.Ctx)
+				defer cancel()
+				d := f.data
+				d.Background = ctx
+				restored := usecase.NewPRTest(d)
+				restored.Resume(ctx, child.channels(registry))
+				restored.Wait()
+				done := make(chan error, 1)
+				go func() { done <- restored.RunExpiry(ctx) }()
+				defer func() {
+					cancel()
+					<-done
+					restored.Wait()
+				}()
+			}
+			current, _, err := testslot.New(child.slots).Current()
+			child.Require().NoError(err)
+			child.Equal(original.At, current.At)
+			child.FileExists(filepath.Join(child.workspace, "app-up"))
+			child.waitExpiryTimer(f, original.At.Add(time.Hour))
+
+			f.clock.Advance(15 * time.Minute)
+			child.waitExpiryTimer(f, original.At.Add(time.Hour+time.Minute))
+
+			child.requireSlotFree()
+			child.NoFileExists(filepath.Join(child.workspace, "app-up"))
+		})
+	}
+}
+
+func (s *PRTestTestSuite) TestExpiry_CancelsInFlightBuildsAndRunsTheGuardedStop() {
+	for _, kind := range []string{"PR", "default"} {
+		s.Run(kind, func() {
+			child := new(PRTestTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			test := child.appTest()
+			test.Start = "touch building; sleep 600"
+			registry := child.registry(test)
+			f := child.newExpiryFixture(registry, func(d *usecase.PRTestData) { d.Timeout = 2 * time.Hour })
+			defer f.close()
+			if kind == "PR" {
+				child.click(f.tester)
+			} else {
+				child.True(child.testMain(f.tester, registry))
+			}
+			child.Require().Eventually(func() bool {
+				_, err := os.Stat(filepath.Join(child.checkout(), "building"))
+				return err == nil
+			}, 5*time.Second, 5*time.Millisecond)
+			deadline := f.clock.Now().Add(time.Hour)
+			child.waitExpiryTimer(f, deadline)
+
+			f.clock.Advance(time.Hour)
+			child.waitExpiryTimer(f, deadline.Add(time.Minute))
+
+			f.tester.Wait()
+			child.requireSlotFree()
+			child.FileExists(filepath.Join(child.workspace, "stops.log"))
+			for _, post := range child.slack.Posts() {
+				child.NotContains(post.Text, "failed", "expiry cancels this build without pretending its stop failed")
+			}
+		})
+	}
+}
+
+func (s *PRTestTestSuite) TestExpiry_FailedStopKeepsProtectionQueuesNativeFaultAndRetries() {
+	allow := filepath.Join(s.workspace, "allow-stop")
+	attempts := filepath.Join(s.workspace, "attempts.log")
+	test := s.appTest()
+	test.Stop = fmt.Sprintf("echo attempt >> %s; test -f %s", attempts, allow)
+	registry := s.registry(test)
+	f := s.newExpiryFixture(registry, nil)
+	defer f.close()
+	s.click(f.tester)
+	f.tester.Wait()
+	deadline := f.clock.Now().Add(time.Hour)
+	s.waitExpiryTimer(f, deadline)
+	f.clock.Advance(time.Hour)
+	s.waitExpiryTimer(f, deadline.Add(15*time.Second))
+	_, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.True(held)
+	state, _ := f.tester.State(statusRunKey, prRepo)
+	s.Equal(usecase.TestFailed, state.Phase)
+	restart := socket.NewRestartHandler(socket.RestartData{Steps: socket.NewSteps(), Tests: testslot.New(s.slots), Messages: new(unanswered), Workspace: "acme", Limit: time.Second, Restart: func() { s.Fail("failed expiry must keep restart protection") }})
+	s.Equal(socket.CodeError, restart(s.Ctx, socket.Request{}).Code)
+	ctx, cancel := context.WithTimeout(s.Ctx, time.Second)
+	defer cancel()
+	line, err := f.control.Take(ctx)
+	s.Require().NoError(err)
+	s.Contains(line, "autopilot fault ACM-9")
+	f.clock.Advance(14 * time.Second)
+	body, err := os.ReadFile(attempts)
+	s.Require().NoError(err)
+	s.Equal("attempt\n", string(body))
+	f.clock.Advance(time.Second)
+	s.waitExpiryTimer(f, deadline.Add(30*time.Second))
+	ctx, stop := context.WithTimeout(s.Ctx, 20*time.Millisecond)
+	defer stop()
+	_, err = f.control.Take(ctx)
+	s.Require().ErrorIs(err, context.DeadlineExceeded, "one slot's failed recovery must not spam the control room")
+	s.Require().NoError(os.WriteFile(allow, []byte("allow"), 0o600))
+
+	f.clock.Advance(15 * time.Second)
+	s.waitExpiryTimer(f, deadline.Add(90*time.Second))
+
+	s.requireSlotFree()
+	state, _ = f.tester.State(statusRunKey, prRepo)
+	s.Equal(usecase.TestStopped, state.Phase)
+}
+
+func (s *PRTestTestSuite) TestExpiry_HungStopIsBoundedAndRetainsTheReservation() {
+	test := s.appTest()
+	test.Stop = "sleep 600"
+	registry := s.registry(test)
+	f := s.newExpiryFixture(registry, func(d *usecase.PRTestData) { d.StopTimeout = 50 * time.Millisecond })
+	defer f.close()
+	s.True(s.testMain(f.tester, registry))
+	f.tester.Wait()
+	deadline := f.clock.Now().Add(time.Hour)
+	s.waitExpiryTimer(f, deadline)
+
+	f.clock.Advance(time.Hour)
+	s.waitExpiryTimer(f, deadline.Add(15*time.Second))
+
+	_, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.True(held)
+	ctx, cancel := context.WithTimeout(s.Ctx, time.Second)
+	defer cancel()
+	line, err := f.control.Take(ctx)
+	s.Require().NoError(err)
+	s.Contains(line, "autopilot test expiry fault")
+}
+
+func (s *PRTestTestSuite) TestExpiry_OnlyTheOwningWorkspaceStopsTheSharedSlot() {
+	registry := s.registry(s.appTest())
+	f := s.newExpiryFixture(registry, nil)
+	defer f.close()
+	s.click(f.tester)
+	f.tester.Wait()
+	f.close()
+	f.clock.Advance(time.Hour)
+	d := f.data
+	d.Background = s.Ctx
+	d.Workspace = "other"
+	other := usecase.NewPRTest(d)
+
+	_, err := other.CheckExpiry(s.Ctx)
+	s.Require().NoError(err)
+	_, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.True(held)
+	s.NoFileExists(filepath.Join(s.workspace, "stops.log"))
+	d.Workspace = "acme"
+	_, err = usecase.NewPRTest(d).CheckExpiry(s.Ctx)
+	s.Require().NoError(err)
+	s.requireSlotFree()
+}
+
+func (s *PRTestTestSuite) TestExpiry_MissingInvalidAndFutureStartsExpireImmediately() {
+	for _, timestamp := range []string{"missing", "invalid", "future"} {
+		s.Run(timestamp, func() {
+			child := new(PRTestTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			registry := child.registry(child.appTest())
+			first := child.newTester(registry)
+			child.True(child.testMain(first, registry))
+			first.Wait()
+			path := filepath.Join(child.slots, "test-slot.json")
+			raw, err := os.ReadFile(path)
+			child.Require().NoError(err)
+			var fields map[string]json.RawMessage
+			child.Require().NoError(json.Unmarshal(raw, &fields))
+			switch timestamp {
+			case "missing":
+				delete(fields, "At")
+			case "invalid":
+				fields["At"] = json.RawMessage(`"not-a-time"`)
+			case "future":
+				fields["At"], err = json.Marshal(child.Clock.Now().Add(time.Hour))
+				child.Require().NoError(err)
+			}
+			raw, err = json.Marshal(fields)
+			child.Require().NoError(err)
+			child.Require().NoError(os.WriteFile(path, raw, 0o600))
+
+			child.newTester(registry).Resume(child.Ctx, child.channels(registry))
+
+			child.requireSlotFree()
+			child.FileExists(filepath.Join(child.workspace, "stops.log"))
+		})
+	}
+}
+
+func (s *PRTestTestSuite) TestExpiry_BothNativeHarnessFlowsUseTheSameHourCap() {
+	for _, harness := range []string{"claude", "opencode"} {
+		s.Run(harness, func() {
+			child := new(PRTestTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			registry := child.registry(child.appTest())
+			f := child.newExpiryFixture(registry, nil)
+			defer f.close()
+			control := new(CLISuite)
+			control.SetT(s.T())
+			control.SetupTest()
+			defer control.TearDownTest()
+			mux := socket.NewMux()
+			mux.Register(socket.VerbPRTest, socket.NewPRTestHandler(f.tester))
+			mux.Register(socket.VerbTestStop, socket.NewTestStopHandler(f.tester))
+			control.start(mux)
+			env := map[string]string{"AUTOPILOT_SOCKET": control.sockPath, "AUTOPILOT_HARNESS": harness}
+			code, _, errOut := control.cliRun(env, control.workspace, "pr-test", string(statusRunKey), "--repo", prRepo)
+			child.Require().Equal(0, code, errOut)
+			f.tester.Wait()
+			deadline := f.clock.Now().Add(time.Hour)
+			child.waitExpiryTimer(f, deadline)
+
+			f.clock.Advance(time.Hour)
+			child.waitExpiryTimer(f, deadline.Add(time.Minute))
+
+			child.requireSlotFree()
+			state, ok := f.tester.State(statusRunKey, prRepo)
+			child.True(ok)
+			child.Equal(usecase.TestStopped, state.Phase)
+			code, out, errOut := control.cliRun(env, control.workspace, "test-stop")
+			child.Equal(0, code, errOut)
+			child.Contains(out, "no test")
+		})
+	}
+}
+
+func (s *PRTestTestSuite) TestExpiry_ReleasesTheSlotBeforeTheLaneResumesQA() {
+	allow := filepath.Join(s.workspace, "allow-stop")
+	test := s.appTest()
+	test.Stop = fmt.Sprintf("test -f %s && pwd >> %s", allow, filepath.Join(s.workspace, "stops.log"))
+	registry := s.registry(test)
+	f := s.newExpiryFixture(registry, nil)
+	defer f.close()
+	s.True(s.testMain(f.tester, registry))
+	f.tester.Wait()
+	s.Require().NoError(s.runs.SetPause(s.Ctx, statusRunKey, domain.PauseTest, nil, f.clock.Now()))
+	s.Require().NoError(s.runs.SetPauseHit(s.Ctx, statusRunKey, f.clock.Now()))
+	device := &fakeDevice{sample: calmDevice}
+	waker := new(fakeWaker)
+	watch := usecase.NewResourceWatch(usecase.ResourceWatchData{
+		Limits: testLimits, Projects: config.NewProjectStore(registry), Sampler: device, Processes: device,
+		Runs: s.runs, Waker: waker, Tests: testslot.New(s.slots), Steps: socket.NewSteps(), Sessions: new(fakeCloser), Guard: s.newAsk(), Now: f.clock.Now,
+	})
+	s.Require().NoError(watch.Tick(s.Ctx))
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Equal(domain.PauseTest, run.Pause)
+	s.Empty(waker.lines)
+	deadline := f.clock.Now().Add(time.Hour)
+	s.waitExpiryTimer(f, deadline)
+
+	f.clock.Advance(time.Hour)
+	s.waitExpiryTimer(f, deadline.Add(15*time.Second))
+	s.Require().NoError(watch.Tick(s.Ctx))
+	run, err = s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Equal(domain.PauseTest, run.Pause, "QA must stay parked while the expired test's stop still fails")
+	s.Empty(waker.lines)
+	s.Require().NoError(os.WriteFile(allow, []byte("allow"), 0o600))
+	f.clock.Advance(15 * time.Second)
+	s.waitExpiryTimer(f, deadline.Add(75*time.Second))
+	s.Require().NoError(watch.Tick(s.Ctx))
+
+	s.requireSlotFree()
+	run, err = s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Equal(domain.PauseNone, run.Pause)
+	s.Contains(waker.lines, "ACM-9: autopilot resumed ACM-9: continue the run")
+	s.Empty(device.killed)
 }

@@ -51,6 +51,7 @@ The run base `<base>` holds:
 ## Mission `plan`
 
 You change no file in a repo. You write only `PLAN.md`, `run/plan.json` and your report.
+Follow `sadensmol-autopilot` → *Planning stays active* before any resource wait; request local execution admission separately.
 
 1. **Read** `AGENTS.md`, the issue, the code the change can touch, the `CLAUDE.md` files and the
    docs. Find each fact in a source before you call it missing.

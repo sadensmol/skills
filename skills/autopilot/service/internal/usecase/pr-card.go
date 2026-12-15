@@ -2,6 +2,8 @@ package usecase
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/rs/zerolog/log"
 
@@ -24,23 +26,62 @@ type IPRCardSlack interface {
 	UpdatePRCard(ctx context.Context, channelID, ts string, c slackpost.PRCard) error
 }
 
-// prCards redraws the posted PR card of a repo. The card is only a view, so a failure is logged, never returned.
+type IPRCardRuns interface {
+	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
+}
+
 type prCards struct {
 	slack     IPRCardSlack
 	ownerID   string
 	testPages TestPages
+	runs IPRCardRuns
+	gh IPROpenGit
 }
 
-// redraw draws the card at repo.PRCard.TS again with its stored text: the state line in place of the buttons, or
-// the buttons back when state is empty. testApp, when set, is the running test of the PR, which the buttons show
-// with Open app and Stop test. A card posted before its text was stored is left as it is.
 func (c prCards) redraw(ctx context.Context, run domain.Run, repo domain.RunRepo, state, testApp string) {
+	if err := c.update(ctx, run, repo, state, testApp); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot redraw the PR card of %s in run %s", repo.PRURL, run.IssueKey)
+	}
+}
+
+func (c prCards) update(ctx context.Context, run domain.Run, repo domain.RunRepo, state, testApp string) error {
 	if repo.PRCard.TS == "" || repo.PRCard.Text == "" {
-		return
+		return nil
+	}
+	if state == "" && c.runs != nil {
+		current, err := c.runs.FindByKey(ctx, run.IssueKey)
+		if err != nil {
+			return fmt.Errorf("cannot verify the run before redrawing its PR controls: %w", err)
+		}
+		run = current
+	}
+	switch {
+	case !run.EndedAt.IsZero():
+		state = "Run ended."
+	case repo.Watch.State == prMerged:
+		state = prCardMerged
+	case repo.Watch.State == prClosed:
+		state = prCardClosed
+	}
+	if state == "" && c.gh != nil {
+		pr, err := c.gh.View(ctx, repo.PRURL)
+		if err != nil {
+			return fmt.Errorf("cannot verify the PR before redrawing its controls: %w", err)
+		}
+		switch strings.ToLower(pr.State) {
+		case prOpen:
+		case prMerged:
+			state = prCardMerged
+		case prClosed:
+			state = prCardClosed
+		default:
+			return fmt.Errorf("cannot redraw controls for an unknown PR state")
+		}
 	}
 	card := slackpost.PRCard{IssueKey: string(run.IssueKey), PRURL: repo.PRURL, Repo: repo.Repo, UserID: c.ownerID, Text: repo.PRCard.Text,
 		State: state, TestURL: c.testPages.URL(run, repo.Repo), TestApp: testApp}
 	if err := c.slack.UpdatePRCard(ctx, run.ChannelID, repo.PRCard.TS, card); err != nil {
-		log.Warn().Ctx(ctx).Err(err).Msgf("cannot redraw the PR card of %s in run %s", repo.PRURL, run.IssueKey)
+		return err
 	}
+	return nil
 }

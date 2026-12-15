@@ -19,15 +19,22 @@ type ManualPolicyRefreshData struct {
 	SHA string
 	Reason string
 	Receipt string
+	OwnerAsk domain.AskID
+	QAProposal string
+	Corrections string
 }
 
 type ManualPolicyRefreshResult struct {
 	Receipt string `json:"receipt"`
 	Applied bool `json:"applied"`
 	Audit string `json:"audit,omitempty"`
+	BeforeHash string `json:"before_hash,omitempty"`
+	AfterHash string `json:"after_hash,omitempty"`
+	Criteria string `json:"criteria,omitempty"`
 }
 
 func (g *Gate) RefreshManualPolicy(ctx context.Context, d ManualPolicyRefreshData) (ManualPolicyRefreshResult, error) {
+	if d.OwnerAsk != 0 || d.QAProposal != "" || d.Corrections != "" { return g.refreshManualScope(ctx, d) }
 	t, err := g.target(ctx, d.Key, d.Repo)
 	if err != nil {
 		return ManualPolicyRefreshResult{}, err

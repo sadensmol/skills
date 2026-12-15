@@ -233,9 +233,16 @@ Every session in the box has a parent: the Mac session that ran `/autopilot remo
 `<registry>/autopilot/remote-session.json` on the Mac). The parent runs on the host, with the owner's logins,
 browser, MCP servers and GitHub access. The box has none of them.
 
-**In the box.** A step needs what only the host has: a GitHub permission or scope, a repo or app setting, a
-sign-in, a browser page, an MCP server. Never work around it in the box, never open a browser there, and never
-ask the owner in chat. Send one request to the parent, then go on with other work:
+**Browser QA stays in the box.** Run automated app checks, screenshots and visual
+verification headlessly in the remote run environment, in both Claude Code and OpenCode.
+Use the project's test tooling and an isolated test context. Do not request or open a
+host session for browser testing. Preserve required human checks without claiming that
+a headless run verified the owner's physical device. Keep owner-closed pages closed.
+
+**Host-only access.** A step genuinely needs the host's repo or app settings, sign-in,
+authenticated user browser, MCP server or existing GitHub access: never copy that session
+into the box or work around its access boundary. Send one request to the parent, then
+go on with other work. Other host-access rules remain in force:
 
 ```bash
 bash <this-skill-dir>/scripts/host-request.sh "<what is needed, for which repo or service, and why>"

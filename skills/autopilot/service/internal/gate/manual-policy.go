@@ -20,12 +20,14 @@ type ManualPolicyData struct {
 	SHA string
 	Reason string
 	Previous domain.RedBase
+	Scope *domain.ManualScopeCorrection
 }
 
 func (g *Gate) ManualPolicy(ctx context.Context, d ManualPolicyData) (domain.ManualPolicyChange, error) {
 	if strings.TrimSpace(d.Reason) == "" {
 		return domain.ManualPolicyChange{}, fmt.Errorf("%w: manual policy refresh requires an explicit owner-action reason", ErrRefused)
 	}
+	if d.Scope != nil { return g.manualScope(ctx, d) }
 	if !d.Previous.ManualOnly() || d.Previous.Repo != d.Repo {
 		return domain.ManualPolicyChange{}, fmt.Errorf("%w: only an existing manual-only checkpoint of this repo may change policy", ErrRefused)
 	}

@@ -47,7 +47,7 @@ func NewLocalReviewHandler(reviews ILocalReviews, check bool) HandlerFunc {
 		if req.Key == "" || req.Repo == "" || req.SHA == "" { return Response{Code: CodeError, Error: "local review needs a run, repo and local HEAD SHA"} }
 		if check {
 			if err := reviews.RequireLocal(ctx, domain.IssueKey(req.Key), req.Repo, req.SHA); err != nil { return Response{Code: CodeError, Error: err.Error()} }
-			return Response{Output: "owner approved the current local draft and images; publication check passed"}
+			return Response{Output: "local publication check passed for the current head and protected change scope"}
 		}
 		if req.File == "" { return Response{Code: CodeError, Error: "local review needs a repo-relative document file"} }
 		record, err := reviews.StartLocal(ctx, domain.IssueKey(req.Key), usecase.LocalReviewData{Repo: req.Repo, File: req.File, SHA: req.SHA})

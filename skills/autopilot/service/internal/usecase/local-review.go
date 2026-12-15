@@ -31,6 +31,18 @@ func (r *DocumentReviews) localTarget(ctx context.Context, key domain.IssueKey, 
 	if err != nil { return domain.Run{}, config.Repo{}, "", "", err }
 	repo, ok := project.Repo(name)
 	if !ok || !repo.Review.Enabled() || repo.Review.Mode != "local" { return domain.Run{}, config.Repo{}, "", "", errors.New("repo requires review.mode=local and configured review paths") }
+	for _, prefix := range repo.Review.Paths {
+		clean := strings.TrimSuffix(prefix, "/")
+		if clean == "" || clean == "." || path.IsAbs(clean) || path.Clean(clean) != clean || clean == ".." || strings.HasPrefix(clean, "../") || strings.ContainsAny(clean, "\\\r\n*?[]") {
+			return domain.Run{}, config.Repo{}, "", "", errors.New("local review requires valid nonempty protected paths")
+		}
+		if !strings.HasSuffix(prefix, "/") && !repo.Review.Includes(prefix) {
+			return domain.Run{}, config.Repo{}, "", "", errors.New("local review paths must name supported documents or directory prefixes")
+		}
+	}
+	if root := repo.Review.AssetRoot; root != "" && (path.IsAbs(root) || path.Clean(root) != root || root == ".." || strings.HasPrefix(root, "../") || strings.ContainsAny(root, "\\\r\n")) {
+		return domain.Run{}, config.Repo{}, "", "", errors.New("local review requires a valid repo-relative asset root")
+	}
 	checkout := filepath.Join(run.WorktreeBase, repo.Name)
 	head, err := exec.CommandContext(ctx, "git", "-C", checkout, "rev-parse", "--verify", "HEAD").Output()
 	if err != nil { return domain.Run{}, config.Repo{}, "", "", fmt.Errorf("cannot read local review HEAD: %w", err) }
@@ -108,17 +120,11 @@ func (r *DocumentReviews) StartLocal(ctx context.Context, key domain.IssueKey, d
 }
 
 func (r *DocumentReviews) RequireLocal(ctx context.Context, key domain.IssueKey, name, expected string) error {
-	_, _, checkout, sha, err := r.localTarget(ctx, key, name, expected)
-	if err != nil { return err }
-	record, err := r.store.Current(key, name)
-	if err != nil { return fmt.Errorf("local owner approval is required before push or PR registration: %w", err) }
-	if !record.Local || record.Decision != "approved" || record.SHA != sha && !slices.Contains(record.EquivalentHeads, sha) { return errors.New("the current local draft has no owner approval; do not push or register a PR") }
-	for _, file := range append(append([]domain.ReviewedDocument{}, record.Documents...), record.Assets...) {
-		source, err := readLocalReviewSource(ctx, checkout, sha, file.Path)
-		if err != nil { return err }
-		if source.digest != file.SHA256 { return errors.New("local draft or images changed after review; owner approval is required again") }
+	run, repo, checkout, sha, err := r.localTarget(ctx, key, name, expected)
+	if err != nil {
+		return err
 	}
-	return nil
+	return r.requireLocalScope(ctx, localReviewScopeData{Run: run, Repo: repo, Checkout: checkout, Head: sha})
 }
 
 func (r *DocumentReviews) RequirePublication(ctx context.Context, run domain.Run, name string) error {

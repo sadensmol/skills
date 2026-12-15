@@ -145,6 +145,7 @@ type PullRequest struct {
 	HeadRefName string `json:"headRefName"`
 	HeadRefOID  string `json:"headRefOid"`
 	BaseRefName string `json:"baseRefName"`
+	BaseRefOID  string `json:"baseRefOid"`
 	// Mergeable is MERGEABLE, CONFLICTING or UNKNOWN while GitHub still computes it.
 	Mergeable   string      `json:"mergeable"`
 	CreatedAt   time.Time   `json:"createdAt"`
@@ -188,7 +189,7 @@ func New(bin string, timeout time.Duration) *Client {
 // View reads the state, branches, head commit, mergeability, merge commit, reviews, comments and checks of a pull
 // request.
 func (c *Client) View(ctx context.Context, prURL string) (PullRequest, error) {
-	out, err := c.run(ctx, "pr", "view", prURL, "--json", "state,headRefName,baseRefName,headRefOid,mergeable,mergeCommit,createdAt,reviews,comments,statusCheckRollup")
+	out, err := c.run(ctx, "pr", "view", prURL, "--json", "state,headRefName,baseRefName,baseRefOid,headRefOid,mergeable,mergeCommit,createdAt,reviews,comments,statusCheckRollup")
 	if err != nil {
 		return PullRequest{}, err
 	}

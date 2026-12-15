@@ -240,6 +240,52 @@ func TestLoadRegistryDocumentReviewPolicy(t *testing.T) {
 	}
 }
 
+func TestLoadRegistryLocalReviewScopeDefaultsFailClosed(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"absent", "local", "empty object", "empty paths", "null paths", "invalid mode", "invalid asset root", "missing port"} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			project := validProject("docs")
+			repo := repoOf(project)
+			review := map[string]any{"mode": "local", "paths": []string{"content/posts/"}, "asset_root": "static", "port": 19432}
+			repo["review"] = review
+			switch state {
+			case "absent":
+				delete(repo, "review")
+			case "empty object":
+				repo["review"] = map[string]any{}
+			case "empty paths":
+				review["paths"] = []string{}
+			case "null paths":
+				review["paths"] = nil
+			case "invalid mode":
+				review["mode"] = "disabled"
+			case "invalid asset root":
+				review["asset_root"] = "../static"
+			case "missing port":
+				delete(review, "port")
+			}
+			folder := writeRegistry(t, validRegistrySettings(), map[string]map[string]any{"docs": project})
+
+			registry, err := config.LoadRegistry(folder)
+
+			if state != "absent" && state != "local" {
+				if err == nil || !strings.Contains(err.Error(), "review") {
+					t.Fatalf("invalid explicit review scope was accepted: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy := registry.Projects[0].Repos[0].Review
+			if policy.Enabled() != (state == "local") {
+				t.Fatal("review scope defaults changed protection")
+			}
+		})
+	}
+}
+
 func TestLoadRegistryPostDeployHandoff(t *testing.T) {
 	t.Parallel()
 	for _, invalid := range []string{"", "manual deploy", "blank name", "multiline name"} {

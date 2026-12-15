@@ -202,14 +202,18 @@ func (s *System) Continue(pids []int) error {
 	return signal(pids, syscall.SIGCONT)
 }
 
-// Memory sums the proportional resident memory (Pss) of the processes in bytes, so pages that they share count
-// once; a process that is gone is skipped. Off Linux it is zero.
+// proportional resident pages count once; unreadable live processes must not look like zero memory.
 func (s *System) Memory(_ context.Context, pids []int) (uint64, error) {
 	if runtime.GOOS != "linux" {
-		return 0, nil
+		return 0, errors.New("PSS measurement requires Linux /proc")
 	}
 	var total uint64
+	seen := map[int]bool{}
 	for _, pid := range pids {
+		if seen[pid] {
+			continue
+		}
+		seen[pid] = true
 		kib, ok, err := pssOf(pid)
 		if err != nil {
 			return 0, err
@@ -262,7 +266,7 @@ func (s *System) CPUTime(_ context.Context, pids []int) (time.Duration, error) {
 func pssOf(pid int) (uint64, bool, error) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/smaps_rollup", pid))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) || errors.Is(err, os.ErrPermission) {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
 			return 0, false, nil
 		}
 		return 0, false, fmt.Errorf("cannot read the memory of process %d: %w", pid, err)
@@ -279,7 +283,7 @@ func pssOf(pid int) (uint64, bool, error) {
 		}
 		return kib, true, nil
 	}
-	return 0, false, nil
+	return 0, false, fmt.Errorf("Pss is missing for process %d", pid)
 }
 
 // Kill sends SIGKILL to each process; a process that is gone is skipped.

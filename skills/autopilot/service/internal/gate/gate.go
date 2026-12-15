@@ -203,7 +203,7 @@ func (r *gateRun) qaFiles(ctx context.Context) ([]string, error) {
 	}
 	files, tests := redTests(criteria, qaFiles, tracked)
 	for _, t := range tests {
-		if t.Proof == "retained" && t.Requirement == "" {
+		if (t.Proof == "retained" || t.Proof == "fixture") && t.Requirement == "" {
 			files = append(files, t.File)
 		}
 	}
@@ -293,7 +293,13 @@ func (r *gateRun) againCheck(ctx context.Context, det Detected, head string, pas
 	if err != nil {
 		return stepResult(ctx, CheckTestsPass, &profile.CouldNotRunError{Step: "JUnit report of the second test run", Err: err})
 	}
-	return flakyCheck(passed, again.ExitCode, newJUnitResults(cases, det.Profile, head))
+	results := newJUnitResults(cases, det.Profile, head)
+	if checkpoint, present := fixtureCheckpoint(r.d.Red); present {
+		if err := r.fixtureHead(ctx, checkpoint, results); err != nil {
+			return domain.CheckResult{Name: CheckTestsPass, Status: domain.CheckFail, Detail: err.Error()}
+		}
+	}
+	return flakyCheck(passed, again.ExitCode, results)
 }
 
 // abort records err for every check left, unless the time box ended the step: Run fills those as fails.

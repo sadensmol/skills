@@ -4,6 +4,10 @@ QA writes the tests first, the service proves them red, the builder makes them p
 the service's gate judges the head commit. The run session commits and calls the service.
 It never writes, edits, skips or deletes a test, and it never changes a gate floor.
 
+Apply `SKILL.md` → *Planning stays active* to every mission's model-only planning.
+Reserve local execution resources only when tests, builds, proofs, or previews need them.
+Record local proof admission waits as `qa`, never paused `planning`.
+
 ## QA ownership
 
 - The `qa` subagent writes the criteria table `<base>/run/criteria.json` and the ownership
@@ -102,6 +106,7 @@ no `proof` field still require assertion-red proof. Do not drop or rename criter
 The service freezes classes, test/criterion identities, known input-bearing status and manual/pending
 requirements in optional fields of the existing JSON proof entries. No schema migration
 is needed. Removing a pending label without a new service proof still fails the gate.
+Source-backed obligation-text corrections use the owner-controlled protocol below; they never replace automated proof.
 Stored red tests cannot downgrade to retained/manual. Retained tests may promote to red
 only while preserving their identities and proving actual assertion failures on the base.
 Move promoted files into red inputs only through QA, outside an active merge handoff.
@@ -113,6 +118,284 @@ cannot move the baseline. Evidence appears under `run/red/<repo>/retained-<n>/`;
 reply lists retained baselines separately. Keep those distinctions in the run log and PR.
 Adding retained criterion refs after the first proof also requires `autopilot red` in QA
 to verify and store their baselines; ownership registration alone is not criterion proof.
+
+If obsolete observation fixtures block preserved behavior, keep the original proof and
+blocking result. Use a separate upstream fixture change that passes on current main and
+supports the new representation. QA and the reviewer compare all original behavior assertions
+and identities. After its normal gate, review and actual main merge, import it through the
+authenticated role handoff, then renew evidence with the existing QA re-proof above.
+Archive original proof reports first. A merge receipt alone does not authorize local retained
+rewrites; the service must independently verify the renewed baseline and the final head.
+Do available product fixes meanwhile; do not add hidden compatibility targets or waive failures.
+
+### Explicit fixture-migration acceptance
+
+Use this only for a separate, QA-only upstream fixture-maintenance run, before it has any stored proof.
+It is an opt-in acceptance checkpoint, never assertion-red evidence or a general proof waiver.
+Keep the downstream run's original red and retained proofs unchanged until the real upstream merge.
+
+The maintenance commit must be one clean commit directly on the pinned current default branch.
+All non-QA blobs must remain identical. Keep `qa-tests.json.files` empty.
+Register every changed test and helper in `supplementary_files`, with its exact tracked spelling.
+All owned files must exist as regular, non-executable files at both revisions.
+Use test filenames, test directories, or existing QA helpers under `src/qa/**`, including package-prefixed paths such as `web/src/qa/**`.
+Only the exact `src/qa` directory pair qualifies; names such as `src/qa-tools` and arbitrary product directories do not.
+Tool and dependency configuration stays protected, including configuration inside a QA directory.
+Initial acceptance is existing-files-only. Do not create a new shared helper, rename files, or register an absent-before path.
+Use the existing helpers when a proposed extraction would need a new file.
+Every criterion needs explicit `"proof":"fixture"` test references, happy coverage, and adversarial coverage for inputs.
+This path refuses retained/red substitutions, human obligations, pending requirements, custom test commands, and inherited test filters.
+
+#### Mission order and lifecycle
+
+This branch starts in `planning`, on a clean maintenance branch at the fetched current default-branch commit.
+Keep planning metadata outside the repo. Pin that full commit as `<before>` before QA edits.
+No stored proof may exist for this repo.
+
+1. The coordinator calls `autopilot status <KEY> qa` directly from `planning`.
+   The native status path permits this before red proof; normal pause and QA-lane guards still apply.
+2. QA takes a `fixture-migrate` mission, not an ordinary assertion-red `tests` mission.
+   Register every existing test/helper under supplementary ownership and write the explicit fixture criteria.
+   Change only existing QA files inside the exact mission zones. Preserve all testcase identities, assertions, and expectations.
+   Run `criteria check` and hand over the normal work report, without a red command.
+3. The coordinator runs `work check` with role `qa`, baseline `<before>`, and the exact QA zones.
+   Only after `work ok`, stage those QA files and create the single maintenance commit.
+   Confirm a clean tree and that the commit's sole parent equals `<before>`. Record its full SHA as `<after>`.
+4. Construct the binding below from the committed revisions and final metadata bytes.
+   Give it to the existing QA child in a report-only `fixture-audit` mission.
+   QA independently compares both revisions and writes `run/qa-audit.json` with the JSON format below.
+5. Give the same binding to the existing reviewer child in a separate `fixture-audit` mission.
+   The reviewer independently inspects the source assertions, expectations, ownership, and assertions after former failures.
+   It writes `run/reviewer-audit.json`. Both auditors complete their native hash-verdict protocol before acceptance starts.
+6. Run the `fixture-accept` command below, then `autopilot gate <KEY> --repo <repo> --sha <after>`.
+   A checkpoint is not a gate pass. Wait for the exact-HEAD gate result.
+7. Only after gate PASS, enter `review` and continue the same reviewer with its normal full `review` mission.
+   Keep the usual final review, PR, approval, and actual default-branch merge obligations.
+
+The early reviewer mission audits equivalence only; it does not judge PR readiness or claim a normal review PASS.
+An existing gate report is not its prerequisite. The later normal review still requires that report.
+Name this trusted protocol section in each fixture mission's `Read first`, together with the issue, plan, and binding when available.
+State `Mission: fixture-migrate` or `Mission: fixture-audit` explicitly; do not pass a normal `tests` or completion-review brief.
+For `fixture-audit`, explicitly use the JSON audit report and final hash marker instead of the normal Markdown mission template.
+Each audit mission writes only its report outside the repo; the coordinator checks repo work with role `reader` at `<after>`.
+The coordinator performs these checks itself; work-role strings do not authenticate either audit.
+If a native audit cannot finish, stop acceptance. Never substitute a caller verdict or fabricate red proof.
+
+#### Exact binding construction
+
+The coordinator can save this command's output as `run/fixture-binding.json`; that file grants no approval.
+Use the pinned full commit IDs, and freeze both metadata files before constructing the binding.
+
+```bash
+python3 -I - "<base>/<repo>" "<base>/run" "<before>" "<after>" > "<base>/run/fixture-binding.json" <<'PY'
+import hashlib
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+repo, run, before, after, *generation = sys.argv[1:]
+
+def git(*args):
+    return subprocess.check_output(["git", "--literal-pathspecs", "-C", repo, *args])
+
+before = git("rev-parse", "--verify", f"{before}^{{commit}}").decode().strip()
+after = git("rev-parse", "--verify", f"{after}^{{commit}}").decode().strip()
+changed = git("diff", "--name-only", "-z", "--no-renames", before, after, "--")
+paths = sorted(path.decode() for path in changed.split(b"\0") if path)
+binding = {
+    "before": before,
+    "after": after,
+    "criteria_hash": hashlib.sha256((Path(run) / "criteria.json").read_bytes()).hexdigest(),
+    "ownership_hash": hashlib.sha256((Path(run) / "qa-tests.json").read_bytes()).hexdigest(),
+    "files": [{
+        "path": path,
+        "before_blob": git("rev-parse", "--verify", f"{before}:{path}").decode().strip(),
+        "after_blob": git("rev-parse", "--verify", f"{after}:{path}").decode().strip(),
+    } for path in paths],
+}
+if generation:
+    binding["generation"] = generation[0]
+print(json.dumps(binding, indent=2))
+PY
+```
+
+Each auditor embeds that binding unchanged in its independently authored audit report.
+After its final native report write, compute the report SHA-256 over the actual file bytes, including any final newline:
+
+```bash
+python3 -I -c 'import hashlib,sys; from pathlib import Path; print(hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest())' "<base>/run/<audit-report>.json"
+```
+
+Do not edit the report after computing its hash. Any changed commit, metadata byte, or report requires new matching audit evidence.
+The service independently checks the binding against Git and its own suites; a binding file is not an acceptance receipt.
+
+#### Audit reports and native completion
+
+Reuse the run's two distinct native `autopilot-qa` and `autopilot-reviewer` children.
+Each auditor creates its own complete JSON report through a native file-write operation.
+OpenCode also accepts one native patch operation that adds exactly that report file.
+Shell output, copied reports, caller `--role`, role labels, and signatures cannot establish independent authorship.
+
+Both reports use this shape. `files` lists every changed path in sorted order, with actual Git blob IDs.
+Hashes cover the exact bytes of `criteria.json`, `qa-tests.json`, and the final report, using SHA-256.
+
+```json
+{
+  "binding": {
+    "before": "<full current default-branch commit>",
+    "after": "<full clean maintenance commit>",
+    "criteria_hash": "<criteria.json SHA-256>",
+    "ownership_hash": "<qa-tests.json SHA-256>",
+    "files": [{"path":"tests/fixture.json","before_blob":"<Git blob>","after_blob":"<Git blob>"}]
+  },
+  "verdict": "equivalent",
+  "assertions": {"tests/fixture.json":"Map every original behavior assertion to its unchanged migrated assertion."},
+  "expectations": {"tests/fixture.json":"Compare each original happy and adversarial expected value."},
+  "after_former_failures": {"tests/fixture.json":"Inspect every assertion after each former fixture failure, including previously unreachable assertions."}
+}
+```
+
+Each of the three evidence maps must cover every changed file with concrete audit findings, not these example instructions.
+The sole unquoted verdict must equal `fixture-audit equivalent <report SHA-256>` exactly.
+Optional leading Markdown blockquote lines and blank lines may quote the request, as the shared response rules require.
+No other unquoted text is allowed before or after the marker. A marker only inside a quote is not a verdict.
+Mixed or contradictory unquoted text still fails; matching a hash somewhere in a response is insufficient.
+The service checks the actual successful report write and native completion, not the report label.
+An asynchronous launch receipt alone is insufficient. Never launch replacement auditors to bypass missing provenance.
+OpenCode continues the same child through its native task ID, retaining its original parent and role.
+Foreground completion retains its strict invocation-return timing checks.
+An explicit background launch needs matching native background/job metadata and the current continuation's authenticated completion.
+The service binds its original typed launch, coordinator messages, report write, and native child final to the existing synthetic completion.
+The completion must match the child, mission description, final body, and timing after the child finishes and launch returns.
+Synthetic flags, copied task text, stale same-child notices, and launch-only receipts cannot authorize acceptance.
+Claude accepts a completed native subagent result, or a native completion notice for the same existing child.
+The latter requires the native `session-task` producer stamp, matching task/invocation IDs, completed status, and report hash.
+The recognized native completion note must confirm no live background children; copied text and interim notices fail.
+Keep the original typed launch and exact child ID when continuing a foreground auditor.
+A native resume cannot establish a new role: its child, coordinator ancestry, and resolved role must match that original launch.
+Current audit boundaries come from native invocation/reply timestamps and the child's native mission input, not report labels or caller claims.
+Background notices may retain the original sidecar invocation ID; the verifier still binds them to the current child mission.
+Report writes, tool results, and the final verdict must belong to that mission and finish before its authenticated completion.
+Recovered tool failures in an earlier completed mission do not invalidate a later audit by the same worker.
+Failed or unfinished current-audit tools, overlapping unresolved work, missing boundaries, and ambiguous mappings fail closed.
+Missing, unsupported, ambiguous, truncated, active, or failed current-mission records fail closed.
+
+In phase `qa`, the coordinator calls:
+
+```bash
+autopilot fixture-accept <KEY> --repo <repo> --sha <after> --before <before> --qa-audit qa-audit.json --reviewer-audit reviewer-audit.json
+```
+
+Report paths are relative to `run/`. The service identifies the native coordinator and both role children itself.
+Claude uses the recorded native coordinator session; OpenCode requires one unarchived native root session for the run directory.
+The service trusts local harness metadata and its own persisted proof state, not coordinator-supplied role assertions.
+This does not defend against someone who can rewrite the native harness store as the same operating-system user.
+
+The service independently runs the full untouched-baseline suite and the full migrated-head suite.
+Both must pass without skips, with identical testcase identity multisets, including duplicate multiplicities.
+It archives both JUnit hashes, the reports, native provenance, ownership, revisions, and a service-issued receipt.
+The checkpoint cannot replace an ordinary proof, refresh onto another revision, or switch proof modes.
+Use the explicit generation lifecycle below when a completed normal full review rejects an accepted fixture migration.
+The normal exact-HEAD gate still runs, including its two head suites, counts, coverage, and mutation checks.
+Its `red-green` result explicitly names fixture acceptance and claims no assertion-red proof.
+Changed files, ownership, criteria, report bytes, native completion evidence, or testcase identities invalidate acceptance.
+Keep the normal final review, PR, owner approval, and actual default-branch merge obligations.
+
+#### Replace a rejected fixture generation
+
+Keep the same run, checkout, coordinator, QA child, and reviewer child in both harnesses.
+Keep the rejected branch, commit, receipt, audits, suite reports, and full-review report unchanged.
+Use this path only for QA-owned blocking findings after the rejected commit's gate PASS.
+Product findings use the ordinary fix path. An equivalence audit is not a normal full review.
+
+1. Before QA edits, reserve a successor against the exact rejected service receipt:
+
+   ```bash
+   autopilot fixture-replace <KEY> --repo <repo> --receipt <rejected receipt> --review <run-relative full-review.md>
+   ```
+
+   Use the existing Markdown report from the same native reviewer, including its original completed report write.
+   Keep the normal full-review sections and the exact `<repo> at <full SHA>` verdict line.
+   A completed `FAIL` may retain a lifecycle-blocked status; it must still contain concrete QA blocking findings.
+   The native final reply must name the reviewed SHA, report path, and sole `FAIL` verdict.
+   The service verifies native completion and authorship. Caller labels and copied reports grant no authority.
+   It archives the rejected evidence and atomically reserves one successor. Save its generation ID and pinned baseline.
+2. Prepare the service-selected fresh branch in the same checkout:
+
+   ```bash
+   autopilot fixture-prepare <KEY> --repo <repo> --generation <generation>
+   ```
+
+   The service preserves the rejected branch and starts the new branch at the freshly fetched actual default branch.
+   Never reset, amend, rebase, force-update, or delete the rejected history.
+   A reserved generation blocks old gates and PR approval. After an interrupted branch switch, retry this preparation command.
+   A moved baseline, changed rejected ref, dirty checkout, or missing archive stops preparation.
+3. Enter `qa`. Continue the same QA child with `fixture-migrate`, the rejected findings, and the new pinned baseline.
+   Freeze the original criteria and ownership bytes. Preserve all identities, classes, assertions, and expectations.
+   Run the normal QA work check against the new baseline. Create exactly one corrected QA-only maintenance commit.
+4. Construct the binding above with the generation ID as its fifth argument after `<before>` and `<after>`.
+   Its optional `generation` property must equal the service ID. Give both existing auditors fresh report paths.
+   Continue those same QA and reviewer children with fresh `fixture-audit` missions for this exact binding.
+   Preserve all earlier reports. Never reuse an old invocation or replace an auditor to bypass provenance.
+5. Accept the successor explicitly, then run its exact-HEAD gate:
+
+   ```bash
+   autopilot fixture-accept <KEY> --repo <repo> --generation <generation> --sha <after> --before <before> --qa-audit <new-qa.json> --reviewer-audit <new-reviewer.json>
+   autopilot gate <KEY> --repo <repo> --sha <after>
+   ```
+
+   The service runs fresh full baseline/head suites, preserves testcase multiplicities, and issues a new generation-bound receipt.
+   Acceptance never edits the original proof row. Append-only history selects the active generation.
+   Each generation has its own evidence folders. An old receipt, audit, gate, or rejection cannot approve different bytes.
+6. After gate PASS, enter `review`. Continue the same reviewer with the normal full `review` mission.
+   Keep its Markdown report and native final reply bound to the new SHA and report path.
+   Register that review:
+
+   ```bash
+   autopilot fixture-review <KEY> --repo <repo> --generation <generation> --review <new-full-review.md> --verdict <PASS|FAIL>
+   ```
+
+   PR registration and merging require this generation's fresh gate and native full-review `PASS` at the exact head.
+   `PASS` requires status `done` and no blocking findings. A new `FAIL` may reserve another explicit successor.
+   Preserve the existing reviewed-SHA approval and authenticated upstream-import requirements.
+
+### Source-bound obligation-text correction
+
+Use this control-room-only protocol in Claude Code and OpenCode for a documented scope clarification.
+It supports ordinary mixed proofs; fixture generations retain their separate lifecycle.
+An existing answered native Ask must belong to the same issue.
+Its presence records the source, not a selected policy outcome or an automatic waiver.
+
+1. Continue the same QA worker for a full source-linked proposal and exact correction JSON.
+   Preserve live criteria, original proof and history during preparation.
+   The JSON has a `changes` array with `criterion_id`, `field`, `before` and `after` per edit.
+   Allowed fields are `manual`, `manual_case` and `pending` only.
+   `manual_case` also requires the existing `case_index` and `kind`.
+   Manual text matches completely; a pending edit replaces one exact-once substring.
+   Keep criterion identities/text, input flags, case kinds/counts, automated evidence and required integrations unchanged.
+2. From `auto main`, preview through normal admission:
+
+   ```bash
+   autopilot manual-policy-refresh <KEY> --repo <repo> --sha <HEAD> \
+     --reason '<source-linked correction reason>' --owner-ask <answered-id> \
+     --qa-proposal run/qa-scope.md --corrections run/scope-corrections.json
+   ```
+
+   Supply all three source flags together. A reason alone cannot authorize mixed-proof correction.
+   Verify the returned receipt, before/after hashes, archived source and exact `criteria` bytes.
+   Preview creates an immutable audit; it changes neither live criteria nor selected proof.
+3. The same QA worker installs exactly the preview's `criteria` bytes.
+   Verify their hash before applying; do not reformat or modify other fields.
+4. Repeat the identical control-room command with `--receipt <digest>`.
+   Require `applied: true` and verify the selected proof and audit receipt independently.
+   Stale source, metadata, HEAD or evidence must refuse; never patch the database or reset proof.
+
+The service retains original automated baseline/test SHAs, test IDs, QA files and non-manual claims.
+A corrected pending reason stays pending; this operation proves no new assertion-red result or product behavior.
+Run a fresh actual gate before publication. An old PASS cannot authorize the corrected metadata.
+Keep normal owner merge approval and all legitimate manual checks.
+Without source flags, `manual-policy-refresh` retains its existing all-manual-only behavior.
 
 ### All-manual acceptance checkpoint
 
@@ -196,6 +479,9 @@ it as the first parent of the commit you pass. An all-manual run uses the checkp
 1. After the `tests` mission passed `work check`, commit its files in this repo
    (`run.md` → *Commits*): the tests commit. The contract commit (or the branch start) is its parent.
 2. `autopilot red <KEY> --repo <repo> --sha <tests commit>`.
+   Initial red from planning enters phase `qa` before admission and execution.
+   Exit 76 leaves an honest QA wait; it starts no proof process.
+   Success restores planning and does not consume a gate retry.
 3. Exit 0: the output lists assertion-red tests separately from verified retained refs,
    human requirements and pending integrations. Write the SHAs and classes in the run log.
    Pending integrations still prohibit a hard-gate handoff.
@@ -253,7 +539,7 @@ line per red re-proof. The checks:
 | Check | Passes when |
 |---|---|
 | `tests-pass` | every test passes on the head in two fresh runs of the test command (Go runs with `-count=1`, so no result comes from the cache). A test that fails only in the second run is flaky: the detail is `flaky: <test ids> failed in one of two runs`. Fix the race in the test or the code; never retry the gate to get past it |
-| `red-green` | every test proven red now passes, and no QA test file changed against the stored proof; `n/a` for a valid all-manual checkpoint |
+| `red-green` | every test proven red now passes, and no QA test file changed against the stored proof; explicit fixture acceptance checks its separate frozen checkpoint; `n/a` for a valid all-manual checkpoint |
 | `criteria` | the table is valid and QA-owned, every red/retained reference passed, retained files match their verified baseline, manual cases remain visible, and no required integration or new proof is pending |
 | `diff-coverage` | the changed code lines are covered at least to the floor. Test files and tool config files (`*.config.*`, such as `vite.config.ts`) are no code lines |
 | `mutation` | the mutation score of the changed lines (Go, Python) or the changed files reaches the floor; `n/a` in a manual-QA repo |

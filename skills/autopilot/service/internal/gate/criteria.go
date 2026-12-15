@@ -119,6 +119,9 @@ func (r *gateRun) criteriaCheck(ctx context.Context, language profile.Language, 
 func frozenTestProblems(criteria engine.Criteria, frozen []domain.CriterionTest) []string {
 	var problems []string
 	for _, old := range frozen {
+		if old.Requirement == "fixture-migration" && old.Fixture != nil {
+			continue
+		}
 		if old.Requirement != "" {
 			found := false
 			for _, cr := range criteria.Criteria {

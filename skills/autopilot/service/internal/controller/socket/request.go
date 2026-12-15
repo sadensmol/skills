@@ -40,6 +40,24 @@ func NewRequestTestHandler(r IRequests) HandlerFunc {
 	}
 }
 
+func NewRequestTestRetryHandler(r IRequests) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		if req.Text != "" {
+			return Response{Code: CodeError, Error: "caller-supplied retry start times are not accepted"}
+		}
+		bound, ok := r.(interface {
+			RetryFailedTest(context.Context, string, string) error
+		})
+		if !ok {
+			return Response{Code: CodeError, Error: "retry is disabled until durable original-attempt and stop authorization is available"}
+		}
+		if err := bound.RetryFailedTest(ctx, req.ThreadTS, req.Repo); err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("cannot retry the test: %v", err)}
+		}
+		return Response{Output: "retrying the original authorized test; its original one-hour deadline is unchanged"}
+	}
+}
+
 // NewRequestIssueHandler creates an issue of the message, with Text as its title. It starts its run, or makes it wait
 // for the issues in After. More keeps the request open for another issue.
 func NewRequestIssueHandler(r IRequests) HandlerFunc {

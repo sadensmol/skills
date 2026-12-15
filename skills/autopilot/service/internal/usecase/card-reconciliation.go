@@ -1,0 +1,204 @@
+package usecase
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/rs/zerolog/log"
+
+	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/slackpost"
+)
+
+type ICardReconciliationRuns interface {
+	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
+	Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error)
+	EndedWithUnreconciledCards(ctx context.Context) ([]domain.IssueKey, error)
+	SetCardsReconciled(ctx context.Context, key domain.IssueKey, at time.Time) error
+	RequestCardReconciliation(ctx context.Context, key domain.IssueKey, at time.Time) error
+}
+
+type ICardCloser interface {
+	CloseCard(ctx context.Context, location slackpost.CardLocation, state string) error
+}
+
+type ICardInspector interface {
+	CardSummary(ctx context.Context, location slackpost.CardLocation) (string, error)
+}
+
+type ICardReconciliationGuard interface {
+	TryLockRun(key domain.IssueKey) (func(), bool)
+}
+
+type CardReconciliationData struct {
+	Runs ICardReconciliationRuns
+	Slack ICardCloser
+	GH IPROpenGit
+	Guard ICardReconciliationGuard
+	Now func() time.Time
+	RepairTimeout time.Duration
+}
+
+type CardReconciliation struct {
+	d CardReconciliationData
+}
+
+func NewCardReconciliation(d CardReconciliationData) *CardReconciliation {
+	if d.RepairTimeout <= 0 {
+		d.RepairTimeout = 10 * time.Second
+	}
+	return &CardReconciliation{d: d}
+}
+
+func (c *CardReconciliation) Reconcile(ctx context.Context, key domain.IssueKey) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.d.RepairTimeout)
+	defer cancel()
+	candidate, err := c.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return "", fmt.Errorf("cannot find the card's run: %w", err)
+	}
+	if candidate.EndedAt.IsZero() {
+		return "", fmt.Errorf("card reconciliation requires an ended run")
+	}
+	if err := c.d.Runs.RequestCardReconciliation(ctx, key, c.d.Now()); err != nil {
+		return "", fmt.Errorf("cannot request card reconciliation for an ended run: %w", err)
+	}
+	unlock, acquired := c.d.Guard.TryLockRun(key)
+	if !acquired {
+		return "", fmt.Errorf("the run is busy; card reconciliation remains pending")
+	}
+	defer unlock()
+	run, err := c.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return "", fmt.Errorf("cannot find the card's run: %w", err)
+	}
+	if run.EndedAt.IsZero() {
+		return "", fmt.Errorf("card reconciliation requires an ended run")
+	}
+	repos, err := c.d.Runs.Repos(ctx, key)
+	if err != nil {
+		return "", fmt.Errorf("cannot read the run's PR cards: %w", err)
+	}
+	count := 0
+	var firstErr error
+	if run.CardTS != "" {
+		if err := c.d.Slack.CloseCard(ctx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: run.CardTS}, "Run ended."); err != nil {
+			firstErr = fmt.Errorf("cannot reconcile the run card: %w", err)
+		} else {
+			count++
+		}
+	}
+	for _, repo := range repos {
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("card reconciliation exceeded its deadline: %w", err)
+		}
+		if repo.PRCard.TS == "" {
+			continue
+		}
+		state := "Run ended. PR state unverified."
+		pr, err := c.d.GH.View(ctx, repo.PRURL)
+		if err := ctx.Err(); err != nil {
+			return "", fmt.Errorf("card reconciliation exceeded its deadline: %w", err)
+		}
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("cannot verify the PR state of %s: %w", repo.Repo, err)
+			}
+		} else {
+			switch strings.ToLower(pr.State) {
+			case prMerged:
+				state = prCardMerged
+			case prClosed:
+				state = prCardClosed
+			case prOpen:
+				state = "Run ended. PR remains open."
+			default:
+				if firstErr == nil {
+					firstErr = fmt.Errorf("cannot verify the PR state of %s", repo.Repo)
+				}
+			}
+		}
+		if err := c.d.Slack.CloseCard(ctx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: repo.PRCard.TS}, state); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("cannot reconcile the PR card of %s: %w", repo.Repo, err)
+			} else {
+				log.Warn().Ctx(ctx).Err(err).Msgf("cannot reconcile the PR card of %s", repo.Repo)
+			}
+			continue
+		}
+		count++
+	}
+	if firstErr != nil {
+		return "", firstErr
+	}
+	if err := c.d.Runs.SetCardsReconciled(ctx, key, c.d.Now()); err != nil {
+		return "", fmt.Errorf("cannot record verified card reconciliation: %w", err)
+	}
+	return fmt.Sprintf("reconciled %s: %d cards; readback verified final states, zero action buttons, and complete retained text", key, count), nil
+}
+
+func (c *CardReconciliation) Tick(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 2*c.d.RepairTimeout)
+	defer cancel()
+	keys, err := c.d.Runs.EndedWithUnreconciledCards(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot read pending card reconciliation: %w", err)
+	}
+	var firstErr error
+	for _, key := range keys {
+		if ctx.Err() != nil {
+			break
+		}
+		if _, err := c.Reconcile(ctx, key); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("card reconciliation of ended run %s remains pending", key)
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if firstErr == nil && ctx.Err() != nil {
+		return fmt.Errorf("card reconciliation batch exceeded its deadline: %w", ctx.Err())
+	}
+	return firstErr
+}
+
+func (c *CardReconciliation) Diagnose(ctx context.Context, key domain.IssueKey) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.d.RepairTimeout)
+	defer cancel()
+	run, err := c.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return "", fmt.Errorf("cannot find the card's run: %w", err)
+	}
+	if run.EndedAt.IsZero() {
+		return "", fmt.Errorf("card diagnosis requires an ended run")
+	}
+	inspector, ok := c.d.Slack.(ICardInspector)
+	if !ok {
+		return "", fmt.Errorf("the native card poster does not support diagnosis")
+	}
+	repos, err := c.d.Runs.Repos(ctx, key)
+	if err != nil {
+		return "", fmt.Errorf("cannot read stored card locations: %w", err)
+	}
+	var report strings.Builder
+	if run.CardTS != "" {
+		summary, err := inspector.CardSummary(ctx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: run.CardTS})
+		if err != nil {
+			return "", fmt.Errorf("cannot diagnose the run card: %w", err)
+		}
+		fmt.Fprintf(&report, "run card: %s\n", summary)
+	}
+	for i, repo := range repos {
+		if repo.PRCard.TS == "" {
+			continue
+		}
+		summary, err := inspector.CardSummary(ctx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: repo.PRCard.TS})
+		if err != nil {
+			return "", fmt.Errorf("cannot diagnose PR card %d: %w", i, err)
+		}
+		fmt.Fprintf(&report, "PR card %d: %s\n", i, summary)
+	}
+	return report.String(), nil
+}

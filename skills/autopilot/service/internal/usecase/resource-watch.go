@@ -24,7 +24,7 @@ type IRunProcesses interface {
 	Continue(pids []int) error
 	Kill(pids []int) error
 	Tools(ctx context.Context, dir string) ([]int, error)
-	// Memory is the resident memory of the processes in bytes.
+	// Memory sums PSS once per PID and fails when a live process cannot be measured.
 	Memory(ctx context.Context, pids []int) (uint64, error)
 }
 
@@ -71,17 +71,13 @@ type ResourceWatchData struct {
 	Steps       IRunSteps
 	Sessions    ISessionCloser
 	Guard       IRunGuard
+	Status      *Status
 	Now         func() time.Time
 	// Sleep pauses between two ticks; it returns the context's error when the context ends.
 	Sleep func(ctx context.Context, d time.Duration) error
 }
 
-// ResourceWatch keeps the device usable. The first working run in lane order, and every run of a highest priority
-// project, always go on: a run in phase qa, then
-// project priority, issue priority and age. Under high pressure the last working run that still goes on pauses at
-// its next step; under critical memory the last working run that is not frozen yet freezes at once. Once the device
-// is calm for ResumeTicks ticks, the first paused run goes on. It acts on one run per tick, so the load average can
-// follow each change. The QA lane (qa-lane.go) comes first.
+// one pressure action per tick lets the load average follow each change; QA admission runs first.
 type ResourceWatch struct {
 	d    ResourceWatchData
 	calm int
@@ -94,6 +90,87 @@ type ResourceWatch struct {
 
 func NewResourceWatch(d ResourceWatchData) *ResourceWatch {
 	return &ResourceWatch{d: d, grants: map[domain.IssueKey]time.Time{}, meters: map[meterKey]*meter{}}
+}
+
+func (w *ResourceWatch) MovePlanning(ctx context.Context, key domain.IssueKey) error {
+	w.lane.Lock()
+	defer w.lane.Unlock()
+	run, err := w.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return fmt.Errorf("cannot find the planning run %s: %w", key, err)
+	}
+	if w.d.Status == nil {
+		return fmt.Errorf("cannot move run %s to planning without status transitions", key)
+	}
+	if !run.EndedAt.IsZero() || run.Phase == blockedPhase {
+		if err := w.d.Status.Move(ctx, key, "planning"); err != nil {
+			return fmt.Errorf("cannot move run %s to planning: %w", key, err)
+		}
+		return fmt.Errorf("run %s no longer permits planning", key)
+	}
+	if run.Pause != domain.PauseNone && run.Pause != domain.PauseStep || slices.Contains(w.d.Steps.Running(), key) {
+		return w.refusePlanning(ctx, key, "the run still has protected local execution or a resource wait")
+	}
+	if granted, ok := w.grants[key]; ok && w.d.Now().Sub(granted) <= grantTimeout {
+		return w.refusePlanning(ctx, key, "the run holds a QA execution grant")
+	}
+	sample, err := w.d.Sampler.Sample(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot check the planning emergency boundary: %w", err)
+	}
+	if w.d.Limits.Pressure(sample) == domain.PressureCritical {
+		if err := w.freeze(ctx, key, domain.PauseFrozen, fmt.Sprintf("verified critical device memory prevents planning (%s)", sample)); err != nil {
+			return fmt.Errorf("cannot protect the planning emergency wait: %w", err)
+		}
+		return w.refusePlanning(ctx, key, fmt.Sprintf("verified critical device memory prevents planning (%s)", sample))
+	}
+	if run.WorktreeBase != "" {
+		tools, err := w.d.Processes.Tools(ctx, run.WorktreeBase)
+		if err != nil {
+			return fmt.Errorf("cannot check the local tools of planning run %s: %w", key, err)
+		}
+		if len(tools) > 0 {
+			return w.refusePlanning(ctx, key, "the run still owns local tool processes")
+		}
+	}
+	if err := w.d.Status.Move(ctx, key, "planning"); err != nil {
+		return fmt.Errorf("cannot move run %s to planning: %w", key, err)
+	}
+	defer w.d.Guard.LockRun(key)()
+	run, err = w.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return fmt.Errorf("cannot recheck the planning run %s: %w", key, err)
+	}
+	if run.Phase != "planning" || !run.EndedAt.IsZero() {
+		return fmt.Errorf("run %s no longer permits planning", key)
+	}
+	if run.Pause == domain.PauseNone {
+		return nil
+	}
+	if run.Pause != domain.PauseStep {
+		if err := w.d.Runs.SetPauseHit(ctx, key, w.d.Now()); err != nil {
+			return fmt.Errorf("cannot record the protected planning wait of run %s: %w", key, err)
+		}
+		return fmt.Errorf("%w: run %s acquired a protected resource wait", ErrLaneBusy, key)
+	}
+	if err := w.d.Runs.SetPause(ctx, key, domain.PauseNone, nil, w.d.Now()); err != nil {
+		return fmt.Errorf("cannot clear the ordinary planning hold of run %s: %w", key, err)
+	}
+	return nil
+}
+
+func (w *ResourceWatch) refusePlanning(ctx context.Context, key domain.IssueKey, why string) error {
+	defer w.d.Guard.LockRun(key)()
+	run, err := w.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return fmt.Errorf("cannot find the refused planning run %s: %w", key, err)
+	}
+	if run.Pause != domain.PauseNone {
+		if err := w.d.Runs.SetPauseHit(ctx, key, w.d.Now()); err != nil {
+			return fmt.Errorf("cannot record the protected planning wait of run %s: %w", key, err)
+		}
+	}
+	return fmt.Errorf("%w: %s", ErrLaneBusy, why)
 }
 
 // Run checks the device every tick until the context ends, then lets every frozen run go on to its next step:
@@ -134,52 +211,73 @@ func (w *ResourceWatch) Tick(ctx context.Context) error {
 		w.calm = 0
 		return err
 	}
+	if _, held, err := w.d.Tests.Current(); err != nil {
+		return fmt.Errorf("cannot check owner-test priority: %w", err)
+	} else if held {
+		return nil
+	}
 	all, err := w.d.Runs.ListActive(ctx)
 	if err != nil {
 		return fmt.Errorf("cannot list runs: %w", err)
 	}
 	active := w.inOrder(all)
-	working := slices.DeleteFunc(slices.Clone(active), func(r domain.Run) bool {
-		return !slices.Contains(workPhases, r.Phase) || r.Pause.WaitsForLane()
-	})
-	// a run in phase qa comes first, so the pressure never stalls a QA step; then the lane order
-	slices.SortStableFunc(working, laneOrder(active))
-	// the first working run and every run of a highest priority project always go on
-	kept := func(i int, r domain.Run) bool { return i == 0 || w.highest(r) }
-	for i, run := range working {
-		if kept(i, run) && run.Pause != domain.PauseNone {
-			w.calm = 0
-			why := "it is the oldest working run now"
-			if i > 0 {
-				why = "its project has the highest priority"
-			}
-			return w.resume(ctx, run.IssueKey, why)
-		}
-	}
 	sample, err := w.d.Sampler.Sample(ctx)
 	if err != nil {
 		return fmt.Errorf("cannot read the resources: %w", err)
 	}
 	pressure := w.d.Limits.Pressure(sample)
+	running := w.d.Steps.Running()
+	working := slices.DeleteFunc(slices.Clone(active), func(r domain.Run) bool {
+		return !slices.Contains(workPhases, r.Phase) || r.Pause.WaitsForLane() ||
+			pressure != domain.PressureCritical && (r.Phase == "planning" || r.Phase == "todo") && !slices.Contains(running, r.IssueKey) && r.Pause == domain.PauseNone
+	})
+	kept := func(i int) bool { return i == 0 }
+	for i, run := range working {
+		if pressure != domain.PressureCritical && kept(i) && run.Pause == domain.PauseStep {
+			w.calm = 0
+			return w.resume(ctx, run.IssueKey, "it is first in the configured scheduling order")
+		}
+	}
 	if pressure != domain.PressureCalm {
 		w.calm = 0
+	}
+	if pressure != domain.PressureCritical {
+		for _, run := range working {
+			if (run.Phase == "planning" || run.Phase == "todo") && !slices.Contains(running, run.IssueKey) &&
+				(run.Pause == domain.PauseStep || run.Pause.Frozen() && sample.MemTotal > 0 && sample.MemoryFreePercent() >= w.d.Limits.MemoryResumePercent) {
+				if run.Pause.Frozen() && run.WorktreeBase != "" {
+					tools, err := w.d.Processes.Tools(ctx, run.WorktreeBase)
+					if err != nil {
+						return fmt.Errorf("cannot check the frozen planning tools of run %s: %w", run.IssueKey, err)
+					}
+					if len(tools) > 0 { continue }
+				}
+				w.calm = 0
+				return w.resume(ctx, run.IssueKey, "model-only planning does not need QA memory")
+			}
+		}
 	}
 	switch pressure {
 	case domain.PressureCritical:
 		for i, run := range slices.Backward(working) {
-			if !kept(i, run) && run.Pause != domain.PauseFrozen {
+			if !kept(i) && run.Pause != domain.PauseFrozen {
 				return w.freeze(ctx, run.IssueKey, domain.PauseFrozen,
 					fmt.Sprintf("⏸️ %s is frozen: the device is short of memory (%s). It goes on when the device has room.", run.IssueKey, sample))
 			}
 		}
 	case domain.PressureHigh:
 		for i, run := range slices.Backward(working) {
-			if !kept(i, run) && run.Pause == domain.PauseNone {
+			if (run.Phase == "planning" || run.Phase == "todo") && !slices.Contains(running, run.IssueKey) {
+				continue
+			}
+			if !kept(i) && run.Pause == domain.PauseNone {
 				return w.pauseStep(ctx, run.IssueKey, sample)
 			}
 		}
 	case domain.PressureCalm:
-		i := slices.IndexFunc(active, func(r domain.Run) bool { return r.Pause != domain.PauseNone && !r.Pause.WaitsForLane() })
+		i := slices.IndexFunc(working, func(r domain.Run) bool {
+			return r.Pause != domain.PauseNone && (!r.Pause.Frozen() || sample.MemTotal > 0 && sample.MemoryFreePercent() >= w.d.Limits.MemoryResumePercent)
+		})
 		if i < 0 {
 			w.calm = 0
 			return nil
@@ -188,17 +286,12 @@ func (w *ResourceWatch) Tick(ctx context.Context) error {
 			return nil
 		}
 		w.calm = 0
-		return w.resume(ctx, active[i].IssueKey, fmt.Sprintf("the device has room again (%s)", sample))
+		return w.resume(ctx, working[i].IssueKey, fmt.Sprintf("the device has room again (%s)", sample))
 	case domain.PressureMid:
 	}
 	return nil
 }
 
-// highest reports whether the run's project has the highest priority: the resource watch never pauses such a run.
-func (w *ResourceWatch) highest(run domain.Run) bool {
-	load, _ := w.d.Projects.Project(run.Product)
-	return load.Priority == domain.ProjectHighest
-}
 
 // Release lets the processes of an ended run go on, so a cancel never leaves stopped processes behind.
 func (w *ResourceWatch) Release(ctx context.Context, key domain.IssueKey) error {
@@ -243,7 +336,7 @@ func (w *ResourceWatch) pauseStep(ctx context.Context, key domain.IssueKey, samp
 	if err != nil {
 		return fmt.Errorf("cannot find run %s: %w", key, err)
 	}
-	if !run.EndedAt.IsZero() || run.Pause != domain.PauseNone {
+	if !run.EndedAt.IsZero() || run.Pause != domain.PauseNone || (run.Phase == "planning" || run.Phase == "todo") && !slices.Contains(w.d.Steps.Running(), key) {
 		return nil
 	}
 	if err := w.d.Runs.SetPause(ctx, key, domain.PauseStep, nil, w.d.Now()); err != nil {
@@ -370,11 +463,4 @@ func (w *ResourceWatch) under(ctx context.Context, run domain.Run) ([]int, error
 // say logs a pause or resume line. It never goes to the thread: the owner reads pauses with `autopilot runs`.
 func (w *ResourceWatch) say(ctx context.Context, run domain.Run, text string) {
 	log.Info().Ctx(ctx).Msgf("run %s: %s", run.IssueKey, text)
-}
-
-func boolRank(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
 }

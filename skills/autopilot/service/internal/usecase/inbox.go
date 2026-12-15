@@ -97,15 +97,14 @@ type IWakeSessions interface {
 	Type(ctx context.Context, sessionID, text string) error
 }
 
-// typeLine types one line into a session whose input box is empty; the owner's draft is never mixed in.
-// It is false when the input holds a draft.
+// recheck immediately before typing: the session can become busy or acquire an owner draft after the caller's read.
 func typeLine(ctx context.Context, sessions IWakeSessions, sessionID, line string) (bool, error) {
 	screen, err := sessions.Text(ctx, sessionID)
 	if err != nil {
 		return false, err
 	}
-	if agterm.Draft(screen) != "" {
-		log.Debug().Ctx(ctx).Msgf("the owner types in session %s: no wake line", sessionID)
+	if !agterm.Idle(screen) {
+		log.Debug().Ctx(ctx).Msgf("session %s has no idle empty input: no wake line", sessionID)
 		return false, nil
 	}
 	for _, keys := range []string{line, "\r"} {

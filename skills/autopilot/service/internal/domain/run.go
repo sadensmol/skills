@@ -40,6 +40,7 @@ type Run struct {
 	LastPostAt    time.Time
 	EndedAt       time.Time
 	CreatedAt     time.Time
+	IssueCreatedAt time.Time
 	Pause         Pause
 	// PauseHit is set when a step of the paused run was refused: its session then waits for a line to go on.
 	PauseHit bool
@@ -116,7 +117,7 @@ const (
 	// PauseParked is a run that waits for the QA lane with its session closed and its processes ended, so their
 	// memory is free. The session starts again from its transcript when the lane is free.
 	PauseParked Pause = "parked"
-	// PauseTest is a run parked for an owner's test: its session starts again as soon as the test ends.
+	// active work resumes beside confirmed runtime capacity or after the test; inactive phases keep their normal trigger.
 	PauseTest Pause = "test"
 )
 
@@ -164,6 +165,7 @@ func (r RedBase) ManualOnly() bool {
 }
 
 type CriterionTest struct {
+	Fixture *FixtureCheckpoint `json:"fixture,omitempty"`
 	ID        string `json:"id"`
 	JUnitName string `json:"junit_name"`
 	File      string `json:"file"`
@@ -249,6 +251,7 @@ type PendingDeploy struct {
 }
 
 type RunRepo struct {
+	Fixture *FixtureGeneration `json:"fixture,omitempty"`
 	Repo        string
 	RedBaseSHA  string
 	RedTestsSHA string

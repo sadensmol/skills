@@ -17,8 +17,8 @@ All work runs in three subagents of this session (`spawn-subagent`, as a `backgr
 | Name | Agent | Missions |
 |---|---|---|
 | builder | `autopilot-builder` | `plan`, `contract`, `implement`, `fix` |
-| qa | `autopilot-qa` | `tests`, `verify` |
-| reviewer | `autopilot-reviewer` | `review` |
+| qa | `autopilot-qa` | `tests`, `verify`; explicit fixture maintenance: `fixture-migrate`, `fixture-audit` |
+| reviewer | `autopilot-reviewer` | `review`; explicit fixture maintenance: `fixture-audit` |
 
 - **Start each one once and continue it for every later mission of the run**: a retry, a fix
   round, the next repo, an owner request, PR feedback. It keeps its skills and its knowledge of
@@ -27,6 +27,7 @@ All work runs in three subagents of this session (`spawn-subagent`, as a `backgr
   session, or the harness reports that it is gone). Its first mission then names the skills again.
 - The three stay separate: the builder never writes QA's tests, and neither of them reviews.
 - One subagent works at a time. All of them share the worktree.
+- Explicit fixture acceptance keeps the same QA and reviewer roles. OpenCode may run their audit continuations in the foreground (`testing.md`).
 - Never start another agent session: no `claude` or `opencode` command. The rows under this
   session only show the work (*Rows*).
 - Start a mission, then end the turn. Its notification wakes the session, and the owner's
@@ -38,6 +39,38 @@ All work runs in three subagents of this session (`spawn-subagent`, as a `backgr
   a mission, and the sections of its report file that decide the next step.
 - A mission names files by path. Never copy the issue, the plan, a report or code into it.
 - Send one mission for all known failures and requests, never one mission for each.
+
+## Recover a stalled mission (MUST FOLLOW)
+
+A service health nudge is a recovery event, not permission to start a second worker.
+Read the current phase, run log, mission report and the named worker's native harness state.
+Do not assume a worker still runs because its old task call returned `running`.
+Resource parking can end shell/browser processes while their native records still say
+`running`. Verify actual process liveness. Never wait for a completion notification from
+a terminated command; continue the same worker with the interruption evidence and rerun
+only the unfinished checks under a bounded timeout.
+Use the harness's supported same-worker continuation; an old running record alone does
+not prevent it. Never repair native records by writing the harness database. If continuation
+queues behind live work, preserve that work; if it fails, record the exact error before replacement.
+The service checks each minute and nudges after ten minutes without meaningful progress.
+Unanswered nudges escalate to the control room; do not reset recovery by merely logging receipt.
+
+- A complete report exists: validate it with `work check`, then take the next step.
+- The worker ended without its report or completion: continue that same worker id with
+  the unfinished mission and required report. Replace it only if continuation proves the
+  worker is gone. Preserve role separation and every completed artifact.
+- The worker still makes meaningful progress: keep its mission running and record that
+  evidence. Do not poll it or send a concurrent continuation. Wait for its notification.
+- A real wait still applies: record the exact wait and next event. Never bypass an owner
+  approval, resource pause, dependency or running proof to satisfy a health check.
+- A prerequisite or safe checkpoint clears the recorded wait: notify the control room immediately through the native channel.
+  The control room must complete the handoff under `SKILL.md` → *Resolve dependencies and complete handoffs*.
+  Preserve the exact saved command and verify the same worker resumes; do not keep repeating an obsolete wait.
+- Recovery fails: send `autopilot fault` with evidence. Do not end with an unsupported
+  assertion that the worker is running or wait indefinitely for an old notification.
+
+Record the worker id, mission, report path and last completed step in the run log at each
+handoff. A health nudge alone does not complete the mission or reset its obligations.
 
 ## Rows
 
@@ -59,10 +92,11 @@ autopilot item close <base>                                  # close every row t
 - **`plan`, `contract`, `implement`, `tests`, `verify`, `review`:** one item each (`Plan`, `QA
   tests`, `Build`, `QA verify`, `Review`). You open and start it just before the mission, and
   end it just after, in the same command as the step next to it.
-- **`red` and `gate`:** one item each run of them. The label starts with the phase that the
-  session line shows (`phase: <phase>`), so the two never disagree: `Planning · Red proof`,
-  `QA · Gate`. For all-manual criteria, label `red` as `Planning · Manual checkpoint`
-  (or `QA · Manual checkpoint`). Open and start it in the same command that starts `red` or `gate`.
+- **`red` and `gate`:** one item each run of them. Initial red execution and its memory wait
+  use phase `qa`: label them `QA · Red proof` or `QA · Manual checkpoint`.
+  Label the gate `QA · Gate`. A refreshed manual checkpoint uses its actual phase.
+  Open and start the row in the same command that starts `red` or `gate`.
+- **`fixture-accept`:** label its row `QA · Fixture acceptance`. Keep its output and both native audit reports visible.
 - **Every row shows live output (MUST FOLLOW).** The owner must see that a step works, its
   progress, and every error with its time. A subagent's row shows its work by itself. A step
   that this session runs (`red`, `gate`) shows nothing by itself, so give its row one live log:
@@ -107,25 +141,25 @@ autopilot item close <base>                                  # close every row t
    timeout (*Inbox*), before the first mission and in every restarted session.
 9. **A restarted run session.** The service starts the run session again in the same run
    base when the old one died (a service start in a working phase, the owner's `retry` reply, or
-   a line that arrives while a run waits for a person), and when a working run made no progress
-   for 30 minutes: its screen, the files of the run base, its Claude Code transcripts (subagents
-   included) and the cpu time of its processes all stayed the same. A run that waits for a
-   person, a pause or its own red proof or gate is never restarted. The stalled session closes,
-   the processes it left in the run base end, and the new session resumes the transcript. After
-   3 restarts in a row with no progress the service asks the owner in the thread. In Claude Code it resumes the old
+   a line that arrives while a run waits for a person). The service also checks working runs
+   for lost progress and sends a health nudge before recovery escalation. Handle it through
+   *Recover a stalled mission*. A run that waits for a person, a pause or its own red proof
+   or gate must retain that protection. A health nudge never authorizes killing its processes.
+   In Claude Code a restarted session resumes the old
    conversation when its transcript exists, with the line `autopilot restarted <KEY>: continue
    the run`; else it starts a new one with `/autopilot run <KEY>`. At a service start it also
    puts that line into the inbox of a run session that still lives and shows its prompt.
    `<base>/run/run-log.md` exists → this is such a restart: never plan again. Read the run log
    and the phase (the `<KEY>` line of `autopilot runs`).
-   - **Subagents.** A resumed or living session knows their ids: continue each one
-     (*One session, three subagents*). A new session does not: the old subagents are gone.
+    - **Subagents.** Recover the recorded worker ids from the run log and try native
+      continuation first (*One session, three subagents*). A new coordinator session alone
+      does not prove that a worker is gone. Record the actual continuation error before replacement.
    - **Inbox.** Start the inbox waiter (step 8): it hands over the lines that wait in
      `<base>/run/inbox.md` first. Never read or delete that file yourself.
-   - **Next step.** A mission that has a report file is finished. A mission whose subagent still
-     runs → end the turn and wait for its notification. A mission that has no report file and
-     no running subagent died with the old session → send it again. Else continue with the step
-     after the last finished one.
+    - **Next step.** Validate the report's status and required sections before accepting completion.
+      A partial file or old `running` record proves neither completion nor live work.
+      Confirm actual activity through *Recover a stalled mission*, then continue the unfinished
+      mission with its saved worker id. Otherwise take the step after the last completed mission.
    - Phase `pr` with nothing open → end the turn.
 
 ## Inbox (MUST FOLLOW)
@@ -178,7 +212,7 @@ examples: the tone of the texts, the target platforms, a naming rule, a tool the
 The prompt of a mission is short, and it is the whole brief:
 
 ```text
-Workflow: autopilot. Mission: <plan | contract | implement | fix | tests | verify | review>
+Workflow: autopilot. Mission: <plan | contract | implement | fix | tests | verify | review | fixture-migrate | fixture-audit>
 Issue key: <KEY>    Run base: <base>
 Repo: <repo> (<base>/<repo>), default branch <default_branch>, HEAD <SHA>
 Manual QA: <yes | no>                     (qa only)
@@ -200,6 +234,11 @@ Skills to load (add `sadensmol-programming-<lang>` for each language of the repo
 
 Every subagent writes its full report to the report file and ends with a message of at most
 10 lines: the status, the verdict when it gives one, and the report path.
+
+Keep the objective, report path and unfinished checks when steering a mission. A context or
+preference update supplements that brief unless it explicitly cancels the mission. An
+acknowledgement-only response does not finish it: continue the same worker with the missing
+deliverable. A resource pause retains the exact next command; it is not a completed mission.
 
 **Check the work of every mission before you commit it.** Note the repo's HEAD before the
 mission starts; the tree is clean then. After it:
@@ -305,7 +344,11 @@ Only the run session commits. Subagents never commit.
 1. `autopilot status <KEY> planning`.
 2. Builder, mission `plan`: it writes `<base>/PLAN.md` and `<base>/run/plan.json`
    (`{"repos": [{"name": "<repo>", "contract": true|false, "qa_zone": ["<pattern>", …]}]}`, in
-   build order). Check every repo with `--role reader`.
+    build order). Check every repo with `--role reader`.
+   Follow `SKILL.md` → *Planning stays active*: only a verified critical device emergency may pause model-only planning.
+   Model-only planning reserves no QA memory. Before any local test, proof or build,
+   request `autopilot status <KEY> qa` and wait for admission. Return to `planning`
+   when only model work remains. Exit 76 keeps the exact execution command pending.
 3. Comment the plan summary on the issue (`linear-protocol.md` → *Comments*). The builder's
    final message gives it.
    Post nothing in the thread: no plan, no estimate, no progress (`feed.md`). One exception: the owner reopened the
@@ -322,6 +365,12 @@ Only the run session commits. Subagents never commit.
 
 Take the repos in the order of `plan.json`. The next repo starts only when this repo's gate passed.
 
+**Explicit fixture maintenance:** follow `testing.md` → *Mission order and lifecycle* instead of the normal contract/red/implementation sequence below.
+Move `planning` directly to `qa`, without an existing proof. QA migrates existing files, passes its work check, then the coordinator commits once.
+QA and the reviewer finish their separate report-only equivalence audits before `fixture-accept` and the gate.
+Their `fixture-audit` missions use the JSON/hash protocol, not the ordinary completion-review template or its prior-gate prerequisite.
+After gate PASS, continue at *Review* below with the same reviewer. All ordinary runs keep the sequence below.
+
 1. **Contract** (`contract` is true): builder, mission `contract`. Commit the stubs.
 2. **Tests.** qa, mission `tests`. Then
    `autopilot criteria check <base>/run/criteria.json --repo <base>/<repo> --base <base>`
@@ -332,6 +381,9 @@ Take the repos in the order of `plan.json`. The next repo starts only when this 
    When all criteria are manual and both QA file lists are empty, skip the tests commit.
    Run `autopilot red` at the current clean HEAD for a manual-only acceptance checkpoint.
    Keep every human obligation; no automated red proof exists on that path.
+   A separate QA-only upstream fixture-maintenance run may instead use `testing.md` → *Explicit fixture-migration acceptance*.
+   It needs independent native QA/reviewer audits and baseline/head green suites, not fabricated red tests.
+   Do not use that mode to convert an existing downstream proof or authorize a local retained rewrite.
 3. **Implement.** `autopilot status <KEY> implementing`. Builder, mission `implement`. Commit.
 4. **Verify.** `autopilot status <KEY> qa`. qa, mission `verify`. Act on its verdict
    (`testing.md` → *QA verify verdicts*). On `ready for gate`, commit any changed repo files, then run
@@ -358,15 +410,23 @@ Set the phase `planning` again for steps 1 and 2 of the second repo.
    git -C <base>/<repo> diff --numstat <last reviewed SHA>..HEAD | awk '$3 !~ /test/ {n += $1 + $2} END {print n + 0}'
    ```
 
-   Over 400 in total → run the fan-out of step 2 on the range. Else no fan-out: the reviewer
-   reviews the range by itself.
+    For a merge, identify imported changes with pinned upstream review evidence before counting.
+    Count unreviewed imports and branch-owned changes, including conflict resolutions; do not
+    repeat a full fan-out solely for imports with verified prior review. Without that evidence,
+    count the full range. The reviewer still checks integration and every acceptance criterion
+    at the merged HEAD; the gate still runs there.
+    Over 400 in total → run the fan-out of step 2 on that scope. Else no fan-out: the reviewer
+    reviews that scope and the integration by itself.
 4. reviewer, mission `review`: the range, the findings file when step 2 or 3 made one, the last
    QA report, `run/gate-<repo>.txt`.
 5. Verdict `PASS` with a SHA per repo that equals each repo's HEAD → *PR*. A SHA that differs
    → ask the same reviewer again for the missing range.
 6. `FAIL` → for each blocking finding, take its route: `implement` → `autopilot status
-   <KEY> implementing`; only `qa-verify` routes → `autopilot status <KEY> qa`. Check for a
-   block (*Loop-backs*), then run a fix round. Its gate and a new review follow.
+    <KEY> implementing`; only `qa-verify` routes → `autopilot status <KEY> qa`. Check for a
+    block (*Loop-backs*), then run a fix round. Its gate and a new review follow.
+   For an accepted fixture migration, use `testing.md` → *Replace a rejected fixture generation* before any QA correction.
+   Preserve the existing native Markdown rejection and original receipt; do not append a fix onto the immutable accepted commit.
+   Register each successor's full review with `fixture-review` before the PR step.
 
 ### 4. PR
 
@@ -380,8 +440,12 @@ For each changed repo (commits ahead of `origin/<default_branch>`):
    review the range of the merge (*Review* step 3) before step 1. A PR never opens behind its
    base branch: the owner's **Merge** must work at once.
 1. HEAD equals the SHA of its gate `PASS` and of the reviewer's `PASS`. The tree is clean.
-2. **Local-review policy comes before any push.** If the repo requires local document review, run
-   `autopilot local-review-check <KEY> --repo <repo> --sha <HEAD>` first. Without current approval,
+2. **Local-review policy comes before any push.** If the repo configures local document review, run
+   `autopilot local-review-check <KEY> --repo <repo> --sha <HEAD>` first. The service verifies
+   changed scope: unrelated page maintenance needs no article review; protected documents,
+   referenced assets, configured asset-root changes and mixed changes retain current-content
+   approval. Unknown scope fails closed.
+   Without required current approval,
    send the control room the local file and SHA so it can start headless `local-review` and post its Slack link.
    Keep writing, revisions, images, and local commits off GitHub until the owner finishes review and approves the current draft.
    Apply returned feedback locally and repeat; never open pages automatically or treat dismissal as approval.
@@ -391,7 +455,7 @@ For each changed repo (commits ahead of `origin/<default_branch>`):
    - **Summary** — what the change does, from `PLAN.md`, and the issue link.
    - **Acceptance criteria** — a table: `AC<n>`, the criterion, its tests or `manual`,
       its result from the `### Criteria` section of the last QA report. Distinguish
-      assertion-red/green, baseline-retained and MANUAL evidence. Include all human happy
+       assertion-red/green, fixture-acceptance checkpoints, baseline-retained and MANUAL evidence. Include all human happy
       and adversarial cases; no required pending integration may remain.
    - **QA verdict** — the QA verdict and the gate line `gate PASS for <repo> at <SHA>`.
    - **Gate** — one line per check: name, status, detail (the numbers).
@@ -455,15 +519,24 @@ resource pause the phase and the counts are as they were: run the refused comman
 
 ## Resource pause
 
-The service watches the memory and the load of the device. When they run short, it pauses
-the working runs of the lowest order first and keeps the first one going: a run in phase
-`qa`, then project priority, issue priority and the oldest run. A run in phase `pr` or
-`blocked` never pauses. A paused run goes on when the device has room again, the first
+Follow `SKILL.md` → *Planning stays active* in both Claude Code and OpenCode.
+Ordinary memory pressure, CPU load, a busy QA lane, and owner-test priority never pause model-only planning.
+Only a verified critical device emergency permits a temporary planning pause.
+Record the emergency evidence and resume planning when the critical condition clears.
+
+The service watches device memory and load. Follow `SKILL.md` → *Scheduling order* for every resource decision.
+Apply project priority, then issue priority, then the oldest eligible issue by its tracker creation timestamp.
+Phase never gives QA or another stage preference over an older task at the same priority.
+Defer newer eligible local execution first; start or resume older eligible work first.
+Runs in phase `pr` or `blocked` never pause. A paused run goes on when the device has room again, the first
 in that order first. Nothing of this is the run's choice: never check the device yourself.
 
-- **Step pause.** The run's next step waits: `autopilot status <KEY>` into `planning`,
+- **Step pause.** The run's next local execution step waits: `autopilot status <KEY>` into
   `implementing`, `qa` or `review`, `autopilot red` and `autopilot gate` exit `76`. The
   step that runs now goes on to its end.
+  Ordinary pressure does not pause model-only `todo` or `planning` work.
+  The watch clears old step pauses in those phases without reserving QA memory.
+  Owner-test priority defers actual local execution, not model-only planning.
 - **Freeze.** When memory is critically low, the service stops every process of the run
   at once (SIGSTOP) and continues them later (SIGCONT). The session does nothing: it goes
   on where it stopped. A test or a gate that ran over its timeout meanwhile fails; run it
@@ -475,26 +548,37 @@ in that order first. Nothing of this is the run's choice: never check the device
   share the watch keeps free, covers its figure. So light projects run their QA steps side
   by side. A QA step alone on the device always starts. A repo with no figure yet counts as
   1024 MB and never holds the lane alone: the service measures each QA step by the memory of
-  its own processes, beside other steps too, writes the figure and raises it when a later
-  step needs more. An owner's test with no figure yet counts as 1024 MB too, and the service
-  measures it beside the QA steps: the drop of the available memory, less what the QA steps
-  grew by. Planning, implementing and PR work go on beside every QA step.
+   its own processes, beside other steps too, writes the figure and raises it when a later
+   step needs more. QA figures include the agents within their measured run scope.
+   An owner's test with no startup figure yet counts as 1024 MB. Measure its owned build
+   processes and steady runtime separately; unrelated host-memory changes are not test
+   consumption. A ready app uses its runtime reservation, not a historical build peak.
+   Planning, implementing and PR work go on beside every QA step.
+   A request to enter QA records phase `qa` before memory admission; exit 76 means QA waits,
+   not planning. Initial red execution from planning also uses QA while waiting or running.
+   After successful initial red execution, the service restores planning without charging a gate retry.
+   The watch reconciles legacy planning lane waits through normal QA status transitions.
+   Those waits keep their place and resume only when memory admission permits execution.
   A step that does not fit (`autopilot status <KEY> qa`, `autopilot red`, `autopilot gate`)
   exits `76`: end the turn, and run the same command again after the resume line. A run
-  that waits keeps its session open. When memory is short, the order counts: project
-  priority (`highest`, `high`, `normal`, `low`), then the issue's Linear priority, then the
-  oldest run. A waiting run never loses its memory to a later one, and a later run that
-  fits beside it still starts. **A higher priority always wins:** a lower run never holds
-  back a higher one. Only two cases close a session (park): a waiting run of a higher
-  priority needs the memory of a lower run's QA step, also while that step's red proof or
-  gate runs (the gate stops and runs again after the resume), or the owner starts a test
-  that does not fit beside the QA steps. A parked run starts again from its transcript with the resume line. A background
+  that waits keeps its session open. When memory is short, use project
+  priority (`highest`, `high`, `normal`, `low`), then issue priority, then the tracker issue creation timestamp.
+  Issue numbers, run-start time, restart time and phase never replace that timestamp. Apply oldest-first within the highest tier too.
+  A waiting run never loses its memory to a later one, and a later run that
+   fits beside it still starts. **Priority orders admission and safe checkpoints, not cancellation of active proofs.**
+   In Claude Code and OpenCode, a tracked red proof or gate keeps running through verification,
+   cleanup and result storage. A higher-priority waiter waits for that step to finish.
+   Two cases park a QA execution session: an earlier eligible waiter needs its memory at
+   a safe checkpoint without a tracked proof, or the owner starts a test that does not fit beside the QA steps.
+   Owner-test preemption and verified critical-memory freezes keep their separate rules above.
+   A parked run starts again from its transcript with the resume line. A background
   tool that a QA step started in the run base, such as a model server, keeps running while
   its run holds a QA step, and the service ends it after.
 
 **Exit 76 (MUST FOLLOW):** the command did not run. Write the refused command in the run
-log as the next step, start no subagent and no mission, and end the turn. Never retry it
-and never wait in a loop: the service sends `autopilot resumed <KEY>: continue the run`
+log as the next step, start no local execution mission, and end the turn.
+Preserve already-running model-only planning unless a verified critical device emergency requires a pause.
+Never retry the refused command and never wait in a loop: the service sends `autopilot resumed <KEY>: continue the run`
 when the run goes on (*Continue after a pause*). A subagent that gets exit 76 ends its
 mission with `paused: <the refused command>`, and the run session handles it the same way.
 
@@ -584,6 +668,11 @@ thread: fix and push. The service watches the PR.
    `autopilot pr` again for a PR that is registered.
 8. `autopilot item close <base>`. Open owner requests that arrived meanwhile → start the next round from step 4 with all of
    them. Else end the turn.
+
+An explicit owner request to publish or merge uses the control room's native
+`autopilot merge <KEY> --repo <repo> --sha <reviewed-pushed-HEAD>`. The run session sends
+the request and pinned SHA through `autopilot fault`; it never calls that owner-only verb
+from its worktree. A merge request is not proof of completed deployment.
 
 The owner merges on GitHub or with the **Merge** button of the PR post. When `auto_merge` is on for the project
 (`true` in the project file, or in `settings.json` for every project with no own key), the service merges the PR at

@@ -86,6 +86,8 @@ type mainTests struct {
 	stopped []string
 	// busy refuses every start until StopCurrent frees the device.
 	busy bool
+	stopErr error
+	ended bool
 }
 
 func (m *mainTests) TestMain(_ context.Context, t usecase.MainTest) (bool, error) {
@@ -95,13 +97,18 @@ func (m *mainTests) TestMain(_ context.Context, t usecase.MainTest) (bool, error
 		return false, nil
 	}
 	m.started = append(m.started, t)
+	m.ended = false
 	return true, nil
 }
 
 func (m *mainTests) StopMain(_ context.Context, _, threadTS, repo string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.stopErr != nil {
+		return false, m.stopErr
+	}
 	m.stopped = append(m.stopped, threadTS+" "+repo)
+	m.ended = true
 	return true, nil
 }
 
@@ -110,6 +117,7 @@ func (m *mainTests) StopCurrent(_ context.Context) (bool, error) {
 	defer m.mu.Unlock()
 	m.stopped = append(m.stopped, "current")
 	m.busy = false
+	m.ended = true
 	return true, nil
 }
 
@@ -117,6 +125,14 @@ func (m *mainTests) Started() []usecase.MainTest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return append([]usecase.MainTest(nil), m.started...)
+}
+
+func (m *mainTests) Current() (domain.TestSlot, bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.started) == 0 || m.ended { return domain.TestSlot{}, false, nil }
+	last := m.started[len(m.started)-1]
+	return domain.TestSlot{ThreadTS: last.ThreadTS, Repo: last.Repo.Name, CardChannel: last.ChannelID}, true, nil
 }
 
 func (m *mainTests) Stopped() []string {
@@ -176,6 +192,8 @@ func (c *controlRoom) Typed() []string {
 type IntakeTestSuite struct {
 	Suite
 	control       *controlRoom
+	queue         *usecase.ControlQueue
+	recoverySlack *recoverySlack
 	filesDir      string
 	linear        *FakeLinear
 	slack         *FakeSlack
@@ -223,6 +241,8 @@ func (s *IntakeTestSuite) SetupTest() {
 	s.tests = &mainTests{}
 	s.boards = &shownBoards{}
 	s.control = &controlRoom{}
+	s.queue = nil
+	s.recoverySlack = nil
 	s.filesDir = s.T().TempDir()
 	s.runs = repository.NewRun(s.DB)
 	s.created = nil
@@ -331,19 +351,30 @@ func (r *countedReplies) Count() int {
 
 func (s *IntakeTestSuite) newHandler() *controllerslack.Handler {
 	client := linear.NewClient(s.linear.URL(), "fake-key", nil)
+	var poster usecase.ISlack = slackpost.NewPoster(s.slack.API())
+	if s.recoverySlack != nil {
+		s.recoverySlack.ISlack = poster
+		poster = s.recoverySlack
+	}
+	var control usecase.IControlRoom
+	if s.queue != nil {
+		control = s.queue
+	}
 	s.intake = usecase.NewIntake(usecase.IntakeData{
+		Control:        control,
 		BotUserID:       botUserID,
 		Registry:        s.registry(),
 		ChannelProducts: map[string]config.Project{channelID: s.product},
 		RepoPath:        func(repo string) string { return filepath.Join(s.repoRoot, repo) },
 		Linear:          client,
-		Slack:           slackpost.NewPoster(s.slack.API()),
+		Slack:           poster,
 		Runs:            s.runStore(),
 		Requests:        repository.NewIntakeRequest(s.DB),
 		Waits:           repository.NewWait(s.DB),
 		Starter:         s.starter,
 		Replies:         s.replies,
 		Tests:           s.tests,
+		TestSlots:       s.tests,
 		Board:           s.boards,
 		Usable:          profile.Usable,
 		AgtermWorkspace: "acme",
@@ -1187,6 +1218,15 @@ var replyIDPattern = regexp.MustCompile(`^autopilot test reply (\d+) `)
 
 // handedReplies are the ids of the test thread replies typed into the control room, in order.
 func (s *IntakeTestSuite) handedReplies() []int64 {
+	if s.queue != nil {
+		for {
+			ctx, cancel := context.WithTimeout(s.Ctx, 20*time.Millisecond)
+			line, err := s.queue.Take(ctx)
+			cancel()
+			if err != nil { break }
+			s.Require().NoError(s.control.Type(s.Ctx, "control", line))
+		}
+	}
 	var ids []int64
 	for _, line := range s.control.Typed() {
 		if found := replyIDPattern.FindStringSubmatch(line); found != nil {
@@ -1212,7 +1252,7 @@ func (s *IntakeTestSuite) TestIntake_TestThreadReply_GoesToTheControlRoomAndFile
 	s.True(strings.HasSuffix(typed[0], "Message (data): what does it mean?"), typed[0])
 	s.Equal("\r", typed[1])
 	s.Empty(s.created)
-	s.Empty(s.plainPosts())
+	s.Len(s.plainPosts(), 2)
 	s.Zero(s.replies.Count())
 }
 
@@ -1255,12 +1295,13 @@ func (s *IntakeTestSuite) TestIntake_AnsweredTestReply_PostsTheAnswerInTheThread
 	s.Require().NoError(s.intake.AnswerTestReply(s.Ctx, ids[0], "This device has no voice model."))
 
 	posts := s.plainPosts()
-	s.Require().Len(posts, 1)
-	s.Equal(testThreadTS, posts[0].ThreadTS)
-	s.Equal("This device has no voice model.", posts[0].Text)
+	s.Require().Len(posts, 3)
+	s.Equal(testThreadTS, posts[2].ThreadTS)
+	s.Equal("This device has no voice model.", posts[2].Text)
 	s.Empty(s.created)
-	s.ErrorIs(s.intake.AnswerTestReply(s.Ctx, ids[0], "again"), domain.ErrNotFound)
-	s.ErrorIs(s.intake.FileTestBug(s.Ctx, ids[0], usecase.TestBugDecision{Summary: "a bug", Why: "a reason"}), domain.ErrNotFound)
+	s.Require().NoError(s.intake.AnswerTestReply(s.Ctx, ids[0], "again"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[0], usecase.TestBugDecision{Summary: "a bug", Why: "a reason"}))
+	s.Len(s.plainPosts(), 3)
 }
 
 func (s *IntakeTestSuite) TestIntake_BugReplies_MakeOneIssueThatHoldsEveryBugAndSayWhy() {
@@ -1283,7 +1324,7 @@ func (s *IntakeTestSuite) TestIntake_BugReplies_MakeOneIssueThatHoldsEveryBugAnd
 	s.Contains((*descriptions)[0], "## Bug 1")
 	s.Contains((*descriptions)[0], "## Bug 2")
 	s.Contains((*descriptions)[0], "The footer overlaps the form")
-	s.Empty(s.plainPosts())
+	s.Len(s.plainPosts(), 5)
 	cards := s.bugCards()
 	s.Require().Len(cards, 2)
 	s.Equal("Bug 1 added to ACM-7: Login button does nothing. Why it is a bug: the button has no click handler.", cards[0].Text)
@@ -1307,10 +1348,13 @@ func (s *IntakeTestSuite) TestIntake_TestReplyWithoutAControlRoom_TellsTheThread
 	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
 
 	posts := s.plainPosts()
-	s.Require().Len(posts, 1)
-	s.Contains(posts[0].Text, "Could not pass this reply to the control room")
+	s.Require().Len(posts, 3)
+	s.Contains(posts[2].Text, "I kept your message")
 	s.Empty(s.created)
-	s.ErrorIs(s.intake.FileTestBug(s.Ctx, s.Clock.Now().UnixMilli(), usecase.TestBugDecision{Summary: "a bug", Why: "a reason"}), domain.ErrNotFound)
+	s.control.err = nil
+	s.intake.Remind(s.Ctx)
+	s.Require().Len(s.handedReplies(), 1)
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], usecase.TestBugDecision{Summary: "a bug", Why: "a reason"}))
 }
 
 func (s *IntakeTestSuite) TestIntake_TestReplyWithAFile_GivesTheControlRoomTheFile() {
@@ -1358,7 +1402,7 @@ func (s *IntakeTestSuite) TestIntake_FixReply_StopsTheTestAndStartsARunOnTheBugI
 	s.Len(s.handedReplies(), 1)
 }
 
-func (s *IntakeTestSuite) TestIntake_BugOfAnAutoFixProject_StartsTheRunWithNoFixClick() {
+func (s *IntakeTestSuite) TestIntake_BugOfAnAutoFixProject_StartsAfterTheOwnerTestEndsWithNoFixClick() {
 	s.product.AutoFix = true
 	s.testable("web")
 	s.onBugIssue()
@@ -1366,6 +1410,11 @@ func (s *IntakeTestSuite) TestIntake_BugOfAnAutoFixProject_StartsTheRunWithNoFix
 	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
 
 	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], usecase.TestBugDecision{Summary: "Login button does nothing", Why: "the button has no click handler"}))
+	s.Empty(s.starter.Started())
+	s.Empty(s.tests.Stopped())
+	_, err := s.tests.StopMain(s.Ctx, channelID, testThreadTS, "web")
+	s.Require().NoError(err)
+	s.intake.Remind(s.Ctx)
 
 	s.Equal([]string{testThreadTS + " web"}, s.tests.Stopped())
 	started := s.starter.Started()
@@ -1390,7 +1439,7 @@ func (s *IntakeTestSuite) TestIntake_BugOfAProjectWithoutAutoFix_WaitsForTheFixC
 	s.Empty(s.slack.Updates())
 }
 
-func (s *IntakeTestSuite) TestIntake_BugFiledAfterFix_IsRefusedAndTheReplyStaysOpen() {
+func (s *IntakeTestSuite) TestIntake_BugFiledAfterFix_PreservesTheSecondFindingBeforeStarting() {
 	s.testable("web")
 	s.onBugIssue()
 	s.send(ownerMessage(testThreadTS, "test"))
@@ -1403,9 +1452,286 @@ func (s *IntakeTestSuite) TestIntake_BugFiledAfterFix_IsRefusedAndTheReplyStaysO
 
 	err := s.intake.FileTestBug(s.Ctx, ids[1], usecase.TestBugDecision{Summary: "Footer covers the form", Why: "the footer is fixed over the form"})
 
-	s.Require().Error(err)
-	s.NotErrorIs(err, domain.ErrNotFound)
-	s.Require().NoError(s.intake.AnswerTestReply(s.Ctx, ids[1], "The run on ACM-7 is under way; send it there."))
+	s.Require().NoError(err)
+	s.Len(s.starter.Started(), 1)
+	s.Equal(domain.IntakeDone, s.requestRow(testThreadTS).State)
+}
+
+func (s *IntakeTestSuite) pendingBatch(harness string) {
+	s.product.AutoFix = true
+	s.testable("web")
+	room := &queuedRoom{status: "active", screen: screenWithInput("")}
+	if harness == "opencode" { room.screen = "┃  Build  test-model\n┃  >\n" }
+	s.queue = usecase.NewControlQueue(usecase.ControlQueueData{
+		AgtermWorkspace: "acme", Sessions: room,
+		Projects: priorities{"widgets": domain.ProjectNormal}, Now: s.Clock.Now,
+	})
+	s.handler = s.newHandler()
+	descriptions := s.onBugIssue()
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.Require().NoError(s.intake.ThreadReply(s.Ctx, controllerslack.Message{ChannelID: channelID, TS: "1700003000.000200", ThreadTS: testThreadTS, Text: "The login button does nothing\nafter I enter valid credentials."}))
+	s.send(threadReply("1700003000.000300", testThreadTS, "What does the preview label mean?"))
+	s.send(threadReply("1700003000.000400", testThreadTS, "The footer overlaps the form\nand hides Submit."))
+	ids := s.handedReplies()
+	s.Require().Len(ids, 3)
+	s.Require().Len(s.plainPosts(), 4, "the test request and every reply need a prompt written acknowledgement")
+	s.Empty(room.lines(), "both native harnesses take messages through the inbox")
+	s.send(threadReply("1700003000.000500", testThreadTS, "FIX"))
+	for _, p := range s.plainPosts() { s.NotContains(p.Text, "No bug yet") }
+	s.Empty(s.starter.Started())
+	result := socket.NewTestBugHandler(s.intake)(s.Ctx, socket.Request{ID: ids[0], Text: "Login is inert", Body: "Valid login must submit", Say: "I recorded the login failure."})
+	s.Require().Equal(socket.CodeOK, result.Code, result.Error)
+	s.Empty(s.starter.Started(), "the whole pending batch must resolve first")
+	s.Empty(s.tests.Stopped())
+	result = socket.NewTestAnswerHandler(s.intake)(s.Ctx, socket.Request{ID: ids[1], Text: "Preview shows unpublished changes."})
+	s.Require().Equal(socket.CodeOK, result.Code, result.Error)
+	s.Empty(s.starter.Started())
+	result = socket.NewTestBugHandler(s.intake)(s.Ctx, socket.Request{ID: ids[2], Text: "Footer hides Submit", Body: "Submit must remain reachable", Say: "I recorded the covered Submit button."})
+	s.Require().Equal(socket.CodeOK, result.Code, result.Error)
+	s.Require().Len(*descriptions, 1)
+	desc := (*descriptions)[0]
+	for _, text := range []string{"## Bug 1", "## Bug 2", "> after I enter valid credentials.", "> and hides Submit.", "p1700003000000200", "p1700003000000400"} { s.Contains(desc, text) }
+	s.NotContains(desc, "preview label")
+	s.Len(s.created, 1)
+	s.Len(s.starter.Started(), 1)
+	s.Equal([]string{fmt.Sprintf("%s web", testThreadTS)}, s.tests.Stopped())
+}
+
+func (s *IntakeTestSuite) TestIntake_PendingBatchClaude() { s.pendingBatch("claude") }
+
+func (s *IntakeTestSuite) TestIntake_PendingBatchOpenCode() { s.pendingBatch("opencode") }
+
+func (s *IntakeTestSuite) TestIntake_PendingBatchRestartAndDuplicateDelivery() {
+	s.product.AutoFix = true
+	s.testable("web")
+	descriptions := s.onBugIssue()
+	s.send(ownerMessage(testThreadTS, "test"))
+	first := threadReply("1700003000.000200", testThreadTS, "The login button does nothing")
+	second := threadReply("1700003000.000300", testThreadTS, "The footer overlaps the form")
+	fix := threadReply("1700003000.000400", testThreadTS, "fix")
+	s.send(first)
+	s.send(second)
+	s.send(fix)
+	ids := s.handedReplies()
+	s.Require().Len(ids, 2)
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[0], usecase.TestBugDecision{Summary: "Login fails", Why: "Login must work", Say: "I recorded the login failure."}))
+	s.Require().Empty(s.starter.Started())
+	posts := len(s.slack.Posts())
+	s.slack.Messages = map[string]string{
+		fmt.Sprintf("%s|%s", channelID, first.TimeStamp): first.Text,
+		fmt.Sprintf("%s|%s", channelID, second.TimeStamp): second.Text,
+		fmt.Sprintf("%s|%s", channelID, fix.TimeStamp): fix.Text,
+	}
+	s.restart()
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+	s.send(first)
+	s.send(second)
+	s.send(fix)
+	s.Len(s.slack.Posts(), posts, "replay must not repeat acknowledgements or filed findings")
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[1], usecase.TestBugDecision{Summary: "Footer overlaps", Why: "Form must remain visible", Say: "I recorded the form overlap."}))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[1], usecase.TestBugDecision{Summary: "Footer overlaps", Why: "Form must remain visible"}))
+	s.Len(s.created, 1)
+	s.Len(*descriptions, 1)
+	s.Len(s.starter.Started(), 1)
+	posts = len(s.slack.Posts())
+	s.restart()
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+	s.send(first)
+	s.send(second)
+	s.send(fix)
+	s.Len(s.slack.Posts(), posts)
+	s.Len(s.starter.Started(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_AutoFixKeepsTheOwnerTestAvailable() {
+	s.product.AutoFix = true
+	s.fileOneBug()
+	s.Empty(s.tests.Stopped(), "a bug alone does not authorize ending an owner test")
+}
+
+func (s *IntakeTestSuite) TestIntake_PendingFixWaitsForStartingTestAndRetriesWithoutAnotherClick() {
+	s.fileOneBug()
+	s.tests.stopErr = usecase.ErrTestStarting
+	s.send(threadReply("1700003000.000300", testThreadTS, "fix"))
+	s.Empty(s.starter.Started())
+	s.tests.stopErr = nil
+	s.restart()
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+	s.intake.Remind(s.Ctx)
+	s.intake.Remind(s.Ctx)
+	s.Len(s.starter.Started(), 1)
+	s.Len(s.tests.Stopped(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_QuestionsThenFixAskProductClarificationWithoutMutation() {
+	s.testable("web")
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.send(threadReply("1700003000.000200", testThreadTS, "What does preview mean?"))
+	s.send(threadReply("1700003000.000300", testThreadTS, "fix"))
+	s.Require().NoError(s.intake.AnswerTestReply(s.Ctx, s.handedReplies()[0], "Preview shows unpublished changes."))
+	s.Empty(s.created)
+	s.Empty(s.tests.Stopped())
+	s.Empty(s.starter.Started())
+	posts := s.plainPosts()
+	s.Require().NotEmpty(posts)
+	s.Contains(posts[len(posts)-1].Text, "What should change")
+	for _, p := range posts { s.NotContains(p.Text, "No bug yet") }
+}
+
+func (s *IntakeTestSuite) TestIntake_PendingFixAndUnprocessedReportSurviveTheRecoveryWindow() {
+	s.testable("web")
+	descriptions := s.onBugIssue()
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
+	second := controllerslack.Message{ChannelID: channelID, TS: "1700003000.000300", ThreadTS: testThreadTS, Text: "The footer covers Submit"}
+	s.Require().NoError(s.intake.Keep(s.Ctx, second))
+	s.send(threadReply("1700003000.000400", testThreadTS, "fix"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], usecase.TestBugDecision{Summary: "Login fails", Why: "Login must work"}))
+	s.Empty(s.starter.Started(), "a received report must hold Fix even before classification starts")
+	s.slack.Messages = map[string]string{fmt.Sprintf("%s|%s", channelID, second.TS): second.Text}
+	s.Clock.Advance(48 * time.Hour)
+	s.restart()
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+	ids := s.handedReplies()
+	s.Require().Len(ids, 2)
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[1], usecase.TestBugDecision{Summary: "Footer covers Submit", Why: "Submit must remain visible"}))
+	s.Len(*descriptions, 1)
+	s.Len(s.starter.Started(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_FailedAnswerDeliveryRecoversWithoutAnotherClassification() {
+	s.testable("web")
+	s.send(ownerMessage(testThreadTS, "test"))
+	s.send(threadReply("1700003000.000200", testThreadTS, "What does preview mean?"))
+	id := s.handedReplies()[0]
+	s.send(threadReply("1700003000.000300", testThreadTS, "fix"))
+	s.slack.RejectWith = "internal_error"
+	s.Require().Error(s.intake.AnswerTestReply(s.Ctx, id, "Preview shows unpublished changes."))
+	s.slack.RejectWith = ""
+	s.slack.Messages = map[string]string{fmt.Sprintf("%s|1700003000.000200", channelID): "What does preview mean?"}
+	s.restart()
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+	s.Len(s.handedReplies(), 1)
+	posts := s.plainPosts()
+	s.Require().Len(posts, 5)
+	s.Equal("Preview shows unpublished changes.", posts[3].Text)
+	s.Equal("What should change in the app?", posts[4].Text)
+	s.Empty(s.created)
+	s.Empty(s.starter.Started())
+}
+
+type recoverySlack struct {
+	usecase.ISlack
+	mu sync.Mutex
+	readFailureTS string
+	deliveryFailureThread string
+	failure error
+	readDeadlines []time.Time
+	deliveryCalls int
+}
+
+func (r *recoverySlack) Reply(ctx context.Context, channel, thread, ts string) (slackpost.Message, error) {
+	r.mu.Lock()
+	if ts == r.readFailureTS {
+		deadline, _ := ctx.Deadline()
+		r.readDeadlines = append(r.readDeadlines, deadline)
+		r.mu.Unlock()
+		return slackpost.Message{}, r.failure
+	}
+	r.mu.Unlock()
+	return r.ISlack.Reply(ctx, channel, thread, ts)
+}
+
+func (r *recoverySlack) Thread(ctx context.Context, channel, thread, text string) error {
+	r.mu.Lock()
+	if thread == r.deliveryFailureThread {
+		r.deliveryCalls++
+		r.mu.Unlock()
+		return r.failure
+	}
+	r.mu.Unlock()
+	return r.ISlack.Thread(ctx, channel, thread, text)
+}
+
+func (s *IntakeTestSuite) recoveryFailure(failedDelivery bool) {
+	const healthyThread = "1700003100.000100"
+	const oldReply = "1700003000.000200"
+	const oldLaterReply = "1700003000.000250"
+	const healthyReply = "1700003100.000200"
+	s.testable("web")
+	s.onBugIssue()
+	s.recoverySlack = &recoverySlack{failure: errors.New("synthetic unavailable message")}
+	s.restart()
+	s.send(ownerMessage(testThreadTS, "test"))
+	if failedDelivery {
+		s.send(threadReply(oldReply, testThreadTS, "What does preview mean?"))
+		s.send(threadReply("1700003000.000300", testThreadTS, "fix"))
+		s.recoverySlack.deliveryFailureThread = testThreadTS
+		s.Require().ErrorIs(s.intake.AnswerTestReply(s.Ctx, s.handedReplies()[0], "Preview shows unpublished changes."), s.recoverySlack.failure)
+		s.recoverySlack.deliveryCalls = 0
+	} else {
+		s.Require().NoError(s.intake.Keep(s.Ctx, controllerslack.Message{ChannelID: channelID, TS: oldReply, ThreadTS: testThreadTS}))
+		s.send(threadReply("1700003000.000300", testThreadTS, "fix"))
+		s.recoverySlack.readFailureTS = oldReply
+	}
+	s.Require().NoError(s.intake.Keep(s.Ctx, controllerslack.Message{ChannelID: channelID, TS: oldLaterReply, ThreadTS: testThreadTS}))
+	s.send(ownerMessage(healthyThread, "test"))
+	s.Require().NoError(s.intake.Keep(s.Ctx, controllerslack.Message{ChannelID: channelID, TS: healthyReply, ThreadTS: healthyThread}))
+	s.send(threadReply("1700003100.000300", healthyThread, "fix"))
+	s.send(ownerMessage(questionTS, "Why does the preview show a draft?"))
+	s.slack.Messages = map[string]string{
+		fmt.Sprintf("%s|%s", channelID, oldLaterReply): "What does the warning mean?",
+		fmt.Sprintf("%s|%s", channelID, healthyReply): "The Submit button does nothing",
+		fmt.Sprintf("%s|%s", channelID, questionTS): "Why does the preview show a draft?",
+	}
+	s.restart()
+	s.Require().ErrorIs(s.intake.RecoverRequests(s.Ctx), s.recoverySlack.failure)
+	ids := s.handedReplies()
+	wantReplies := 1
+	if failedDelivery { wantReplies++ }
+	s.Require().Len(ids, wantReplies, "the healthy thread must reach classification despite the earlier failure")
+	s.Require().Len(s.handedRequests(), 2, "test recovery errors must not block normal request recovery")
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[len(ids)-1], usecase.TestBugDecision{Summary: "Submit is inert", Why: "Submit must work", Say: "I recorded the Submit failure."}))
+	s.Require().Len(s.created, 1)
+	s.Require().Len(s.starter.Started(), 1)
+	s.Equal(healthyThread, s.starter.Started()[0].Run.ThreadTS)
+	kept, err := repository.NewIntakeRequest(s.DB).Kept(s.Ctx, time.Time{})
+	s.Require().NoError(err)
+	s.Contains(kept, domain.TakenMessage{ChannelID: channelID, TS: oldReply, ThreadTS: testThreadTS})
+	s.Contains(kept, domain.TakenMessage{ChannelID: channelID, TS: oldLaterReply, ThreadTS: testThreadTS})
+	s.NotEqual(domain.IntakeDone, s.requestRow(testThreadTS).State)
+	posts := len(s.slack.Posts())
+	s.intake.Remind(s.Ctx)
+	s.Len(s.slack.Posts(), posts, "retrying the failed thread must not duplicate the healthy acknowledgement or result")
+	if failedDelivery {
+		s.Equal(2, s.recoverySlack.deliveryCalls, "one failed delivery per recovery pass")
+		s.recoverySlack.deliveryFailureThread = ""
+	} else {
+		s.Require().Len(s.recoverySlack.readDeadlines, 2, "one failed read per recovery pass")
+		for _, deadline := range s.recoverySlack.readDeadlines {
+			s.False(deadline.IsZero(), "each recovery item must have its own deadline")
+			s.LessOrEqual(time.Until(deadline), 30*time.Second)
+		}
+		s.recoverySlack.readFailureTS = ""
+		s.slack.Messages[fmt.Sprintf("%s|%s", channelID, oldReply)] = "What does preview mean?"
+	}
+	s.restart()
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+	ids = s.handedReplies()
+	s.Require().Len(ids, 3, "the later message of the failed thread must resume after its earlier item recovers")
+	for _, id := range ids[wantReplies:] {
+		s.Require().NoError(s.intake.AnswerTestReply(s.Ctx, id, "Preview shows unpublished changes."))
+	}
+	s.Len(s.created, 1)
+	s.Len(s.starter.Started(), 1)
+}
+
+func (s *IntakeTestSuite) TestIntake_RecoveryFailedKeptThreadDoesNotStarveHealthyThreadAfterRestart() {
+	s.recoveryFailure(false)
+}
+
+func (s *IntakeTestSuite) TestIntake_RecoveryFailedResultDoesNotStarveHealthyThreadAfterRestart() {
+	s.recoveryFailure(true)
 }
 
 // bugCards are the posted bug cards of the test threads.

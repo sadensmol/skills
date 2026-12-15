@@ -84,10 +84,12 @@ type Repo struct {
 	Test             RepoTest
 	Review           RepoReview
 	PostDeploy       RepoPostDeploy
-	// QAMemoryMB is the measured peak memory of the repo's red proof, gate and QA checks; zero: not measured yet.
+	// QAMemoryMB includes agents and tools under the run folder.
 	QAMemoryMB int
-	// TestMemoryMB is the measured peak memory of the owner's test of the repo; zero: not measured yet.
+	// TestMemoryMB is the legacy mixed budget, used until scoped startup measurements exist.
 	TestMemoryMB int
+	TestStartupMemoryMB int `json:",omitempty"`
+	TestRuntimeMemoryMB int `json:",omitempty"`
 }
 
 // RepoTest says how the owner tries a PR of the repo before the merge. It is empty when the repo has no test key.
@@ -415,6 +417,12 @@ func repoOf(o jsonObject) (Repo, error) {
 	}
 	if r.TestMemoryMB, err = o.wholeNumber(TestMemoryKey, 1); err != nil {
 		return Repo{}, err
+	}
+	if value, err := o.wholeNumber(TestStartupMemoryKey, 1); err == nil {
+		r.TestStartupMemoryMB = value
+	}
+	if value, err := o.wholeNumber(TestRuntimeMemoryKey, 1); err == nil {
+		r.TestRuntimeMemoryMB = value
 	}
 	overrides, err := o.object("profile_overrides")
 	if err != nil || overrides.keys == nil {

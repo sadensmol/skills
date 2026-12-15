@@ -69,6 +69,7 @@ output. Read also `<base>/run/issue.md`, `<base>/PLAN.md` and `<base>/run/criter
 
 ## Rules
 
+- Follow `sadensmol-autopilot` → *Planning stays active* for model-only planning; request local execution admission separately.
 - Never change a file in the repos. You write only your report.
 - Never commit, stage, stash, push, rebase, or open or edit a pull request.
 - No machine-level changes: no global installs, no dotfile or global config edits.

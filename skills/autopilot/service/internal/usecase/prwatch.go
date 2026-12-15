@@ -95,6 +95,7 @@ type PRWatchData struct {
 	Tests IPRTests
 	Reviews IReviewApproval
 	PostDeploy *PostDeploy
+	Cards *CardReconciliation
 	Now   func() time.Time
 	// Sleep pauses between two polls; it returns the context's error when the context ends.
 	Sleep func(ctx context.Context, d time.Duration) error
@@ -139,6 +140,11 @@ func (w *PRWatch) Tick(ctx context.Context) error {
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+	}
+	if w.d.Cards != nil {
+		if err := w.d.Cards.Tick(ctx); err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
 	return firstErr
@@ -310,7 +316,7 @@ func (w *PRWatch) dropWish(ctx context.Context, run domain.Run, repo domain.RunR
 	if err := w.d.Runs.SetMergeWanted(ctx, run.IssueKey, repo.Repo, false, w.d.Now()); err != nil {
 		return fmt.Errorf("cannot drop the merge wish of %s in run %s: %w", repo.Repo, run.IssueKey, err)
 	}
-	prCards{slack: w.d.Slack, ownerID: w.d.OwnerID}.redraw(ctx, run, repo, "", "")
+	prCards{slack: w.d.Slack, ownerID: w.d.OwnerID, runs: w.d.Runs, gh: w.d.GH}.redraw(ctx, run, repo, "", "")
 	if err := w.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, slackpost.Escape(why)); err != nil {
 		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 	}

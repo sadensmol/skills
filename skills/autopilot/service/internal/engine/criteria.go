@@ -157,8 +157,8 @@ func testProblems(criterion string, t TestRef, language profile.Language) []stri
 	if t.ID == "" {
 		problems = append(problems, fmt.Sprintf("%s: a test has no id", criterion))
 	}
-	if t.Proof != "" && t.Proof != "red" && t.Proof != "retained" {
-		add("proof %q is not red or retained", t.Proof)
+	if t.Proof != "" && t.Proof != "red" && t.Proof != "retained" && t.Proof != "fixture" {
+		add("proof %q is not red, retained or fixture", t.Proof)
 	}
 	switch t.Level {
 	case LevelUnit, LevelIntegration, LevelE2E:
@@ -183,7 +183,7 @@ func testProblems(criterion string, t TestRef, language profile.Language) []stri
 	case !junitNameShapeOK(t.JUnitName, language):
 		add("JUnit name %q is not %s", t.JUnitName, junitShape(language))
 	}
-	if t.Proof == "retained" && language == profile.LanguageNode && junitNameShapeOK(t.JUnitName, language) {
+	if (t.Proof == "retained" || t.Proof == "fixture") && language == profile.LanguageNode && junitNameShapeOK(t.JUnitName, language) {
 		reported := strings.Split(t.JUnitName, nodeIDSeparator)[0]
 		if normalize(t.File) != reported && !strings.HasSuffix(normalize(t.File), fmt.Sprintf("/%s", reported)) {
 			add("JUnit file does not match the retained file")

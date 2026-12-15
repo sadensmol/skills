@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/rs/zerolog/log"
 
 	"github.com/sadensmol/autopilot/internal/config"
@@ -23,7 +25,7 @@ import (
 
 const (
 	testsFolder = ".autopilot-tests"
-	// minTestMemory is the free memory a test start needs: a board that runs out of memory stops answering.
+	// uncalibrated startups retain the legacy free-memory floor.
 	minTestMemory = 3 << 30
 	// memoryPolls is how many poll intervals a test start waits for the memory that the frozen runs free.
 	memoryPolls = 24
@@ -129,6 +131,13 @@ type ITestSlots interface {
 	Release(workspace string, key domain.IssueKey, repo string) error
 }
 
+type ITestAttempts interface {
+	Attempt(source domain.TestSlot) (domain.TestAttempt, bool, error)
+	SetAttemptState(slot domain.TestSlot, state domain.TestAttemptState) error
+	RetryClaim(source domain.TestSlot, now time.Time) (domain.TestSlot, bool, error)
+	CancelAttempts(source domain.TestSlot) (bool, error)
+}
+
 // ITestSlack posts the lines of a test to a thread, shows a PR test on the PR card and a default branch test on its
 // own card, and offers to replace the test that holds the device.
 type ITestSlack interface {
@@ -177,6 +186,9 @@ type PRTestData struct {
 	PollInterval time.Duration
 	Sleep        func(ctx context.Context, d time.Duration) error
 	Now          func() time.Time
+	Control      IControlRoom
+	StopTimeout  time.Duration
+	Timer        func(time.Duration) (<-chan time.Time, func())
 }
 
 type IDocumentReviewStop interface {
@@ -195,6 +207,11 @@ type PRTest struct {
 	// starts are the tests that still start, by test key.
 	starts  map[string]*testStart
 	pending sync.WaitGroup
+	lifecycle chan struct{}
+	commands  chan struct{}
+	changed   chan struct{}
+	expiryMu  sync.Mutex
+	expiry    testExpiry
 }
 
 // testStart is the start of one test. closing is set when its task no longer needs it; done closes when it ended.
@@ -211,7 +228,23 @@ type postedTestCard struct {
 }
 
 func NewPRTest(d PRTestData) *PRTest {
-	return &PRTest{d: d, states: map[string]TestState{}, cards: map[string]postedTestCard{}, starts: map[string]*testStart{}}
+	if d.Now == nil {
+		d.Now = time.Now
+	}
+	if d.StopTimeout <= 0 || d.StopTimeout > 30*time.Second {
+		d.StopTimeout = 30 * time.Second
+	}
+	if d.Background == nil {
+		d.Background = context.Background()
+	}
+	if d.Timer == nil {
+		d.Timer = func(delay time.Duration) (<-chan time.Time, func()) {
+			timer := time.NewTimer(delay)
+			return timer.C, func() { timer.Stop() }
+		}
+	}
+	return &PRTest{d: d, states: map[string]TestState{}, cards: map[string]postedTestCard{}, starts: map[string]*testStart{},
+		lifecycle: make(chan struct{}, 1), commands: make(chan struct{}, 1), changed: make(chan struct{}, 1)}
 }
 
 // Wait blocks until the started tests have finished starting.
@@ -220,8 +253,15 @@ func (t *PRTest) Wait() {
 }
 
 // begin runs the start of the test key k in the background; CloseFor can end it early.
-func (t *PRTest) begin(k string, start func(ctx context.Context)) {
-	ctx, cancel := context.WithTimeout(t.d.Background, t.d.Timeout)
+func (t *PRTest) begin(k string, slot domain.TestSlot, start func(ctx context.Context)) {
+	remaining := slot.ExpiresAt().Sub(t.d.Now())
+	if slot.Expired(t.d.Now()) {
+		remaining = 0
+	}
+	if t.d.Timeout > 0 {
+		remaining = min(remaining, t.d.Timeout)
+	}
+	ctx, cancel := context.WithTimeout(t.d.Background, remaining)
 	st := &testStart{cancel: cancel, done: make(chan struct{})}
 	t.mu.Lock()
 	t.starts[k] = st
@@ -232,8 +272,9 @@ func (t *PRTest) begin(k string, start func(ctx context.Context)) {
 		start(ctx)
 		t.mu.Lock()
 		defer t.mu.Unlock()
-		delete(t.starts, k)
+		if t.starts[k] == st { delete(t.starts, k) }
 	})
+	t.testChanged()
 }
 
 // ready marks the test key k as up; false means the test is being closed.
@@ -257,11 +298,23 @@ func (t *PRTest) closing(k string) bool {
 // CloseFor closes the test of the repo that the device runs for the run: its PR test, or the default branch test of
 // its thread. A test that still starts is ended first. It reports false when no such test runs.
 func (t *PRTest) CloseFor(ctx context.Context, run domain.Run, repo string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, t.d.StopTimeout)
+	defer cancel()
+	unlock, err := t.lockTest(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	slot, ok, err := t.d.Slots.Current()
 	if err != nil {
 		return false, fmt.Errorf("cannot read the test slot: %w", err)
 	}
 	if !ok {
+		if attempts, supported := t.d.Slots.(ITestAttempts); supported {
+			canceled, err := attempts.CancelAttempts(domain.TestSlot{Workspace: t.d.Workspace, CardChannel: run.ChannelID, ThreadTS: run.ThreadTS, Repo: repo})
+			if err != nil { return false, fmt.Errorf("cannot revoke pending failed-test retries: %w", err) }
+			return canceled, nil
+		}
 		return false, nil
 	}
 	if !slot.OfThread(t.d.Workspace, run.ThreadTS, repo) && !slot.Of(t.d.Workspace, run.IssueKey, repo) {
@@ -291,9 +344,9 @@ func (t *PRTest) closeSlot(ctx context.Context, slot domain.TestSlot, channelID 
 			return false, fmt.Errorf("the start of the test of %s did not end: %w", slot.Label(), ctx.Err())
 		}
 	}
-	stop := func() (bool, error) { return t.Stop(ctx, slot.IssueKey, slot.Repo) }
+	stop := func() (bool, error) { return t.stop(ctx, slot.IssueKey, slot.Repo) }
 	if slot.IssueKey == "" {
-		stop = func() (bool, error) { return t.StopMain(ctx, channelID, slot.ThreadTS, slot.Repo) }
+		stop = func() (bool, error) { return t.stopMain(ctx, channelID, slot.ThreadTS, slot.Repo) }
 	}
 	stopped, err := stop()
 	return stopped || (st != nil && err == nil), err
@@ -302,11 +355,23 @@ func (t *PRTest) closeSlot(ctx context.Context, slot domain.TestSlot, channelID 
 // StopCurrent stops the test that holds the device slot, whichever service or thread started it, and frees the
 // slot. It reports false when the slot is free.
 func (t *PRTest) StopCurrent(ctx context.Context) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, t.d.StopTimeout)
+	defer cancel()
+	unlock, err := t.lockTest(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	slot, ok, err := t.d.Slots.Current()
 	if err != nil {
 		return false, fmt.Errorf("cannot read the test slot: %w", err)
 	}
 	if !ok {
+		if attempts, supported := t.d.Slots.(ITestAttempts); supported {
+			canceled, err := attempts.CancelAttempts(domain.TestSlot{Workspace: t.d.Workspace})
+			if err != nil { return false, fmt.Errorf("cannot revoke pending failed-test retries: %w", err) }
+			return canceled, nil
+		}
 		return false, nil
 	}
 	if slot.Workspace == t.d.Workspace {
@@ -316,11 +381,9 @@ func (t *PRTest) StopCurrent(ctx context.Context) (bool, error) {
 		return t.closeSlot(ctx, slot, channelID)
 	}
 	// the test of another service: only its checkout and stop command are known here
-	if err := t.d.Shell.RunIn(ctx, slot.Dir, fmt.Sprintf("%s.log", slot.Dir), slot.Stop); err != nil {
-		return false, fmt.Errorf("cannot stop the test of %s: %w", slot.Label(), err)
-	}
-	if err := t.d.Slots.Release(slot.Workspace, slot.IssueKey, slot.Repo); err != nil {
-		return false, fmt.Errorf("cannot free the test slot of %s: %w", slot.Label(), err)
+	stopped, err := t.stopSlot(ctx, slot, domain.TestAttemptUserStopped)
+	if err != nil || !stopped {
+		return stopped, err
 	}
 	log.Info().Ctx(ctx).Msgf("stopped the test of %s of workspace %s", slot.Label(), slot.Workspace)
 	return true, nil
@@ -455,6 +518,11 @@ func (t *PRTest) Test(ctx context.Context, click controllerslack.TestClick) erro
 	}
 	dir := filepath.Join(t.d.WorkspaceFolder, testsFolder, fmt.Sprintf("%s-test", repo.Name))
 	slot := domain.TestSlot{Workspace: t.d.Workspace, IssueKey: run.IssueKey, Repo: repo.Name, Dir: dir, Stop: repo.Test.Stop, At: t.d.Now()}
+	unlock, err := t.lockTest(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	holder, claimed, err := t.d.Slots.Claim(slot)
 	if err != nil {
 		return fmt.Errorf("cannot claim the test slot for %s of run %s: %w", repo.Name, run.IssueKey, err)
@@ -463,7 +531,7 @@ func (t *PRTest) Test(ctx context.Context, click controllerslack.TestClick) erro
 		return t.busy(ctx, run, repo.Name, click.PRURL, holder)
 	}
 	t.setState(testKey(run.IssueKey, repo.Name), TestState{Phase: TestStarting, Detail: "checking out the PR"})
-	t.begin(testKey(run.IssueKey, repo.Name), func(testCtx context.Context) {
+	t.begin(testKey(run.IssueKey, repo.Name), slot, func(testCtx context.Context) {
 		t.run(testCtx, run, repo, startData{slot: slot, ref: fmt.Sprintf("pull/%d/head", ref.Number), card: repos[i]})
 	})
 	return nil
@@ -551,45 +619,96 @@ func (t *PRTest) run(ctx context.Context, run domain.Run, repo config.Repo, d st
 	}
 	appURL := t.awaitAppURL(ctx, repo)
 	if t.closing(k) || (err == nil && !t.ready(k, appURL)) {
-		t.closeStart(ctx, k, d.slot, logPath)
 		return
 	}
 	if err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("test of %s in run %s failed", repo.Name, run.IssueKey)
 		t.setState(k, TestState{Phase: TestFailed, Detail: fmt.Sprintf("%s; log: %s", err, logPath)})
-		t.abort(ctx, d.slot, logPath)
+		if stopErr := t.abort(ctx, d.slot); stopErr != nil {
+			log.Error().Ctx(ctx).Err(stopErr).Msgf("cannot stop the failed test of %s", d.slot.Label())
+		}
 		line := fmt.Sprintf("Test of %s failed: %s. Log: %s", repo.Name, err, logPath)
-		if err := t.d.Slack.Thread(t.d.Background, run.ChannelID, run.ThreadTS, line); err != nil {
+		var resourceFailure *testResourceFailure
+		if errors.As(err, &resourceFailure) {
+			t.startupResourceFault(ctx, d.slot, err)
+			line = fmt.Sprintf("The test of %s could not start yet. The control room is handling the resource failure and recovery.", repo.Name)
+		}
+		if err := t.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, line); err != nil {
 			log.Error().Ctx(ctx).Err(err).Msgf("cannot post the test failure to the thread of run %s", run.IssueKey)
 		}
 		return
 	}
+	t.measureReadyTest(ctx, d.slot)
 	log.Info().Ctx(ctx).Msgf("test of %s in run %s is up at %s", repo.Name, run.IssueKey, appURL)
-	prCards{slack: t.d.Slack, ownerID: t.d.OwnerID, testPages: t.d.TestPages}.redraw(t.d.Background, run, d.card, "", appURL)
+	prCards{slack: t.d.Slack, ownerID: t.d.OwnerID, testPages: t.d.TestPages, runs: t.d.Runs, gh: t.d.GH}.redraw(ctx, run, d.card, "", appURL)
 }
 
-// closeStart ends a start whose task no longer needs the test.
-func (t *PRTest) closeStart(ctx context.Context, k string, slot domain.TestSlot, logPath string) {
-	t.abort(ctx, slot, logPath)
-	t.setState(k, TestState{Phase: TestStopped, Detail: "the test was stopped"})
-	log.Info().Ctx(ctx).Msgf("closed the start of the test of %s", slot.Label())
+func (t *PRTest) measureReadyTest(ctx context.Context, slot domain.TestSlot) {
+	if attempts, ok := t.d.Slots.(ITestAttempts); ok && slot.AttemptID != "" {
+		if err := attempts.SetAttemptState(slot, domain.TestAttemptReady); err != nil {
+			log.Error().Ctx(ctx).Err(err).Msgf("cannot persist ready state for owner-test attempt %s", slot.AttemptID)
+		}
+	}
+	priority, ok := t.d.Priority.(interface {
+		TestReady(context.Context, domain.TestSlot) error
+	})
+	if !ok {
+		return
+	}
+	if err := priority.TestReady(ctx, slot); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot measure ready memory for the test of %s", slot.Label())
+	}
+}
+
+type testResourceFailure struct {
+	cause error
+}
+
+func (e *testResourceFailure) Error() string {
+	return e.cause.Error()
+}
+
+func (e *testResourceFailure) Unwrap() error {
+	return e.cause
+}
+
+func (t *PRTest) startupResourceFault(ctx context.Context, slot domain.TestSlot, cause error) {
+	if t.d.Control == nil {
+		log.Error().Ctx(ctx).Msgf("no control room can recover the startup resource failure of %s", slot.Label())
+		return
+	}
+	project := ""
+	for _, p := range t.d.Registry.Projects {
+		if p.HasRepo(slot.Repo) {
+			project = p.SlackChannel
+			break
+		}
+	}
+	faultCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), min(t.d.StopTimeout, 5*time.Second))
+	defer cancel()
+	line := fmt.Sprintf("autopilot test startup fault %s: %s. Thread %s/%s; original start %s; original deadline %s. Recover resources and retry the original authorized test through the native lifecycle. The owner takes no infrastructure action.",
+		slot.Label(), cause, slot.CardChannel, slot.ThreadTS, slot.At.UTC().Format(time.RFC3339Nano), slot.ExpiresAt().UTC().Format(time.RFC3339Nano))
+	if err := t.d.Control.Send(faultCtx, project, line); err != nil {
+		log.Error().Ctx(ctx).Err(err).Msgf("cannot queue the startup resource fault of %s", slot.Label())
+	}
 }
 
 // abort stops what a failed start left in the checkout of the slot and frees the slot.
-func (t *PRTest) abort(ctx context.Context, slot domain.TestSlot, logPath string) {
-	if _, err := os.Stat(slot.Dir); err == nil {
-		if err := t.d.Shell.RunIn(t.d.Background, slot.Dir, logPath, slot.Stop); err != nil {
-			log.Error().Ctx(ctx).Err(err).Msgf("cannot stop the failed test of %s", slot.Label())
-		}
-	}
-	if err := t.d.Slots.Release(t.d.Workspace, slot.IssueKey, slot.Repo); err != nil {
-		log.Error().Ctx(ctx).Err(err).Msgf("cannot free the test slot of %s", slot.Label())
-	}
+func (t *PRTest) abort(ctx context.Context, slot domain.TestSlot) error {
+	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), t.d.StopTimeout)
+	defer cancel()
+	_, err := t.stopSlot(stopCtx, slot, domain.TestAttemptFailed)
+	return err
 }
 
 // start checks out the ref of the test, runs its start command and waits until the app answers. It returns the
 // commit it started; each step is the state of the test key k.
 func (t *PRTest) start(ctx context.Context, k string, repo config.Repo, d startData, logPath string) (string, error) {
+	if attempts, ok := t.d.Slots.(ITestAttempts); ok && d.slot.AttemptID != "" {
+		if err := attempts.SetAttemptState(d.slot, domain.TestAttemptStarting); err != nil {
+			return "", fmt.Errorf("cannot persist owner-test startup: %w", err)
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(d.slot.Dir), 0o700); err != nil {
 		return "", fmt.Errorf("cannot make the tests folder: %w", err)
 	}
@@ -598,9 +717,9 @@ func (t *PRTest) start(ctx context.Context, k string, repo config.Repo, d startD
 		return "", fmt.Errorf("cannot check out %s: %w", d.ref, err)
 	}
 	if err := t.d.Priority.ForTest(ctx); err != nil {
-		log.Error().Ctx(ctx).Err(err).Msgf("cannot freeze the runs for the test of %s", repo.Name)
+		return "", &testResourceFailure{cause: fmt.Errorf("cannot grant priority to the owner's test: %w", err)}
 	}
-	if err := t.waitMemory(ctx); err != nil {
+	if err := t.waitMemory(ctx, d.slot); err != nil {
 		return "", err
 	}
 	if t.d.Cleanup != "" {
@@ -623,18 +742,42 @@ func (t *PRTest) start(ctx context.Context, k string, repo config.Repo, d startD
 	}
 }
 
-// waitMemory waits until minTestMemory is free, while the red proofs and gates of the frozen runs end.
-func (t *PRTest) waitMemory(ctx context.Context) error {
+func (t *PRTest) waitMemory(ctx context.Context, slot domain.TestSlot) error {
 	for poll := 0; ; poll++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		required := uint64(minTestMemory)
+		if priority, ok := t.d.Priority.(interface {
+			TestStartMemory(context.Context, domain.TestSlot) (uint64, error)
+		}); ok {
+			var err error
+			if required, err = priority.TestStartMemory(ctx, slot); err != nil {
+				return &testResourceFailure{cause: fmt.Errorf("cannot determine the test startup memory: %w", err)}
+			}
+			if required == 0 {
+				return &testResourceFailure{cause: errors.New("the test startup memory requirement is unknown")}
+			}
+		}
 		free, err := t.d.FreeMemory()
 		if err != nil {
-			return fmt.Errorf("cannot read the free memory: %w", err)
+			return &testResourceFailure{cause: fmt.Errorf("cannot read the free memory: %w", err)}
 		}
-		if free >= minTestMemory {
+		if free >= required {
 			return nil
 		}
+		if err := t.d.Priority.ForTest(ctx); err != nil {
+			return &testResourceFailure{cause: fmt.Errorf("cannot reclaim owned work for test startup: %w", err)}
+		}
 		if poll == memoryPolls {
-			return fmt.Errorf("only %d MiB of memory is free with every run frozen, a test needs %d MiB: stop the other stack first", free>>20, minTestMemory>>20)
+			failure := &testResourceFailure{cause: fmt.Errorf("only %d MiB of memory is free; test startup and its safety reserve require %d MiB", free>>20, (required+(1<<20)-1)>>20)}
+			if t.d.Control == nil {
+				return failure
+			}
+			t.startupResourceFault(ctx, slot, failure)
+			k := testKey(slot.IssueKey, slot.Repo)
+			if slot.IssueKey == "" { k = mainTestKey(slot.ThreadTS, slot.Repo) }
+			t.setState(k, TestState{Phase: TestStarting, Detail: "waiting for resources; control-room recovery is queued"})
 		}
 		if err := t.d.Sleep(ctx, t.d.PollInterval); err != nil {
 			return err
@@ -647,26 +790,67 @@ type MainTest struct {
 	ChannelID string
 	ThreadTS  string
 	Repo      config.Repo
+	OriginalStart time.Time
+}
+
+func (t *PRTest) RetryMain(ctx context.Context, m MainTest) (bool, error) {
+	if !m.OriginalStart.IsZero() { return false, errors.New("retry does not accept caller start times") }
+	if !m.Repo.Test.Enabled() || m.ChannelID == "" || m.ThreadTS == "" { return false, errors.New("retry requires its original test source") }
+	ctx, cancel := context.WithTimeout(ctx, t.d.StopTimeout)
+	defer cancel()
+	unlock, err := t.lockTest(ctx)
+	if err != nil { return false, err }
+	defer unlock()
+	attempts, ok := t.d.Slots.(ITestAttempts)
+	if !ok { return false, errors.New("durable original owner-test attempt storage is unavailable") }
+	source := domain.TestSlot{Workspace: t.d.Workspace, CardChannel: m.ChannelID, ThreadTS: m.ThreadTS, Repo: m.Repo.Name,
+		Dir: filepath.Join(t.d.WorkspaceFolder, testsFolder, fmt.Sprintf("%s-test", m.Repo.Name)), Stop: m.Repo.Test.Stop}
+	if _, held, err := t.d.Slots.Current(); err != nil {
+		return false, fmt.Errorf("cannot inspect the retry test slot: %w", err)
+	} else if !held && t.answers(ctx, m.Repo.Test.Probe()) {
+		return false, errors.New("an unowned app already answers; retry cannot start a duplicate")
+	}
+	slot, claimed, err := attempts.RetryClaim(source, t.d.Now())
+	if err != nil { return false, fmt.Errorf("cannot claim the original failed attempt: %w", err) }
+	if !claimed { return true, nil }
+	k := mainTestKey(slot.ThreadTS, slot.Repo)
+	t.setState(k, TestState{Phase: TestStarting, Detail: "retrying the original failed owner-test attempt"})
+	t.begin(k, slot, func(testCtx context.Context) { t.runMain(testCtx, m, slot) })
+	return true, nil
 }
 
 // TestMain starts the default branch of the repo of a test command. It reports false when the device runs another
 // test, which it tells in the thread with a button that stops that test and starts this one. The test runs after this call returns: the thread gets a card with the app
 // and a Stop test button once the app answers, or the failure.
 func (t *PRTest) TestMain(ctx context.Context, m MainTest) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, t.d.StopTimeout)
+	defer cancel()
+	unlock, err := t.lockTest(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
 	dir := filepath.Join(t.d.WorkspaceFolder, testsFolder, fmt.Sprintf("%s-test", m.Repo.Name))
-	slot := domain.TestSlot{Workspace: t.d.Workspace, Repo: m.Repo.Name, ThreadTS: m.ThreadTS, Dir: dir, Stop: m.Repo.Test.Stop, At: t.d.Now()}
+	slot := domain.TestSlot{Workspace: t.d.Workspace, Repo: m.Repo.Name, ThreadTS: m.ThreadTS, Dir: dir, Stop: m.Repo.Test.Stop, At: t.d.Now(), CardChannel: m.ChannelID}
+	if !m.OriginalStart.IsZero() {
+		return false, errors.New("caller-supplied original start times are not accepted; retry must load the durable attempt")
+	}
+	if _, ok := t.d.Slots.(ITestAttempts); ok { slot.AttemptID = uuid.NewString() }
 	holder, claimed, err := t.d.Slots.Claim(slot)
 	if err != nil {
 		return false, fmt.Errorf("cannot claim the test slot for %s: %w", m.Repo.Name, err)
 	}
-	if !claimed && holder.OfThread(t.d.Workspace, m.ThreadTS, m.Repo.Name) {
+	if !claimed && holder.OfThread(t.d.Workspace, m.ThreadTS, m.Repo.Name) && holder.CardChannel == m.ChannelID {
 		// a redelivered command whose test already holds the slot
 		return true, nil
 	}
 	sameApp := !claimed && holder.Workspace == t.d.Workspace && holder.IssueKey == "" && holder.Repo == m.Repo.Name
 	if sameApp && t.dead(ctx, mainTestKey(holder.ThreadTS, holder.Repo), m.Repo) {
 		log.Warn().Ctx(ctx).Msgf("the app of the test of %s is dead: the test starts again in thread %s", holder.Label(), m.ThreadTS)
-		t.abort(ctx, holder, fmt.Sprintf("%s.log", holder.Dir))
+		if err := t.abort(ctx, holder); err != nil {
+			return false, fmt.Errorf("cannot stop the previous dead test: %w", err)
+		}
+		slot.At = holder.At
 		t.closeDeadCards(ctx, holder)
 		if holder, claimed, err = t.d.Slots.Claim(slot); err != nil {
 			return false, fmt.Errorf("cannot claim the test slot for %s: %w", m.Repo.Name, err)
@@ -700,7 +884,7 @@ func (t *PRTest) TestMain(ctx context.Context, m MainTest) (bool, error) {
 	if err := t.d.Slack.Thread(ctx, m.ChannelID, m.ThreadTS, line); err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot post the start of the test of %s to thread %s", m.Repo.Name, m.ThreadTS)
 	}
-	t.begin(mainTestKey(m.ThreadTS, m.Repo.Name), func(testCtx context.Context) {
+	t.begin(mainTestKey(m.ThreadTS, m.Repo.Name), slot, func(testCtx context.Context) {
 		t.runMain(testCtx, m, slot)
 	})
 	return true, nil
@@ -714,22 +898,29 @@ func (t *PRTest) runMain(ctx context.Context, m MainTest, slot domain.TestSlot) 
 	sha, err := t.start(ctx, k, m.Repo, startData{slot: slot, ref: m.Repo.DefaultBranch}, logPath)
 	appURL := t.awaitAppURL(ctx, m.Repo)
 	if t.closing(k) || (err == nil && !t.ready(k, appURL)) {
-		t.closeStart(ctx, k, slot, logPath)
 		return
 	}
 	if err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("test of %s on %s failed", m.Repo.Name, m.Repo.DefaultBranch)
 		t.setState(k, TestState{Phase: TestFailed, Detail: fmt.Sprintf("%s; log: %s", err, logPath)})
-		t.abort(ctx, slot, logPath)
+		if stopErr := t.abort(ctx, slot); stopErr != nil {
+			log.Error().Ctx(ctx).Err(stopErr).Msgf("cannot stop the failed test of %s", slot.Label())
+		}
 		line := fmt.Sprintf("Test of %s failed: %s. Log: %s", m.Repo.Name, err, logPath)
-		if err := t.d.Slack.Thread(t.d.Background, m.ChannelID, m.ThreadTS, line); err != nil {
+		var resourceFailure *testResourceFailure
+		if errors.As(err, &resourceFailure) {
+			t.startupResourceFault(ctx, slot, err)
+			line = fmt.Sprintf("The test of %s could not start yet. The control room is handling the resource failure and recovery.", m.Repo.Name)
+		}
+		if err := t.d.Slack.Thread(ctx, m.ChannelID, m.ThreadTS, line); err != nil {
 			log.Error().Ctx(ctx).Err(err).Msgf("cannot post the test failure to thread %s", m.ThreadTS)
 		}
 		return
 	}
+	t.measureReadyTest(ctx, slot)
 	log.Info().Ctx(ctx).Msgf("test of %s on %s is up at %s", m.Repo.Name, m.Repo.DefaultBranch, appURL)
 	card := mainTestCard(m.ThreadTS, m.Repo, sha, appURL)
-	ts, err := t.d.Slack.TestCard(t.d.Background, m.ChannelID, card)
+	ts, err := t.d.Slack.TestCard(ctx, m.ChannelID, card)
 	if err != nil {
 		log.Error().Ctx(ctx).Err(err).Msgf("cannot post the card of the test of %s to thread %s", m.Repo.Name, m.ThreadTS)
 		return
@@ -861,6 +1052,33 @@ func (t *PRTest) Resume(ctx context.Context, channels map[string]config.Project)
 	if !ok || slot.Workspace != t.d.Workspace {
 		return
 	}
+	if slot.Expired(t.d.Now()) {
+		if _, err := t.CheckExpiry(ctx); err != nil {
+			log.Error().Ctx(ctx).Err(err).Msgf("cannot expire the restored test of %s", slot.Label())
+		}
+		return
+	}
+	if slot.AttemptID != "" {
+		attempts, supported := t.d.Slots.(ITestAttempts)
+		if !supported { log.Error().Ctx(ctx).Msg("cannot resume a bound test without its attempt store"); return }
+		a, found, err := attempts.Attempt(slot)
+		if err != nil || !found || a.Slot.AttemptID != slot.AttemptID || !a.Slot.At.Equal(slot.At) {
+			log.Error().Ctx(ctx).Err(err).Msg("cannot verify the resumed owner-test attempt")
+			return
+		}
+		if a.State == domain.TestAttemptFailed || a.State == domain.TestAttemptUserStopped || a.State == domain.TestAttemptExpired {
+			stopCtx, cancel := context.WithTimeout(ctx, t.d.StopTimeout)
+			defer cancel()
+			unlock, err := t.lockTest(stopCtx)
+			if err != nil { log.Error().Ctx(ctx).Err(err).Msg("cannot enter terminal owner-test cleanup"); return }
+			defer unlock()
+			if _, err := t.stopSlot(stopCtx, slot, a.State); err != nil {
+				log.Error().Ctx(ctx).Err(err).Msg("terminal owner-test cleanup keeps its guarded slot")
+			}
+			return
+		}
+	}
+	t.testChanged()
 	if slot.IssueKey != "" {
 		t.resumePR(ctx, slot)
 		return
@@ -900,9 +1118,18 @@ func (t *PRTest) resumePR(ctx context.Context, slot domain.TestSlot) {
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot start the dead test of %s again", slot.Label())
 			return
 		}
+		unlock, err := t.lockTest(ctx)
+		if err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot restore the test of %s", slot.Label())
+			return
+		}
+		defer unlock()
+		if !t.holds(ctx, slot) || slot.Expired(t.d.Now()) {
+			return
+		}
 		log.Warn().Ctx(ctx).Msgf("the app of the test of %s is dead: the test starts again", slot.Label())
 		t.setState(k, TestState{Phase: TestStarting, Detail: "checking out the PR"})
-		t.begin(k, func(testCtx context.Context) {
+		t.begin(k, slot, func(testCtx context.Context) {
 			t.run(testCtx, run, repo, startData{slot: slot, ref: fmt.Sprintf("pull/%d/head", ref.Number), card: repos[i]})
 		})
 		return
@@ -912,7 +1139,8 @@ func (t *PRTest) resumePR(ctx context.Context, slot domain.TestSlot) {
 		return
 	}
 	t.setState(k, TestState{Phase: TestReady, Detail: "the app answers", URL: appURL})
-	prCards{slack: t.d.Slack, ownerID: t.d.OwnerID, testPages: t.d.TestPages}.redraw(ctx, run, repos[i], "", appURL)
+	t.measureReadyTest(ctx, slot)
+	prCards{slack: t.d.Slack, ownerID: t.d.OwnerID, testPages: t.d.TestPages, runs: t.d.Runs, gh: t.d.GH}.redraw(ctx, run, repos[i], "", appURL)
 	log.Info().Ctx(ctx).Msgf("resumed the test of %s at %s", slot.Label(), appURL)
 }
 
@@ -935,14 +1163,23 @@ func (t *PRTest) resumeMain(ctx context.Context, slot domain.TestSlot, channels 
 	}
 	k := mainTestKey(slot.ThreadTS, slot.Repo)
 	if t.dead(ctx, k, repo) {
+		unlock, err := t.lockTest(ctx)
+		if err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot restore the test of %s", slot.Label())
+			return
+		}
+		defer unlock()
+		if !t.holds(ctx, slot) || slot.Expired(t.d.Now()) {
+			return
+		}
 		log.Warn().Ctx(ctx).Msgf("the app of the test of %s is dead: the test starts again", slot.Label())
 		t.setState(k, TestState{Phase: TestStarting, Detail: "checking out the default branch"})
 		t.closeDeadCards(ctx, slot)
-		slot.CardChannel, slot.CardTS, slot.SHA, slot.Repeats = "", "", "", nil
+		slot.CardChannel, slot.CardTS, slot.SHA, slot.Repeats = channelID, "", "", nil
 		if err := t.d.Slots.Save(slot); err != nil {
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot store the new start of the test of %s", slot.Label())
 		}
-		t.begin(k, func(testCtx context.Context) {
+		t.begin(k, slot, func(testCtx context.Context) {
 			t.runMain(testCtx, MainTest{ChannelID: channelID, ThreadTS: slot.ThreadTS, Repo: repo}, slot)
 		})
 		return
@@ -952,6 +1189,7 @@ func (t *PRTest) resumeMain(ctx context.Context, slot domain.TestSlot, channels 
 		return
 	}
 	t.setState(k, TestState{Phase: TestReady, Detail: "the app answers", URL: appURL})
+	t.measureReadyTest(ctx, slot)
 	card := mainTestCard(slot.ThreadTS, repo, slot.SHA, appURL)
 	ts := slot.CardTS
 	if ts != "" {
@@ -985,22 +1223,37 @@ func (t *PRTest) resumeMain(ctx context.Context, slot domain.TestSlot, channels 
 // shows the stop on its card. It reports false when the slot holds no such test; a test that still starts is
 // refused with ErrTestStarting.
 func (t *PRTest) StopMain(ctx context.Context, channelID, threadTS, repo string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, t.d.StopTimeout)
+	defer cancel()
+	unlock, err := t.lockTest(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if state, _ := t.stateOf(mainTestKey(threadTS, repo)); state.Phase == TestStarting {
+		return false, ErrTestStarting
+	}
+	return t.stopMain(ctx, channelID, threadTS, repo)
+}
+
+func (t *PRTest) stopMain(ctx context.Context, channelID, threadTS, repo string) (bool, error) {
 	slot, ok, err := t.d.Slots.Current()
 	if err != nil {
 		return false, fmt.Errorf("cannot read the test slot: %w", err)
 	}
-	if !ok || !slot.OfThread(t.d.Workspace, threadTS, repo) {
+	if !ok || !slot.OfThread(t.d.Workspace, threadTS, repo) || slot.AttemptID != "" && channelID != "" && slot.CardChannel != channelID {
+		if attempts, supported := t.d.Slots.(ITestAttempts); supported {
+			canceled, err := attempts.CancelAttempts(domain.TestSlot{Workspace: t.d.Workspace, CardChannel: channelID, ThreadTS: threadTS, Repo: repo})
+			if err != nil { return false, fmt.Errorf("cannot revoke failed owner-test retries: %w", err) }
+			if canceled { t.setState(mainTestKey(threadTS, repo), TestState{Phase: TestStopped, Detail: "failed owner test was stopped"}) }
+			return canceled, nil
+		}
 		return false, nil
 	}
 	k := mainTestKey(threadTS, repo)
-	if state, _ := t.stateOf(k); state.Phase == TestStarting {
-		return false, ErrTestStarting
-	}
-	if err := t.d.Shell.RunIn(ctx, slot.Dir, fmt.Sprintf("%s.log", slot.Dir), slot.Stop); err != nil {
-		return false, fmt.Errorf("cannot stop the test of %s: %w", slot.Label(), err)
-	}
-	if err := t.d.Slots.Release(t.d.Workspace, "", repo); err != nil {
-		return false, fmt.Errorf("cannot free the test slot of %s: %w", slot.Label(), err)
+	stopped, err := t.stopSlot(ctx, slot, domain.TestAttemptUserStopped)
+	if err != nil || !stopped {
+		return stopped, err
 	}
 	t.setState(k, TestState{Phase: TestStopped, Detail: "the test was stopped"})
 	log.Info().Ctx(ctx).Msgf("stopped the test of %s from thread %s", slot.Label(), threadTS)
@@ -1008,6 +1261,13 @@ func (t *PRTest) StopMain(ctx context.Context, channelID, threadTS, repo string)
 	posted, ok := t.cards[k]
 	delete(t.cards, k)
 	t.mu.Unlock()
+	if !ok && slot.CardTS != "" {
+		posted = postedTestCard{channelID: slot.CardChannel, ts: slot.CardTS, card: slackpost.TestCard{ThreadTS: slot.ThreadTS, Repo: slot.Repo, Text: fmt.Sprintf("Test of %s", slot.Label())}}
+		ok = true
+	}
+	if channelID == "" {
+		channelID = posted.channelID
+	}
 	if ok {
 		posted.card.State = fmt.Sprintf("Stopped the test of %s.", repo)
 		if err := t.d.Slack.UpdateTestCard(ctx, channelID, posted.ts, posted.card); err != nil {
@@ -1047,6 +1307,20 @@ func (t *PRTest) StopMainClick(ctx context.Context, click controllerslack.StopMa
 // Stop stops the test of the repo of a run and frees the device slot. It reports false when the slot holds no
 // test of that repo; a test that still starts is refused with ErrTestStarting.
 func (t *PRTest) Stop(ctx context.Context, key domain.IssueKey, repo string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, t.d.StopTimeout)
+	defer cancel()
+	unlock, err := t.lockTest(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if state, _ := t.State(key, repo); state.Phase == TestStarting {
+		return false, ErrTestStarting
+	}
+	return t.stop(ctx, key, repo)
+}
+
+func (t *PRTest) stop(ctx context.Context, key domain.IssueKey, repo string) (bool, error) {
 	slot, ok, err := t.d.Slots.Current()
 	if err != nil {
 		return false, fmt.Errorf("cannot read the test slot: %w", err)
@@ -1054,19 +1328,14 @@ func (t *PRTest) Stop(ctx context.Context, key domain.IssueKey, repo string) (bo
 	if !ok || !slot.Of(t.d.Workspace, key, repo) {
 		return false, nil
 	}
-	if state, _ := t.State(key, repo); state.Phase == TestStarting {
-		return false, ErrTestStarting
-	}
 	if t.d.Reviews != nil {
 		if err := t.d.Reviews.Stop(ctx, key, repo); err != nil {
 			return false, fmt.Errorf("cannot close the document review before stopping its preview: %w", err)
 		}
 	}
-	if err := t.d.Shell.RunIn(ctx, slot.Dir, fmt.Sprintf("%s.log", slot.Dir), slot.Stop); err != nil {
-		return false, fmt.Errorf("cannot stop the test of %s in run %s: %w", repo, key, err)
-	}
-	if err := t.d.Slots.Release(t.d.Workspace, key, repo); err != nil {
-		return false, fmt.Errorf("cannot free the test slot of %s in run %s: %w", repo, key, err)
+	stopped, err := t.stopSlot(ctx, slot, domain.TestAttemptUserStopped)
+	if err != nil || !stopped {
+		return stopped, err
 	}
 	t.setState(testKey(key, repo), TestState{Phase: TestStopped, Detail: "the test was stopped"})
 	log.Info().Ctx(ctx).Msgf("stopped the test of %s in run %s", repo, key)
@@ -1091,7 +1360,7 @@ func (t *PRTest) showTestButton(ctx context.Context, key domain.IssueKey, repo s
 	if i < 0 {
 		return
 	}
-	prCards{slack: t.d.Slack, ownerID: t.d.OwnerID, testPages: t.d.TestPages}.redraw(ctx, run, repos[i], "", "")
+	prCards{slack: t.d.Slack, ownerID: t.d.OwnerID, testPages: t.d.TestPages, runs: t.d.Runs, gh: t.d.GH}.redraw(ctx, run, repos[i], "", "")
 }
 
 // StopClick takes a click on the Stop test button of a started test. The PR card gets its Test button back when the

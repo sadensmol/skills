@@ -45,23 +45,20 @@ func Ready(screen string) bool {
 }
 
 const (
-	inputMark = "❯"
-	inputRule = "─"
-	// inputPlaceholder starts the dim example that Claude Code shows in an empty input box.
-	inputPlaceholder = `Try "`
-	openCodeBar      = "┃"
-	openCodeFoot     = "╹▀"
-	// openCodePlaceholder starts the dim example that OpenCode shows in the empty input box of a new session.
-	openCodePlaceholder = "Ask anything"
+	inputMark    = "❯"
+	inputRule    = "─"
+	openCodeBar  = "┃"
+	openCodeFoot = "╹▀"
 )
 
-// busyMarkers are what Claude Code and OpenCode show while a turn runs.
-var busyMarkers = []string{"esc to interrupt", "esc interrupt"}
+var blockedInputMarkers = []string{"esc to interrupt", "esc interrupt", "esc to cancel", "enter to confirm"}
 
 // openCodeUsage is the context size in the OpenCode footer, such as `45.2K (23%)`.
 var openCodeUsage = regexp.MustCompile(`([\d.,]+)([KM]?) \(\d+%\)`)
 
-var openCodeDeviceFooter = regexp.MustCompile(`^[\p{L}\p{N}_-]+(?: auto)? · \S[^\n]*\n[\p{L}\p{N}][\p{L}\p{N}._-]*\n(?:cpu|gpu|mem|disk) \d+%(?: +(?:cpu|gpu|mem|disk) \d+%)*$`)
+var openCodeModelFooter = regexp.MustCompile(`^[\p{L}\p{N}_-]+(?: *auto)? *· *\S[^\n]*$`)
+var openCodeFooterContinuation = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{N}._/-]*(?: *· *(?:minimal|low|medium|high|xhigh|max|none))?$`)
+var openCodeDeviceFooter = regexp.MustCompile(`^(?:[\p{L}\p{N}][\p{L}\p{N}._-]* +)?(?:cpu|gpu|mem|disk) *\d+%(?: *(?:cpu|gpu|mem|disk) *\d+%)*$`)
 
 // Draft returns the text in the input box of a Claude Code or OpenCode screen: what a person types there and has not
 // sent yet. It is empty for an empty box, and for a screen with no input box.
@@ -72,8 +69,11 @@ func Draft(screen string) string {
 
 // Idle reports whether the screen shows an empty input box and no work that runs.
 func Idle(screen string) bool {
+	if _, _, dialog := DialogAnswer(screen); dialog {
+		return false
+	}
 	text, found := inputBox(screen)
-	return found && text == "" && !slices.ContainsFunc(busyMarkers, func(m string) bool { return strings.Contains(screen, m) })
+	return found && text == "" && !slices.ContainsFunc(blockedInputMarkers, func(m string) bool { return strings.Contains(strings.ToLower(screen), m) })
 }
 
 // OpenCodeTokens reads the context size of the session from the footer of an OpenCode screen; false for another screen.
@@ -94,8 +94,9 @@ func OpenCodeTokens(screen string) (int, bool) {
 }
 
 func inputBox(screen string) (string, bool) {
-	if text, _, found := openCodeBox(screen); found {
-		return text, true
+	if strings.Contains(screen, openCodeFoot) {
+		text, _, found := openCodeBox(screen)
+		return text, found
 	}
 	return claudeBox(screen)
 }
@@ -119,21 +120,23 @@ func claudeBox(screen string) (string, bool) {
 		return "", false
 	}
 	var draft []string
+	closed := false
 	for _, line := range lines[start:] {
 		if isRule(line) {
+			closed = true
 			break
 		}
 		draft = append(draft, line)
 	}
 	text := strings.TrimPrefix(strings.TrimSpace(strings.Join(draft, "\n")), inputMark)
 	text = strings.TrimSpace(strings.ReplaceAll(text, "\u00a0", " "))
-	if strings.HasPrefix(text, inputPlaceholder) {
-		return "", true
+	if !closed {
+		return text, false
 	}
 	return text, true
 }
 
-// the device footer adds hostname and metric rows below the model; other bar rows remain input.
+// a blank bar separates input from the native footer; footer-like text above it remains a draft.
 func openCodeBox(screen string) (string, string, bool) {
 	lines := strings.Split(screen, "\n")
 	foot := -1
@@ -163,13 +166,22 @@ func openCodeBox(screen string) (string, string, bool) {
 	if len(bars) == 0 {
 		return "", "", false
 	}
-	footer := len(bars) - 1
-	if footer >= 2 && openCodeDeviceFooter.MatchString(strings.Join(bars[footer-2:], "\n")) {
-		footer -= 2
+	separator := -1
+	for i := len(bars) - 1; i >= 0; i-- {
+		if bars[i] == "" {
+			separator = i
+			break
+		}
 	}
-	text := strings.TrimSpace(strings.Join(bars[:footer], "\n"))
-	if strings.HasPrefix(text, openCodePlaceholder) {
-		text = ""
+	footer := separator + 1
+	if separator < 1 || footer >= len(bars) || !openCodeModelFooter.MatchString(bars[footer]) {
+		return strings.TrimSpace(strings.Join(bars, "\n")), "", false
 	}
+	for i := footer + 1; i < len(bars); i++ {
+		if !openCodeDeviceFooter.MatchString(bars[i]) && !(i == footer+1 && openCodeFooterContinuation.MatchString(bars[i])) {
+			return strings.TrimSpace(strings.Join(bars, "\n")), "", false
+		}
+	}
+	text := strings.TrimSpace(strings.Join(bars[:separator], "\n"))
 	return text, strings.Join(lines[foot+1:], "\n"), true
 }

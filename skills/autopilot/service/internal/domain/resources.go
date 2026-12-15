@@ -72,15 +72,24 @@ func (l ResourceLimits) Pressure(r Resources) Pressure {
 type MemoryKind int
 
 const (
-	// MemoryQA is the peak of the repo's red proof, gate and QA checks.
+	// MemoryQA includes agents under the run folder, not just test executables.
 	MemoryQA MemoryKind = iota
-	// MemoryTest is the peak of the owner's test of the repo.
+	// MemoryTest retains the legacy mixed host-memory budget as a conservative fallback.
 	MemoryTest
+	MemoryTestStartup
+	MemoryTestRuntime
 )
 
 func (k MemoryKind) String() string {
-	if k == MemoryTest {
+	switch k {
+	case MemoryQA:
+		return "QA"
+	case MemoryTest:
 		return "test"
+	case MemoryTestStartup:
+		return "test startup PSS"
+	case MemoryTestRuntime:
+		return "test runtime PSS"
 	}
-	return "QA"
+	return "unknown memory"
 }

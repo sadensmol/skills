@@ -83,9 +83,58 @@ func TestOpenCodeScreen_UnknownFooterTextIsNotDiscarded(t *testing.T) {
 	}
 }
 
+const compactOpenCodeFooter = "Mainauto ·Atlas-3 ExampleA · medium 64.5K (9%)    wk37% reset4hago\nI                          cpu7% gpu3% mem41% disk29%"
+
+func nativeFooterScreen(draft, footer string) string {
+	return fmt.Sprintf("  ┃  %s\n  ┃\n  ┃  %s\n  ╹%s", strings.ReplaceAll(draft, "\n", "\n  ┃  "), strings.ReplaceAll(footer, "\n", "\n  ┃  "), strings.Repeat("▀", 100))
+}
+
+func TestOpenCodeScreen_NativeFooterLayoutsPreserveTheInput(t *testing.T) {
+	t.Parallel()
+	for name, footer := range map[string]string{
+		"compact two rows": compactOpenCodeFooter,
+		"spaced two rows": "Main auto · Atlas-3 ExampleAI · medium\ncpu 7% gpu 3% mem 41% disk 29%",
+		"three rows": "Main auto · Atlas-3 ExampleAI · medium\nbuild-node\ncpu 7% gpu 3% mem 41% disk 29%",
+		"no device": "Main auto · Atlas-3 ExampleAI · medium",
+		"wrapped provider": "Main auto · Atlas-3\nExampleAI · medium\ncpu7% mem41%",
+		"wrapped metrics": "Main auto · Atlas-3 ExampleAI · medium\ncpu7% gpu3%\nmem41% disk29%",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			for _, draft := range []string{"", "keep my draft\nand this line", "Ask anything", "Ask anything about this\nkeep this line too", "Main auto · Atlas-3 ExampleAI · medium\nbuild-node\ncpu 7% gpu 3% mem 41% disk 29%"} {
+				screen := nativeFooterScreen(draft, footer)
+				assert.Equal(t, draft, agterm.Draft(screen))
+				assert.Equal(t, draft == "", agterm.Idle(screen))
+			}
+		})
+	}
+}
+
+func TestIdle_UnsafeNativeScreensStayBlocked(t *testing.T) {
+	t.Parallel()
+	for _, screen := range []string{
+		"starting",
+		fmt.Sprintf("  ┃\n  ┃  Main auto · Atlas-3 ExampleAI · medium\n  ╹%s", strings.Repeat("▀", 100)),
+		"  ┃\n  ┃\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
+		nativeFooterScreen("", "keep this unknown footer"),
+		nativeFooterScreen("", "Main auto · Atlas-3\nplease keep this text\ncpu7% mem41%"),
+		"─────────\n❯ ",
+		fmt.Sprintf("%s\n%s", nativeFooterScreen("", compactOpenCodeFooter), commandDialog),
+		fmt.Sprintf("%s\n%s", screenWithInput(""), bypassDialog),
+		fmt.Sprintf("%s\n%s", screenWithInput(""), trustDialog),
+	} {
+		assert.False(t, agterm.Idle(screen), screen)
+	}
+	for _, marker := range []string{"esc to interrupt", "esc interrupt", "Esc to interrupt", "ESC INTERRUPT", "Esc to cancel", "enter to confirm"} {
+		for _, screen := range []string{nativeFooterScreen("", compactOpenCodeFooter), screenWithInput("")} {
+			assert.False(t, agterm.Idle(fmt.Sprintf("%s\n%s", screen, marker)), marker)
+		}
+	}
+}
+
 func TestClaudeScreen_DraftsAndIdle(t *testing.T) {
 	t.Parallel()
-	for _, draft := range []string{"", "stop after the gate", "cpu 99%"} {
+	for _, draft := range []string{"", "stop after the gate", "cpu 99%", "Try \"keeping my draft\"", "Try \"keeping my draft\"\nand this line"} {
 		t.Run(fmt.Sprintf("draft %q", draft), func(t *testing.T) {
 			t.Parallel()
 			screen := fmt.Sprintf("bypass permissions on\n%s", screenWithInput(draft))

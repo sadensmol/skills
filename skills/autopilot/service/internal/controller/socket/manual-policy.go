@@ -17,7 +17,8 @@ func NewManualPolicyHandler(g IManualPolicy) HandlerFunc {
 		if req.Key == "" || req.Repo == "" || req.SHA == "" || req.Text == "" {
 			return Response{Code: CodeError, Error: "manual policy refresh needs a run key, repo, HEAD and explicit reason"}
 		}
-		result, err := g.RefreshManualPolicy(ctx, usecase.ManualPolicyRefreshData{Key: domain.IssueKey(req.Key), Repo: req.Repo, SHA: req.SHA, Reason: req.Text, Receipt: req.Body})
+		result, err := g.RefreshManualPolicy(ctx, usecase.ManualPolicyRefreshData{Key: domain.IssueKey(req.Key), Repo: req.Repo, SHA: req.SHA, Reason: req.Text, Receipt: req.Body,
+			OwnerAsk: domain.AskID(req.ID), QAProposal: req.QAAudit, Corrections: req.File})
 		if err != nil {
 			return Response{Code: CodeError, Error: err.Error()}
 		}

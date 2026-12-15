@@ -3,7 +3,11 @@ package linear_test
 import (
 	"context"
 	"errors"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -198,6 +202,37 @@ func TestIssueByKey(t *testing.T) {
 
 	_, err = c.IssueByKey(ctx, "ABC-999")
 	require.True(t, errors.Is(err, domain.ErrNotFound))
+}
+
+func TestIssueCreatedAtComesFromTheTracker(t *testing.T) {
+	for _, operation := range []string{"IssueByKey", "CreateIssue"} {
+		t.Run(operation, func(t *testing.T) {
+			t.Parallel()
+			const stamp = "2026-10-02T09:31:42.123456Z"
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request struct { Query string `json:"query"` }
+				if err := json.NewDecoder(r.Body).Decode(&request); err != nil { t.Error(err); return }
+				require.Contains(t, request.Query, "createdAt")
+				node := m{"id":"issue", "identifier":"ABC-123", "createdAt":stamp}
+				data := m{"issue":node}
+				if operation == "CreateIssue" { data = m{"issueCreate":m{"success":true,"issue":node}} }
+				if err := json.NewEncoder(w).Encode(m{"data":data}); err != nil { t.Error(err) }
+			}))
+			defer server.Close()
+			client := linear.NewClient(server.URL, testKey, nil)
+			var issue linear.Issue
+			var err error
+			if operation == "CreateIssue" {
+				issue, err = client.CreateIssue(t.Context(), linear.CreateIssueData{TeamID:"team",Title:"Title"})
+			} else {
+				issue, err = client.IssueByKey(t.Context(), "ABC-123")
+			}
+			require.NoError(t, err)
+			want, err := time.Parse(time.RFC3339Nano, stamp)
+			require.NoError(t, err)
+			require.Equal(t, want, issue.CreatedAt)
+		})
+	}
 }
 
 func TestBranchWithoutPrefixIsKept(t *testing.T) {

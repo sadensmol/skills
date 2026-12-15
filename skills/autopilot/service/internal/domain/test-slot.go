@@ -5,6 +5,8 @@ import (
 	"time"
 )
 
+const TestLifetime = time.Hour
+
 // TestSlot is the one test that may run on a device: the PR stack of a run's repo, or the default branch of a repo
 // for an owner's test command, started from its checkout.
 type TestSlot struct {
@@ -19,6 +21,7 @@ type TestSlot struct {
 	Dir  string
 	Stop string
 	At   time.Time
+	AttemptID string `json:",omitempty"`
 	// CardChannel and CardTS are the posted card of a default branch test, and SHA is the commit it runs, so a new
 	// service can draw the card again with its own app address.
 	CardChannel string `json:",omitempty"`
@@ -33,6 +36,14 @@ type TestCardRef struct {
 	ChannelID string
 	ThreadTS  string
 	TS        string
+}
+
+func (s TestSlot) ExpiresAt() time.Time {
+	return s.At.Add(TestLifetime)
+}
+
+func (s TestSlot) Expired(now time.Time) bool {
+	return s.At.IsZero() || s.At.After(now) || !now.Before(s.ExpiresAt())
 }
 
 // SameTest reports whether o is the same test as s: the same workspace, run or thread, and repo.

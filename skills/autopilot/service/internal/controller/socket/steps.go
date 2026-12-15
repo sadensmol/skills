@@ -116,6 +116,7 @@ func (s *Steps) track(ctx context.Context, key domain.IssueKey) (context.Context
 		s.running[key] = map[*context.CancelCauseFunc]struct{}{}
 	}
 	s.running[key][&cancel] = struct{}{}
+	stepCtx = domain.WithQAStep(stepCtx,key)
 	return stepCtx, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -136,15 +137,75 @@ type ILane interface {
 	Enter(ctx context.Context, key domain.IssueKey) (func(), error)
 }
 
-// QALane lets a move into phase qa, a red proof or a gate start only when the run gets the QA lane; a refused step
-// answers CodePaused. A red proof or gate that the lane takes back later stops and answers CodePaused too, so the
-// session ends its turn and the resume wakes it to run the step again.
-func QALane(lane ILane, steps *Steps, runs IPausedRuns, lock IRunLock, now func() time.Time, next HandlerFunc) HandlerFunc {
+type IProofRuns interface {
+	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
+	Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error)
+}
+
+func InitialProofStage(status IStatus, runs IProofRuns, next HandlerFunc) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {
-		if req.Verb == VerbStatus && req.Phase != "qa" {
+		if req.Verb != VerbRed {
 			return next(ctx, req)
 		}
 		key := domain.IssueKey(req.Key)
+		run, err := runs.FindByKey(ctx, key)
+		if err != nil {
+			return Response{Code: CodeError, Error: err.Error()}
+		}
+		if run.Phase != "planning" && !(run.Phase == "qa" && run.PreviousPhase == "planning") {
+			return next(ctx, req)
+		}
+		repos, err := runs.Repos(ctx, key)
+		if err != nil {
+			return Response{Code: CodeError, Error: err.Error()}
+		}
+		for _, repo := range repos {
+			if repo.Repo == req.Repo && repo.RedTestsSHA != "" {
+				return next(ctx, req)
+			}
+		}
+		if err := status.Move(ctx, key, "qa"); err != nil {
+			return Response{Code: CodeError, Error: err.Error()}
+		}
+		resp := next(ctx, req)
+		if resp.Code == CodeOK {
+			if err := status.Move(ctx, key, "planning"); err != nil {
+				return Response{Code: CodeError, Error: err.Error()}
+			}
+		}
+		return resp
+	}
+}
+
+// a refused or stopped step answers CodePaused, so the session ends its turn and the resume wakes it to retry.
+func QALane(lane ILane, steps *Steps, runs IPausedRuns, lock IRunLock, now func() time.Time, next HandlerFunc) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		if req.Verb == VerbStatus && req.Phase != "qa" {
+			return PauseGuard(runs, lock, now, next)(ctx, req)
+		}
+		key := domain.IssueKey(req.Key)
+		run, err := runs.FindByKey(ctx, key)
+		if err != nil {
+			return Response{Code: CodeError, Error: err.Error()}
+		}
+		if run.Pause.Frozen() || run.Pause.SessionClosed() {
+			if refused, ok := refuse(ctx, runs, lock, key, now); ok { return refused }
+			return Response{Code: CodeError, Error: "the protected QA wait changed; retry the request"}
+		}
+		var statusResponse Response
+		if req.Verb == VerbStatus {
+			statusResponse = next(ctx, req)
+			if statusResponse.Code != CodeOK {
+				return statusResponse
+			}
+			run, err := runs.FindByKey(ctx, key)
+			if err != nil {
+				return Response{Code: CodeError, Error: err.Error()}
+			}
+			if run.Phase != "qa" {
+				return statusResponse
+			}
+		}
 		release, err := lane.Enter(ctx, key)
 		if errors.Is(err, usecase.ErrLaneBusy) {
 			return Response{Code: CodePaused, Error: fmt.Sprintf(
@@ -156,7 +217,7 @@ func QALane(lane ILane, steps *Steps, runs IPausedRuns, lock IRunLock, now func(
 		}
 		if req.Verb == VerbStatus {
 			defer release()
-			return next(ctx, req)
+			return statusResponse
 		}
 		stepCtx, done, ok := steps.track(ctx, key)
 		release()

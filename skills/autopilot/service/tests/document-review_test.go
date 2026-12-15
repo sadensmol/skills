@@ -39,6 +39,7 @@ const reviewedContent = "# A draft\n\nThe owner reviews this version.\n"
 
 type documentReviewGit struct {
 	head string
+	base string
 	files []string
 	merges []string
 	statuses []string
@@ -46,7 +47,7 @@ type documentReviewGit struct {
 }
 
 func (g *documentReviewGit) View(context.Context, string) (gh.PullRequest, error) {
-	return gh.PullRequest{State: "OPEN", HeadRefOID: g.head, Mergeable: "MERGEABLE"}, nil
+	return gh.PullRequest{State: "OPEN", HeadRefOID: g.head, BaseRefName: "main", BaseRefOID: g.base, Mergeable: "MERGEABLE"}, nil
 }
 
 func (g *documentReviewGit) Files(context.Context, string) ([]string, error) {
@@ -137,7 +138,7 @@ func (s *DocumentReviewTestSuite) newReviews() *usecase.DocumentReviews {
 			return "https://review.example", nil
 		},
 	}
-	if s.reviewConfig.Projects[0].Repos[0].Review.Mode == "local" { d.GH, d.Slots = nil, nil }
+	if s.reviewConfig.Projects[0].Repos[0].Review.Mode == "local" { d.Slots = nil }
 	return usecase.NewDocumentReviews(d)
 }
 
@@ -151,6 +152,9 @@ func (s *DocumentReviewTestSuite) localDraft(withImage bool) (string, string, []
 	s.fixture.git(s.base, "clone", "--quiet", strings.TrimSpace(string(origin)), checkout)
 	s.fixture.git(checkout, "checkout", "--quiet", s.reviewGit.head)
 	s.fixture.git(checkout, "remote", "remove", "origin")
+	base, err := exec.Command("git", "-C", checkout, "rev-parse", "refs/heads/main").Output()
+	s.Require().NoError(err)
+	s.reviewGit.base = strings.TrimSpace(string(base))
 	var picture []byte
 	if withImage {
 		img := image.NewRGBA(image.Rect(0, 0, 8, 4))
@@ -200,6 +204,326 @@ func (s *DocumentReviewTestSuite) nativeApprovalFiles(checkout, head string) use
 	s.Require().NoError(os.WriteFile(manifest, body, 0o600))
 	exit := 0
 	return usecase.AdoptLocalReviewData{Repo: prRepo, Binding: manifest, Result: result, ExitCode: &exit, Reason: "Owner approved the completed native review and explicitly requested publication"}
+}
+
+func (s *DocumentReviewTestSuite) localScopeBase() (string, string) {
+	checkout, _, picture := s.localDraft(true)
+	for file, body := range map[string][]byte{
+		"Projects.md": []byte("Existing projects.\n"),
+		"Skills.md": []byte("Existing skills.\n"),
+		"tests/maintenance_test.go": []byte("Existing maintenance test.\n"),
+		"content/other.md": []byte("# Another protected article\n"),
+		"shared/frame.jpg": picture,
+		reviewedArticle: []byte("# Existing article\n\n![Frame](/images/frame.jpg)\n![Shared](../shared/frame.jpg)\n"),
+	} {
+		s.Require().NoError(os.MkdirAll(filepath.Dir(filepath.Join(checkout, file)), 0o700))
+		s.Require().NoError(os.WriteFile(filepath.Join(checkout, file), body, 0o600))
+	}
+	baseline := s.commitLocalScope(checkout)
+	s.fixture.git(checkout, "update-ref", "refs/heads/main", baseline)
+	s.reviewGit.base = baseline
+	return checkout, baseline
+}
+
+func (s *DocumentReviewTestSuite) commitLocalScope(checkout string) string {
+	s.fixture.git(checkout, "add", "--all")
+	s.fixture.git(checkout, "commit", "--quiet", "-m", "review scope fixture change")
+	head, err := exec.Command("git", "-C", checkout, "rev-parse", "HEAD").Output()
+	s.Require().NoError(err)
+	s.reviewGit.head = strings.TrimSpace(string(head))
+	return s.reviewGit.head
+}
+
+func (s *DocumentReviewTestSuite) TestLocalPolicyClassifiesPinnedArticleAndAssetDiffs() {
+	for _, change := range []string{"maintenance edit", "adjacent directory", "maintenance rename", "article addition", "article edit", "article deletion", "rename out", "rename in", "mixed", "referenced root asset", "referenced relative asset", "article-local asset", "unreferenced root asset", "asset deletion", "asset rename out"} {
+		s.Run(change, func() {
+			child := &DocumentReviewTestSuite{statusBase: new(statusBase)}
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			checkout, _ := child.localScopeBase()
+			file, body := "Projects.md", "Updated maintenance.\n"
+			protected := true
+			switch change {
+			case "maintenance edit":
+				protected = false
+			case "adjacent directory":
+				file, protected = "content-other/article.md", false
+			case "maintenance rename":
+				child.fixture.git(checkout, "mv", "Projects.md", "Projects-renamed.md")
+				file, protected = "", false
+			case "article addition":
+				file = "content/new.md"
+			case "article edit":
+				file = reviewedArticle
+			case "article deletion":
+				child.fixture.git(checkout, "rm", reviewedArticle)
+				file = ""
+			case "rename out":
+				child.fixture.git(checkout, "mv", reviewedArticle, "Unprotected.md")
+				file = ""
+			case "rename in":
+				child.fixture.git(checkout, "mv", "Projects.md", "content/new.md")
+				file = ""
+			case "mixed":
+				child.Require().NoError(os.WriteFile(filepath.Join(checkout, reviewedArticle), []byte("Changed protected article.\n"), 0o600))
+			case "referenced root asset":
+				file = "static/images/frame.jpg"
+			case "referenced relative asset":
+				file = "shared/frame.jpg"
+			case "article-local asset":
+				file = "content/new-image.jpg"
+			case "unreferenced root asset":
+				file = "static/images/unreferenced.jpg"
+			case "asset deletion":
+				child.fixture.git(checkout, "rm", "static/images/frame.jpg")
+				file = ""
+			case "asset rename out":
+				child.fixture.git(checkout, "mv", "static/images/frame.jpg", "shared/moved.jpg")
+				file = ""
+			}
+			if file != "" {
+				child.Require().NoError(os.MkdirAll(filepath.Dir(filepath.Join(checkout, file)), 0o700))
+				child.Require().NoError(os.WriteFile(filepath.Join(checkout, file), []byte(body), 0o600))
+			}
+			head := child.commitLocalScope(checkout)
+
+			response := socket.NewLocalReviewHandler(child.reviews, true)(child.Ctx, socket.Request{Key: string(statusRunKey), Repo: prRepo, SHA: head})
+
+			if protected {
+				child.Equal(socket.CodeError, response.Code, response.Output)
+				child.Contains(response.Error, "approval")
+			} else {
+				child.Equal(socket.CodeOK, response.Code, response.Error)
+				child.Contains(response.Output, "publication check passed")
+			}
+		})
+	}
+}
+
+func (s *DocumentReviewTestSuite) TestLocalPolicyWrongFileAndUnreferencedAssetsCannotReuseApproval() {
+	for _, change := range []string{"another article", "unreferenced image", "later article content"} {
+		s.Run(change, func() {
+			child := &DocumentReviewTestSuite{statusBase: new(statusBase)}
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			checkout, baseline := child.localScopeBase()
+			_, err := child.reviews.StartLocal(child.Ctx, statusRunKey, usecase.LocalReviewData{Repo: prRepo, File: reviewedArticle, SHA: baseline})
+			child.Require().NoError(err)
+			child.decide("approved", "Approved only this article and its images.")
+			file := "content/other.md"
+			if change == "unreferenced image" {
+				file = "static/images/unused.jpg"
+			}
+			if change == "later article content" {
+				file = reviewedArticle
+			}
+			child.Require().NoError(os.WriteFile(filepath.Join(checkout, file), []byte("Not covered by the approved version.\n"), 0o600))
+			head := child.commitLocalScope(checkout)
+			child.Require().Error(child.reviews.RequireLocal(child.Ctx, statusRunKey, prRepo, head), "a new commit is not automatically adopted")
+			if change != "later article content" {
+				_, err = child.reviews.StartLocal(child.Ctx, statusRunKey, usecase.LocalReviewData{Repo: prRepo, File: reviewedArticle, SHA: head})
+				child.Require().NoError(err)
+				child.Require().ErrorContains(child.reviews.RequireLocal(child.Ctx, statusRunKey, prRepo, head), "does not cover")
+			} else {
+				child.Require().Error(child.reviews.RequireLocal(child.Ctx, statusRunKey, prRepo, baseline))
+			}
+		})
+	}
+}
+
+func (s *DocumentReviewTestSuite) TestLocalPolicyAssetOnlyChangeRequiresAndAcceptsCurrentOwnerReview() {
+	checkout, _ := s.localScopeBase()
+	imageFile := filepath.Join(checkout, "shared", "frame.jpg")
+	picture, err := os.ReadFile(imageFile)
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(imageFile, append(picture, '\n'), 0o600))
+	head := s.commitLocalScope(checkout)
+	s.Require().Error(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+	_, err = s.reviews.StartLocal(s.Ctx, statusRunKey, usecase.LocalReviewData{Repo: prRepo, File: reviewedArticle, SHA: head})
+	s.Require().NoError(err)
+	s.decide("approved", "Approve the changed referenced image in this article.")
+
+	s.Require().NoError(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+}
+
+func (s *DocumentReviewTestSuite) TestLocalPolicyNeverExemptsAnAlreadyApprovedAssetFromProtection() {
+	checkout, baseline := s.localScopeBase()
+	_, err := s.reviews.StartLocal(s.Ctx, statusRunKey, usecase.LocalReviewData{Repo: prRepo, File: reviewedArticle, SHA: baseline})
+	s.Require().NoError(err)
+	s.decide("approved", "This approval binds the article and both images.")
+	s.Require().NoError(os.WriteFile(filepath.Join(checkout, reviewedArticle), []byte("# Existing article\n<img src=\"../shared/frame.jpg\">\n"), 0o600))
+	newBase := s.commitLocalScope(checkout)
+	s.fixture.git(checkout, "update-ref", "refs/heads/main", newBase)
+	s.Require().NoError(os.WriteFile(filepath.Join(checkout, "shared", "frame.jpg"), []byte("Changed previously approved image."), 0o600))
+	head := s.commitLocalScope(checkout)
+
+	s.Require().Error(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+}
+
+func (s *DocumentReviewTestSuite) TestLocalPolicyUnknownScopeFailsClosed() {
+	for _, invalid := range []string{"missing base", "unknown PR base", "unrelated PR base", "different PR head", "invalid policy", "unsupported exact path", "empty local paths", "invalid asset root", "base ref advanced"} {
+		s.Run(invalid, func() {
+			child := &DocumentReviewTestSuite{statusBase: new(statusBase)}
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			checkout, baseline := child.localScopeBase()
+			child.Require().NoError(os.WriteFile(filepath.Join(checkout, "Projects.md"), []byte("Maintenance.\n"), 0o600))
+			head := child.commitLocalScope(checkout)
+			switch invalid {
+			case "missing base":
+				child.fixture.git(checkout, "update-ref", "-d", "refs/heads/main")
+			case "unknown PR base":
+				child.reviewGit.base = strings.Repeat("f", 40)
+			case "unrelated PR base":
+				tree, err := exec.Command("git", "-C", checkout, "rev-parse", fmt.Sprintf("%s^{tree}", baseline)).Output()
+				child.Require().NoError(err)
+				cmd := exec.Command("git", "-C", checkout, "commit-tree", strings.TrimSpace(string(tree)), "-m", "unrelated root")
+				cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
+				base, err := cmd.Output()
+				child.Require().NoError(err)
+				child.reviewGit.base = strings.TrimSpace(string(base))
+			case "different PR head":
+				child.reviewGit.head = baseline
+			case "invalid policy":
+				child.reviewConfig.Projects[0].Repos[0].Review.Paths = []string{"../content/"}
+			case "empty local paths":
+				child.reviewConfig.Projects[0].Repos[0].Review.Paths = nil
+			case "unsupported exact path":
+				child.reviewConfig.Projects[0].Repos[0].Review.Paths = []string{"content"}
+			case "invalid asset root":
+				child.reviewConfig.Projects[0].Repos[0].Review.AssetRoot = "../assets"
+			case "base ref advanced":
+				child.Require().NoError(os.WriteFile(filepath.Join(checkout, reviewedArticle), []byte("An unapproved article change.\n"), 0o600))
+				head = child.commitLocalScope(checkout)
+				child.fixture.git(checkout, "update-ref", "refs/heads/main", head)
+			}
+			child.reviews = child.newReviews()
+			run, err := child.runs.FindByKey(child.Ctx, statusRunKey)
+			child.Require().NoError(err)
+			if invalid == "missing base" || invalid == "invalid policy" || invalid == "empty local paths" || invalid == "unsupported exact path" || invalid == "invalid asset root" {
+				child.Require().Error(child.reviews.RequireLocal(child.Ctx, statusRunKey, prRepo, head))
+			} else {
+				child.Require().Error(child.reviews.Require(child.Ctx, run, domain.RunRepo{Repo: prRepo, PRURL: prURL}, head))
+			}
+		})
+	}
+}
+
+func (s *DocumentReviewTestSuite) TestLocalProtectedScopeNeedsApprovalBeforeNativePublicationAndAutoMerge() {
+	for _, harness := range []string{"claude", "opencode"} {
+		s.Run(harness, func() {
+			child := &DocumentReviewTestSuite{statusBase: new(statusBase)}
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			checkout, _ := child.localScopeBase()
+			article, err := os.ReadFile(filepath.Join(checkout, reviewedArticle))
+			child.Require().NoError(err)
+			child.Require().NoError(os.WriteFile(filepath.Join(checkout, reviewedArticle), []byte(fmt.Sprintf("%s\nA protected revision.\n", article)), 0o600))
+			head := child.commitLocalScope(checkout)
+			verdicts := repository.NewVerdict(child.DB)
+			child.Require().NoError(verdicts.Save(child.Ctx, domain.Verdict{IssueKey: statusRunKey, Repo: prRepo, SHA: head, Checks: []domain.CheckResult{{Name: "tests-pass", Status: domain.CheckPass}}}, child.Clock.Now()))
+			merger := usecase.NewPRMerge(usecase.PRMergeData{GH: child.reviewGit, Runs: child.runs, Slack: slackpost.NewPoster(child.slack.API()), Reviews: child.reviews, Verdicts: verdicts, Now: child.Clock.Now})
+			open := usecase.NewPROpen(usecase.PROpenData{Registry: child.reviewConfig, GH: child.reviewGit, Runs: child.runs, Reviews: child.reviews, Verdicts: verdicts, Guard: child.newAsk(), Slack: slackpost.NewPoster(child.slack.API()), Now: child.Clock.Now})
+			control := new(CLISuite)
+			control.SetT(s.T())
+			control.SetupTest()
+			defer control.TearDownTest()
+			mux := socket.NewMux()
+			mux.Register(socket.VerbLocalReviewCheck, socket.NewLocalReviewHandler(child.reviews, true))
+			mux.Register(socket.VerbPR, socket.NewPRHandler(open))
+			mux.Register(socket.VerbMerge, socket.NewMergeRequestHandler(merger))
+			control.start(mux)
+			env := map[string]string{"AUTOPILOT_SOCKET": control.sockPath, "AUTOPILOT_HARNESS": harness}
+			for _, args := range [][]string{{"local-review-check", string(statusRunKey), "--repo", prRepo, "--sha", head}, {"pr", string(statusRunKey), prURL}} {
+				code, _, errOut := control.cliRun(env, checkout, args...)
+				child.Require().Equal(1, code)
+				child.Contains(errOut, "approval")
+			}
+			child.Require().NoError(child.runs.SetPR(child.Ctx, statusRunKey, prRepo, prURL, child.Clock.Now()))
+			code, _, errOut := control.cliRun(env, control.workspace, "merge", string(statusRunKey), "--repo", prRepo, "--sha", head)
+			child.Require().Equal(1, code)
+			child.Contains(errOut, "approval")
+			registry := child.reviewConfig
+			registry.Projects[0].AutoMerge = true
+			child.Require().NoError(child.runs.SetPhase(child.Ctx, statusRunKey, "pr", child.Clock.Now()))
+			child.Require().NoError(child.runs.SetAutoMergeWanted(child.Ctx, statusRunKey, prRepo, head, child.Clock.Now()))
+			watch := usecase.NewPRWatch(usecase.PRWatchData{Registry: registry, GH: child.reviewGit, Runs: child.runs, Slack: slackpost.NewPoster(child.slack.API()), Waker: child.newWaker(), Reviews: child.reviews, Now: child.Clock.Now})
+			child.Require().Error(watch.Tick(child.Ctx))
+			child.Empty(child.reviewGit.merges)
+			_, err = child.reviews.StartLocal(child.Ctx, statusRunKey, usecase.LocalReviewData{Repo: prRepo, File: reviewedArticle, SHA: head})
+			child.Require().NoError(err)
+			child.decide("approved", "Approve this exact revision.")
+
+			code, _, errOut = control.cliRun(env, checkout, "local-review-check", string(statusRunKey), "--repo", prRepo, "--sha", head)
+			child.Require().Equal(0, code, errOut)
+			code, _, errOut = control.cliRun(env, checkout, "pr", string(statusRunKey), prURL)
+			child.Require().Equal(0, code, errOut)
+			code, _, errOut = control.cliRun(env, control.workspace, "merge", string(statusRunKey), "--repo", prRepo, "--sha", head)
+			child.Require().Equal(0, code, errOut)
+			child.Equal([]string{head}, child.reviewGit.merges)
+		})
+	}
+}
+
+func (s *DocumentReviewTestSuite) TestLocalMaintenanceRegistrationAndMergeShareScopeAndKeepTheTestSlot() {
+	for _, mode := range []string{"explicit native merge", "registration auto merge", "pending auto merge"} {
+		s.Run(mode, func() {
+			child := &DocumentReviewTestSuite{statusBase: new(statusBase)}
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			checkout, _ := child.localScopeBase()
+			child.Require().NoError(os.WriteFile(filepath.Join(checkout, "Projects.md"), []byte("Maintenance update.\n"), 0o600))
+			head := child.commitLocalScope(checkout)
+			slots := testslot.New(child.fixture.slots)
+			holder, claimed, err := slots.Claim(domain.TestSlot{Workspace: "acme", IssueKey: statusRunKey, Repo: prRepo, Dir: child.T().TempDir(), SHA: head})
+			child.Require().NoError(err)
+			child.Require().True(claimed)
+			defer func() { child.Require().NoError(slots.Release(holder.Workspace, holder.IssueKey, holder.Repo)) }()
+			verdicts := repository.NewVerdict(child.DB)
+			merger := usecase.NewPRMerge(usecase.PRMergeData{GH: child.reviewGit, Runs: child.runs, Slack: slackpost.NewPoster(child.slack.API()), Reviews: child.reviews, Verdicts: verdicts, Now: child.Clock.Now})
+			registry := child.reviewConfig
+			stops := new(testStops)
+			if mode != "explicit native merge" {
+				registry.Projects[0].AutoMerge = true
+				child.Require().NoError(verdicts.Save(child.Ctx, domain.Verdict{IssueKey: statusRunKey, Repo: prRepo, SHA: head, Checks: []domain.CheckResult{{Name: "tests-pass", Status: domain.CheckPass}}}, child.Clock.Now()))
+			}
+			openData := usecase.PROpenData{Registry: registry, GH: child.reviewGit, Runs: child.runs, Reviews: child.reviews, Verdicts: verdicts, Guard: child.newAsk(), Slack: slackpost.NewPoster(child.slack.API()), Tests: stops, Now: child.Clock.Now}
+			if mode == "registration auto merge" {
+				openData.Merger = merger
+			}
+			open := usecase.NewPROpen(openData)
+			response := socket.NewPRHandler(open)(child.Ctx, socket.Request{Key: string(statusRunKey), URL: prURL})
+			child.Require().Equal(socket.CodeOK, response.Code, response.Error)
+			if mode == "explicit native merge" {
+				request := socket.Request{Key: string(statusRunKey), Repo: prRepo, SHA: head}
+				response = socket.NewMergeRequestHandler(merger)(child.Ctx, request)
+				child.Require().Equal(socket.CodeError, response.Code, "review scope must not bypass the native gate requirement")
+				child.Require().NoError(verdicts.Save(child.Ctx, domain.Verdict{IssueKey: statusRunKey, Repo: prRepo, SHA: head, Checks: []domain.CheckResult{{Name: "tests-pass", Status: domain.CheckPass}}}, child.Clock.Now()))
+				response = socket.NewMergeRequestHandler(merger)(child.Ctx, request)
+				child.Require().Equal(socket.CodeOK, response.Code, response.Error)
+			}
+			if mode == "pending auto merge" {
+				child.Require().NoError(child.runs.SetPhase(child.Ctx, statusRunKey, "pr", child.Clock.Now()))
+				child.Require().NoError(child.runs.SetAutoMergeWanted(child.Ctx, statusRunKey, prRepo, head, child.Clock.Now()))
+				watch := usecase.NewPRWatch(usecase.PRWatchData{Registry: registry, GH: child.reviewGit, Runs: child.runs, Slack: slackpost.NewPoster(child.slack.API()), Waker: child.newWaker(), Reviews: child.reviews, Tests: stops, Now: child.Clock.Now})
+				child.Require().NoError(watch.Tick(child.Ctx))
+			}
+
+			child.Equal([]string{head}, child.reviewGit.merges)
+			current, held, err := slots.Current()
+			child.Require().NoError(err)
+			child.True(held)
+			child.Equal(holder, current)
+			child.Empty(stops.repos)
+			_, err = child.reviews.State(statusRunKey, prRepo)
+			child.Require().ErrorIs(err, domain.ErrNotFound)
+		})
+	}
 }
 
 func (s *DocumentReviewTestSuite) TestAdoptNativeApprovalWithoutReviewRestartOrLostEvidence() {
@@ -314,6 +638,53 @@ func (s *DocumentReviewTestSuite) TestLocalReviewNeedsNoPRGitHubRemoteOrTestSlot
 	s.Require().NoError(err)
 	s.Equal(record.ID, again.ID)
 	s.Equal(posts+1, len(s.slack.Posts()))
+}
+
+func (s *DocumentReviewTestSuite) TestLocalPolicyMaintenancePRRegistersThroughBothNativeHarnessFlows() {
+	for _, harness := range []string{"claude", "opencode"} {
+		s.Run(harness, func() {
+			child := &DocumentReviewTestSuite{statusBase: new(statusBase)}
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			checkout, baseline, _ := child.localDraft(false)
+			child.fixture.git(checkout, "update-ref", "refs/heads/main", baseline)
+			child.reviewGit.base = baseline
+			for _, file := range []string{"Projects.md", "Skills.md", "tests/maintenance_test.go"} {
+				child.Require().NoError(os.MkdirAll(filepath.Dir(filepath.Join(checkout, file)), 0o700))
+				child.Require().NoError(os.WriteFile(filepath.Join(checkout, file), []byte("Maintenance content.\n"), 0o600))
+			}
+			child.fixture.git(checkout, "add", "Projects.md", "Skills.md", "tests/maintenance_test.go")
+			child.fixture.git(checkout, "commit", "--quiet", "-m", "maintenance outside protected article scope")
+			head, err := exec.Command("git", "-C", checkout, "rev-parse", "HEAD").Output()
+			child.Require().NoError(err)
+			child.reviewGit.head = strings.TrimSpace(string(head))
+			verdicts := repository.NewVerdict(child.DB)
+			child.Require().NoError(verdicts.Save(child.Ctx, domain.Verdict{IssueKey: statusRunKey, Repo: prRepo, SHA: child.reviewGit.head, Checks: []domain.CheckResult{{Name: "tests-pass", Status: domain.CheckPass}}}, child.Clock.Now()))
+			open := usecase.NewPROpen(usecase.PROpenData{
+				Registry: child.reviewConfig, GH: child.reviewGit, Runs: child.runs, Reviews: child.reviews,
+				Verdicts: verdicts, Guard: child.newAsk(), Slack: slackpost.NewPoster(child.slack.API()), Now: child.Clock.Now,
+			})
+			control := new(CLISuite)
+			control.SetT(s.T())
+			control.SetupTest()
+			defer control.TearDownTest()
+			mux := socket.NewMux()
+			mux.Register(socket.VerbPR, socket.NewPRHandler(open))
+			control.start(mux)
+
+			code, _, errOut := control.cliRun(map[string]string{"AUTOPILOT_SOCKET": control.sockPath, "AUTOPILOT_HARNESS": harness}, checkout, "pr", string(statusRunKey), prURL)
+
+			child.Require().Equal(0, code, errOut)
+			repos, err := child.runs.Repos(child.Ctx, statusRunKey)
+			child.Require().NoError(err)
+			child.Require().Len(repos, 1)
+			child.Equal(prURL, repos[0].PRURL)
+			child.Equal("open", repos[0].Watch.State)
+			_, err = child.reviews.State(statusRunKey, prRepo)
+			child.Require().ErrorIs(err, domain.ErrNotFound, "maintenance must not fabricate an article approval")
+		})
+	}
 }
 
 func (s *DocumentReviewTestSuite) TestLocalPolicyPreventsLegacyReviewFromUpdatingGitHub() {
@@ -456,10 +827,19 @@ func (s *DocumentReviewTestSuite) decide(decision, feedback string) {
 	s.Require().NoError(err)
 	s.Require().NoError(resp.Body.Close())
 	s.Equal(http.StatusOK, resp.StatusCode)
-	s.Require().Eventually(func() bool {
+	settled := s.Eventually(func() bool {
 		r, err := s.reviews.State(statusRunKey, prRepo)
 		return err == nil && r.Decision != "open" && r.Decision != "starting"
 	}, 5*time.Second, 10*time.Millisecond)
+	if !settled {
+		record, err := s.reviews.State(statusRunKey, prRepo)
+		s.T().Logf("review state read error: %v; decision=%s", err, record.Decision)
+		for _, name := range []string{"process.log", "result.json", "review.json"} {
+			body, err := os.ReadFile(filepath.Join(record.Dir, name))
+			s.T().Logf("%s: %s (read error: %v)", name, body, err)
+		}
+		s.Require().True(settled)
+	}
 }
 
 func (s *DocumentReviewTestSuite) TestApprovalIsRequiredAndBindsToExactPreviewPathAndHead() {
@@ -942,7 +1322,7 @@ func TestDocumentReviewProcess(t *testing.T) {
 			decisions <- outcome
 		})
 	}
-	server := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", port), Handler: mux}
+	server := &http.Server{Addr: fmt.Sprintf("127.0.0.1:%d", port), Handler: mux, ReadHeaderTimeout: time.Second}
 	go server.ListenAndServe()
 	outcome := <-decisions
 	body, _ := json.Marshal(outcome)

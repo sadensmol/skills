@@ -12,7 +12,7 @@ import (
 )
 
 const runColumns = `issue_key, product, channel_id, request_ts, thread_ts, card_ts, session_id, agent_session, worktree_base,
-phase, previous_phase, last_post_at, ended_at, created_at, pause, pause_hit, paused_pids, priority`
+phase, previous_phase, last_post_at, ended_at, created_at, pause, pause_hit, paused_pids, priority, issue_created_at`
 
 type Run struct {
 	db *sql.DB
@@ -26,10 +26,11 @@ func NewRun(db *sql.DB) *Run {
 func (r *Run) Create(ctx context.Context, run domain.Run, now time.Time) (domain.Run, error) {
 	_, err := r.db.ExecContext(ctx, `
 INSERT INTO run (issue_key, product, channel_id, request_ts, thread_ts, card_ts, session_id, worktree_base,
-    phase, previous_phase, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    phase, previous_phase, created_at, updated_at, issue_created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		run.IssueKey, run.Product, run.ChannelID, run.RequestTS, run.ThreadTS, run.CardTS, run.SessionID, run.WorktreeBase,
-		run.Phase, run.PreviousPhase, formatTime(now), formatTime(now))
+		run.Phase, run.PreviousPhase, formatTime(now), formatTime(now),
+		sql.NullString{String: run.IssueCreatedAt.UTC().Format(time.RFC3339Nano), Valid: !run.IssueCreatedAt.IsZero()})
 	if isUniqueViolation(err) {
 		return domain.Run{}, fmt.Errorf("run %s in channel %s at %s: %w", run.IssueKey, run.ChannelID, run.RequestTS, domain.ErrAlreadyExists)
 	}
@@ -114,6 +115,14 @@ func (r *Run) SetPriority(ctx context.Context, key domain.IssueKey, priority dom
 	return r.exec(ctx, key, `UPDATE run SET priority = ?, updated_at = ? WHERE issue_key = ?`, priority, formatTime(now), key)
 }
 
+func (r *Run) SetIssueCreatedAt(ctx context.Context, key domain.IssueKey, createdAt, now time.Time) error {
+	if createdAt.IsZero() {
+		return errors.New("tracker issue creation time is unknown")
+	}
+	return r.exec(ctx, key, `UPDATE run SET issue_created_at = ?, updated_at = ? WHERE issue_key = ?`,
+		createdAt.UTC().Format(time.RFC3339Nano), formatTime(now), key)
+}
+
 // SetPause stores how the resource watch holds the run. PauseNone clears the hit and the stopped processes too.
 func (r *Run) SetPause(ctx context.Context, key domain.IssueKey, pause domain.Pause, pids []int, now time.Time) error {
 	if pids == nil {
@@ -165,9 +174,13 @@ func (r *Run) Reopen(ctx context.Context, key domain.IssueKey, phase domain.Phas
 		return fmt.Errorf("cannot reopen run %s: %w", key, err)
 	}
 	defer tx.Rollback() //nolint:errcheck // a no-op after the commit
+	var generations int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM fixture_generation WHERE issue_key = ?`, key).Scan(&generations); err != nil { return fmt.Errorf("cannot check fixture history before reopening: %w", err) }
+	if generations != 0 { return errors.New("cannot reopen a run with immutable fixture generations") }
 	res, err := tx.ExecContext(ctx, `
 UPDATE run SET ended_at = NULL, phase = ?, previous_phase = '', card_ts = '', session_id = '', worktree_base = '',
-    agent_session = '', pause = '', pause_hit = 0, paused_pids = '[]', last_post_at = NULL, updated_at = ?
+    agent_session = '', pause = '', pause_hit = 0, paused_pids = '[]', last_post_at = NULL,
+    cards_reconciled_at = NULL, cards_reconciliation_requested_at = NULL, updated_at = ?
 WHERE issue_key = ?`, phase, formatTime(now), key)
 	if err != nil {
 		return fmt.Errorf("cannot reopen run %s: %w", key, err)
@@ -187,7 +200,10 @@ WHERE issue_key = ?`, phase, formatTime(now), key)
 }
 
 func (r *Run) End(ctx context.Context, key domain.IssueKey, now time.Time) error {
-	return r.exec(ctx, key, `UPDATE run SET ended_at = ?, updated_at = ? WHERE issue_key = ?`, formatTime(now), formatTime(now), key)
+	return r.exec(ctx, key, `UPDATE run SET
+cards_reconciliation_requested_at = CASE WHEN ended_at IS NULL THEN ? ELSE cards_reconciliation_requested_at END,
+cards_reconciled_at = CASE WHEN ended_at IS NULL THEN NULL ELSE cards_reconciled_at END,
+ended_at = ?, updated_at = ? WHERE issue_key = ?`, formatTime(now), formatTime(now), formatTime(now), key)
 }
 
 // IncLoop adds one to the loop's count and returns the new count.
@@ -236,6 +252,9 @@ func (r *Run) Loops(ctx context.Context, key domain.IssueKey) (map[domain.Loop]i
 
 // SetRedBase stores the red proof of one repo; a second red proof for the same repo replaces the first.
 func (r *Run) SetRedBase(ctx context.Context, key domain.IssueKey, red domain.RedBase, now time.Time) error {
+	var generations int
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM fixture_generation WHERE issue_key = ? AND repo = ?`, key, red.Repo).Scan(&generations); err != nil { return fmt.Errorf("cannot check fixture proof mode: %w", err) }
+	if generations != 0 { return errors.New("fixture generations require their explicit acceptance command") }
 	lists := make([]string, 4)
 	for i, list := range []any{red.TestIDs, red.QAFiles, red.CriteriaTests, red.ReProofs} {
 		encoded, err := encodeList(list)
@@ -445,6 +464,18 @@ FROM run_repo WHERE issue_key = ? ORDER BY repo`, key)
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("cannot list repos of run %s: %w", key, err)
 	}
+	rows.Close()
+	for i := range repos {
+		generation, err := NewFixture(r.db).Latest(ctx, key, repos[i].Repo)
+		if err != nil { return nil, err }
+		if generation.ID == "" { continue }
+		repos[i].Fixture = &generation
+		proof := generation.Proof
+		if proof.TestsSHA == "" { proof = generation.Predecessor }
+		repos[i].RedBaseSHA, repos[i].RedTestsSHA = proof.BaseSHA, proof.TestsSHA
+		repos[i].RedTestIDs, repos[i].RedQAFiles = proof.TestIDs, proof.QAFiles
+		repos[i].RedCriteriaTests, repos[i].RedReProofs = proof.CriteriaTests, proof.ReProofs
+	}
 	return repos, nil
 }
 
@@ -462,11 +493,11 @@ type rowScanner interface {
 
 func scanRun(row rowScanner) (domain.Run, error) {
 	var run domain.Run
-	var lastPostAt, endedAt sql.NullString
+	var lastPostAt, endedAt, issueCreatedAt sql.NullString
 	var createdAt, pausedPIDs string
 	err := row.Scan(&run.IssueKey, &run.Product, &run.ChannelID, &run.RequestTS, &run.ThreadTS, &run.CardTS, &run.SessionID,
 		&run.AgentSession, &run.WorktreeBase,&run.Phase, &run.PreviousPhase, &lastPostAt, &endedAt, &createdAt,
-		&run.Pause, &run.PauseHit, &pausedPIDs, &run.Priority)
+		&run.Pause, &run.PauseHit, &pausedPIDs, &run.Priority, &issueCreatedAt)
 	if err != nil {
 		return domain.Run{}, err
 	}
@@ -483,6 +514,9 @@ func scanRun(row rowScanner) (domain.Run, error) {
 		return domain.Run{}, err
 	}
 	if run.CreatedAt, err = parseTime(createdAt); err != nil {
+		return domain.Run{}, err
+	}
+	if run.IssueCreatedAt, err = parseOptionalTime(issueCreatedAt); err != nil {
 		return domain.Run{}, err
 	}
 	return run, nil

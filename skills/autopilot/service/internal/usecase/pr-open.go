@@ -51,6 +51,7 @@ type IPROpenSlack interface {
 }
 
 type PROpenData struct {
+	FixtureCheck func(context.Context, domain.IssueKey, string, string) error
 	// Registry names the repos a PR may belong to.
 	Registry config.Registry
 	GH       IPROpenGit
@@ -101,11 +102,23 @@ func (p *PROpen) Open(ctx context.Context, key domain.IssueKey, rawURL string) e
 		return fmt.Errorf("repo %s is not a repo of product %s", ref.Repo, run.Product)
 	}
 	if p.d.Reviews != nil {
-		if err := p.d.Reviews.RequirePublication(ctx, run, ref.Repo); err != nil { return err }
+		if err := p.d.Reviews.RequirePublication(ctx, run, ref.Repo); err != nil {
+			return err
+		}
 	}
 	pr, err := p.d.GH.View(ctx, prURL)
 	if err != nil {
 		return fmt.Errorf("cannot read the PR %s: %w", prURL, err)
+	}
+	if p.d.FixtureCheck != nil {
+		if err := p.d.FixtureCheck(ctx, key, ref.Repo, pr.HeadRefOID); err != nil { return err }
+	}
+	if p.d.Reviews != nil {
+		if configured, ok := project.Repo(ref.Repo); ok && configured.Review.Mode == "local" {
+			if err := p.d.Reviews.Require(ctx, run, domain.RunRepo{Repo: ref.Repo, PRURL: prURL}, pr.HeadRefOID); err != nil {
+				return err
+			}
+		}
 	}
 	now := p.d.Now()
 	if err := p.d.Runs.SetPR(ctx, key, ref.Repo, prURL, now); err != nil {
@@ -213,8 +226,25 @@ func (p *PROpen) Reworked(ctx context.Context, key domain.IssueKey, rawURL, summ
 	if i < 0 {
 		return fmt.Errorf("%s is not a PR of run %s: register it with autopilot pr first", ref.URL(), key)
 	}
+	if p.d.FixtureCheck != nil {
+		pr, err := p.d.GH.View(ctx, ref.URL())
+		if err != nil { return fmt.Errorf("cannot verify fixture rework head: %w", err) }
+		if err := p.d.FixtureCheck(ctx, key, ref.Repo, pr.HeadRefOID); err != nil { return err }
+	}
 	if p.d.Reviews != nil {
-		if err := p.d.Reviews.RequirePublication(ctx, run, ref.Repo); err != nil { return err }
+		project, err := runProject(p.d.Registry, run)
+		if err != nil {
+			return err
+		}
+		if configured, ok := project.Repo(ref.Repo); ok && configured.Review.Mode == "local" {
+			pr, err := p.d.GH.View(ctx, ref.URL())
+			if err != nil {
+				return fmt.Errorf("cannot read revised publication scope: %w", err)
+			}
+			if err := p.d.Reviews.Require(ctx, run, repos[i], pr.HeadRefOID); err != nil {
+				return err
+			}
+		}
 	}
 	verdict, err := p.d.Verdicts.Latest(ctx, key, ref.Repo)
 	if err != nil && !errors.Is(err, domain.ErrNotFound) {

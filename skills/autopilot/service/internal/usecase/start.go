@@ -113,6 +113,7 @@ type IStartSlack interface {
 type IStartRuns interface {
 	SetSession(ctx context.Context, key domain.IssueKey, sessionID, worktreeBase string, now time.Time) error
 	SetAgentSession(ctx context.Context, key domain.IssueKey, agentSession string, now time.Time) error
+	SetIssueCreatedAt(ctx context.Context, key domain.IssueKey, createdAt, now time.Time) error
 	ListActive(ctx context.Context) ([]domain.Run, error)
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
 }
@@ -147,8 +148,10 @@ type ISessions interface {
 }
 
 type RunStarterData struct {
+	FixtureBranch func(context.Context, domain.IssueKey, string) (string, error)
 	WorkspaceFolder string
 	Registry        config.Registry
+	Projects        IControlProjects
 	RepoPath        func(repo string) string
 	AgtermWorkspace string
 	// OwnerID is the Slack user id that a stuck run asks for help.
@@ -187,6 +190,7 @@ type RunStarter struct {
 }
 
 func NewRunStarter(d RunStarterData) *RunStarter {
+	if d.Projects == nil { d.Projects = config.NewProjectStore(d.Registry) }
 	return &RunStarter{d: d}
 }
 
@@ -235,12 +239,27 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	if err != nil {
 		return fmt.Errorf("cannot read issue %s: %w", run.IssueKey, err)
 	}
+	if run.IssueCreatedAt.IsZero() {
+		if issue.Key != string(run.IssueKey) || issue.CreatedAt.IsZero() {
+			log.Warn().Ctx(ctx).Msgf("tracker creation date of issue %s is missing or mismatched; remains unknown for refresh", run.IssueKey)
+		} else {
+			if err := s.d.Runs.SetIssueCreatedAt(ctx, run.IssueKey, issue.CreatedAt, s.d.Now()); err != nil {
+				return fmt.Errorf("cannot store tracker creation date of run %s: %w", run.IssueKey, err)
+			}
+			run.IssueCreatedAt = issue.CreatedAt
+		}
+	}
 	if issue.Branch == "" {
 		return fmt.Errorf("issue %s has no branch name", run.IssueKey)
 	}
 	base := filepath.Join(s.d.WorkspaceFolder, domain.RunsFolder, string(run.IssueKey))
 	for _, repo := range product.Repos {
 		w := madeWorktree{repo: s.d.RepoPath(repo.Name), dir: filepath.Join(base, repo.Name), branch: issue.Branch}
+		if s.d.FixtureBranch != nil {
+			branch, err := s.d.FixtureBranch(ctx, run.IssueKey, repo.Name)
+			if err != nil { return fmt.Errorf("cannot restore fixture generation branch: %w", err) }
+			if branch != "" { w.branch = branch }
+		}
 		added, err := s.d.Worktrees.AddWorktree(ctx, git.AddWorktreeData{
 			Repo: w.repo, Dir: w.dir, Branch: w.branch, DefaultBranch: repo.DefaultBranch,
 		})
@@ -453,6 +472,7 @@ func (s *RunStarter) ReviveStuck(ctx context.Context, products map[string]config
 			log.Error().Ctx(ctx).Err(err).Msg("cannot list the runs to revive")
 			return
 		}
+		slices.SortStableFunc(runs, runOrder(runs, s.d.Projects))
 		s.closeForeign(ctx, runs)
 		for _, run := range runs {
 			// a paused run gets its session and its resume line only when the pause ends: a line now would wake it into

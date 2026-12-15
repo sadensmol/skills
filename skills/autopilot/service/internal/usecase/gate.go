@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +13,9 @@ import (
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/engine"
 	"github.com/sadensmol/autopilot/internal/gate"
+	"github.com/sadensmol/autopilot/internal/git"
+	"github.com/sadensmol/autopilot/internal/repository"
+	"github.com/sadensmol/autopilot/internal/transcript"
 )
 
 const qaPhase = "qa"
@@ -25,9 +29,16 @@ type IGateRuns interface {
 
 type IVerdicts interface {
 	Save(ctx context.Context, verdict domain.Verdict, now time.Time) error
+	Latest(ctx context.Context, key domain.IssueKey, repo string) (domain.Verdict, error)
 }
 
 type GateData struct {
+	OwnerAsks interface { Find(context.Context, domain.AskID) (domain.Ask, error) }
+	Fixtures *repository.Fixture
+	FixtureGit *git.Git
+	Review func(context.Context, transcript.ReviewData) (domain.NativeAudit, error)
+	Guard IRunGuard
+	Audits func(context.Context, transcript.AuditData) ([]domain.NativeAudit, error)
 	Registry config.Registry
 	Runs     IGateRuns
 	Verdicts IVerdicts
@@ -65,6 +76,9 @@ func (g *Gate) Red(ctx context.Context, key domain.IssueKey, repo, sha string) (
 		return domain.RedBase{}, err
 	}
 	defer release()
+	repos, err := g.d.Runs.Repos(ctx, key)
+	if err != nil { return domain.RedBase{}, err }
+	for _, r := range repos { if r.Repo == repo && r.Fixture != nil { return domain.RedBase{}, fmt.Errorf("%w: fixture generations cannot switch to ordinary red proof", gate.ErrRefused) } }
 	previous, err := g.previousProof(ctx, t.run, repo)
 	if err != nil {
 		return domain.RedBase{}, err
@@ -123,25 +137,69 @@ func (g *Gate) Run(ctx context.Context, key domain.IssueKey, repo, sha string) (
 		return domain.Verdict{}, err
 	}
 	var red domain.RedBase
+	var generation domain.FixtureGeneration
 	for _, r := range repos {
 		if r.Repo == repo {
 			red = redProof(r)
+			if r.Fixture != nil {
+				generation = *r.Fixture
+				if generation.Stage != "accepted" && generation.Stage != "gated" { return domain.Verdict{}, fmt.Errorf("%w: generation requires fresh acceptance before its gate", gate.ErrRefused) }
+				if _, _, err := g.fixtureGeneration(ctx, key, repo, generation.ID); err != nil { return domain.Verdict{}, err }
+			}
 		}
 	}
+	policySeal, err := g.scopeGateSeal(ctx, t, red)
+	if err != nil { return domain.Verdict{}, err }
+	for _, claim := range red.CriteriaTests {
+		if claim.Fixture == nil { continue }
+		checkpoint := claim.Fixture
+		var reports []string
+		for _, audit := range checkpoint.Audits { reports = append(reports, audit.Report) }
+		audits, _, err := g.fixtureAudits(ctx, fixtureAuditsData{run: t.run, binding: checkpoint.Binding, reports: reports, after:generation.Rejection.CompletedAt})
+		if err != nil { return domain.Verdict{}, err }
+		if !reflect.DeepEqual(audits, checkpoint.Audits) { return domain.Verdict{}, fmt.Errorf("%w: fixture native audits changed after acceptance", gate.ErrRefused) }
+	}
+	out := filepath.Join(engine.RunFolder(t.run.WorktreeBase), "gate", repo)
+	if generation.ID != "" { out = filepath.Join(out, "generations", generation.ID, fmt.Sprintf("attempt-%d", generation.Revision)) }
 	result, err := g.d.Checker.Run(ctx, gate.RunData{
 		Checkout: t.checkout, SHA: sha, RunBase: t.run.WorktreeBase, DefaultBranch: t.repo.DefaultBranch,
 		Overrides: t.repo.ProfileOverrides, ManualQA: t.repo.Test.Enabled(), Red: red, OtherCheckouts: t.others,
-		Out: filepath.Join(engine.RunFolder(t.run.WorktreeBase), "gate", repo),
+		Out: out,
 	})
 	if err != nil {
 		return domain.Verdict{}, fmt.Errorf("cannot run the gate for %s in run %s: %w", repo, key, err)
 	}
+	for _, claim := range red.CriteriaTests {
+		if claim.Fixture == nil { continue }
+		checkpoint := claim.Fixture
+		var reports []string
+		for _, audit := range checkpoint.Audits { reports = append(reports, audit.Report) }
+		audits, _, err := g.fixtureAudits(ctx, fixtureAuditsData{run: t.run, binding: checkpoint.Binding, reports: reports, after:generation.Rejection.CompletedAt})
+		if err != nil { return domain.Verdict{}, err }
+		if !reflect.DeepEqual(audits, checkpoint.Audits) { return domain.Verdict{}, fmt.Errorf("%w: native audits changed during the gate", gate.ErrRefused) }
+		binding, err := g.d.Checker.FixtureBinding(ctx, gate.FixtureData{RedData: gate.RedData{Checkout: t.checkout, SHA: sha, RunBase: t.run.WorktreeBase, DefaultBranch: t.repo.DefaultBranch, Overrides: t.repo.ProfileOverrides}, Before: checkpoint.Binding.Before, Generation:checkpoint.Generation})
+		if err != nil { return domain.Verdict{}, err }
+		if !reflect.DeepEqual(binding, checkpoint.Binding) { return domain.Verdict{}, fmt.Errorf("%w: fixture inputs changed during the gate", gate.ErrRefused) }
+	}
+	currentPolicySeal, err := g.scopeGateSeal(ctx, t, red)
+	if err != nil { return domain.Verdict{}, err }
+	if currentPolicySeal != policySeal { return domain.Verdict{}, fmt.Errorf("%w: corrected policy changed during the gate", gate.ErrRefused) }
 	now := g.d.Now()
 	verdict := domain.Verdict{
 		IssueKey: key, Repo: repo, SHA: result.SHA, Checks: result.Checks, Manual: result.Manual, RedReProofs: red.ReProofs, CreatedAt: now,
 	}
 	if err := g.d.Verdicts.Save(ctx, verdict, now); err != nil {
 		return domain.Verdict{}, err
+	}
+	if generation.ID != "" {
+		if err := g.fixtureHistory(ctx, t.run, repo, generation); err != nil { return domain.Verdict{}, err }
+		if g.d.Guard!=nil { defer g.d.Guard.LockRun(key)() }
+		current,err:=g.target(ctx,key,repo)
+		if err!=nil { return domain.Verdict{},err }
+		if err:=ctx.Err();err!=nil { return domain.Verdict{},fmt.Errorf("fixture gate stopped before storage: %w",err) }
+		if !t.run.FixtureCompletionMatches(current.run,domain.QAStepActive(ctx,key)) { return domain.Verdict{},fmt.Errorf("%w: fixture run changed before gate storage",gate.ErrRefused) }
+		generation.Stage, generation.Gate = "gated", verdict
+		if _, err := g.d.Fixtures.Append(ctx, repository.AppendFixtureData{Run:current.run, Repo:repo, Expected:generation.Revision, Next:generation, Now:now}); err != nil { return domain.Verdict{}, fmt.Errorf("cannot store fixture generation gate: %w", err) }
 	}
 	return verdict, nil
 }

@@ -2,6 +2,7 @@ package socket
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/usecase"
 )
 
 // IPausedRuns reads the pause of a run and records a refused step.
@@ -23,6 +25,25 @@ var stepPhases = []string{"planning", "implementing", "qa", "review"}
 // IRunLock holds the lock of one run.
 type IRunLock interface {
 	LockRun(key domain.IssueKey) func()
+}
+
+type IPlanningStatus interface {
+	MovePlanning(ctx context.Context, key domain.IssueKey) error
+}
+
+func PlanningStatus(planning IPlanningStatus, next HandlerFunc) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		if req.Verb != VerbStatus || req.Phase != "planning" {
+			return next(ctx, req)
+		}
+		if err := planning.MovePlanning(ctx, domain.IssueKey(req.Key)); err != nil {
+			if errors.Is(err, usecase.ErrLaneBusy) {
+				return Response{Code: CodePaused, Error: err.Error()}
+			}
+			return Response{Code: CodeError, Error: err.Error()}
+		}
+		return Response{}
+	}
 }
 
 // PauseGuard refuses the next step of a paused run with CodePaused: a red proof, a gate, or a move into a work

@@ -3,23 +3,36 @@ package tests_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/suite"
 
 	"github.com/sadensmol/autopilot/internal/config"
+	"github.com/sadensmol/autopilot/internal/controller/cli"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/engine"
 	"github.com/sadensmol/autopilot/internal/gate"
+	"github.com/sadensmol/autopilot/internal/gate/profile"
+	"github.com/sadensmol/autopilot/internal/gh"
+	"github.com/sadensmol/autopilot/internal/git"
+	"github.com/sadensmol/autopilot/internal/linear"
+	"github.com/sadensmol/autopilot/internal/proc"
 	"github.com/sadensmol/autopilot/internal/repository"
+	"github.com/sadensmol/autopilot/internal/slackpost"
+	"github.com/sadensmol/autopilot/internal/testslot"
+	"github.com/sadensmol/autopilot/internal/transcript"
 	"github.com/sadensmol/autopilot/internal/usecase"
 	"github.com/sadensmol/autopilot/tests"
 )
@@ -245,6 +258,101 @@ func (s *GateTestSuite) TestGate_PassBindsToTheHeadSHA() {
 	s.Equal(verdict.Manual, stored.Manual)
 	s.Equal([]string{s.mainSHA}, s.stub.CompareRefs())
 	s.Equal([][]string{{".stub/coverage.xml", ".stub/diff-cover.json", ".stub/mutation.json", "src/add.txt", addTestFile}}, s.stub.MutationFiles())
+}
+
+type planningSampler struct{}
+
+func (planningSampler) Sample(context.Context) (domain.Resources, error) {
+	return domain.Resources{MemTotal: 10 << 30, MemAvailable: 6 << 30, Load1: 8, CPUs: 4}, nil
+}
+
+func (s *GateTestSuite) TestNativeCompletedGateReturnsToPlanningForTheNextRepo() {
+	head := s.provenRed(nil)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	verdict := s.runGate(head)
+	s.Require().True(verdict.Passed(), "%+v", verdict.Checks)
+	proofs, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	verdicts, err := s.verdicts.List(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	for _, loop := range []domain.Loop{domain.LoopGate, domain.LoopReview, domain.LoopPR} {
+		_, err := s.runs.IncLoop(s.Ctx, gateKey, loop, s.Clock.Now())
+		s.Require().NoError(err)
+	}
+	tracker := tests.NewFakeLinear(s.T())
+	tracker.On("IssueByKey", func(map[string]any) tests.LinearReply {
+		return tests.LinearReply{Data: map[string]any{"issue": map[string]any{"id": "issue", "state": map[string]any{"name": "In QA"}}}}
+	})
+	tracker.On("TeamByKey", func(map[string]any) tests.LinearReply {
+		return tests.LinearReply{Data: map[string]any{"teams": map[string]any{"nodes": []map[string]any{{"id": "team", "key": "ACM"}}}}}
+	})
+	tracker.On("WorkflowStates", func(map[string]any) tests.LinearReply {
+		return tests.LinearReply{Data: map[string]any{"workflowStates": map[string]any{"nodes": []map[string]any{
+			{"id": "planning", "name": "Planning"}, {"id": "qa", "name": "In QA"},
+		}, "pageInfo": map[string]any{"hasNextPage": false}}}}
+	})
+	tracker.On("SetState", func(map[string]any) tests.LinearReply {
+		return tests.LinearReply{Data: map[string]any{"issueUpdate": map[string]any{"success": true}}}
+	})
+	registry := s.registry
+	registry.Linear.Statuses = map[string]string{"planning": "Planning", "qa": "In QA"}
+	guard := usecase.NewAsk(usecase.AskData{})
+	status := usecase.NewStatus(usecase.StatusData{
+		Registry: registry, Runs: s.runs, Asks: repository.NewAsk(s.DB), Guard: guard,
+		Linear: linear.NewClient(tracker.URL(), "unused", nil), Now: s.Clock.Now,
+	})
+	steps := socket.NewSteps()
+	watch := usecase.NewResourceWatch(usecase.ResourceWatchData{
+		Limits: domain.ResourceLimits{MemoryCriticalPercent: 5, MemoryHighPercent: 12},
+		Runs: s.runs, Status: status, Guard: guard, Steps: steps, Sampler: planningSampler{},
+		Processes: proc.New(), Projects: config.NewProjectStore(registry), Tests: testslot.New(s.T().TempDir()), Now: s.Clock.Now,
+	})
+	mux := socket.NewMux()
+	mux.Register(socket.VerbStatus, socket.PlanningStatus(watch, socket.PauseGuard(s.runs, guard, s.Clock.Now,
+		socket.QALane(watch, steps, s.runs, guard, s.Clock.Now, socket.NewStatusHandler(status)))))
+	path := filepath.Join(s.root, "planning.sock")
+	server, err := socket.NewServer(path, mux)
+	s.Require().NoError(err)
+	ctx, cancel := context.WithCancel(s.Ctx)
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(ctx) }()
+	defer func() { cancel(); s.Require().NoError(<-done) }()
+	for _, harness := range []string{"claude", "opencode"} {
+		s.Run(harness, func() {
+			s.Require().NoError(status.Move(s.Ctx, gateKey, "qa"))
+			before, err := s.runs.FindByKey(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Require().Equal(domain.PauseNone, before.Pause)
+			s.Require().Empty(steps.Running())
+			var out, errOut bytes.Buffer
+
+			code := cli.Run([]string{"status", string(gateKey), "planning"}, cli.Env{
+				Getenv: func(name string) string {
+					if name == "AUTOPILOT_SOCKET" { return path }
+					if name == "AUTOPILOT_HARNESS" { return harness }
+					return ""
+				},
+				Getwd: func() (string, error) { return s.base, nil },
+			}, &out, &errOut)
+
+			s.Require().Equal(cli.ExitOK, code, errOut.String())
+			after, err := s.runs.FindByKey(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(domain.Phase("planning"), after.Phase)
+			s.Equal(domain.Phase("qa"), after.PreviousPhase)
+			s.Equal(domain.PauseNone, after.Pause)
+			s.Equal(before.SessionID, after.SessionID)
+			storedProofs, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(proofs, storedProofs)
+			storedVerdicts, err := s.verdicts.List(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(verdicts, storedVerdicts)
+			loops, err := s.runs.Loops(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(map[domain.Loop]int{domain.LoopGate: 1, domain.LoopReview: 1, domain.LoopPR: 1}, loops)
+		})
+	}
 }
 
 const mixedProofCriteria = `{"criteria":[
@@ -548,6 +656,841 @@ func (s *GateTestSuite) TestManualPolicyRefreshArchivesBothPoliciesAndEnablesNat
 	s.True(s.runGate(head).Passed())
 	_, err = s.uc.RefreshManualPolicy(s.Ctx, d)
 	s.Require().ErrorIs(err, gate.ErrRefused)
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrectionNativePreviewPreservesProof() {
+	head, ask := s.scopeCorrectionSetup(true)
+	before, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	criteriaBefore, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"))
+	s.Require().NoError(err)
+	proofRuns := len(s.stub.TestOuts())
+	mux := socket.NewMux()
+	mux.Register(socket.VerbManualPolicyRefresh, socket.NewManualPolicyHandler(s.uc))
+	path := filepath.Join(s.root, "scope-policy.sock")
+	server, err := socket.NewServer(path, mux)
+	s.Require().NoError(err)
+	ctx, cancel := context.WithCancel(s.Ctx)
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(ctx) }()
+	defer func() { cancel(); s.Require().NoError(<-done) }()
+	for _, harness := range []string{"claude", "opencode"} {
+		s.Run(harness, func() {
+			var out, errOut bytes.Buffer
+			args := []string{"manual-policy-refresh", string(gateKey), "--repo", gateRepo, "--sha", head,
+				"--reason", "Control room adjudicates the answered source as a scope correction, not a policy selection",
+				"--owner-ask", fmt.Sprint(ask.ID), "--qa-proposal", "run/scope-proposal.md", "--corrections", "run/scope-corrections.json"}
+			code := cli.Run(args, cli.Env{Getenv: func(name string) string {
+				if name == "AUTOPILOT_SOCKET" { return path }
+				if name == "AUTOPILOT_HARNESS" { return harness }
+				return ""
+			}, Getwd: func() (string, error) { return s.root, nil }}, &out, &errOut)
+			s.Require().Equal(cli.ExitOK, code, errOut.String())
+			s.Contains(out.String(), "receipt")
+			after, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(before, after)
+			criteriaAfter, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"))
+			s.Require().NoError(err)
+			s.Equal(criteriaBefore, criteriaAfter)
+			s.Equal(proofRuns, len(s.stub.TestOuts()))
+		})
+	}
+}
+
+func (s *GateTestSuite) scopeCorrectionSetup(includePending bool) (string, domain.Ask) {
+	s.mixedProofSetup()
+	if !includePending {
+		criteria, err := engine.LoadCriteria(filepath.Join(engine.RunFolder(s.base), "criteria.json"))
+		s.Require().NoError(err)
+		criteria.Criteria = criteria.Criteria[:3]
+		s.writeCriteria(criteria)
+	}
+	head := s.provenRed(nil)
+	store := repository.NewAsk(s.DB)
+	s.uc = usecase.NewGate(usecase.GateData{OwnerAsks: store, Guard: usecase.NewAsk(usecase.AskData{}), Registry: s.registry,
+		Runs: s.runs, Verdicts: s.verdicts, Checker: gate.New(gate.Data{Detect: s.stub.Detect, Timeout: gateTimeout}), Now: s.Clock.Now})
+	ask, err := store.Create(s.Ctx, repository.CreateAskData{IssueKey: gateKey, Question: "Choose the agent-added scenario?", Now: s.Clock.Now()})
+	s.Require().NoError(err)
+	s.Require().NoError(store.Answer(s.Ctx, ask.ID, domain.AskAnswer{Text: "I did not request that scenario. Keep the original scope.", By: domain.AnsweredBySlack}, s.Clock.Now()))
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "issue.md"), []byte("Original owner scope: recognizable pictures and the real integration.\n"), 0o600))
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "scope-proposal.md"), []byte("# QA scope correction\nRemove agent-added wording only. Keep every automated identity, human case kind and required integration pending.\n"), 0o600))
+	patch := `{"changes":[{"criterion_id":"AC2","field":"manual","before":"Owner checks the actual pictures","after":"Owner checks the requested recognizable pictures"},{"criterion_id":"AC2","field":"manual_case","case_index":1,"kind":"edge","before":"Rotate with the longest translated labels","after":"Rotate through the existing supported views with the longest translated labels"},{"criterion_id":"AC4","field":"pending","before":"Requires the actual parallel implementation","after":"Requires the actual parallel implementation within the original owner scope"}]}`
+	if !includePending {
+		var edits domain.ManualScopeEdits
+		s.Require().NoError(json.Unmarshal([]byte(patch), &edits))
+		edits.Changes = edits.Changes[:2]
+		body, err := json.Marshal(edits)
+		s.Require().NoError(err)
+		patch = string(body)
+	}
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "scope-corrections.json"), []byte(patch), 0o600))
+	return head, ask
+}
+
+func (s *GateTestSuite) scopeNativeClient() (func(string, ...string) (int, string, string), func()) {
+	mux := socket.NewMux()
+	mux.Register(socket.VerbManualPolicyRefresh, socket.NewManualPolicyHandler(s.uc))
+	path := filepath.Join(s.root, "scope-native.sock")
+	server, err := socket.NewServer(path, mux)
+	s.Require().NoError(err)
+	ctx, cancel := context.WithCancel(s.Ctx)
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(ctx) }()
+	call := func(harness string, args ...string) (int, string, string) {
+		var out, errOut bytes.Buffer
+		code := cli.Run(args, cli.Env{Getenv: func(name string) string {
+			if name == "AUTOPILOT_SOCKET" { return path }
+			if name == "AUTOPILOT_HARNESS" { return harness }
+			return ""
+		}, Getwd: func() (string, error) { return s.root, nil }}, &out, &errOut)
+		return code, out.String(), errOut.String()
+	}
+	return call, func() { cancel(); s.Require().NoError(<-done) }
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeApplyKeepsAutomatedProofAndPendingClass() {
+	for _, harness := range []string{"claude", "opencode"} {
+		s.proofScenario(harness, func(s *GateTestSuite) {
+			head, ask := s.scopeCorrectionSetup(true)
+			call, stop := s.scopeNativeClient()
+			defer stop()
+			args := []string{"manual-policy-refresh", string(gateKey), "--repo", gateRepo, "--sha", head, "--reason", "Control-room provenance adjudication; no policy outcome selected",
+				"--owner-ask", fmt.Sprint(ask.ID), "--qa-proposal", "run/scope-proposal.md", "--corrections", "run/scope-corrections.json"}
+			code, body, errOut := call(harness, args...)
+			s.Require().Equal(cli.ExitOK, code, errOut)
+			var preview usecase.ManualPolicyRefreshResult
+			s.Require().NoError(json.Unmarshal([]byte(body), &preview))
+			s.False(preview.Applied)
+			before, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			proofRuns := len(s.stub.TestOuts())
+			code, _, _ = call(harness, append(args, "--receipt", preview.Receipt)...)
+			s.Equal(cli.ExitError, code, "apply must wait for the same QA's exact corrected criteria bytes")
+			s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"), []byte(preview.Criteria), 0o600))
+			code, body, errOut = call(harness, append(args, "--receipt", preview.Receipt)...)
+			s.Require().Equal(cli.ExitOK, code, errOut)
+			var result usecase.ManualPolicyRefreshResult
+			s.Require().NoError(json.Unmarshal([]byte(body), &result))
+			s.True(result.Applied)
+			after, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(before[0].RedTestsSHA, after[0].RedTestsSHA)
+			s.Equal(before[0].RedBaseSHA, after[0].RedBaseSHA)
+			s.Equal(before[0].RedTestIDs, after[0].RedTestIDs)
+			s.Equal(before[0].RedQAFiles, after[0].RedQAFiles)
+			for i, old := range before[0].RedCriteriaTests {
+				if old.Requirement != "manual" { s.Equal(old, after[0].RedCriteriaTests[i]) }
+			}
+			s.Equal(proofRuns, len(s.stub.TestOuts()), "metadata correction must not invent or rerun red proof")
+			criteria, err := engine.LoadCriteria(filepath.Join(engine.RunFolder(s.base), "criteria.json"))
+			s.Require().NoError(err)
+			s.Equal("Requires the actual parallel implementation within the original owner scope", criteria.Criteria[3].Pending)
+			s.Empty(criteria.Criteria[3].Manual)
+			audit, err := repository.NewManualPolicy(filepath.Dir(result.Audit)).Load(result.Receipt)
+			s.Require().NoError(err)
+			s.Require().NotNil(audit.Change.Scope)
+			s.Equal(ask.ID, audit.Change.Scope.Ask.ID)
+			s.Equal("I did not request that scenario. Keep the original scope.", audit.Change.Scope.Ask.Answer)
+			s.Equal("C1", audit.Change.Scope.ChannelID)
+			s.Equal("1.1", audit.Change.Scope.ThreadTS)
+			s.Equal(preview.BeforeHash, audit.Change.Scope.BeforeHash)
+			s.Equal(preview.AfterHash, audit.Change.Scope.AfterHash)
+			verdict := s.runGate(head)
+			s.False(verdict.Passed(), "the corrected integration remains pending")
+			s.Contains(checkOf(verdict, gate.CheckCriteria).Detail, "pending")
+			code, _, _ = call(harness, append(args, "--receipt", preview.Receipt)...)
+			s.Equal(cli.ExitError, code, "a consumed original proof receipt cannot apply a second correction")
+		})
+	}
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrectionNativePreservesUnrelatedProductWIP() {
+	for _, harness := range []string{"claude", "opencode"} {
+		s.proofScenario(harness, func(s *GateTestSuite) {
+			head, ask := s.scopeCorrectionSetup(true)
+			s.False(s.runGate(head).Passed(), "the original integration remains pending")
+			before, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			proofRuns := len(s.stub.TestOuts())
+			verdicts, err := s.verdicts.List(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			indexPath := s.git(s.checkout, "rev-parse", "--git-path", "index")
+			if !filepath.IsAbs(indexPath) { indexPath = filepath.Join(s.checkout, indexPath) }
+			s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "src/add.txt"), []byte("staged product implementation\n"), 0o644))
+			s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "menu.txt"), []byte("staged new product menu\n"), 0o644))
+			s.git(s.checkout, "add", "--", "src/add.txt", "menu.txt")
+			s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "src/add.txt"), []byte("newer unstaged product implementation\n"), 0o644))
+			s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "src/core.txt"), []byte("unstaged existing product work\n"), 0o644))
+			s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "shop-asset.bin"), []byte{0, 255, 1, 128, 10}, 0o644))
+			snapshot := func() map[string][]byte {
+				state := map[string][]byte{
+					"HEAD": []byte(s.git(s.checkout, "rev-parse", "HEAD")),
+					"status": []byte(s.git(s.checkout, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all")),
+					"index entries": []byte(s.git(s.checkout, "ls-files", "--stage", "-z")),
+					"index flags": []byte(s.git(s.checkout, "ls-files", "-v", "-z")),
+					"staged patch": []byte(s.git(s.checkout, "diff", "--cached", "--binary", "--no-ext-diff")),
+					"working patch": []byte(s.git(s.checkout, "diff", "--binary", "--no-ext-diff")),
+				}
+				for _, path := range []string{indexPath, filepath.Join(s.checkout, "src/add.txt"), filepath.Join(s.checkout, "src/core.txt"), filepath.Join(s.checkout, "menu.txt"), filepath.Join(s.checkout, "shop-asset.bin"),
+					filepath.Join(s.checkout, addTestFile), filepath.Join(s.checkout, oldTestFile), filepath.Join(engine.RunFolder(s.base), "qa-tests.json"),
+					filepath.Join(engine.RunFolder(s.base), "issue.md"), filepath.Join(engine.RunFolder(s.base), "scope-proposal.md"), filepath.Join(engine.RunFolder(s.base), "scope-corrections.json")} {
+					body, err := os.ReadFile(path)
+					s.Require().NoError(err)
+					state[path] = body
+				}
+				return state
+			}
+			wip := snapshot()
+			s.Contains(string(wip["status"]), "MM src/add.txt")
+			s.Contains(string(wip["status"]), "A  menu.txt")
+			s.Contains(string(wip["status"]), " M src/core.txt")
+			s.Contains(string(wip["status"]), "?? shop-asset.bin")
+			criteriaPath := filepath.Join(engine.RunFolder(s.base), "criteria.json")
+			criteriaBefore, err := os.ReadFile(criteriaPath)
+			s.Require().NoError(err)
+			call, stop := s.scopeNativeClient()
+			defer stop()
+			args := []string{"manual-policy-refresh", string(gateKey), "--repo", gateRepo, "--sha", head, "--reason", "Provenance correction only; preserved product WIP receives no approval",
+				"--owner-ask", fmt.Sprint(ask.ID), "--qa-proposal", "run/scope-proposal.md", "--corrections", "run/scope-corrections.json"}
+			code, body, errOut := call(harness, args...)
+			s.Require().Equal(cli.ExitOK, code, errOut)
+			var preview usecase.ManualPolicyRefreshResult
+			s.Require().NoError(json.Unmarshal([]byte(body), &preview))
+			s.False(preview.Applied)
+			s.Equal(wip, snapshot())
+			unchanged, err := os.ReadFile(criteriaPath)
+			s.Require().NoError(err)
+			s.Equal(criteriaBefore, unchanged)
+			proof, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(before, proof)
+			code, _, _ = call(harness, append(args, "--receipt", preview.Receipt)...)
+			s.Equal(cli.ExitError, code, "the same QA must install the exact previewed criteria before apply")
+			s.Equal(wip, snapshot())
+			s.Require().NoError(os.WriteFile(criteriaPath, []byte(preview.Criteria), 0o600))
+			code, body, errOut = call(harness, append(args, "--receipt", preview.Receipt)...)
+			s.Require().Equal(cli.ExitOK, code, errOut)
+			var result usecase.ManualPolicyRefreshResult
+			s.Require().NoError(json.Unmarshal([]byte(body), &result))
+			s.True(result.Applied)
+			s.Equal(wip, snapshot())
+			after, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(before[0].RedBaseSHA, after[0].RedBaseSHA)
+			s.Equal(before[0].RedTestsSHA, after[0].RedTestsSHA)
+			s.Equal(before[0].RedTestIDs, after[0].RedTestIDs)
+			s.Equal(before[0].RedQAFiles, after[0].RedQAFiles)
+			for i, claim := range before[0].RedCriteriaTests {
+				if claim.Requirement != "manual" { s.Equal(claim, after[0].RedCriteriaTests[i]) }
+			}
+			s.Equal(proofRuns, len(s.stub.TestOuts()))
+			_, err = s.uc.Run(s.Ctx, gateKey, gateRepo, head)
+			s.ErrorIs(err, gate.ErrRefused, "metadata correction cannot waive the actual gate's clean-tree prerequisite")
+			s.Equal(wip, snapshot())
+			stored, err := s.verdicts.List(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(verdicts, stored)
+			s.ErrorIs(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, head), gate.ErrRefused)
+		})
+	}
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeRejectsProtectedEvidenceChanges() {
+	for _, harness := range []string{"claude", "opencode"} {
+		for _, changed := range []string{"unstaged red", "unstaged retained", "staged red", "staged retained", "assume unchanged", "skip worktree", "symlink file", "symlink directory", "deleted working", "deleted index", "index symlink mode", "working executable mode", "new registered input", "committed evidence"} {
+			s.proofScenario(fmt.Sprintf("%s/%s", harness, changed), func(s *GateTestSuite) {
+				head, ask := s.scopeCorrectionSetup(true)
+				call, stop := s.scopeNativeClient()
+				defer stop()
+				args := []string{"manual-policy-refresh", string(gateKey), "--repo", gateRepo, "--sha", head, "--reason", "Source correction must preserve every protected proof input",
+					"--owner-ask", fmt.Sprint(ask.ID), "--qa-proposal", "run/scope-proposal.md", "--corrections", "run/scope-corrections.json"}
+				code, body, errOut := call(harness, args...)
+				s.Require().Equal(cli.ExitOK, code, errOut)
+				var preview usecase.ManualPolicyRefreshResult
+				s.Require().NoError(json.Unmarshal([]byte(body), &preview))
+				file := addTestFile
+				if changed == "unstaged retained" || changed == "staged retained" || changed == "skip worktree" { file = oldTestFile }
+				path := filepath.Join(s.checkout, file)
+				original, err := os.ReadFile(path)
+				s.Require().NoError(err)
+				switch changed {
+				case "unstaged red", "unstaged retained", "staged red", "staged retained", "assume unchanged", "skip worktree", "committed evidence":
+					if changed == "assume unchanged" { s.git(s.checkout, "update-index", "--assume-unchanged", "--", file) }
+					if changed == "skip worktree" { s.git(s.checkout, "update-index", "--skip-worktree", "--", file) }
+					s.Require().NoError(os.WriteFile(path, []byte("modified protected assertion input\n"), 0o644))
+					if changed == "staged red" || changed == "staged retained" {
+						s.git(s.checkout, "add", "--", file)
+						s.Require().NoError(os.WriteFile(path, original, 0o644))
+					}
+					if changed == "committed evidence" { args[5] = s.commit("changed protected evidence", nil) }
+				case "symlink file":
+					s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "proof-copy.stub"), original, 0o644))
+					s.Require().NoError(os.Remove(path))
+					s.Require().NoError(os.Symlink("../proof-copy.stub", path))
+				case "symlink directory":
+					s.Require().NoError(os.Rename(filepath.Join(s.checkout, "tests"), filepath.Join(s.checkout, "proof-tests")))
+					s.Require().NoError(os.Symlink("proof-tests", filepath.Join(s.checkout, "tests")))
+				case "deleted working": s.Require().NoError(os.Remove(path))
+				case "deleted index": s.git(s.checkout, "update-index", "--force-remove", "--", file)
+				case "index symlink mode":
+					blob := s.git(s.checkout, "rev-parse", fmt.Sprintf("HEAD:%s", file))
+					s.git(s.checkout, "update-index", "--cacheinfo", fmt.Sprintf("120000,%s,%s", blob, file))
+				case "working executable mode": s.Require().NoError(os.Chmod(path, 0o755))
+				case "new registered input":
+					file = "tests/new-input.stub"
+					s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, file), []byte("new uncommitted proof input\n"), 0o644))
+					manifest := engine.QATests{Files: []string{addTestFile}, SupplementaryFiles: []string{oldTestFile, file}}
+					body, err := json.Marshal(manifest)
+					s.Require().NoError(err)
+					s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), body, 0o600))
+				}
+				indexPath := s.git(s.checkout, "rev-parse", "--git-path", "index")
+				if !filepath.IsAbs(indexPath) { indexPath = filepath.Join(s.checkout, indexPath) }
+				snapshot := func() map[string][]byte {
+					index, err := os.ReadFile(indexPath)
+					s.Require().NoError(err)
+					state := map[string][]byte{"index bytes": index,
+						"HEAD": []byte(s.git(s.checkout, "rev-parse", "HEAD")),
+						"status": []byte(s.git(s.checkout, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all")),
+						"index entries": []byte(s.git(s.checkout, "ls-files", "--stage", "-z")),
+						"index flags": []byte(s.git(s.checkout, "ls-files", "-v", "-z")),
+					}
+					for _, name := range []string{addTestFile, oldTestFile, "tests", "tests/new-input.stub", "proof-copy.stub"} {
+						path := filepath.Join(s.checkout, name)
+						info, err := os.Lstat(path)
+						if os.IsNotExist(err) { state[name] = []byte("missing"); continue }
+						s.Require().NoError(err)
+						state[fmt.Sprintf("%s mode", name)] = []byte(info.Mode().String())
+						if info.Mode()&os.ModeSymlink != 0 {
+							target, err := os.Readlink(path)
+							s.Require().NoError(err)
+							state[name] = []byte(target)
+						} else if info.Mode().IsRegular() {
+							data, err := os.ReadFile(path)
+							s.Require().NoError(err)
+							state[name] = data
+						}
+					}
+					return state
+				}
+				before, err := s.runs.Repos(s.Ctx, gateKey)
+				s.Require().NoError(err)
+				evidence := snapshot()
+				code, _, errOut = call(harness, args...)
+				s.Equal(cli.ExitError, code)
+				s.Contains(errOut, "scope evidence")
+				s.Contains(errOut, file)
+				s.Equal(evidence, snapshot())
+				s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"), []byte(preview.Criteria), 0o600))
+				code, _, errOut = call(harness, append(args, "--receipt", preview.Receipt)...)
+				s.Equal(cli.ExitError, code)
+				s.Contains(errOut, "scope evidence")
+				s.Equal(evidence, snapshot())
+				after, err := s.runs.Repos(s.Ctx, gateKey)
+				s.Require().NoError(err)
+				s.Equal(before, after)
+			})
+		}
+	}
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrectionRequiresActualFreshGateWithoutChangingOldVerdict() {
+	head, ask := s.scopeCorrectionSetup(false)
+	old := s.runGate(head)
+	s.Require().True(old.Passed(), "%+v", old.Checks)
+	s.Require().NoError(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, head))
+	d := usecase.ManualPolicyRefreshData{Key: gateKey, Repo: gateRepo, SHA: head, Reason: "Source-backed scope adjudication, not a selected policy",
+		OwnerAsk: ask.ID, QAProposal: "run/scope-proposal.md", Corrections: "run/scope-corrections.json"}
+	preview, err := s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"), []byte(preview.Criteria), 0o600))
+	s.ErrorIs(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, head), gate.ErrRefused, "an old gate cannot authorize changed live obligations before correction")
+	d.Receipt = preview.Receipt
+	_, err = s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().NoError(err)
+	s.ErrorIs(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, head), gate.ErrRefused, "old gate lacks the correction receipt")
+	stored, err := s.verdicts.Latest(s.Ctx, gateKey, gateRepo)
+	s.Require().NoError(err)
+	s.Equal(old, stored, "no synthetic FAIL/PASS or historical verdict rewrite")
+	fresh := s.runGate(head)
+	s.Require().True(fresh.Passed(), "%+v", fresh.Checks)
+	s.NotEqual(old.RedReProofs, fresh.RedReProofs)
+	s.NoError(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, head))
+}
+
+type publicationProfileTool struct {
+	*tests.StubProfile
+	metadata profile.Profile
+	calls *atomic.Int32
+	fail *atomic.Bool
+}
+
+func (p *publicationProfileTool) Probe(ctx context.Context, d profile.Dirs) error {
+	p.calls.Add(1)
+	if p.fail.Load() { return fmt.Errorf("external test tool unavailable") }
+	return p.StubProfile.Probe(ctx, d)
+}
+
+func (p *publicationProfileTool) Tests(ctx context.Context, d profile.Dirs) (profile.TestRun, error) {
+	p.calls.Add(1)
+	run, err := p.StubProfile.Tests(ctx, d)
+	if err != nil { return profile.TestRun{}, err }
+	if p.metadata.Language == profile.LanguageNode {
+		body, err := os.ReadFile(run.JUnit)
+		if err != nil { return profile.TestRun{}, err }
+		body = bytes.ReplaceAll(body, []byte(`name="Test`), []byte(`name="arithmetic &gt; Test`))
+		if err := os.WriteFile(run.JUnit, body, 0o600); err != nil { return profile.TestRun{}, err }
+	}
+	return run, nil
+}
+
+func (p *publicationProfileTool) CountTests(ctx context.Context, d profile.Dirs) (profile.TestRun, error) {
+	return p.Tests(ctx, d)
+}
+
+func (p *publicationProfileTool) TestID(dir string, c profile.JUnitCase) string {
+	return p.metadata.TestID(dir, c)
+}
+
+func (s *GateTestSuite) TestNativePRRevalidatesExistingGateWithItsTestProfile() {
+	const pr = "https://github.com/acme/acme-api/pull/7"
+	for _, harness := range []string{"claude", "opencode"} {
+		for _, change := range []string{"nested web", "node root", "go root", "python root", "dir override",
+			"remote SHA", "latest FAIL", "missing verdict", "dropped ID", "swapped ID", "swapped file", "swapped class", "ownership",
+			"manual summary", "manual case", "reproofs", "pending integration", "malformed Node", "wrong Node grammar",
+			"unrelated retained file", "mixed selected folders", "missing profile", "invalid dir", "Go rejects Node", "Python rejects Node"} {
+			s.proofScenario(fmt.Sprintf("%s_%s", harness, strings.ReplaceAll(change, " ", "_")), func(s *GateTestSuite) {
+				folder, language := "web", profile.LanguageNode
+				if change == "node root" { folder = "" }
+				if change == "go root" || change == "Go rejects Node" { folder, language = "", profile.LanguageGo }
+				if change == "python root" || change == "Python rejects Node" { folder, language = "", profile.LanguagePython }
+				primary, retained := filepath.ToSlash(filepath.Join(folder, "tests/add_test.stub")), filepath.ToSlash(filepath.Join(folder, "tests/old_test.stub"))
+				redClass, oldClass := "tests/add_test.stub", "tests/old_test.stub"
+				redHappy, redEdge := "tests/add_test.stub > arithmetic > TestAdd", "tests/add_test.stub > arithmetic > TestReject"
+				oldHappy, oldEdge := "tests/old_test.stub > arithmetic > TestOld", "tests/old_test.stub > arithmetic > TestOldEdge"
+				if language != profile.LanguageNode {
+					redClass, oldClass = "acme.calc", "acme.old"
+					redHappy, redEdge, oldHappy, oldEdge = "acme.calc.TestAdd", "acme.calc.TestReject", "acme.old.TestOld", "acme.old.TestOldEdge"
+				}
+				baseline := map[string]string{
+					"go.mod": "module example.test/host\n", "internal/legacy_test.go": "package host\n",
+					retained: fmt.Sprintf("%s TestOld pass\n%s TestOldEdge pass\n", oldClass, oldClass),
+				}
+				switch language {
+				case profile.LanguageNode:
+					baseline[filepath.Join(folder, "package.json")] = `{"devDependencies":{"vitest":"5.1.2"}}`
+					if folder == "" { delete(baseline, "go.mod") }
+				case profile.LanguagePython:
+					delete(baseline, "go.mod")
+					baseline["pyproject.toml"] = "[project]\nname = 'acme'\nversion = '1.0'\n"
+				}
+				s.mainSHA = s.commit("profile baseline", baseline)
+				s.git(s.checkout, "push", "--quiet", "origin", "HEAD:main")
+				criteria := engine.Criteria{Criteria: []engine.Criterion{
+					{ID: "AC1", Text: "new arithmetic", HasInputs: true, Tests: []engine.TestRef{
+						{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: primary, JUnitName: redHappy},
+						{ID: "T2", Level: engine.LevelUnit, Kind: engine.KindNegative, File: primary, JUnitName: redEdge},
+					}},
+					{ID: "AC2", Text: "existing arithmetic", HasInputs: true, Tests: []engine.TestRef{
+						{ID: "R1", Proof: "retained", Level: engine.LevelUnit, Kind: engine.KindHappy, File: retained, JUnitName: oldHappy},
+						{ID: "R2", Proof: "retained", Level: engine.LevelUnit, Kind: engine.KindEdge, File: retained, JUnitName: oldEdge},
+					}},
+					{ID: "AC3", Text: "visible result", HasInputs: true, Manual: "Owner checks the actual display", ManualCases: []engine.ManualCase{
+						{Kind: engine.KindHappy, Check: "Read the actual sum"}, {Kind: engine.KindEdge, Check: "Read it in a narrow view"},
+					}},
+				}}
+				ownership := engine.QATests{Files: []string{primary}, SupplementaryFiles: []string{retained, "internal/legacy_test.go"}}
+				s.writeCriteria(criteria)
+				qaBody, err := json.Marshal(ownership)
+				s.Require().NoError(err)
+				s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), qaBody, 0o600))
+				if change == "dir override" { s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"dir": folder} }
+				var calls atomic.Int32
+				var fail atomic.Bool
+				var detected []string
+				s.uc = usecase.NewGate(usecase.GateData{Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
+					Checker: gate.New(gate.Data{Timeout: gateTimeout, Detect: func(dir string, overrides map[string]string) (gate.Detected, error) {
+						metadata, err := profile.Detect(dir, overrides)
+						if err != nil { return gate.Detected{}, err }
+						detected = append(detected, dir)
+						return gate.Detected{Profile: &publicationProfileTool{StubProfile: s.stub, metadata: metadata, calls: &calls, fail: &fail}, Language: metadata.Language, Floors: metadata.Floors, SkipMarkers: metadata.SkipMarkers}, nil
+					}})})
+				remote := &fixturePublicationGit{}
+				slack := tests.NewFakeSlack(s.T())
+				open := usecase.NewPROpen(usecase.PROpenData{Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts,
+					GH: remote, Slack: slackpost.NewPoster(slack.API()), Guard: usecase.NewAsk(usecase.AskData{}), FixtureCheck: s.uc.RequireCurrentGate, Now: s.Clock.Now})
+				mux := socket.NewMux()
+				mux.Register(socket.VerbPR, socket.NewPRHandler(open))
+				mux.Register(socket.VerbRed, socket.NewRedHandler(s.uc))
+				mux.Register(socket.VerbGate, socket.NewGateHandler(s.uc))
+				path := filepath.Join(s.root, "publication.sock")
+				server, err := socket.NewServer(path, mux)
+				s.Require().NoError(err)
+				ctx, cancel := context.WithTimeout(s.Ctx, 20*time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- server.Serve(ctx) }()
+				defer func() { cancel(); s.NoError(<-done) }()
+				call := func(args ...string) (int, string, string) {
+					var out, errOut bytes.Buffer
+					env := cli.Env{Getenv: func(name string) string {
+						if name == "AUTOPILOT_SOCKET" { return path }
+						if name == "AUTOPILOT_HARNESS" { return harness }
+						return ""
+					}, Getwd: func() (string, error) { return s.base, nil }}
+					var code int
+					if cli.IsEngineCommand(args[0]) {
+						code = cli.RunEngine(args, env, &out, &errOut)
+					} else {
+						code = cli.Run(args, env, &out, &errOut)
+					}
+					return code, out.String(), errOut.String()
+				}
+				qa := s.commit("original QA proof", map[string]string{primary: fmt.Sprintf("%s TestAdd needs:src/add.txt\n%s TestReject needs:src/add.txt\n", redClass, redClass)})
+				code, output, errOut := call("red", string(gateKey), "--repo", gateRepo, "--sha", qa)
+				s.Require().Equal(cli.ExitOK, code, errOut)
+				files := map[string]string{}
+				for name, body := range implFiles() { files[filepath.Join(folder, name)] = body }
+				head := s.commit("implemented arithmetic", files)
+				remote.head = head
+				code, output, errOut = call("criteria", "check", filepath.Join(engine.RunFolder(s.base), "criteria.json"), "--repo", s.checkout, "--base", s.base)
+				s.Require().Equal(cli.ExitOK, code, errOut)
+				s.Require().Contains(output, "criteria ok")
+				s.T().Log(strings.TrimSpace(output))
+				code, output, errOut = call("gate", string(gateKey), "--repo", gateRepo, "--sha", head)
+				s.Require().Equal(cli.ExitOK, code, errOut)
+				s.Require().Contains(output, fmt.Sprintf("gate PASS for %s at %s", gateRepo, head))
+				s.T().Log(strings.Split(output, "\n")[0])
+				reviewer := filepath.Join(engine.RunFolder(s.base), "reviewer-original.md")
+				s.Require().NoError(os.WriteFile(reviewer, []byte(fmt.Sprintf("### Status\ndone\n### Verdict\nPASS\n%s at %s\n### Blocking\nnone\n", gateRepo, head)), 0o600))
+				switch change {
+				case "remote SHA": remote.head = s.mainSHA
+				case "latest FAIL":
+					fail.Store(true)
+					code, output, _ = call("gate", string(gateKey), "--repo", gateRepo, "--sha", head)
+					s.Require().Equal(cli.ExitError, code)
+					s.Require().Contains(output, "gate FAIL")
+					fail.Store(false)
+				case "missing verdict":
+					_, err := s.DB.ExecContext(s.Ctx, "DELETE FROM verdict WHERE issue_key = ? AND repo = ?", gateKey, gateRepo)
+					s.Require().NoError(err)
+				case "dropped ID": criteria.Criteria[0].Tests = criteria.Criteria[0].Tests[1:]
+				case "swapped ID": criteria.Criteria[0].Tests[0].ID = "other-test"
+				case "swapped file": criteria.Criteria[0].Tests[0].File = retained
+				case "swapped class": criteria.Criteria[0].Tests[0].Proof = "retained"
+				case "ownership": ownership.Files = nil
+				case "manual summary": criteria.Criteria[2].Manual = "Different human obligation"
+				case "manual case": criteria.Criteria[2].ManualCases[1].Check = "Different edge obligation"
+				case "reproofs":
+					rows, err := s.runs.Repos(s.Ctx, gateKey)
+					s.Require().NoError(err)
+					r := rows[0]
+					s.Require().NoError(s.runs.SetRedBase(s.Ctx, gateKey, domain.RedBase{Repo: gateRepo, BaseSHA: r.RedBaseSHA, TestsSHA: r.RedTestsSHA,
+						TestIDs: r.RedTestIDs, QAFiles: r.RedQAFiles, CriteriaTests: r.RedCriteriaTests, ReProofs: []string{"new actual proof receipt"}}, s.Clock.Now()))
+				case "pending integration": criteria.Criteria = append(criteria.Criteria, engine.Criterion{ID: "AC4", Text: "Required integration", Pending: "Needs actual integration evidence"})
+				case "malformed Node": criteria.Criteria[0].Tests[0].JUnitName = "tests/add_test.stub >  > TestAdd"
+				case "wrong Node grammar": criteria.Criteria[0].Tests[0].JUnitName = "acme.calc.TestAdd"
+				case "Go rejects Node", "Python rejects Node": criteria.Criteria[0].Tests[0].JUnitName = "tests/add_test.stub > arithmetic > TestAdd"
+				case "unrelated retained file": criteria.Criteria[1].Tests[0].JUnitName = "unrelated/old_test.stub > arithmetic > TestOld"
+				case "mixed selected folders":
+					ownership.Files = append(ownership.Files, "internal/legacy_test.go")
+					ownership.SupplementaryFiles = []string{retained}
+				case "missing profile":
+					s.Require().NoError(os.Remove(filepath.Join(s.checkout, "web/package.json")))
+					s.Require().NoError(os.Remove(filepath.Join(s.checkout, "go.mod")))
+				case "invalid dir": s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"dir": "../outside"}
+				}
+				s.writeCriteria(criteria)
+				qaBody, err = json.Marshal(ownership)
+				s.Require().NoError(err)
+				s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), qaBody, 0o600))
+				snapshot := map[string][]byte{}
+				for _, name := range []string{"criteria.json", "qa-tests.json", "reviewer-original.md"} {
+					snapshot[name], err = os.ReadFile(filepath.Join(engine.RunFolder(s.base), name))
+					s.Require().NoError(err)
+				}
+				proofs, err := s.runs.Repos(s.Ctx, gateKey)
+				s.Require().NoError(err)
+				verdicts, err := s.verdicts.List(s.Ctx, gateKey)
+				s.Require().NoError(err)
+				beforeCalls, beforeDetection := calls.Load(), len(detected)
+
+				code, _, errOut = call("pr", string(gateKey), pr)
+
+				positive := change == "nested web" || change == "node root" || change == "go root" || change == "python root" || change == "dir override"
+				if positive {
+					s.Require().Equal(cli.ExitOK, code, errOut)
+					s.Require().Greater(len(detected), beforeDetection, "publication must resolve real metadata")
+					s.Equal(filepath.Join(s.checkout, folder), detected[len(detected)-1])
+					rows, err := s.runs.Repos(s.Ctx, gateKey)
+					s.Require().NoError(err)
+					s.Require().Len(rows, 1)
+					s.Equal(pr, rows[0].PRURL)
+					s.Equal("OPEN", strings.ToUpper(rows[0].Watch.State))
+					s.Require().Len(slack.Posts(), 1)
+					for _, manual := range verdicts[0].Manual { s.Contains(slack.Posts()[0].Text, manual) }
+				} else {
+					s.Equal(cli.ExitError, code, errOut)
+					rows, err := s.runs.Repos(s.Ctx, gateKey)
+					s.Require().NoError(err)
+					s.Empty(rows[0].PRURL)
+					s.Empty(rows[0].Watch.State)
+					s.Empty(slack.Posts())
+					if change == "malformed Node" || change == "wrong Node grammar" { s.Contains(errOut, `not "file > suite > test"`) }
+					if change == "unrelated retained file" { s.Contains(errOut, "JUnit file does not match") }
+					if change == "Go rejects Node" || change == "Python rejects Node" { s.Contains(errOut, `not "classname.name"`) }
+					if change == "mixed selected folders" { s.Contains(errOut, "2 test folders") }
+				}
+				s.Equal(beforeCalls, calls.Load(), "publication must not probe, install, execute tests, or run another gate")
+				afterVerdicts, err := s.verdicts.List(s.Ctx, gateKey)
+				s.Require().NoError(err)
+				s.Equal(verdicts, afterVerdicts)
+				rows, err := s.runs.Repos(s.Ctx, gateKey)
+				s.Require().NoError(err)
+				s.Equal(proofs[0].RedTestsSHA, rows[0].RedTestsSHA)
+				s.Equal(proofs[0].RedBaseSHA, rows[0].RedBaseSHA)
+				s.Equal(proofs[0].RedCriteriaTests, rows[0].RedCriteriaTests)
+				s.Equal(proofs[0].RedTestIDs, rows[0].RedTestIDs)
+				s.Equal(proofs[0].RedQAFiles, rows[0].RedQAFiles)
+				s.Equal(proofs[0].RedReProofs, rows[0].RedReProofs)
+				for name, body := range snapshot {
+					after, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), name))
+					s.Require().NoError(err)
+					s.Equal(body, after, name)
+				}
+			})
+		}
+	}
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrectionRefusesMissingAuthorityAndUnsafeEdits() {
+	for _, invalid := range []string{"reason alone", "open source", "cancelled source", "other issue", "missing source", "empty proposal", "outside proposal", "criterion text", "inputs", "case kind", "case missing", "pending removal", "wrong before"} {
+		s.proofScenario(invalid, func(s *GateTestSuite) {
+			head, ask := s.scopeCorrectionSetup(true)
+			call, stop := s.scopeNativeClient()
+			defer stop()
+			id, proposal := ask.ID, "run/scope-proposal.md"
+			store := repository.NewAsk(s.DB)
+			switch invalid {
+			case "open source", "cancelled source":
+				next, err := store.Create(s.Ctx, repository.CreateAskData{IssueKey: gateKey, Question: "Unanswered", Now: s.Clock.Now()})
+				s.Require().NoError(err)
+				id = next.ID
+				if invalid == "cancelled source" { s.Require().NoError(store.Cancel(s.Ctx, id, s.Clock.Now())) }
+			case "other issue":
+				_, err := s.runs.Create(s.Ctx, domain.Run{IssueKey: "ACM-99", ChannelID: "other", ThreadTS: "2.2", RequestTS: "2.2", Phase: "qa"}, s.Clock.Now())
+				s.Require().NoError(err)
+				next, err := store.Create(s.Ctx, repository.CreateAskData{IssueKey: "ACM-99", Question: "Other source", Now: s.Clock.Now()})
+				s.Require().NoError(err)
+				s.Require().NoError(store.Answer(s.Ctx, next.ID, domain.AskAnswer{Text: "A different issue", By: domain.AnsweredBySlack}, s.Clock.Now()))
+				id = next.ID
+			case "missing source": id = 9999
+			case "empty proposal": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "scope-proposal.md"), nil, 0o600))
+			case "outside proposal": proposal = filepath.Join(s.root, "outside.md")
+			case "criterion text", "inputs", "case kind", "case missing", "pending removal", "wrong before":
+				path := filepath.Join(engine.RunFolder(s.base), "scope-corrections.json")
+				body, err := os.ReadFile(path)
+				s.Require().NoError(err)
+				var edits domain.ManualScopeEdits
+				s.Require().NoError(json.Unmarshal(body, &edits))
+				switch invalid {
+				case "criterion text": edits.Changes[0].Field = "text"
+				case "inputs": edits.Changes[0].Field = "has_inputs"
+				case "case kind": edits.Changes[1].Kind = "happy"
+				case "case missing": missing := 99; edits.Changes[1].CaseIndex = &missing
+				case "pending removal": edits.Changes[2].After = ""
+				case "wrong before": edits.Changes[0].Before = "Unrelated text"
+				}
+				body, err = json.Marshal(edits)
+				s.Require().NoError(err)
+				s.Require().NoError(os.WriteFile(path, body, 0o600))
+			}
+			before, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			args := []string{"manual-policy-refresh", string(gateKey), "--repo", gateRepo, "--sha", head, "--reason", "Arbitrary reason is not authority"}
+			if invalid != "reason alone" { args = append(args, "--owner-ask", fmt.Sprint(id), "--qa-proposal", proposal, "--corrections", "run/scope-corrections.json") }
+			code, _, _ := call("opencode", args...)
+			s.Equal(cli.ExitError, code)
+			after, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(before, after)
+		})
+	}
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrectionRefusesStaleSourceProofAndEvidence() {
+	for _, changed := range []string{"owner source", "thread", "proposal", "patch", "issue", "criteria", "proof", "HEAD", "ownership", "working evidence"} {
+		s.proofScenario(changed, func(s *GateTestSuite) {
+			head, ask := s.scopeCorrectionSetup(true)
+			d := usecase.ManualPolicyRefreshData{Key: gateKey, Repo: gateRepo, SHA: head, Reason: "Explicit original-scope adjudication", OwnerAsk: ask.ID,
+				QAProposal: "run/scope-proposal.md", Corrections: "run/scope-corrections.json"}
+			preview, err := s.uc.RefreshManualPolicy(s.Ctx, d)
+			s.Require().NoError(err)
+			d.Receipt = preview.Receipt
+			s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"), []byte(preview.Criteria), 0o600))
+			switch changed {
+			case "owner source":
+				store := repository.NewAsk(s.DB)
+				next, err := store.Create(s.Ctx, repository.CreateAskData{IssueKey: gateKey, Question: "Different source", Now: s.Clock.Now()})
+				s.Require().NoError(err)
+				s.Require().NoError(store.Answer(s.Ctx, next.ID, domain.AskAnswer{Text: "Another answer", By: domain.AnsweredByAgterm}, s.Clock.Now()))
+				d.OwnerAsk = next.ID
+			case "thread":
+				_, err := s.DB.ExecContext(s.Ctx, `UPDATE run SET thread_ts = ? WHERE issue_key = ?`, "wrong-thread", gateKey)
+				s.Require().NoError(err)
+			case "proposal", "patch", "issue":
+				name := "scope-proposal.md"
+				if changed == "patch" { name = "scope-corrections.json" }
+				if changed == "issue" { name = "issue.md" }
+				path := filepath.Join(engine.RunFolder(s.base), name)
+				body, err := os.ReadFile(path)
+				s.Require().NoError(err)
+				s.Require().NoError(os.WriteFile(path, append(body, '\n'), 0o600))
+			case "criteria":
+				changedBody := strings.Replace(preview.Criteria, "new behavior", "changed criterion text", 1)
+				s.Require().NotEqual(preview.Criteria, changedBody)
+				s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"), []byte(changedBody), 0o600))
+			case "proof":
+				repos, err := s.runs.Repos(s.Ctx, gateKey)
+				s.Require().NoError(err)
+				proof := domain.RedBase{Repo: gateRepo, BaseSHA: repos[0].RedBaseSHA, TestsSHA: repos[0].RedTestsSHA,
+					TestIDs: repos[0].RedTestIDs, QAFiles: repos[0].RedQAFiles, CriteriaTests: repos[0].RedCriteriaTests, ReProofs: []string{"independent native proof update"}}
+				s.Require().NoError(s.runs.SetRedBase(s.Ctx, gateKey, proof, s.Clock.Now()))
+			case "HEAD": s.commitImpl(map[string]string{"src/later.txt": "later\n"})
+			case "ownership": s.writeQATests(addTestFile, oldTestFile)
+			case "working evidence":
+				s.git(s.checkout, "update-index", "--assume-unchanged", addTestFile)
+				s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, addTestFile), []byte("modified assertion evidence\n"), 0o600))
+			}
+			before, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			_, err = s.uc.RefreshManualPolicy(s.Ctx, d)
+			s.Require().Error(err)
+			after, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(before, after)
+		})
+	}
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrectionSerializesCompetingApplies() {
+	head, ask := s.scopeCorrectionSetup(true)
+	d := usecase.ManualPolicyRefreshData{Key: gateKey, Repo: gateRepo, SHA: head, Reason: "Source-linked control-room scope adjudication", OwnerAsk: ask.ID,
+		QAProposal: "run/scope-proposal.md", Corrections: "run/scope-corrections.json"}
+	preview, err := s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().NoError(err)
+	d.Receipt = preview.Receipt
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"), []byte(preview.Criteria), 0o600))
+	results := make(chan error, 2)
+	for range 2 { go func() { _, err := s.uc.RefreshManualPolicy(s.Ctx, d); results <- err }() }
+	first, second := <-results, <-results
+	if first == nil { s.Error(second) } else { s.NoError(second) }
+	repos, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Len(repos[0].RedReProofs, 1)
+	files, err := filepath.Glob(filepath.Join(engine.RunFolder(s.base), "manual-policy-audit", "*.json"))
+	s.Require().NoError(err)
+	s.Len(files, 1)
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrectionKeepsEveryOtherPendingByteAndClaim() {
+	head, ask := s.scopeCorrectionSetup(true)
+	criteriaPath := filepath.Join(engine.RunFolder(s.base), "criteria.json")
+	criteria, err := engine.LoadCriteria(criteriaPath)
+	s.Require().NoError(err)
+	const prefix = "Retained-owner no-seed, replay, acknowledgement, restore and valid-save duties remain. "
+	const suffix = " The real required integration remains pending."
+	oldText := fmt.Sprintf("%s%s%s", prefix, criteria.Criteria[3].Pending, suffix)
+	criteria.Criteria[3].Pending = oldText
+	s.writeCriteria(criteria)
+	before, err := os.ReadFile(criteriaPath)
+	s.Require().NoError(err)
+	patchPath := filepath.Join(engine.RunFolder(s.base), "scope-corrections.json")
+	body, err := os.ReadFile(patchPath)
+	s.Require().NoError(err)
+	var edits domain.ManualScopeEdits
+	s.Require().NoError(json.Unmarshal(body, &edits))
+	edits.Changes = edits.Changes[2:]
+	body, err = json.Marshal(edits)
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(patchPath, body, 0o600))
+	d := usecase.ManualPolicyRefreshData{Key: gateKey, Repo: gateRepo, SHA: head, Reason: "Source-backed wording clarification; no obligation class change", OwnerAsk: ask.ID,
+		QAProposal: "run/scope-proposal.md", Corrections: "run/scope-corrections.json"}
+	preview, err := s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().NoError(err)
+	newText := strings.Replace(oldText, edits.Changes[0].Before, edits.Changes[0].After, 1)
+	oldJSON, err := json.Marshal(oldText)
+	s.Require().NoError(err)
+	newJSON, err := json.Marshal(newText)
+	s.Require().NoError(err)
+	s.Equal(string(bytes.Replace(before, oldJSON, newJSON, 1)), preview.Criteria)
+	proofs, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(criteriaPath, []byte(preview.Criteria), 0o600))
+	d.Receipt = preview.Receipt
+	_, err = s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().NoError(err)
+	after, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Equal(proofs[0].RedCriteriaTests, after[0].RedCriteriaTests)
+	s.Equal(proofs[0].RedTestIDs, after[0].RedTestIDs)
+	s.Equal(proofs[0].RedQAFiles, after[0].RedQAFiles)
+}
+
+type scopeRaceProfile struct {
+	*tests.StubProfile
+	started chan struct{}
+	release chan struct{}
+	once sync.Once
+}
+
+func (p *scopeRaceProfile) Tests(ctx context.Context, d profile.Dirs) (profile.TestRun, error) {
+	p.once.Do(func() { close(p.started) })
+	select {
+	case <-ctx.Done(): return profile.TestRun{}, ctx.Err()
+	case <-p.release:
+	}
+	return p.StubProfile.Tests(ctx, d)
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrectionRejectsPolicyRacesDuringAnActualGate() {
+	head, ask := s.scopeCorrectionSetup(false)
+	d := usecase.ManualPolicyRefreshData{Key: gateKey, Repo: gateRepo, SHA: head, Reason: "Source-linked control-room scope adjudication", OwnerAsk: ask.ID,
+		QAProposal: "run/scope-proposal.md", Corrections: "run/scope-corrections.json"}
+	preview, err := s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().NoError(err)
+	d.Receipt = preview.Receipt
+	path := filepath.Join(engine.RunFolder(s.base), "criteria.json")
+	s.Require().NoError(os.WriteFile(path, []byte(preview.Criteria), 0o600))
+	_, err = s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().NoError(err)
+	p := &scopeRaceProfile{StubProfile: s.stub, started: make(chan struct{}), release: make(chan struct{})}
+	runner := usecase.NewGate(usecase.GateData{Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
+		Checker: gate.New(gate.Data{Timeout: gateTimeout, Detect: func(dir string, overrides map[string]string) (gate.Detected, error) {
+			detected, err := s.stub.Detect(dir, overrides)
+			detected.Profile = p
+			return detected, err
+		}})})
+	before, err := s.verdicts.List(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	result, done := make(chan error, 1), make(chan struct{})
+	go func() { defer close(done); _, err := runner.Run(s.Ctx, gateKey, gateRepo, head); result <- err }()
+	var once sync.Once
+	finish := func() { once.Do(func() { close(p.release) }) }
+	defer func() { finish(); <-done }()
+	select {
+	case <-p.started:
+	case err := <-result: s.FailNow("actual gate did not start", "%v", err)
+	}
+	changed := strings.Replace(preview.Criteria, "Owner checks the requested recognizable pictures", "Concurrent changed manual policy", 1)
+	s.Require().NotEqual(preview.Criteria, changed)
+	s.Require().NoError(os.WriteFile(path, []byte(changed), 0o600))
+	finish()
+	s.ErrorIs(<-result, gate.ErrRefused)
+	after, err := s.verdicts.List(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Equal(before, after, "a raced gate cannot create an authoritative verdict")
 }
 
 func (s *GateTestSuite) TestManualPolicyRefreshCannotChangeCheckpointWithoutAnAudit() {
@@ -2040,4 +2983,1205 @@ func (s *GateTestSuite) TestRed_ReProofDroppingAStoredQAFileIsRefused() {
 	s.Require().NoError(err)
 	s.Equal(s.qaSHA, repos[0].RedTestsSHA)
 	s.Equal([]string{addTestFile, helperFile}, repos[0].RedQAFiles)
+}
+
+func (s *GateTestSuite) fixtureSetup(change string) usecase.FixtureAcceptanceData {
+	for _, name := range []string{"GOFLAGS", "PYTEST_ADDOPTS", "NODE_OPTIONS"} { s.T().Setenv(name, "") }
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	baseline := map[string]string{
+		".stub/coverage.xml": "<coverage/>",
+		".stub/diff-cover.json": `{"lines":0,"missing":0,"percent":0}`,
+		".stub/mutation.json": `{"killed":0,"survived":0}`,
+		"tests/fixture.json": `{"layout":"legacy"}`,
+	}
+	if change == "baseline fails" { baseline[oldTestFile] = "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 fail\n" }
+	s.mainSHA = s.commit("existing fixture tooling", baseline)
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "-B", "kim/acm-11", "main")
+	c := engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "Maintain fixture representation without changing behavior", HasInputs: true, Tests: []engine.TestRef{
+		{ID:"F1", Proof:"fixture", Level:engine.LevelUnit, Kind:engine.KindHappy, File:oldTestFile, JUnitName:"acme.core.TestOld"},
+		{ID:"F2", Proof:"fixture", Level:engine.LevelUnit, Kind:engine.KindEdge, File:oldTestFile, JUnitName:"acme.core.TestOld2"},
+	}}}}
+	qa := engine.QATests{SupplementaryFiles: []string{oldTestFile, "tests/fixture.json"}}
+	headFiles := map[string]string{oldTestFile:"acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n\n", "tests/fixture.json":`{"layout":"migrated"}`}
+	switch change {
+	case "removed test": headFiles[oldTestFile] = "acme.core TestOld pass\nacme.core TestOld2 pass\n"
+	case "skipped test": headFiles[oldTestFile] = "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 skip\n"
+	case "renamed test": headFiles[oldTestFile] = "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestDifferent pass\n"
+	case "duplicate testcase": headFiles[oldTestFile] = "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\nacme.core TestOld3 pass\n"
+	case "skip marker": headFiles[oldTestFile] = "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n t.Skip(\"later\")\n"
+	case "head fails": headFiles[oldTestFile] = "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 fail\n"
+	case "product change": headFiles["src/core.txt"] = "changed product\n"
+	case "claimed product": headFiles["src/core.txt"] = "changed product\n"; qa.SupplementaryFiles = append(qa.SupplementaryFiles, "src/core.txt")
+	case "unowned helper": qa.SupplementaryFiles = qa.SupplementaryFiles[:1]
+	case "protected red": qa.Files = []string{oldTestFile}; qa.SupplementaryFiles = []string{"tests/fixture.json"}
+	case "retained substitution": c.Criteria[0].Tests[0].Proof = "retained"
+	case "pending": c.Criteria[0].Pending = "Required integration"
+	}
+	s.writeCriteria(c)
+	qaBody, err := json.Marshal(qa)
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), qaBody, 0o600))
+	head := s.commit("QA migrates fixtures", headFiles)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	return usecase.FixtureAcceptanceData{Key:gateKey, Repo:gateRepo, SHA:head, Before:s.mainSHA, QAAudit:"qa-audit.json", ReviewerAudit:"reviewer-audit.json"}
+}
+
+func (s *GateTestSuite) nativeFixtureAudits(d usecase.FixtureAcceptanceData, harness, change string) tests.NativeAuditFixture {
+	criteria, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"))
+	s.Require().NoError(err)
+	qa, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"))
+	s.Require().NoError(err)
+	binding := domain.FixtureBinding{Before:d.Before, After:d.SHA, CriteriaHash:fmt.Sprintf("%x", sha256.Sum256(criteria)), OwnershipHash:fmt.Sprintf("%x", sha256.Sum256(qa))}
+	changed := strings.Fields(s.git(s.checkout, "diff", "--name-only", "--no-renames", d.Before, d.SHA))
+	for _, path := range changed {
+		before := s.git(s.checkout, "rev-parse", fmt.Sprintf("%s:%s", d.Before, path))
+		after := s.git(s.checkout, "rev-parse", fmt.Sprintf("%s:%s", d.SHA, path))
+		binding.Files = append(binding.Files, domain.FixtureFile{Path:path, BeforeBlob:before, AfterBlob:after})
+	}
+	var paths, bodies []string
+	for i, name := range []string{d.QAAudit, d.ReviewerAudit} {
+		audit := domain.FixtureAudit{Binding:binding, Verdict:"equivalent", Assertions:map[string]string{}, Expectations:map[string]string{}, AfterFormerFailures:map[string]string{}}
+		for _, file := range binding.Files {
+			audit.Assertions[file.Path] = "Compared each original behavior assertion with its migrated assertion at both pinned revisions."
+			audit.Expectations[file.Path] = "All original happy and adversarial expected values remain identical."
+			audit.AfterFormerFailures[file.Path] = "Compared the assertions after each former fixture failure; all still execute with the same expectations."
+		}
+		if i == 1 {
+			switch change {
+			case "stale audit": audit.Binding.After = d.Before
+			case "missing assertions": audit.Assertions = nil
+			case "missing expectations": audit.Expectations = nil
+			case "missing later assertions": audit.AfterFormerFailures = nil
+			case "negative audit": audit.Verdict = "not equivalent"
+			}
+		}
+		body, err := json.Marshal(audit)
+		s.Require().NoError(err)
+		path := filepath.Join(engine.RunFolder(s.base), name)
+		s.Require().NoError(os.WriteFile(path, body, 0o600))
+		paths = append(paths, path)
+		bodies = append(bodies, string(body))
+	}
+	fx := tests.NewNativeAuditFixture(s.T(), tests.NativeAuditFixtureData{Base:s.base, Reports:paths, Bodies:bodies, Harness:harness})
+	if harness != "opencode" { s.Require().NoError(s.runs.SetAgentSession(s.Ctx, gateKey, fx.Run.AgentSession, s.Clock.Now())) }
+	s.uc = usecase.NewGate(usecase.GateData{Registry:s.registry, Runs:s.runs, Verdicts:s.verdicts, Checker:gate.New(gate.Data{Detect:s.stub.Detect, Timeout:gateTimeout}), Now:s.Clock.Now, Audits:fx.Activity.VerifyAudits, Review:fx.Activity.VerifyReview, Fixtures:repository.NewFixture(s.DB), FixtureGit:git.New()})
+	return fx
+}
+
+func (s *GateTestSuite) TestFixtureAcceptanceUsesTwoNativeAuditorsAndKeepsTheWholeGate() {
+	for _, harness := range []string{"opencode", "claude", "claude-background"} {
+		s.proofScenario(harness, func(s *GateTestSuite) {
+			d := s.fixtureSetup("")
+			s.nativeFixtureAudits(d, harness, "")
+			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, d.SHA)
+			s.Require().ErrorIs(err, gate.ErrRefused)
+			response := socket.NewFixtureHandler(s.uc)(s.Ctx, socket.Request{Key:string(d.Key), Repo:d.Repo, SHA:d.SHA, Before:d.Before, QAAudit:d.QAAudit, ReviewerAudit:d.ReviewerAudit})
+			s.Require().Equal(socket.CodeOK, response.Code, response.Error)
+			s.Contains(response.Output, "fixture-migration acceptance checkpoint")
+			s.Contains(response.Output, "no assertion-red proof")
+			s.Equal([]string{"fixture-baseline", "fixture-head"}, s.stub.TestOuts())
+			repos, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Require().Len(repos, 1)
+			s.Empty(repos[0].RedTestIDs)
+			checkpoint := repos[0].RedCriteriaTests[len(repos[0].RedCriteriaTests)-1].Fixture
+			s.Require().NotNil(checkpoint)
+			s.Equal(map[string]int{"acme.core.TestOld":1, "acme.core.TestOld2":1, "acme.core.TestOld3":1}, checkpoint.Cases)
+			s.Len(checkpoint.Audits, 2)
+			s.Len(checkpoint.Reports, 2)
+			s.Len(checkpoint.Receipt, 64)
+			verdict := s.runGate(d.SHA)
+			s.True(verdict.Passed(), "%+v", verdict.Checks)
+			s.Contains(checkOf(verdict, gate.CheckRedGreen).Detail, "fixture-migration acceptance")
+			s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckTestCount).Status)
+			_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, d.SHA)
+			s.ErrorIs(err, gate.ErrRefused)
+			_, err = s.uc.AcceptFixture(s.Ctx, d)
+			s.ErrorIs(err, gate.ErrRefused)
+		})
+	}
+}
+
+func (s *GateTestSuite) TestFixtureAcceptanceRefusesEveryTrustBoundaryChange() {
+	for _, change := range []string{"missing baseline", "wrong baseline", "dirty tree", "product change", "claimed product", "unowned helper", "protected red", "retained substitution", "pending", "removed test", "renamed test", "duplicate testcase", "skipped test", "skip marker", "head fails", "baseline fails", "missing audit", "caller roles only", "stale audit", "missing assertions", "missing expectations", "missing later assertions", "negative audit", "custom command", "inherited filter", "old proof"} {
+		s.proofScenario(change, func(s *GateTestSuite) {
+			d := s.fixtureSetup(change)
+			s.nativeFixtureAudits(d, "opencode", change)
+			switch change {
+			case "missing baseline": d.Before = ""
+			case "wrong baseline": d.Before = d.SHA
+			case "dirty tree": s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "scratch.txt"), []byte("dirty"), 0o600))
+			case "missing audit": s.Require().NoError(os.Remove(filepath.Join(engine.RunFolder(s.base), d.ReviewerAudit)))
+			case "caller roles only": s.uc = s.newGate(gateTimeout)
+			case "custom command": s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"test":"selected tests"}; s.nativeFixtureAudits(d, "opencode", "")
+			case "inherited filter": s.T().Setenv("GOFLAGS", "-run=SelectedOnly")
+			case "old proof": s.Require().NoError(s.runs.SetRedBase(s.Ctx, gateKey, domain.RedBase{Repo:gateRepo, BaseSHA:d.Before, TestsSHA:d.SHA, TestIDs:[]string{"acme.core.TestOld"}}, s.Clock.Now()))
+			}
+			before, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			_, err = s.uc.AcceptFixture(s.Ctx, d)
+			s.Require().Error(err)
+			after, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(before, after)
+		})
+	}
+}
+
+func (s *GateTestSuite) TestFixtureCheckpointRefusesPostAcceptanceChanges() {
+	for _, change := range []string{"head", "criteria", "ownership", "report", "native completion", "native revision", "suite evidence", "proof identity"} {
+		s.proofScenario(change, func(s *GateTestSuite) {
+			d := s.fixtureSetup("")
+			fx := s.nativeFixtureAudits(d, "opencode", "")
+			proof, err := s.uc.AcceptFixture(s.Ctx, d)
+			s.Require().NoError(err)
+			switch change {
+			case "head": d.SHA = s.commit("later QA edit", map[string]string{"tests/fixture.json":`{"layout":"later"}`})
+			case "criteria": s.writeCriteria(engine.Criteria{Criteria:[]engine.Criterion{{ID:"different", Text:"changed", Manual:"look"}}})
+			case "ownership": s.writeQATests(oldTestFile)
+			case "report": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), d.QAAudit), []byte("altered"), 0o600))
+			case "native completion": _, err = fx.DB.Exec(`update message set data=json_set(data,'$.time.completed',null) where id='final-1'`); s.Require().NoError(err)
+			case "native revision": _, err = fx.DB.Exec(`update message set data=json_set(data,'$.time.completed',29) where id='final-1'`); s.Require().NoError(err)
+			case "suite evidence": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "red", gateRepo, "fixture-baseline", "junit.xml"), []byte("<testsuite/>"), 0o600))
+			case "proof identity": proof.CriteriaTests[len(proof.CriteriaTests)-1].Fixture.Cases["acme.core.TestOld3"] = 2; s.Require().NoError(s.runs.SetRedBase(s.Ctx, gateKey, proof, s.Clock.Now()))
+			}
+			verdict, err := s.uc.Run(s.Ctx, gateKey, gateRepo, d.SHA)
+			s.True(err != nil || !verdict.Passed())
+		})
+	}
+}
+
+type fixtureAcceptanceLane struct { entries int }
+
+func (l *fixtureAcceptanceLane) Enter(context.Context, domain.IssueKey) (func(), error) {
+	l.entries++
+	return func() {}, nil
+}
+
+func (s *GateTestSuite) qaDirectoryFixture(change string) (usecase.FixtureAcceptanceData, map[string]string) {
+	for _, name := range []string{"GOFLAGS", "PYTEST_ADDOPTS", "NODE_OPTIONS"} { s.T().Setenv(name, "") }
+	const testFile = "web/tests/layout_test.stub"
+	helpers := []string{"web/src/qa/first/fake-client.ts", "web/src/qa/second/actions.ts", "web/src/qa/third/runtime.ts"}
+	if change != "" && change != "absent before" { helpers[0] = change }
+	baseline := map[string]string{
+		"web/go.mod":"module example.test/ui\n",
+		"web/.stub/coverage.xml":"<coverage/>",
+		"web/.stub/diff-cover.json":`{"lines":0,"missing":0,"percent":0}`,
+		"web/.stub/mutation.json":`{"killed":0,"survived":0}`,
+		testFile:"example.ui TestHappy pass\nexample.ui TestEdge pass\nexample.ui TestStable pass\n",
+	}
+	headFiles := map[string]string{testFile:fmt.Sprintf("%s\n", baseline[testFile])}
+	for _, path := range helpers {
+		baseline[path] = "export const fixture = { legacy: true };\n"
+		headFiles[path] = "export const fixture = { representation: 'migrated' };\n"
+	}
+	if change == "absent before" { delete(baseline, helpers[0]) }
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	s.mainSHA = s.commit("existing UI tests and QA helpers", baseline)
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "-b", "fixture-maintenance", "main")
+	s.writeCriteria(engine.Criteria{Criteria:[]engine.Criterion{{ID:"AC1", Text:"Migrate existing observation fixtures without changing assertions", HasInputs:true, Tests:[]engine.TestRef{
+		{ID:"F1", Proof:"fixture", Level:engine.LevelUnit, Kind:engine.KindHappy, File:testFile, JUnitName:"example.ui.TestHappy"},
+		{ID:"F2", Proof:"fixture", Level:engine.LevelUnit, Kind:engine.KindEdge, File:testFile, JUnitName:"example.ui.TestEdge"},
+	}}}})
+	owned := append([]string{testFile}, helpers...)
+	body, err := json.Marshal(engine.QATests{SupplementaryFiles:owned})
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), body, 0o600))
+	return usecase.FixtureAcceptanceData{Key:gateKey, Repo:gateRepo, Before:s.mainSHA, QAAudit:"qa-audit.json", ReviewerAudit:"reviewer-audit.json"}, headFiles
+}
+
+func (s *GateTestSuite) TestFixtureAcceptanceMigratesExistingSourceQADirectoriesFromPlanning() {
+	for _, harness := range []string{"opencode", "claude-background"} {
+		s.proofScenario(harness, func(s *GateTestSuite) {
+			d, files := s.qaDirectoryFixture("")
+			run, err := s.runs.FindByKey(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Require().Equal(domain.Phase("planning"), run.Phase)
+			proofs, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Require().Empty(proofs)
+			s.registry.Linear.Statuses = map[string]string{"planning":"Planning", "qa":"QA", "review":"Review"}
+			tracker := tests.NewFakeLinear(s.T())
+			tracker.On("IssueByKey", func(map[string]any) tests.LinearReply { return tests.LinearReply{Data:map[string]any{"issue":map[string]any{"id":"issue", "identifier":string(gateKey), "state":map[string]any{"name":"Planning"}}}} })
+			tracker.On("TeamByKey", func(map[string]any) tests.LinearReply { return tests.LinearReply{Data:map[string]any{"teams":map[string]any{"nodes":[]map[string]any{{"id":"team", "key":"ACM", "name":"Generic"}}}}} })
+			tracker.On("WorkflowStates", func(map[string]any) tests.LinearReply { return tests.LinearReply{Data:map[string]any{"workflowStates":map[string]any{"nodes":[]map[string]any{{"id":"qa-state", "name":"QA"}}, "pageInfo":map[string]any{"hasNextPage":false}}}} })
+			tracker.On("SetState", func(map[string]any) tests.LinearReply { return tests.LinearReply{Data:map[string]any{"issueUpdate":map[string]any{"success":true}}} })
+			lock := usecase.NewAsk(usecase.AskData{})
+			status := usecase.NewStatus(usecase.StatusData{Registry:s.registry, Runs:s.runs, Asks:repository.NewAsk(s.DB), Guard:lock, Linear:linear.NewClient(tracker.URL(), "unused", nil), Now:s.Clock.Now})
+			lane := &fixtureAcceptanceLane{}
+			steps := socket.NewSteps()
+			mux := socket.NewMux()
+			mux.Register(socket.VerbStatus, socket.PauseGuard(s.runs, lock, s.Clock.Now, socket.QALane(lane, steps, s.runs, lock, s.Clock.Now, socket.NewStatusHandler(status))))
+			mux.Register(socket.VerbFixtureAccept, socket.PauseGuard(s.runs, lock, s.Clock.Now, socket.QALane(lane, steps, s.runs, lock, s.Clock.Now, func(ctx context.Context, req socket.Request) socket.Response { return socket.NewFixtureHandler(s.uc)(ctx, req) })))
+			mux.Register(socket.VerbGate, socket.PauseGuard(s.runs, lock, s.Clock.Now, socket.QALane(lane, steps, s.runs, lock, s.Clock.Now, func(ctx context.Context, req socket.Request) socket.Response { return socket.NewGateHandler(s.uc)(ctx, req) })))
+			socketDir, err := os.MkdirTemp("", "fx-")
+			s.Require().NoError(err)
+			defer func() { s.Require().NoError(os.RemoveAll(socketDir)) }()
+			path := filepath.Join(socketDir, socket.FileName)
+			server, err := socket.NewServer(path, mux)
+			s.Require().NoError(err)
+			ctx, cancel := context.WithCancel(s.Ctx)
+			done := make(chan error, 1)
+			go func() { done <- server.Serve(ctx) }()
+			defer func() { cancel(); s.Require().NoError(<-done) }()
+			call := func(args ...string) (int, string, string) {
+				var out, errOut bytes.Buffer
+				code := cli.Run(args, cli.Env{Getenv:func(name string) string { if name == "AUTOPILOT_SOCKET" { return path }; return "" }, Getwd:func() (string,error) { return s.base,nil }}, &out, &errOut)
+				return code, out.String(), errOut.String()
+			}
+			code, _, errOut := call("status", string(gateKey), "qa")
+			s.Require().Equal(0, code, errOut)
+			run, err = s.runs.FindByKey(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(domain.Phase("qa"), run.Phase)
+			s.Equal(domain.Phase("planning"), run.PreviousPhase)
+			s.Equal("SetState", tracker.Requests()[len(tracker.Requests())-1].Operation)
+			for file, content := range files {
+				s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, file), []byte(content), 0o600))
+			}
+			qa, err := engine.LoadQATestManifest(s.base)
+			s.Require().NoError(err)
+			problems, err := engine.CheckWork(s.Ctx, engine.WorkData{Repo:s.checkout, Base:s.base, SHA:d.Before, Role:engine.RoleQA, Zones:qa.SupplementaryFiles})
+			s.Require().NoError(err)
+			s.Require().Empty(problems)
+			d.SHA = s.commit("QA fixture maintenance", nil)
+			s.Equal(fmt.Sprintf("%s %s", d.SHA, d.Before), s.git(s.checkout, "rev-list", "--parents", "-n", "1", d.SHA))
+			s.nativeFixtureAudits(d, harness, "")
+			proofs, err = s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Require().Empty(proofs)
+			code, out, errOut := call("fixture-accept", string(gateKey), "--repo", gateRepo, "--sha", d.SHA, "--before", d.Before, "--qa-audit", d.QAAudit, "--reviewer-audit", d.ReviewerAudit)
+			s.Require().Equal(0, code, errOut)
+			s.Contains(out, "fixture-migration acceptance checkpoint")
+			code, out, errOut = call("gate", string(gateKey), "--repo", gateRepo, "--sha", d.SHA)
+			s.Require().Equal(0, code, errOut)
+			s.Contains(out, fmt.Sprintf("gate PASS for %s at %s", gateRepo, d.SHA))
+			s.Equal(3, lane.entries)
+			s.Empty(steps.Running())
+			proofs, err = s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Require().Len(proofs, 1)
+			s.Len(proofs[0].RedQAFiles, 4)
+			s.Empty(proofs[0].RedTestIDs)
+		})
+	}
+}
+
+func (s *GateTestSuite) TestFixtureQADirectorySupportKeepsProductConfigAndExistingFileGuards() {
+	for _, change := range []string{"web/src/components/runtime.ts", "web/src/qa-tools/runtime.ts", "web/qa/runtime.ts", "web/src/qa/first/package.json", "web/src/qa/first/vite.config.ts", "absent before"} {
+		s.proofScenario(change, func(s *GateTestSuite) {
+			d, files := s.qaDirectoryFixture(change)
+			d.SHA = s.commit("attempted fixture maintenance", files)
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+			response := socket.NewFixtureHandler(s.uc)(s.Ctx, socket.Request{Key:string(gateKey), Repo:gateRepo, SHA:d.SHA, Before:d.Before, QAAudit:d.QAAudit, ReviewerAudit:d.ReviewerAudit})
+			s.Equal(socket.CodeError, response.Code)
+			if change == "absent before" { s.Contains(response.Error, "both revisions") } else { s.Contains(response.Error, "non-QA or protected configuration path") }
+			proofs, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Empty(proofs)
+		})
+	}
+}
+
+type fixtureFullReviewData struct {
+	Native tests.NativeAuditFixture
+	SHA string
+	Verdict string
+	Report string
+	Background bool
+}
+
+type fixturePublicationGit struct { head string; merges int }
+
+func (f *fixturePublicationGit) View(context.Context, string) (gh.PullRequest, error) {
+	return gh.PullRequest{State:"OPEN", HeadRefOID:f.head, CreatedAt:tests.StartTime}, nil
+}
+
+func (f *fixturePublicationGit) MergeMethod(context.Context, gh.PRRef) (string, error) { return "squash", nil }
+
+func (f *fixturePublicationGit) Merge(_ context.Context, _, _, head string) error {
+	if head == "" || head != f.head { return fmt.Errorf("publication head differs from the authorized commit") }
+	f.merges++
+	return nil
+}
+
+func (s *GateTestSuite) fixtureFullReview(d fixtureFullReviewData) {
+	blocking, summary := "none", "No P0 or P1 findings remain."
+	if d.Verdict == "FAIL" { blocking, summary = fmt.Sprintf("B1 P1 %s:1: the migration loses an independent oracle; route qa-verify", oldTestFile), "One P1 fixture assertion defect blocks readiness." }
+	body := fmt.Sprintf("### Status\ndone\n\n### Verdict\n%s\n%s at %s\n\n### Summary\n%s\n\n### Earlier findings\nfirst review\n\n### Blocking\n%s\n\n### Completion\nAC1: behavior assertions require the independent oracle.\n\n### Follow-ups\nnone\n", d.Verdict, gateRepo, d.SHA, summary, blocking)
+	d.Native.Continue(s.T(), tests.NativeMissionData{Role:1, Report:filepath.Join(engine.RunFolder(s.base), d.Report), Body:body, Final:fmt.Sprintf("done\n%s\n%s at %s\nrun/%s", d.Verdict, gateRepo, d.SHA, d.Report), Start:s.Clock.Now(), Background:d.Background})
+	s.Clock.Advance(time.Second)
+}
+
+func (s *GateTestSuite) rejectedFixture(harness string) (usecase.FixtureAcceptanceData, tests.NativeAuditFixture, domain.FixtureCheckpoint) {
+	d := s.fixtureSetup("")
+	fx := s.nativeFixtureAudits(d, harness, "")
+	proof, err := s.uc.AcceptFixture(s.Ctx, d)
+	s.Require().NoError(err)
+	checkpoint, ok := proof.FixtureCheckpoint()
+	s.Require().True(ok)
+	verdict, err := s.uc.Run(s.Ctx, gateKey, gateRepo, d.SHA)
+	s.Require().NoError(err)
+	s.Require().True(verdict.Passed(), "%+v", verdict.Checks)
+	s.Clock.Advance(time.Second)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "review", s.Clock.Now()))
+	s.fixtureFullReview(fixtureFullReviewData{Native:fx, SHA:d.SHA, Verdict:"FAIL", Report:"reviewer-rejected.md", Background:harness == "claude-background"})
+	return d, fx, checkpoint
+}
+
+func (s *GateTestSuite) replacementFixtureAudits(d usecase.FixtureAcceptanceData, fx tests.NativeAuditFixture) {
+	criteria, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"))
+	s.Require().NoError(err)
+	qa, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"))
+	s.Require().NoError(err)
+	binding := domain.FixtureBinding{Generation:d.Generation, Before:d.Before, After:d.SHA, CriteriaHash:fmt.Sprintf("%x", sha256.Sum256(criteria)), OwnershipHash:fmt.Sprintf("%x", sha256.Sum256(qa))}
+	for _, path := range strings.Fields(s.git(s.checkout, "diff", "--name-only", "--no-renames", d.Before, d.SHA)) {
+		binding.Files = append(binding.Files, domain.FixtureFile{Path:path, BeforeBlob:s.git(s.checkout, "rev-parse", fmt.Sprintf("%s:%s", d.Before, path)), AfterBlob:s.git(s.checkout, "rev-parse", fmt.Sprintf("%s:%s", d.SHA, path))})
+	}
+	for i, name := range []string{d.QAAudit, d.ReviewerAudit} {
+		audit := domain.FixtureAudit{Binding:binding, Verdict:"equivalent", Assertions:map[string]string{}, Expectations:map[string]string{}, AfterFormerFailures:map[string]string{}}
+		for _, file := range binding.Files {
+			audit.Assertions[file.Path] = "Every original assertion remains independent of the observed representation."
+			audit.Expectations[file.Path] = "Original happy and edge expectations remain unchanged."
+			audit.AfterFormerFailures[file.Path] = "All assertions after each former fixture failure execute independently."
+		}
+		body, err := json.Marshal(audit)
+		s.Require().NoError(err)
+		fx.Continue(s.T(), tests.NativeMissionData{Role:i, Report:filepath.Join(engine.RunFolder(s.base), name), Body:string(body), Final:fmt.Sprintf("fixture-audit equivalent %x", sha256.Sum256(body)), Start:s.Clock.Now()})
+		s.Clock.Advance(time.Second)
+	}
+}
+
+func (s *GateTestSuite) TestFixtureReplacementCLIArchivesRejectedHistoryAndRequiresFreshGateAndReview() {
+	for _, harness := range []string{"opencode", "opencode-background", "claude", "claude-background"} {
+		s.proofScenario(harness, func(s *GateTestSuite) {
+			d, fx, predecessor := s.rejectedFixture(harness)
+			originalArchive, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "fixture-acceptance", gateRepo, fmt.Sprintf("%s.json", predecessor.Receipt)))
+			s.Require().NoError(err)
+			mux := socket.NewMux()
+			for _, verb := range []string{socket.VerbFixtureReplace, socket.VerbFixturePrepare, socket.VerbFixtureReview} { mux.Register(verb, socket.NewFixtureGenerationHandler(s.uc)) }
+			mux.Register(socket.VerbFixtureAccept, socket.NewFixtureHandler(s.uc))
+			mux.Register(socket.VerbGate, socket.NewGateHandler(s.uc))
+			dir, err := os.MkdirTemp("", "fg-")
+			s.Require().NoError(err)
+			defer func() { s.Require().NoError(os.RemoveAll(dir)) }()
+			path := filepath.Join(dir, socket.FileName)
+			server, err := socket.NewServer(path, mux)
+			s.Require().NoError(err)
+			ctx, cancel := context.WithCancel(s.Ctx)
+			done := make(chan error, 1)
+			go func() { done <- server.Serve(ctx) }()
+			defer func() { cancel(); s.Require().NoError(<-done) }()
+			call := func(args ...string) string {
+				var out, errOut bytes.Buffer
+				code := cli.Run(args, cli.Env{Getenv:func(name string) string { if name == "AUTOPILOT_SOCKET" { return path }; return "" }, Getwd:func() (string, error) { return s.base, nil }}, &out, &errOut)
+				s.Require().Equal(0, code, errOut.String())
+				return out.String()
+			}
+			out := call("fixture-replace", string(gateKey), "--repo", gateRepo, "--receipt", predecessor.Receipt, "--review", "reviewer-rejected.md")
+			store := repository.NewFixture(s.DB)
+			generation, err := store.Latest(s.Ctx, gateKey, gateRepo)
+			s.Require().NoError(err)
+			s.Contains(out, generation.ID)
+			s.Equal("reserved", generation.Stage)
+			s.Equal(d.SHA, s.git(s.checkout, "rev-parse", "HEAD"))
+			_, err = store.Branch(s.Ctx, gateKey, gateRepo)
+			s.Error(err)
+			_, err = s.uc.Run(s.Ctx, gateKey, gateRepo, d.SHA)
+			s.ErrorIs(err, gate.ErrRefused)
+			_, err = s.uc.AcceptFixture(s.Ctx, d)
+			s.ErrorIs(err, gate.ErrRefused)
+			s.Contains(call("fixture-prepare", string(gateKey), "--repo", gateRepo, "--generation", generation.ID), "prepared")
+			branch, err := store.Branch(s.Ctx, gateKey, gateRepo)
+			s.Require().NoError(err)
+			s.Equal(generation.Branch, branch)
+			s.Equal(generation.Before, s.git(s.checkout, "rev-parse", "HEAD"))
+			s.Equal(d.SHA, s.git(s.checkout, "rev-parse", generation.RejectedBranch))
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+			d.Generation, d.Before = generation.ID, generation.Before
+			d.SHA = s.commit("QA corrects the rejected fixture migration", map[string]string{oldTestFile:"acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n\n\n", "tests/fixture.json":`{"layout":"corrected"}`})
+			d.QAAudit, d.ReviewerAudit = "qa-generation.json", "reviewer-generation.json"
+			s.replacementFixtureAudits(d, fx)
+			out = call("fixture-accept", string(gateKey), "--repo", gateRepo, "--sha", d.SHA, "--before", d.Before, "--generation", d.Generation, "--qa-audit", d.QAAudit, "--reviewer-audit", d.ReviewerAudit)
+			s.Contains(out, "service receipt")
+			generation, err = store.Latest(s.Ctx, gateKey, gateRepo)
+			s.Require().NoError(err)
+			checkpoint, ok := generation.Proof.FixtureCheckpoint()
+			s.Require().True(ok)
+			s.NotEqual(predecessor.Receipt, checkpoint.Receipt)
+			s.Equal(predecessor.Receipt, checkpoint.Predecessor)
+			s.Equal(generation.ID, checkpoint.Generation)
+			s.Equal(predecessor.Cases, checkpoint.Cases)
+			s.ErrorIs(s.uc.RequireFixture(s.Ctx, gateKey, gateRepo, d.SHA), gate.ErrRefused)
+			publication := &fixturePublicationGit{head:d.SHA}
+			poster := slackpost.NewPoster(tests.NewFakeSlack(s.T()).API())
+			open := usecase.NewPROpen(usecase.PROpenData{Registry:s.registry, Runs:s.runs, Verdicts:s.verdicts, GH:publication, Slack:poster, Guard:usecase.NewAsk(usecase.AskData{}), FixtureCheck:s.uc.RequireFixture, Now:s.Clock.Now})
+			const pr = "https://github.com/acme/acme-api/pull/7"
+			s.Error(open.Open(s.Ctx, gateKey, pr))
+			s.Contains(call("gate", string(gateKey), "--repo", gateRepo, "--sha", d.SHA), fmt.Sprintf("gate PASS for %s at %s", gateRepo, d.SHA))
+			s.ErrorIs(s.uc.RequireFixture(s.Ctx, gateKey, gateRepo, d.SHA), gate.ErrRefused)
+			s.Error(open.Open(s.Ctx, gateKey, pr))
+			s.Clock.Advance(time.Second)
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "review", s.Clock.Now()))
+			s.fixtureFullReview(fixtureFullReviewData{Native:fx, SHA:d.SHA, Verdict:"PASS", Report:"reviewer-passed.md", Background:harness == "claude-background"})
+			s.Contains(call("fixture-review", string(gateKey), "--repo", gateRepo, "--generation", d.Generation, "--review", "reviewer-passed.md", "--verdict", "PASS"), "full-review verdict PASS")
+			s.Require().NoError(s.uc.RequireFixture(s.Ctx, gateKey, gateRepo, d.SHA))
+			s.ErrorIs(s.uc.RequireFixture(s.Ctx, gateKey, gateRepo, predecessor.Binding.After), gate.ErrRefused)
+			reopened, err := repository.Open(s.Ctx, s.DBPath)
+			s.Require().NoError(err)
+			recovered, err := repository.NewRun(reopened).Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(d.SHA, recovered[0].RedTestsSHA)
+			s.Equal(d.Generation, recovered[0].Fixture.ID)
+			s.Equal("reviewed", recovered[0].Fixture.Stage)
+			s.Require().NoError(reopened.Close())
+			s.Require().NoError(open.Open(s.Ctx, gateKey, pr))
+			merger := usecase.NewPRMerge(usecase.PRMergeData{GH:publication, Runs:s.runs, Verdicts:s.verdicts, Slack:poster, FixtureCheck:s.uc.RequireFixture, Now:s.Clock.Now})
+			s.Require().NoError(merger.Request(s.Ctx, gateKey, gateRepo, d.SHA))
+			s.Equal(1, publication.merges)
+			publication.head = predecessor.Binding.After
+			s.Error(open.Open(s.Ctx, gateKey, pr))
+			s.Error(merger.Request(s.Ctx, gateKey, gateRepo, d.SHA))
+			s.Equal(1, publication.merges)
+			var stored string
+			s.Require().NoError(s.DB.QueryRow(`SELECT red_tests_sha FROM run_repo WHERE issue_key = ? AND repo = ?`, gateKey, gateRepo).Scan(&stored))
+			s.Equal(predecessor.Binding.After, stored)
+			preserved, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "fixture-acceptance", gateRepo, fmt.Sprintf("%s.json", predecessor.Receipt)))
+			s.Require().NoError(err)
+			s.Equal(originalArchive, preserved)
+			s.Equal(5, s.CountRows("fixture_generation"))
+			_, err = s.DB.Exec(`UPDATE fixture_generation SET state = '{}'`)
+			s.Error(err)
+			_, err = s.DB.Exec(`DELETE FROM fixture_generation`)
+			s.Error(err)
+			s.Error(s.runs.Reopen(s.Ctx, gateKey, "planning", s.Clock.Now()))
+			publication.head = d.SHA
+			s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "red", gateRepo, "generations", d.Generation, "fixture-head", "junit.xml"), []byte("changed accepted evidence"), 0o600))
+			s.Error(merger.Request(s.Ctx, gateKey, gateRepo, d.SHA))
+			s.Equal(1, publication.merges)
+		})
+	}
+}
+
+func (s *GateTestSuite) TestFixtureReplacementRefusesInvalidPredecessorsAndRejections() {
+	for _, change := range []string{"stale receipt", "equivalence report", "changed review", "unfinished reviewer", "wrong coordinator", "missing acceptance archive", "changed suite", "dirty tree", "product route", "unpassed gate", "ordinary proof", "paused run"} {
+		s.proofScenario(change, func(s *GateTestSuite) {
+			d, fx, checkpoint := s.rejectedFixture("opencode")
+			req := usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:checkpoint.Receipt, Review:"reviewer-rejected.md"}
+			switch change {
+			case "stale receipt": req.Receipt = strings.Repeat("a", 64)
+			case "equivalence report": req.Review = d.ReviewerAudit
+			case "changed review": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), req.Review), []byte("copied rejection"), 0o600))
+			case "unfinished reviewer": _, err := fx.DB.Exec(`UPDATE part SET data=json_set(data,'$.state.status','running') WHERE id LIKE 'continuation-1-%'`); s.Require().NoError(err)
+			case "wrong coordinator": s.Require().NoError(s.runs.SetAgentSession(s.Ctx, gateKey, "other", s.Clock.Now()))
+			case "missing acceptance archive": s.Require().NoError(os.Remove(filepath.Join(engine.RunFolder(s.base), "fixture-acceptance", gateRepo, fmt.Sprintf("%s.json", checkpoint.Receipt))))
+			case "changed suite": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "red", gateRepo, "fixture-baseline", "junit.xml"), []byte("changed evidence"), 0o600))
+			case "dirty tree": s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "uncommitted.txt"), []byte("unfinished QA"), 0o600))
+			case "product route":
+				body, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), req.Review)); s.Require().NoError(err)
+				body = []byte(strings.ReplaceAll(string(body), "route qa-verify", "route implement"))
+				fx.Continue(s.T(), tests.NativeMissionData{Role:1, Report:filepath.Join(engine.RunFolder(s.base), req.Review), Body:string(body), Final:fmt.Sprintf("FAIL\n%s at %s\nrun/%s", gateRepo, d.SHA, req.Review), Start:s.Clock.Now()})
+			case "unpassed gate": s.Require().NoError(s.verdicts.Save(s.Ctx, domain.Verdict{IssueKey:gateKey, Repo:gateRepo, SHA:d.SHA, Checks:[]domain.CheckResult{{Name:"tests", Status:domain.CheckFail}}}, s.Clock.Now()))
+			case "ordinary proof": s.Require().NoError(s.runs.SetRedBase(s.Ctx, gateKey, domain.RedBase{Repo:gateRepo, BaseSHA:d.Before, TestsSHA:d.SHA, TestIDs:[]string{"original.assertion"}}, s.Clock.Now()))
+			case "paused run": s.Require().NoError(s.runs.SetPause(s.Ctx, gateKey, domain.PauseStep, nil, s.Clock.Now()))
+			}
+			_, err := s.uc.ReplaceFixture(s.Ctx, req)
+			s.Require().Error(err)
+			s.Zero(s.CountRows("fixture_generation"))
+			s.Equal(d.SHA, s.git(s.checkout, "rev-parse", "HEAD"))
+		})
+	}
+}
+
+func (s *GateTestSuite) TestFixtureReplacementReservationHasOneSuccessorAcrossConcurrentServiceInstances() {
+	d, fx, checkpoint := s.rejectedFixture("opencode")
+	req := usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:checkpoint.Receipt, Review:"reviewer-rejected.md"}
+	other := usecase.NewGate(usecase.GateData{Registry:s.registry, Runs:s.runs, Verdicts:s.verdicts, Checker:gate.New(gate.Data{Detect:s.stub.Detect, Timeout:gateTimeout}), Now:s.Clock.Now, Audits:fx.Activity.VerifyAudits, Review:fx.Activity.VerifyReview, Fixtures:repository.NewFixture(s.DB), FixtureGit:git.New()})
+	results := make(chan error, 2)
+	for _, worker := range []*usecase.Gate{s.uc, other} {
+		go func(g *usecase.Gate) { _, err := g.ReplaceFixture(s.Ctx, req); results <- err }(worker)
+	}
+	successes := 0
+	for range 2 { if <-results == nil { successes++ } }
+	s.Equal(1, successes)
+	s.Equal(1, s.CountRows("fixture_generation"))
+	s.Equal(d.SHA, s.git(s.checkout, "rev-parse", "HEAD"))
+	_, err := s.uc.ReplaceFixture(s.Ctx, req)
+	s.Error(err)
+}
+
+func (s *GateTestSuite) TestFixtureReplacementPreparationRecoversAfterBranchCreationWithoutRewritingHistory() {
+	d, _, checkpoint := s.rejectedFixture("opencode")
+	generation, err := s.uc.ReplaceFixture(s.Ctx, usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:checkpoint.Receipt, Review:"reviewer-rejected.md"})
+	s.Require().NoError(err)
+	s.Require().NoError(git.New().PrepareFixture(s.Ctx, git.PrepareFixtureData{Dir:s.checkout, DefaultBranch:"main", Before:generation.Before, Branch:generation.Branch, RejectedBranch:generation.RejectedBranch, RejectedSHA:d.SHA}))
+	prepared, err := s.uc.PrepareFixture(s.Ctx, gateKey, gateRepo, generation.ID)
+	s.Require().NoError(err)
+	s.Equal("prepared", prepared.Stage)
+	s.Equal(generation.Before, s.git(s.checkout, "rev-parse", "HEAD"))
+	s.Equal(d.SHA, s.git(s.checkout, "rev-parse", generation.RejectedBranch))
+	s.Equal(2, s.CountRows("fixture_generation"))
+	s.Error(s.runs.SetRedBase(s.Ctx, gateKey, generation.Predecessor, s.Clock.Now()))
+	_, err = s.DB.Exec(`UPDATE run_repo SET red_tests_sha = 'replacement' WHERE issue_key = ? AND repo = ?`, gateKey, gateRepo)
+	s.Error(err)
+	_, err = s.uc.PrepareFixture(s.Ctx, gateKey, gateRepo, generation.ID)
+	s.Error(err)
+}
+
+func (s *GateTestSuite) TestFixtureReplacementPreparationRejectsChangedReservedInputs() {
+	for _, change := range []string{"archive", "metadata", "rejected ref", "baseline", "dirty checkout", "stale generation"} {
+		s.proofScenario(change, func(s *GateTestSuite) {
+			d, _, checkpoint := s.rejectedFixture("opencode")
+			generation, err := s.uc.ReplaceFixture(s.Ctx, usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:checkpoint.Receipt, Review:"reviewer-rejected.md"})
+			s.Require().NoError(err)
+			id := generation.ID
+			switch change {
+			case "archive": s.Require().NoError(os.Remove(filepath.Join(engine.RunFolder(s.base), "fixture-generations", gateRepo, id, "predecessor.json")))
+			case "metadata": s.writeQATests(oldTestFile)
+			case "rejected ref": s.git(s.checkout, "update-ref", fmt.Sprintf("refs/heads/%s", generation.RejectedBranch), d.Before)
+			case "baseline":
+				s.git(s.checkout, "checkout", "--quiet", "main")
+				s.commit("new default branch change", map[string]string{"src/core.txt":"new baseline\n"})
+				s.git(s.checkout, "push", "--quiet", "origin", "main")
+				s.git(s.checkout, "checkout", "--quiet", generation.RejectedBranch)
+			case "dirty checkout": s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "dirty.txt"), []byte("QA edits began too early"), 0o600))
+			case "stale generation": id = strings.Repeat("a", 64)
+			}
+			_, err = s.uc.PrepareFixture(s.Ctx, gateKey, gateRepo, id)
+			s.Require().Error(err)
+			s.Equal(1, s.CountRows("fixture_generation"))
+			s.Equal(generation.RejectedBranch, s.git(s.checkout, "symbolic-ref", "--short", "HEAD"))
+		})
+	}
+}
+
+func (s *GateTestSuite) TestFixtureReplacementAcceptanceRejectsStaleAuditsAndChangedContracts() {
+	for _, change := range []string{"wrong generation", "missing generation", "wrong baseline", "stale audits", "changed reviewer", "changed criteria", "changed ownership", "product change", "changed testcase", "dirty checkout"} {
+		s.proofScenario(change, func(s *GateTestSuite) {
+			d, fx, checkpoint := s.rejectedFixture("opencode")
+			generation, err := s.uc.ReplaceFixture(s.Ctx, usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:checkpoint.Receipt, Review:"reviewer-rejected.md"})
+			s.Require().NoError(err)
+			_, err = s.uc.PrepareFixture(s.Ctx, gateKey, gateRepo, generation.ID)
+			s.Require().NoError(err)
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+			d.Generation, d.Before = generation.ID, generation.Before
+			files := map[string]string{oldTestFile:"acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n\n", "tests/fixture.json":`{"layout":"corrected"}`}
+			if change == "product change" { files["src/core.txt"] = "product change\n" }
+			if change == "changed testcase" { files[oldTestFile] = "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core Different pass\n" }
+			d.SHA = s.commit("candidate corrected fixture", files)
+			if change != "stale audits" { d.QAAudit, d.ReviewerAudit = "new-qa.json", "new-reviewer.json"; s.replacementFixtureAudits(d, fx) }
+			switch change {
+			case "wrong generation": d.Generation = strings.Repeat("a", 64)
+			case "missing generation": d.Generation = ""
+			case "wrong baseline": d.Before = d.SHA
+			case "changed reviewer": _, err := fx.DB.Exec(`UPDATE session SET parent_id='other' WHERE id='child-1'`); s.Require().NoError(err)
+			case "changed criteria": body, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "criteria.json")); s.Require().NoError(err); s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"), append(body, '\n'), 0o600))
+			case "changed ownership": s.writeQATests(oldTestFile)
+			case "dirty checkout": s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "dirty.txt"), []byte("unfinished QA"), 0o600))
+			}
+			_, err = s.uc.AcceptFixture(s.Ctx, d)
+			s.Require().Error(err)
+			active, err := repository.NewFixture(s.DB).Latest(s.Ctx, gateKey, gateRepo)
+			s.Require().NoError(err)
+			s.Equal("prepared", active.Stage)
+			s.Empty(active.Proof.TestsSHA)
+			s.ErrorIs(s.uc.RequireFixture(s.Ctx, gateKey, gateRepo, d.SHA), gate.ErrRefused)
+		})
+	}
+}
+
+func (s *GateTestSuite) TestFixtureReplacementKeepsEveryRejectedGenerationInItsSuccessorHistory() {
+	for _, change := range []string{"ancestor archive", "ancestor ref"} {
+		s.proofScenario(change, func(s *GateTestSuite) {
+			d, fx, original := s.rejectedFixture("opencode")
+			first, err := s.uc.ReplaceFixture(s.Ctx, usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:original.Receipt, Review:"reviewer-rejected.md"})
+			s.Require().NoError(err)
+			_, err = s.uc.PrepareFixture(s.Ctx, gateKey, gateRepo, first.ID)
+			s.Require().NoError(err)
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+			d.Generation, d.Before = first.ID, first.Before
+			d.SHA = s.commit("first corrected fixture", map[string]string{oldTestFile:"acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n\n", "tests/fixture.json":`{"layout":"first-correction"}`})
+			d.QAAudit, d.ReviewerAudit = "qa-first.json", "reviewer-first.json"
+			s.replacementFixtureAudits(d, fx)
+			proof, err := s.uc.AcceptFixture(s.Ctx, d)
+			s.Require().NoError(err)
+			checkpoint, ok := proof.FixtureCheckpoint()
+			s.Require().True(ok)
+			verdict, err := s.uc.Run(s.Ctx, gateKey, gateRepo, d.SHA)
+			s.Require().NoError(err)
+			s.Require().True(verdict.Passed())
+			s.Clock.Advance(time.Second)
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "review", s.Clock.Now()))
+			s.fixtureFullReview(fixtureFullReviewData{Native:fx, SHA:d.SHA, Verdict:"FAIL", Report:"reviewer-first-rejected.md"})
+			_, err = s.uc.ReviewFixture(s.Ctx, usecase.FixtureReviewData{Key:gateKey, Repo:gateRepo, Generation:first.ID, Report:"reviewer-first-rejected.md", Verdict:"FAIL"})
+			s.Require().NoError(err)
+			_, err = s.uc.ReplaceFixture(s.Ctx, usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:original.Receipt, Review:"reviewer-first-rejected.md"})
+			s.ErrorIs(err, gate.ErrRefused)
+			second, err := s.uc.ReplaceFixture(s.Ctx, usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:checkpoint.Receipt, Review:"reviewer-first-rejected.md"})
+			s.Require().NoError(err)
+			s.NotEqual(first.ID, second.ID)
+			s.Equal(map[string]string{first.ID:first.ArchiveHash}, second.ArchiveHistory)
+			s.Equal(6, second.Revision)
+			repos, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(d.SHA, repos[0].RedTestsSHA)
+			s.Equal(second.ID, repos[0].Fixture.ID)
+			if change == "ancestor archive" {
+				s.Require().NoError(os.Remove(filepath.Join(engine.RunFolder(s.base), "fixture-generations", gateRepo, first.ID, "predecessor.json")))
+			} else {
+				s.git(s.checkout, "update-ref", fmt.Sprintf("refs/heads/%s", first.RejectedBranch), original.Binding.Before)
+			}
+			_, err = s.uc.PrepareFixture(s.Ctx, gateKey, gateRepo, second.ID)
+			s.Error(err)
+			s.Equal(6, s.CountRows("fixture_generation"))
+		})
+	}
+}
+
+type fixtureFinalizationProfile struct {
+	*tests.StubProfile
+	reached chan struct{}
+	proceed chan struct{}
+	stopAt string
+}
+
+func (p *fixtureFinalizationProfile) Tests(ctx context.Context, d profile.Dirs) (profile.TestRun, error) {
+	if filepath.Base(d.Out)==p.stopAt || p.stopAt=="" && filepath.Base(d.Out)=="fixture-head" {
+		close(p.reached)
+		select { case <-p.proceed: case <-ctx.Done(): return profile.TestRun{},ctx.Err() }
+	}
+	return p.StubProfile.Tests(ctx,d)
+}
+
+type fixtureFinalizationSampler struct { available atomic.Uint64 }
+
+func (s *fixtureFinalizationSampler) Sample(context.Context) (domain.Resources,error) {
+	return domain.Resources{MemTotal:10<<30, MemAvailable:s.available.Load(), CPUs:4},nil
+}
+
+type preservedProofStage struct {
+	ctx context.Context
+	dirs profile.Dirs
+}
+
+type preservedProofProfile struct {
+	*tests.StubProfile
+	reached chan preservedProofStage
+	proceed chan struct{}
+}
+
+func (p *preservedProofProfile) Tests(ctx context.Context, d profile.Dirs) (profile.TestRun, error) {
+	select {
+	case p.reached <- preservedProofStage{ctx: ctx, dirs: d}:
+	case <-ctx.Done():
+		return profile.TestRun{}, fmt.Errorf("proof execution stopped: %w", ctx.Err())
+	}
+	select {
+	case <-p.proceed:
+	case <-ctx.Done():
+		return profile.TestRun{}, fmt.Errorf("proof barrier stopped: %w", ctx.Err())
+	}
+	return p.StubProfile.Tests(ctx, d)
+}
+
+type preservedProofProcesses struct {
+	*proc.System
+	kills atomic.Int32
+	stops atomic.Int32
+	closed atomic.Int32
+	wakes atomic.Int32
+}
+
+func (p *preservedProofProcesses) Kill(pids []int) error {
+	p.kills.Add(1)
+	return p.System.Kill(pids)
+}
+
+func (p *preservedProofProcesses) Stop(pids []int) error {
+	p.stops.Add(1)
+	return p.System.Stop(pids)
+}
+
+func (p *preservedProofProcesses) Close(context.Context, string) error {
+	p.closed.Add(1)
+	return nil
+}
+
+func (p *preservedProofProcesses) Deliver(context.Context, domain.IssueKey, string) error {
+	p.wakes.Add(1)
+	return nil
+}
+
+func (s *GateTestSuite) TestNativeConfiguredPriorityPreservesRealReproofThroughCleanupAndStorage() {
+	const waiter = domain.IssueKey("ACM-12")
+	for _, harness := range []string{"claude", "opencode"} {
+		s.proofScenario(harness, func(s *GateTestSuite) {
+			s.mixedProofSetup()
+			s.commitQA(qaTestsAdded, nil)
+			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+			s.Require().NoError(err)
+			original, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Require().Len(original, 1)
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+			sha := s.commit("correct QA inputs", map[string]string{addTestFile: fmt.Sprintf("%s\n", qaTestsAdded)})
+			_, err = s.DB.ExecContext(s.Ctx, `CREATE TABLE proof_write (id INTEGER PRIMARY KEY, sha TEXT NOT NULL);
+CREATE TRIGGER record_proof_write AFTER UPDATE OF red_tests_sha ON run_repo
+BEGIN INSERT INTO proof_write (sha) VALUES (NEW.red_tests_sha); END`)
+			s.Require().NoError(err)
+			observer, err := repository.Open(s.Ctx, s.DBPath)
+			s.Require().NoError(err)
+			defer func() { s.NoError(observer.Close()) }()
+			observedRuns := repository.NewRun(observer)
+			s.DB.SetMaxOpenConns(1)
+
+			barrier := s.T().TempDir()
+			fifo := filepath.Join(barrier, "release")
+			s.Require().NoError(syscall.Mkfifo(fifo, 0o600))
+			pipe, err := os.OpenFile(fifo, os.O_RDWR, 0o600)
+			s.Require().NoError(err)
+			defer func() { s.NoError(pipe.Close()) }()
+			var cleanupOnce sync.Once
+			releaseCleanup := func() {
+				cleanupOnce.Do(func() {
+					s.Require().NoError(os.WriteFile(filepath.Join(barrier, "released"), nil, 0o600))
+					_, writeErr := pipe.WriteString("continue\n")
+					s.Require().NoError(writeErr)
+				})
+			}
+			defer releaseCleanup()
+			realGit, err := exec.LookPath("git")
+			s.Require().NoError(err)
+			proxy := fmt.Sprintf(`#!/bin/sh
+if [ "$5" = %q ] && [ "$6" = worktree ] && [ "$7" = remove ] && [ ! -f %q ]; then
+    : > %q
+    read release < %q
+fi
+exec %q "$@"
+`, s.checkout, filepath.Join(barrier, "released"), filepath.Join(barrier, "reached"), fifo, realGit)
+			s.Require().NoError(os.WriteFile(filepath.Join(barrier, "git"), []byte(proxy), 0o700))
+			s.T().Setenv("PATH", fmt.Sprintf("%s%c%s", barrier, os.PathListSeparator, os.Getenv("PATH")))
+			p := &preservedProofProfile{StubProfile: s.stub, reached: make(chan preservedProofStage, 1), proceed: make(chan struct{})}
+			s.uc = usecase.NewGate(usecase.GateData{
+				Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
+				Checker: gate.New(gate.Data{Timeout: gateTimeout, Detect: func(dir string, overrides map[string]string) (gate.Detected, error) {
+					detected, detectErr := s.stub.Detect(dir, overrides)
+					detected.Profile = p
+					return detected, detectErr
+				}}),
+			})
+			guard := usecase.NewAsk(usecase.AskData{})
+			steps := socket.NewSteps()
+			sampler := &fixtureFinalizationSampler{}
+			sampler.available.Store(6 << 30)
+			processes := &preservedProofProcesses{System: proc.New()}
+			registry := gateRegistry()
+			registry.Projects[0].Repos[0].QAMemoryMB = 3000
+			watch := usecase.NewResourceWatch(usecase.ResourceWatchData{
+				Limits: domain.ResourceLimits{MemoryCriticalPercent: 5, MemoryHighPercent: 12, MemoryResumePercent: 25},
+				Runs: observedRuns, Guard: guard, Steps: steps, Sampler: sampler, Processes: processes,
+				Projects: config.NewProjectStore(registry), Tests: testslot.New(s.T().TempDir()),
+				Sessions: processes, Waker: processes, Now: s.Clock.Now,
+			})
+			mux := socket.NewMux()
+			mux.Register(socket.VerbRed, socket.QALane(watch, steps, observedRuns, guard, s.Clock.Now, socket.NewRedHandler(s.uc)))
+			mux.Register(socket.VerbStatus, socket.QALane(watch, steps, observedRuns, guard, s.Clock.Now,
+				func(context.Context, socket.Request) socket.Response { return socket.Response{} }))
+			path := filepath.Join(s.root, "proof.sock")
+			server, err := socket.NewServer(path, mux)
+			s.Require().NoError(err)
+			ctx, cancel := context.WithTimeout(s.Ctx, 20*time.Second)
+			defer cancel()
+			served := make(chan error, 1)
+			go func() { served <- server.Serve(ctx) }()
+			defer func() { cancel(); s.NoError(<-served) }()
+			call := func(args ...string) (int, string) {
+				var out, errOut bytes.Buffer
+				code := cli.Run(args, cli.Env{
+					Getenv: func(name string) string {
+						if name == "AUTOPILOT_SOCKET" { return path }
+						if name == "AUTOPILOT_HARNESS" { return harness }
+						return ""
+					},
+					Getwd: func() (string, error) { return s.base, nil },
+				}, &out, &errOut)
+				return code, fmt.Sprintf("%s%s", out.String(), errOut.String())
+			}
+			result := make(chan struct { code int; output string }, 1)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				code, output := call("red", string(gateKey), "--repo", gateRepo, "--sha", sha)
+				result <- struct { code int; output string }{code: code, output: output}
+			}()
+			defer func() { cancel(); close(p.proceed); releaseCleanup(); <-done }()
+			for _, name := range []string{"red", "retained-0"} {
+				var stage preservedProofStage
+				select {
+				case stage = <-p.reached:
+				case answer := <-result:
+					s.FailNow("proof ended before its execution barrier", "%d: %s", answer.code, answer.output)
+				case <-ctx.Done():
+					s.FailNow("proof did not reach its execution barrier", name)
+				}
+				s.Require().Equal(name, filepath.Base(stage.dirs.Out))
+				if name == "red" {
+					_, err = s.runs.Create(s.Ctx, domain.Run{IssueKey: waiter, Product: gateProduct, Phase: "qa"}, s.Clock.Now())
+					s.Require().NoError(err)
+					s.Require().NoError(s.runs.SetPriority(s.Ctx, waiter, domain.PriorityUrgent, s.Clock.Now()))
+					s.Require().NoError(s.runs.SetPause(s.Ctx, waiter, domain.PauseLane, nil, s.Clock.Now()))
+				}
+				code, output := call("status", string(waiter), "qa")
+				s.Require().Equal(cli.ExitPaused, code, output)
+				for range 2 { s.Require().NoError(watch.Tick(s.Ctx)) }
+				s.Require().NoError(stage.ctx.Err(), name)
+				s.Equal([]domain.IssueKey{gateKey}, steps.Running())
+				s.Zero(processes.kills.Load())
+				s.Zero(processes.stops.Load())
+				s.Zero(processes.closed.Load())
+				stored, readErr := s.runs.Repos(s.Ctx, gateKey)
+				s.Require().NoError(readErr)
+				s.Equal(original, stored)
+				s.Zero(s.CountRows("proof_write"))
+				p.proceed <- struct{}{}
+			}
+			s.Require().Eventually(func() bool { _, statErr := os.Stat(filepath.Join(barrier, "reached")); return statErr == nil }, 5*time.Second, time.Millisecond)
+			s.Require().NoError(watch.Tick(s.Ctx))
+			s.Equal([]domain.IssueKey{gateKey}, steps.Running(), "cleanup must remain part of the tracked proof")
+			s.Zero(processes.kills.Load())
+			s.Zero(processes.stops.Load())
+			s.Zero(processes.closed.Load())
+			stored, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(original, stored)
+			s.Zero(s.CountRows("proof_write"))
+			code, output := call("status", string(waiter), "qa")
+			s.Require().Equal(cli.ExitPaused, code, output)
+			storage, err := s.DB.Conn(ctx)
+			s.Require().NoError(err)
+			var storageOnce sync.Once
+			releaseStorage := func() { storageOnce.Do(func() { s.NoError(storage.Close()) }) }
+			defer releaseStorage()
+			waits := s.DB.Stats().WaitCount
+			releaseCleanup()
+			s.Require().Eventually(func() bool { return s.DB.Stats().WaitCount > waits }, 5*time.Second, time.Millisecond,
+				"the actual repository must reach its storage connection wait after cleanup")
+			s.Equal(1, s.worktreeCount())
+			for range 2 { s.Require().NoError(watch.Tick(s.Ctx)) }
+			s.Equal([]domain.IssueKey{gateKey}, steps.Running(), "storage must remain part of the tracked proof")
+			s.Zero(processes.kills.Load())
+			s.Zero(processes.stops.Load())
+			s.Zero(processes.closed.Load())
+			stored, err = observedRuns.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(original, stored)
+			var writes int
+			s.Require().NoError(observer.QueryRowContext(s.Ctx, "SELECT COUNT(*) FROM proof_write").Scan(&writes))
+			s.Zero(writes)
+			code, output = call("status", string(waiter), "qa")
+			s.Require().Equal(cli.ExitPaused, code, output)
+			releaseStorage()
+			select {
+			case answer := <-result:
+				s.Require().Equal(cli.ExitOK, answer.code, answer.output)
+				s.Contains(answer.output, fmt.Sprintf("red proven at %s on base %s", sha, original[0].RedBaseSHA))
+			case <-ctx.Done():
+				s.FailNow("re-proof did not finish")
+			}
+			s.Empty(steps.Running())
+			s.Equal(1, s.CountRows("proof_write"))
+			stored, err = s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Require().Len(stored, 1)
+			s.Equal(sha, stored[0].RedTestsSHA)
+			s.Equal(original[0].RedBaseSHA, stored[0].RedBaseSHA)
+			s.Equal(original[0].RedTestIDs, stored[0].RedTestIDs)
+			s.Equal(original[0].RedCriteriaTests, stored[0].RedCriteriaTests)
+			s.Equal(original[0].RedQAFiles, stored[0].RedQAFiles)
+			s.Len(stored[0].RedReProofs, len(original[0].RedReProofs)+1)
+			s.Equal(1, s.worktreeCount())
+			for range 2 { s.Require().NoError(watch.Tick(s.Ctx)) }
+			code, output = call("status", string(waiter), "qa")
+			s.Equal(cli.ExitOK, code, output)
+			s.Equal(int32(1), processes.wakes.Load())
+		})
+	}
+}
+
+func (s *GateTestSuite) TestFixtureFinalizationCompletesAdmittedNextStepPauseAndHousekeeping() {
+	for _, harness := range []string{"opencode","claude"} {
+		s.proofScenario(harness,func(s *GateTestSuite) {
+			d,fx,checkpoint := s.rejectedFixture(harness)
+			generation,err := s.uc.ReplaceFixture(s.Ctx,usecase.ReplaceFixtureData{Key:gateKey,Repo:gateRepo,Receipt:checkpoint.Receipt,Review:"reviewer-rejected.md"})
+			s.Require().NoError(err)
+			_,err=s.uc.PrepareFixture(s.Ctx,gateKey,gateRepo,generation.ID)
+			s.Require().NoError(err)
+			s.Require().NoError(s.runs.SetPhase(s.Ctx,gateKey,"qa",s.Clock.Now()))
+			d.Generation,d.Before=generation.ID,generation.Before
+			d.SHA=s.commit("corrected fixture",map[string]string{"tests/fixture.json":`{"layout":"corrected"}`})
+			d.QAAudit,d.ReviewerAudit="qa-finalize.json","reviewer-finalize.json"
+			s.replacementFixtureAudits(d,fx)
+			p:=&fixtureFinalizationProfile{StubProfile:s.stub,reached:make(chan struct{}),proceed:make(chan struct{})}
+			s.uc=usecase.NewGate(usecase.GateData{Registry:s.registry,Runs:s.runs,Verdicts:s.verdicts,Fixtures:repository.NewFixture(s.DB),FixtureGit:git.New(),Audits:fx.Activity.VerifyAudits,Review:fx.Activity.VerifyReview,Now:s.Clock.Now,Checker:gate.New(gate.Data{Timeout:gateTimeout,Detect:func(dir string,overrides map[string]string)(gate.Detected,error){ detected,err:=s.stub.Detect(dir,overrides);detected.Profile=p;return detected,err }})})
+			guard:=usecase.NewAsk(usecase.AskData{})
+			steps:=socket.NewSteps()
+			sampler:=&fixtureFinalizationSampler{}
+			sampler.available.Store(6<<30)
+			watch:=usecase.NewResourceWatch(usecase.ResourceWatchData{Limits:domain.ResourceLimits{MemoryCriticalPercent:5,MemoryHighPercent:12},Runs:s.runs,Guard:guard,Steps:steps,Sampler:sampler,Processes:proc.New(),Projects:config.NewProjectStore(s.registry),Tests:testslot.New(s.T().TempDir()),Now:s.Clock.Now})
+			_,err=s.runs.Create(s.Ctx,domain.Run{IssueKey:"ACM-1",Product:gateProduct,ChannelID:"C1",RequestTS:"2.1",ThreadTS:"2.1",Phase:"implementing",Priority:domain.PriorityUrgent},s.Clock.Now())
+			s.Require().NoError(err)
+			s.Require().NoError(s.runs.SetPriority(s.Ctx,"ACM-1",domain.PriorityUrgent,s.Clock.Now()))
+			handler:=socket.QALane(watch,steps,s.runs,guard,s.Clock.Now,socket.NewFixtureHandler(s.uc))
+			result:=make(chan socket.Response,1)
+			go func(){ result<-handler(s.Ctx,socket.Request{Verb:socket.VerbFixtureAccept,Key:string(gateKey),Repo:gateRepo,SHA:d.SHA,Before:d.Before,Generation:d.Generation,QAAudit:d.QAAudit,ReviewerAudit:d.ReviewerAudit}) }()
+			select { case <-p.reached: case <-time.After(10*time.Second): s.FailNow("acceptance did not reach its head suite") }
+			s.Require().Equal([]domain.IssueKey{gateKey},steps.Running())
+			s.Require().NoError(s.runs.SetLastPostAt(s.Ctx,gateKey,s.Clock.Now().Add(time.Minute)))
+			s.Require().NoError(s.runs.SetIssueCreatedAt(s.Ctx,gateKey,s.Clock.Now().Add(-time.Hour),s.Clock.Now()))
+			s.Require().NoError(s.runs.SetPriority(s.Ctx,gateKey,domain.PriorityLow,s.Clock.Now()))
+			sampler.available.Store(800<<20)
+			s.Require().NoError(watch.Tick(s.Ctx))
+			paused,err:=s.runs.FindByKey(s.Ctx,gateKey)
+			s.Require().NoError(err)
+			s.Require().Equal(domain.PauseStep,paused.Pause)
+			close(p.proceed)
+			var response socket.Response
+			select { case response=<-result: case <-time.After(10*time.Second): s.FailNow("acceptance did not finish") }
+			s.Require().Equal(socket.CodeOK,response.Code,response.Error)
+			active,err:=repository.NewFixture(s.DB).Latest(s.Ctx,gateKey,gateRepo)
+			s.Require().NoError(err)
+			s.Equal("accepted",active.Stage)
+			s.Equal(d.SHA,active.Proof.TestsSHA)
+			current,err:=s.runs.FindByKey(s.Ctx,gateKey)
+			s.Require().NoError(err)
+			s.Equal(paused,current)
+			s.Empty(steps.Running())
+			response=handler(s.Ctx,socket.Request{Verb:socket.VerbFixtureAccept,Key:string(gateKey),Repo:gateRepo,SHA:d.SHA,Before:d.Before,Generation:d.Generation,QAAudit:d.QAAudit,ReviewerAudit:d.ReviewerAudit})
+			s.NotEqual(socket.CodeOK,response.Code)
+			s.Equal(3,s.CountRows("fixture_generation"))
+		})
+	}
+}
+
+func (s *GateTestSuite) TestFixtureFinalizationRefusesProtectedAndStaleExecution() {
+	for _,change:=range []string{"phase","session","coordinator","ended","critical","owner","lane","cancelled","criteria","audit","generation race","unadmitted step"} {
+		s.proofScenario(change,func(s *GateTestSuite) {
+			d,fx,checkpoint:=s.rejectedFixture("opencode")
+			generation,err:=s.uc.ReplaceFixture(s.Ctx,usecase.ReplaceFixtureData{Key:gateKey,Repo:gateRepo,Receipt:checkpoint.Receipt,Review:"reviewer-rejected.md"})
+			s.Require().NoError(err)
+			_,err=s.uc.PrepareFixture(s.Ctx,gateKey,gateRepo,generation.ID)
+			s.Require().NoError(err)
+			s.Require().NoError(s.runs.SetPhase(s.Ctx,gateKey,"qa",s.Clock.Now()))
+			d.Generation,d.Before=generation.ID,generation.Before
+			d.SHA=s.commit("corrected fixture",map[string]string{"tests/fixture.json":`{"layout":"corrected"}`})
+			d.QAAudit,d.ReviewerAudit="qa-finalize.json","reviewer-finalize.json"
+			s.replacementFixtureAudits(d,fx)
+			p:=&fixtureFinalizationProfile{StubProfile:s.stub,reached:make(chan struct{}),proceed:make(chan struct{})}
+			s.uc=usecase.NewGate(usecase.GateData{Registry:s.registry,Runs:s.runs,Verdicts:s.verdicts,Fixtures:repository.NewFixture(s.DB),FixtureGit:git.New(),Audits:fx.Activity.VerifyAudits,Review:fx.Activity.VerifyReview,Now:s.Clock.Now,Checker:gate.New(gate.Data{Timeout:gateTimeout,Detect:func(dir string,overrides map[string]string)(gate.Detected,error){ detected,err:=s.stub.Detect(dir,overrides);detected.Profile=p;return detected,err }})})
+			guard:=usecase.NewAsk(usecase.AskData{})
+			steps:=socket.NewSteps()
+			sampler:=&fixtureFinalizationSampler{}
+			sampler.available.Store(6<<30)
+			watch:=usecase.NewResourceWatch(usecase.ResourceWatchData{Limits:domain.ResourceLimits{MemoryCriticalPercent:5,MemoryHighPercent:12},Runs:s.runs,Guard:guard,Steps:steps,Sampler:sampler,Processes:proc.New(),Projects:config.NewProjectStore(s.registry),Tests:testslot.New(s.T().TempDir()),Now:s.Clock.Now})
+			handler:=socket.QALane(watch,steps,s.runs,guard,s.Clock.Now,socket.NewFixtureHandler(s.uc))
+			if change=="unadmitted step" { handler=socket.NewFixtureHandler(s.uc) }
+			result:=make(chan socket.Response,1)
+			go func(){ result<-handler(s.Ctx,socket.Request{Verb:socket.VerbFixtureAccept,Key:string(gateKey),Repo:gateRepo,SHA:d.SHA,Before:d.Before,Generation:d.Generation,QAAudit:d.QAAudit,ReviewerAudit:d.ReviewerAudit}) }()
+			select { case <-p.reached: case <-time.After(10*time.Second): s.FailNow("acceptance did not reach its head suite") }
+			switch change {
+			case "phase": s.Require().NoError(s.runs.SetPhase(s.Ctx,gateKey,"review",s.Clock.Now()))
+			case "session": s.Require().NoError(s.runs.SetSession(s.Ctx,gateKey,"another-session",s.base,s.Clock.Now()))
+			case "coordinator": s.Require().NoError(s.runs.SetAgentSession(s.Ctx,gateKey,"another-coordinator",s.Clock.Now()))
+			case "ended": s.Require().NoError(s.runs.End(s.Ctx,gateKey,s.Clock.Now()))
+			case "critical": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseFrozen,[]int{999999},s.Clock.Now()))
+			case "owner": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseTest,nil,s.Clock.Now()));steps.Stop(gateKey)
+			case "lane": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseLane,nil,s.Clock.Now()))
+			case "cancelled": steps.Stop(gateKey)
+			case "criteria": body,err:=os.ReadFile(filepath.Join(engine.RunFolder(s.base),"criteria.json"));s.Require().NoError(err);s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base),"criteria.json"),append(body,'\n'),0o600))
+			case "audit": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base),d.QAAudit),[]byte("changed report"),0o600))
+			case "generation race":
+				other:=usecase.NewGate(usecase.GateData{Registry:s.registry,Runs:s.runs,Verdicts:s.verdicts,Fixtures:repository.NewFixture(s.DB),FixtureGit:git.New(),Audits:fx.Activity.VerifyAudits,Review:fx.Activity.VerifyReview,Now:s.Clock.Now,Checker:gate.New(gate.Data{Timeout:gateTimeout,Detect:s.stub.Detect})})
+				_,err:=other.AcceptFixture(s.Ctx,d);s.Require().NoError(err)
+			case "unadmitted step": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseStep,nil,s.Clock.Now()))
+			}
+			close(p.proceed)
+			var response socket.Response
+			select { case response=<-result: case <-time.After(10*time.Second): s.FailNow("acceptance did not finish") }
+			s.NotEqual(socket.CodeOK,response.Code,response.Output)
+			active,err:=repository.NewFixture(s.DB).Latest(s.Ctx,gateKey,gateRepo)
+			s.Require().NoError(err)
+			if change=="generation race" { s.Equal("accepted",active.Stage);s.Equal(3,active.Revision) } else { s.Equal("prepared",active.Stage);s.Equal(2,active.Revision) }
+			s.Empty(steps.Running())
+		})
+	}
+}
+
+func (s *GateTestSuite) TestFixtureFinalizationRetryPreservesAnIdenticalUnselectedArchive() {
+	for _,change:=range []string{"identical","corrupted"} {
+		s.proofScenario(change,func(s *GateTestSuite) {
+			d,fx,checkpoint:=s.rejectedFixture("opencode")
+			generation,err:=s.uc.ReplaceFixture(s.Ctx,usecase.ReplaceFixtureData{Key:gateKey,Repo:gateRepo,Receipt:checkpoint.Receipt,Review:"reviewer-rejected.md"})
+			s.Require().NoError(err)
+			_,err=s.uc.PrepareFixture(s.Ctx,gateKey,gateRepo,generation.ID);s.Require().NoError(err)
+			s.Require().NoError(s.runs.SetPhase(s.Ctx,gateKey,"qa",s.Clock.Now()))
+			d.Generation,d.Before=generation.ID,generation.Before
+			d.SHA=s.commit("corrected fixture",map[string]string{"tests/fixture.json":`{"layout":"corrected"}`})
+			d.QAAudit,d.ReviewerAudit="qa-retry.json","reviewer-retry.json"
+			s.replacementFixtureAudits(d,fx)
+			calls:=0
+			s.uc=usecase.NewGate(usecase.GateData{Registry:s.registry,Runs:s.runs,Verdicts:s.verdicts,Fixtures:repository.NewFixture(s.DB),FixtureGit:git.New(),Review:fx.Activity.VerifyReview,Now:s.Clock.Now,Checker:gate.New(gate.Data{Timeout:gateTimeout,Detect:s.stub.Detect}),Audits:func(ctx context.Context,data transcript.AuditData)([]domain.NativeAudit,error){ audits,err:=fx.Activity.VerifyAudits(ctx,data);calls++;if err==nil && calls==3 { if err:=s.runs.SetPhase(ctx,gateKey,"review",s.Clock.Now());err!=nil{return nil,err} };return audits,err }})
+			_,err=s.uc.AcceptFixture(s.Ctx,d)
+			s.Require().Error(err)
+			active,err:=repository.NewFixture(s.DB).Latest(s.Ctx,gateKey,gateRepo);s.Require().NoError(err);s.Equal("prepared",active.Stage)
+			dir:=filepath.Join(engine.RunFolder(s.base),"fixture-acceptance",gateRepo)
+			entries,err:=os.ReadDir(dir);s.Require().NoError(err)
+			candidate:=""
+			for _,entry:=range entries { if entry.Name()!=fmt.Sprintf("%s.json",checkpoint.Receipt) { candidate=filepath.Join(dir,entry.Name()) } }
+			s.Require().NotEmpty(candidate)
+			if change=="corrupted" { s.Require().NoError(os.WriteFile(candidate,[]byte("preserve this mismatched evidence"),0o600)) }
+			before,err:=os.ReadFile(candidate);s.Require().NoError(err)
+			info,err:=os.Stat(candidate);s.Require().NoError(err)
+			s.Require().NoError(s.runs.SetPhase(s.Ctx,gateKey,"qa",s.Clock.Now()))
+			_,err=s.uc.AcceptFixture(s.Ctx,d)
+			if change=="identical" { s.Require().NoError(err) } else { s.Require().Error(err) }
+			after,readErr:=os.ReadFile(candidate);s.Require().NoError(readErr);s.Equal(before,after)
+			current,statErr:=os.Stat(candidate);s.Require().NoError(statErr);s.Equal(info.ModTime(),current.ModTime())
+		})
+	}
+}
+
+type fixtureGateFinalization struct {
+	data usecase.FixtureAcceptanceData
+	native tests.NativeAuditFixture
+	profile *fixtureFinalizationProfile
+	steps *socket.Steps
+	guard *usecase.Ask
+	watch *usecase.ResourceWatch
+	sampler *fixtureFinalizationSampler
+	accepted domain.FixtureGeneration
+}
+
+func (s *GateTestSuite) admittedFixtureGenerationForGate(harness string) fixtureGateFinalization {
+	d,fx,checkpoint:=s.rejectedFixture(harness)
+	generation,err:=s.uc.ReplaceFixture(s.Ctx,usecase.ReplaceFixtureData{Key:gateKey,Repo:gateRepo,Receipt:checkpoint.Receipt,Review:"reviewer-rejected.md"})
+	s.Require().NoError(err)
+	_,err=s.uc.PrepareFixture(s.Ctx,gateKey,gateRepo,generation.ID)
+	s.Require().NoError(err)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx,gateKey,"qa",s.Clock.Now()))
+	d.Generation,d.Before=generation.ID,generation.Before
+	d.SHA=s.commit("corrected fixture",map[string]string{"tests/fixture.json":`{"layout":"corrected"}`})
+	d.QAAudit,d.ReviewerAudit="qa-gate-finalize.json","reviewer-gate-finalize.json"
+	s.replacementFixtureAudits(d,fx)
+	p:=&fixtureFinalizationProfile{StubProfile:s.stub,reached:make(chan struct{}),proceed:make(chan struct{}),stopAt:"head-again"}
+	guard:=usecase.NewAsk(usecase.AskData{})
+	steps:=socket.NewSteps()
+	sampler:=&fixtureFinalizationSampler{}
+	sampler.available.Store(6<<30)
+	watch:=usecase.NewResourceWatch(usecase.ResourceWatchData{Limits:domain.ResourceLimits{MemoryCriticalPercent:5,MemoryHighPercent:12},Runs:s.runs,Guard:guard,Steps:steps,Sampler:sampler,Processes:proc.New(),Projects:config.NewProjectStore(s.registry),Tests:testslot.New(s.T().TempDir()),Now:s.Clock.Now})
+	s.uc=usecase.NewGate(usecase.GateData{Registry:s.registry,Runs:s.runs,Verdicts:s.verdicts,Fixtures:repository.NewFixture(s.DB),FixtureGit:git.New(),Audits:fx.Activity.VerifyAudits,Review:fx.Activity.VerifyReview,Guard:guard,Now:s.Clock.Now,Checker:gate.New(gate.Data{Timeout:gateTimeout,Detect:func(dir string,overrides map[string]string)(gate.Detected,error){ detected,err:=s.stub.Detect(dir,overrides);detected.Profile=p;return detected,err }})})
+	accept:=socket.QALane(watch,steps,s.runs,guard,s.Clock.Now,socket.NewFixtureHandler(s.uc))
+	response:=accept(s.Ctx,socket.Request{Verb:socket.VerbFixtureAccept,Key:string(gateKey),Repo:gateRepo,SHA:d.SHA,Before:d.Before,Generation:d.Generation,QAAudit:d.QAAudit,ReviewerAudit:d.ReviewerAudit})
+	s.Require().Equal(socket.CodeOK,response.Code,response.Error)
+	accepted,err:=repository.NewFixture(s.DB).Latest(s.Ctx,gateKey,gateRepo)
+	s.Require().NoError(err)
+	s.Require().Equal("accepted",accepted.Stage)
+	s.Require().Equal(d.SHA,accepted.Proof.TestsSHA)
+	return fixtureGateFinalization{data:d,native:fx,profile:p,steps:steps,guard:guard,watch:watch,sampler:sampler,accepted:accepted}
+}
+
+func (s *GateTestSuite) TestFixtureGenerationGateCompletesAdmittedNextStepPauseAndHousekeeping() {
+	for _,harness:=range []string{"opencode","claude"} {
+		s.proofScenario(harness,func(s *GateTestSuite) {
+			f:=s.admittedFixtureGenerationForGate(harness)
+			_,err:=s.runs.Create(s.Ctx,domain.Run{IssueKey:"ACM-1",Product:gateProduct,ChannelID:"C1",RequestTS:"2.1",ThreadTS:"2.1",Phase:"implementing"},s.Clock.Now())
+			s.Require().NoError(err)
+			s.Require().NoError(s.runs.SetPriority(s.Ctx,"ACM-1",domain.PriorityUrgent,s.Clock.Now()))
+			handler:=socket.QALane(f.watch,f.steps,s.runs,f.guard,s.Clock.Now,socket.NewGateHandler(s.uc))
+			result:=make(chan socket.Response,1)
+			go func(){ result<-handler(s.Ctx,socket.Request{Verb:socket.VerbGate,Key:string(gateKey),Repo:gateRepo,SHA:f.data.SHA}) }()
+			select { case <-f.profile.reached: case <-time.After(10*time.Second): s.FailNow("gate did not reach its second head suite") }
+			s.Require().Equal([]domain.IssueKey{gateKey},f.steps.Running())
+			s.Require().NoError(s.runs.SetLastPostAt(s.Ctx,gateKey,s.Clock.Now().Add(time.Minute)))
+			s.Require().NoError(s.runs.SetIssueCreatedAt(s.Ctx,gateKey,s.Clock.Now().Add(-time.Hour),s.Clock.Now()))
+			s.Require().NoError(s.runs.SetPriority(s.Ctx,gateKey,domain.PriorityLow,s.Clock.Now()))
+			f.sampler.available.Store(800<<20)
+			s.Require().NoError(f.watch.Tick(s.Ctx))
+			paused,err:=s.runs.FindByKey(s.Ctx,gateKey)
+			s.Require().NoError(err)
+			s.Require().Equal(domain.PauseStep,paused.Pause)
+			close(f.profile.proceed)
+			var response socket.Response
+			select { case response=<-result: case <-time.After(10*time.Second): s.FailNow("gate did not finish") }
+			s.Require().Equal(socket.CodeOK,response.Code,response.Error)
+			s.Contains(response.Output,fmt.Sprintf("gate PASS for %s at %s",gateRepo,f.data.SHA))
+			active,err:=repository.NewFixture(s.DB).Latest(s.Ctx,gateKey,gateRepo)
+			s.Require().NoError(err)
+			s.Equal("gated",active.Stage)
+			s.Equal(f.accepted.Revision+1,active.Revision)
+			s.Equal(f.accepted.Proof,active.Proof)
+			s.Require().True(active.Gate.Passed(),"%+v",active.Gate.Checks)
+			s.Equal(f.data.SHA,active.Gate.SHA)
+			verdict,err:=s.verdicts.Latest(s.Ctx,gateKey,gateRepo)
+			s.Require().NoError(err)
+			s.Equal(verdict,active.Gate)
+			current,err:=s.runs.FindByKey(s.Ctx,gateKey)
+			s.Require().NoError(err)
+			s.Equal(paused,current)
+			s.Empty(f.steps.Running())
+			s.Contains(s.stub.TestOuts(),"head-again")
+		})
+	}
+}
+
+func (s *GateTestSuite) TestFixtureGenerationGateRefusesProtectedStaleAndRacingCompletion() {
+	for _,harness:=range []string{"opencode","claude"} {
+		for _,change:=range []string{"phase","session","coordinator","ended","critical","parked","owner","lane","cancelled","criteria","audit","generation race","unadmitted step"} {
+			s.proofScenario(fmt.Sprintf("%s/%s",harness,change),func(s *GateTestSuite) {
+				f:=s.admittedFixtureGenerationForGate(harness)
+				handler:=socket.QALane(f.watch,f.steps,s.runs,f.guard,s.Clock.Now,socket.NewGateHandler(s.uc))
+				if change=="unadmitted step" { handler=socket.NewGateHandler(s.uc) }
+				result:=make(chan socket.Response,1)
+				go func(){ result<-handler(s.Ctx,socket.Request{Verb:socket.VerbGate,Key:string(gateKey),Repo:gateRepo,SHA:f.data.SHA}) }()
+				select { case <-f.profile.reached: case <-time.After(10*time.Second): s.FailNow("gate did not reach its second head suite") }
+				switch change {
+				case "phase": s.Require().NoError(s.runs.SetPhase(s.Ctx,gateKey,"review",s.Clock.Now()))
+				case "session": s.Require().NoError(s.runs.SetSession(s.Ctx,gateKey,"another-session",s.base,s.Clock.Now()))
+				case "coordinator": s.Require().NoError(s.runs.SetAgentSession(s.Ctx,gateKey,"another-coordinator",s.Clock.Now()))
+				case "ended": s.Require().NoError(s.runs.End(s.Ctx,gateKey,s.Clock.Now()))
+				case "critical": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseFrozen,[]int{999999},s.Clock.Now()))
+				case "parked": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseParked,nil,s.Clock.Now()))
+				case "owner": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseTest,nil,s.Clock.Now()));f.steps.Stop(gateKey)
+				case "lane": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseLane,nil,s.Clock.Now()))
+				case "cancelled": f.steps.Stop(gateKey)
+				case "criteria":
+					body,err:=os.ReadFile(filepath.Join(engine.RunFolder(s.base),"criteria.json"));s.Require().NoError(err)
+					s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base),"criteria.json"),append(body,'\n'),0o600))
+				case "audit": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base),f.data.QAAudit),[]byte("changed audit"),0o600))
+				case "generation race":
+					other:=usecase.NewGate(usecase.GateData{Registry:s.registry,Runs:s.runs,Verdicts:s.verdicts,Fixtures:repository.NewFixture(s.DB),FixtureGit:git.New(),Audits:f.native.Activity.VerifyAudits,Review:f.native.Activity.VerifyReview,Guard:f.guard,Now:s.Clock.Now,Checker:gate.New(gate.Data{Timeout:gateTimeout,Detect:s.stub.Detect})})
+					verdict,err:=other.Run(s.Ctx,gateKey,gateRepo,f.data.SHA);s.Require().NoError(err);s.Require().True(verdict.Passed())
+				case "unadmitted step": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseStep,nil,s.Clock.Now()))
+				}
+				close(f.profile.proceed)
+				var response socket.Response
+				select { case response=<-result: case <-time.After(10*time.Second): s.FailNow("gate did not finish") }
+				s.NotEqual(socket.CodeOK,response.Code,response.Output)
+				active,err:=repository.NewFixture(s.DB).Latest(s.Ctx,gateKey,gateRepo)
+				s.Require().NoError(err)
+				s.Equal(f.accepted.Proof,active.Proof)
+				if change=="generation race" {
+					s.Equal("gated",active.Stage)
+					s.Equal(f.accepted.Revision+1,active.Revision)
+					s.Equal(f.data.SHA,active.Gate.SHA)
+				} else {
+					s.Equal("accepted",active.Stage)
+					s.Equal(f.accepted.Revision,active.Revision)
+					s.Empty(active.Gate.Checks)
+				}
+				s.Empty(f.steps.Running())
+			})
+		}
+	}
 }
