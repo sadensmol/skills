@@ -19,6 +19,8 @@
 
 input=""
 [ -t 0 ] || input="$(cat 2>/dev/null)"
+# every turn, also a fresh start: the standing rule that a long context loses (instructions/AGENTS.md)
+QUOTE_RULE='QUOTE THE QUESTION (HARD RULE, instructions/AGENTS.md): start your chat reply with a quote of the user message it answers: > <their words, verbatim; shorten a long one with "…">.'
 FRESH=""
 printf '%s' "$input" | grep -qE '"prompt"[[:space:]]*:[[:space:]]*"[A-Za-z ]+: your context was cleared on purpose' && FRESH=1
 
@@ -40,6 +42,7 @@ if [ -n "$FRESH" ]; then
     printf '\n%s\n\n' '--- Runtime contract for this harness (how to background, spawn, ask, isolate) ---'
     cat "$RUNTIME"
   fi
+  printf '\n%s\n' "$QUOTE_RULE"
   exit 0
 fi
 
@@ -66,3 +69,4 @@ if [ -n "$ROUTER" ]; then
 fi
 
 printf '\n%s\n' '</SKILL_ACTIVATION_REQUIRED>'
+printf '\n%s\n' "$QUOTE_RULE"

@@ -1,6 +1,6 @@
 ---
 name: sadensmol-multica
-description: "Use when work goes to or comes from Multica, the shared board for coding agents: delegating a task to a Multica agent (`/task delegate multica`), the state, runs, log or comments of a Multica issue (`/task multica …`), watching a delegated issue and relaying its changes, replying to or steering an agent, taking over or handing back its branch, cancelling a run, the `multica` CLI (install, login, auth status, daemon), or a Multica issue key or URL."
+description: "Use when work goes to or comes from Multica, the shared board for coding agents: running the standard task flow on Multica (`/task new <branch> on multica`), delegating a task to a Multica agent (`/task delegate multica`), the state, runs, log or comments of a Multica issue (`/task multica …`), watching a delegated issue and relaying its changes, replying to or steering an agent, taking over or handing back its branch, cancelling a run, the `multica` CLI (install, login, auth status, daemon), or a Multica issue key or URL."
 ---
 
 # Multica
@@ -130,6 +130,17 @@ The remote branch is the only state a run sees, and the only thing it leaves.
 
 - **Before delegating** a branch with local commits: `git push -u origin HEAD`.
 - **While a run is active, the agent owns the branch.** Never push to it, never rebase it.
+- **Sync** (read only, allowed at any time): in the local worktree that is on the branch,
+  `git fetch origin <branch>` and `git pull --ff-only origin <branch>`. It brings the agent's
+  pushed commits in for review and changes nothing remote. A pull that cannot fast-forward →
+  stop and report both heads; never reset or force.
+- **Task-flow agents.** The standard task flow run on Multica (`sadensmol-task` →
+  `references/delegate.md` → *The flow*) needs a planner that posts a whole `PLAN.md` as one
+  comment, and an implementer that commits and pushes to the task branch it is given, opens
+  no PR until a ship comment, and sets `in_review` after each batch of work. The workspace
+  multica skill names them and the ship comment; a workspace without them creates them
+  (`multica agent copy` of its implementer, owner-only, with these instructions) after the
+  user's yes.
 - **Take over**, in this order: unassign the agent (a later comment then starts no run);
   cancel the active run, if any; set the issue `in_progress`; post one comment that a person
   took over. Then get the branch: in a worktree that is on it, `git pull --ff-only`;

@@ -18,6 +18,11 @@ bash <workspace-skill-dir>/scripts/new-task.sh <branch> [--base <branch> | --bas
 
 ## Mode (MUST FOLLOW)
 
+**A task started on Multica gets no mode question.** The user's rule (2026-12-14): "you
+should not ask about single or pair mode when you start task on multica! since your
+session is only read status session, nothing else!" Its session is the orchestrator of the
+standard flow run on Multica: it edits no code (`references/delegate.md` → *The flow*).
+
 When `new` is about to create the worktree (`<root>/.worktrees/<branch>/` does not exist)
 and the user has not explicitly chosen `--pair`, `--single`, or a mode in words, ask
 the user to choose **Single** or **Pair** through `ask-user`. Wait for the answer before

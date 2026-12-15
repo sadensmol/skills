@@ -60,6 +60,7 @@ rows below, unchanged. Add a workspace-only subcommand at the end.
 | `switch <branch> [--pair\|--single]` | Selects that task's session, opening it if needed |
 | `pair` | Continues the current task in pair mode (writer + reviewer) |
 | `fresh [--then …]` | Restarts the task sessions with a clean context |
+| `new <branch> on multica` | Runs the standard task flow on Multica: its agents plan, implement and ship; you review the plan and the synced local diff |
 | `delegate multica [agent]` | Hands the task to a Multica agent as a Multica issue, one per repo |
 | `multica [status\|log\|comment\|steer\|takeover\|handback\|cancel\|close]` | Shows or drives the delegated Multica issue |
 | `zed` / `code` / `console` | Opens the task repo in Zed, VS Code or a console |

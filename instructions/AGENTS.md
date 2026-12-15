@@ -11,6 +11,15 @@
 - Keep shared rules in shared files. Use each harness's native mechanism for the same behavior.
 - Verify both harnesses before reporting completion. Report a specific blocker when one cannot support or verify the change.
 
+## Quote the question (HARD RULE — EVERY REPLY, EVERY HARNESS, EVERY SKILL)
+
+- **Every chat reply to a user message starts with a quote of that message**, then the answer:
+  `> <the user's words, verbatim; shorten a long one with "…">`. Questions, requests, corrections, short messages,
+  with or without a skill, in Claude Code, OpenCode and any other harness, in every session.
+- A reply to several questions quotes each one before its own answer.
+- A later report (a background agent, a task, a notification) quotes the user request it answers.
+- No skill, mode or brevity rule overrides this. Only an answer posted to Slack or another channel follows its own skill.
+
 ## Answering (HARD RULE — OVERRIDES EVERY SKILL AND DEFAULT)
 
 - **ANSWER ONLY THE DIRECT QUESTION.** Nothing adjacent, nothing extra. No "also worth noting", no bonus findings, no related risks, no next-step offers, no "want me to...?". If the user asks "who fails?", the answer names who fails and stops.

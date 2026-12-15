@@ -57,6 +57,31 @@ IMPL, so `review` never opens a closed plan.
 opening plannotator would first need a diff or a plan, you are in the wrong phase: stop
 and ask.
 
+## A Multica task (MUST FOLLOW)
+
+A task with `<worktree-base>/.task-delegation.json` (not taken over) runs on Multica
+(`sadensmol-task` → `references/delegate.md`). Its agents commit and push, so the diff the
+user reviews is **committed** on the task branch, not uncommitted. Everything else of this
+file holds: the same launch helper, the same gate, the whole diff, the same delta guide.
+
+- **The mode comes from the record's `phase`**, not from `plan-open`: `plan` → the plan gate
+  (`references/plan-gate.md`); `impl`, `review`, `ship` → the code review.
+- **Sync first**: `delegate.md` → *The flow*, step 6. Review only what the agents pushed.
+- **Classify by the branch diff**: a repo has a change when `git -C <repo> diff --quiet
+  <diff base>` fails, where `<diff base>` is `tb_diff_base` (`sadensmol-task` →
+  `references/changes.md`, step 1). Skip *Drop go mod churn*: nothing is uncommitted.
+- **Review view: make the commits uncommitted, locally.** A multi-repo `review` shows
+  uncommitted changes only (`--diff-type` and `--base` are refused there). Per changed
+  repo, on a clean tree: `git branch -f pre-review/<task> HEAD` (the restore point), then
+  `git reset --soft $(git merge-base <diff base> HEAD)`, and check that `git write-tree`
+  equals `HEAD`'s tree from before. Files stay as they are; nothing remote changes. Launch
+  the plain review of *Launch*. Still no `--patch-file` and no `last-commit`.
+- **Restore after the result, before any sync**: `git reset --soft <synced>` per repo (the
+  record's sha), then check that the tree equals `git write-tree`. A sync on the review
+  view would fail or stack commits.
+- **The result goes to the agents**: annotations → `delegate.md` → *The flow*, step 7;
+  `approved` → step 8.
+
 ## Drop go mod churn before a code review (MUST FOLLOW)
 
 Before every code `review` launch (`CODE=1`), discard the `go.mod`/`go.sum` changes of each

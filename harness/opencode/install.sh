@@ -68,6 +68,8 @@ SHELL_PLUGIN="$REPO/harness/opencode/plugin/background-shell/index.js"
 [ -f "$SHELL_PLUGIN" ] || SHELL_PLUGIN=""
 DECISIONS_PLUGIN="$REPO/harness/opencode/plugin/task-decisions/index.js"
 [ -f "$DECISIONS_PLUGIN" ] || DECISIONS_PLUGIN=""
+QUOTE_PLUGIN="$REPO/harness/opencode/plugin/quote-question/index.js"
+[ -f "$QUOTE_PLUGIN" ] || QUOTE_PLUGIN=""
 
 if [ -f "$CONFIG" ]; then
   jq empty "$CONFIG" >/dev/null 2>&1 || {
@@ -91,6 +93,7 @@ MERGED="$(jq \
   --arg repo "$REPO" \
   --arg shell "$SHELL_PLUGIN" \
   --arg decisions "$DECISIONS_PLUGIN" \
+  --arg quote "$QUOTE_PLUGIN" \
   --argjson servers "$WORKSPACE_MCPS" \
   '(.["$schema"] //= $schema)
     | if .agent.planner.mode == "subagent"
@@ -108,7 +111,8 @@ MERGED="$(jq \
        ((.plugin // [])
          | map(select((type == "string" and startswith("file://" + $harness)) | not)))
         + ["file://" + $shell]
-        + (if $decisions == "" then [] else ["file://" + $decisions] end)) end
+        + (if $decisions == "" then [] else ["file://" + $decisions] end)
+        + (if $quote == "" then [] else ["file://" + $quote] end)) end
    | reduce $servers[] as $name (.; .mcp[$name] = {
        type: "local", command: ["python3", ($repo + "/harness/opencode/workspace-mcp.py"), $name], enabled: true
      })' \

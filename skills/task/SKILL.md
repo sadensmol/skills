@@ -1,6 +1,6 @@
 ---
 name: sadensmol-task
-description: "Task/worktree management entry point: dispatches `/task SUBCOMMAND` to the workspace's `WORKSPACE-task` skill by agterm workspace or cwd, and runs the workspace-agnostic subcommands itself. Use when the user says: \"task new BRANCH\", \"new task\", \"task plan\", \"task list\", \"task status\", \"task switch\", \"task switch --pair\", \"task switch --single\", \"task pair\", \"task fresh\", \"task changes\", \"show changes\", \"task discuss\", \"discuss this aside\", \"task zed\", \"task code\", \"task console\", \"task review\", \"task reviewd\", \"review decisions\", \"task reviewq\", \"review questions\", \"task reviews\", \"review the plan steps\", \"task finish\", \"task cleanup\", \"task pull\", \"task delegate multica\", \"delegate to a Multica agent\", \"task multica\", \"create worktree\", \"task help\", or a bare \"/task\" or \"/task …\"."
+description: "Task/worktree management entry point: dispatches `/task SUBCOMMAND` to the workspace's `WORKSPACE-task` skill by agterm workspace or cwd, and runs the workspace-agnostic subcommands itself. Use when the user says: \"task new BRANCH\", \"new task\", \"task plan\", \"task list\", \"task status\", \"task switch\", \"task switch --pair\", \"task switch --single\", \"task pair\", \"task fresh\", \"task changes\", \"show changes\", \"task discuss\", \"discuss this aside\", \"task zed\", \"task code\", \"task console\", \"task review\", \"task reviewd\", \"review decisions\", \"task reviewq\", \"review questions\", \"task reviews\", \"review the plan steps\", \"task finish\", \"task cleanup\", \"task pull\", \"task new BRANCH on multica\", \"run this task on Multica\", \"task delegate multica\", \"delegate to a Multica agent\", \"task multica\", \"create worktree\", \"task help\", or a bare \"/task\" or \"/task …\"."
 ---
 
 # Task (dispatcher)
@@ -87,7 +87,7 @@ You need the plugin namespace `<workspace>`, which gives `<workspace>-task`. In 
 | `status`, `status --all`, `list`, `switch` (incl. `--pair` / `--single`) | `references/status.md` |
 | `pair` | `references/pair-mode.md` → *`pair`* |
 | `fresh` | `references/fresh.md` |
-| `delegate multica [agent]`, `multica [status\|log\|comment\|steer\|takeover\|handback\|cancel\|close]` | `references/delegate.md` |
+| `new <branch> on multica` (the standard flow run on Multica), `delegate multica [agent]`, `multica [status\|log\|comment\|steer\|takeover\|handback\|cancel\|close]` | `references/delegate.md` |
 
 **`switch` picks an existing worktree, not a session.** It selects the worktree's live
 session, or opens one first with the workspace's `new-task.sh <branch> --open`. It never does
@@ -372,17 +372,10 @@ their bytes. Without `PLAN.md`, and on IMPL, entries keep plain ids.
 
 ## Quote the question in every answer (MUST FOLLOW)
 
-An answer often arrives late: a branch, a liaison or the pair settles it while the user
-moves on. So every reply that answers a user question or reports on a user request
-starts with a quote of it, then the answer:
-
-```
-> <the user's question or request, verbatim; shorten a long one with "…">
-```
-
-This covers a direct answer, a pair joint answer, and a report from a branch
-(`<task-notification>`). A reply that answers several questions quotes each one before
-its own answer.
+The standing instructions hold the rule for every session (`instructions/AGENTS.md` →
+*Communication*): every reply that answers a user question or reports on a user request starts
+with a quote of it. In a task it also covers a pair joint answer and a report from a branch
+(`<task-notification>`), because such an answer often arrives after the user moved on.
 
 - **The answer text is in this chat reply.** A message to the pair peer (`FYI:`,
   `DECISION:`) or a Q&A log entry never replaces it. A reply of only `Logged.` or "I sent
