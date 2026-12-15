@@ -72,7 +72,7 @@ Use this order for admission, resource pauses, recovery, and every control-room 
 
 ## Resolve dependencies and complete handoffs (MUST FOLLOW)
 
-Monitor every active session each minute and after completion, checkpoint, dependency, resource, or restart events.
+Check every active session at each ten-minute stuck check and after completion, checkpoint, dependency, resource, or restart events.
 Follow each blocked task to its first actionable prerequisite. Record its cause, responsible actor, and exact release condition.
 Repair technical blockers through the control room; preserve real approval, proof, dependency, and resource guards.
 When a release condition clears, release the next eligible task through native admission in the same handling turn.
@@ -82,14 +82,20 @@ If admission refuses, resolve its exact cause and next retry event; never leave 
 Keep the fault open until actual continuation or a newly verified external wait explains it.
 Do not invent a read-only restriction from earlier assistant messages; follow current harness instructions and actual permission errors.
 
-## One-minute control-room heartbeat (MUST FOLLOW)
+## Ten-minute stuck check (MUST FOLLOW)
 
 Keep one native background reminder active beside the inbox waiter throughout control-room work.
-Every sixty seconds, its completion must wake this session with `AUTOPILOT_CONTROL_ROOM_HEARTBEAT`.
-Restart the reminder first, then inspect active runs and act on cleared handoffs or actionable blockers.
-Verify actual continuation or record the exact remaining cause; a heartbeat receipt is not progress.
-Preserve busy checks and notifying background jobs; never poll or restart them merely because the reminder fired.
-Follow `references/control-room.md` → *One-minute heartbeat* in both Claude Code and OpenCode.
+Every ten minutes, its completion wakes this session with `AUTOPILOT_CONTROL_ROOM_HEARTBEAT`.
+Restart the reminder first. Then look for a stuck run or a cleared handoff, and recover it.
+When nothing is stuck, end the turn with no other work: each wake-up costs the whole context.
+Never add a faster timer. The service watches every run each minute without the model.
+Follow `references/control-room.md` → *Ten-minute stuck check* in both Claude Code and OpenCode.
+
+## Clean the context after each request (MUST FOLLOW)
+
+A request, fault or stuck check that is finished leaves nothing in this session for the next one.
+End the turn when the work is done, so the session goes idle. The service then compacts it
+(`references/control-room.md` → *A small session*). Do long work (a fix, an investigation) in a subagent.
 
 ## Pick the mode
 
@@ -127,7 +133,7 @@ The same run-worktree restriction applies to `manual-policy-refresh`.
 | `autopilot test reply <id> …` (from the inbox of `auto main`) | control room: test reply | `references/control-room.md` → *Test replies* |
 | `control room: <text>; continue the run` (from a run session's inbox) | run engine | `references/run.md` → the step that sent the fault |
 | `autopilot inbox: lines wait for the control room …` | control room: start the inbox waiter | `references/control-room.md` → *Inbox* |
-| Native reminder completion containing `AUTOPILOT_CONTROL_ROOM_HEARTBEAT` | control room: mandatory minute check | `references/control-room.md` → *One-minute heartbeat* |
+| Native reminder completion containing `AUTOPILOT_CONTROL_ROOM_HEARTBEAT` | control room: ten-minute stuck check | `references/control-room.md` → *Ten-minute stuck check* |
 | `autopilot inbox <KEY>: lines wait for this run …` | run engine: start the inbox waiter | `references/run.md` → *Inbox* |
 
 **No one types into a session (MUST FOLLOW).** Not the service, not a run, not a session

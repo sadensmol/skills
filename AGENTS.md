@@ -11,8 +11,9 @@
 - Remove actionable Slack controls when a run ends; failed card updates must remain repairable without reopening work or discarding review details.
 - Never pause model-only planning in Claude Code or OpenCode except during a verified critical device emergency; reserve resources only for actual local execution and record its real phase.
 - Within equal project and issue priority, schedule by the tracker issue creation timestamp, oldest eligible issue first; never substitute issue numbers, phase, run-start, restart, or resume time.
-- Monitor every active session and dependency each minute and after events; immediately release cleared handoffs through native admission and verify the same worker starts or resolve the exact refusal.
-- Keep one native sixty-second control-room reminder beside the inbox waiter; restart it before every mandatory blocker/progress check and act instead of only acknowledging it.
+- Check every active session and dependency at the ten-minute stuck check and after events; immediately release cleared handoffs through native admission and verify the same worker starts or resolve the exact refusal.
+- Keep one native ten-minute control-room reminder beside the inbox waiter, never a faster one; on each wake recover stuck runs or cleared handoffs, else end the turn.
+- Clean the control-room context after each finished request: end the turn so the idle session is compacted, and do long work in a subagent.
 - Authenticate existing native Markdown full-review rejections for fixture replacement; preserve their reports and the same native QA and reviewer lineage.
 - Keep Go source compileable between atomic edits; update each file’s imports and dependent code together before concurrent workers run checks.
 - Ordinary project or issue priority may reorder admission and safe checkpoints, but must preserve tracked running red proofs and gates in both harnesses.

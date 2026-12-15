@@ -172,25 +172,30 @@ started again): start it. The service types that wake line only when its
 input box is empty and the control room is idle, or busy for 3 minutes, at most once in 5 minutes. The only other
 thing it types is `/compact` (*A small session*).
 
-## One-minute heartbeat (MUST FOLLOW)
+## Ten-minute stuck check (MUST FOLLOW)
 
 On entry or restart, start this one-shot timer through the harness's native background-shell capability:
 
 ```bash
-python3 -c 'import threading; threading.Event().wait(60); print("AUTOPILOT_CONTROL_ROOM_HEARTBEAT: ACT NOW. Restart the reminder, check every active session, resolve cleared handoffs and actionable blockers, and verify real worker progress.")'
+python3 -c 'import threading; threading.Event().wait(600); print("AUTOPILOT_CONTROL_ROOM_HEARTBEAT: restart the reminder, then recover any stuck run or cleared handoff.")'
 ```
 
 Keep exactly one timer and one independent inbox waiter. Record their current native job IDs.
 Its native completion notification wakes the control room without typing into the owner's input or posting to Slack.
-When it fires, restart the timer immediately, then apply *Run health* and *Dependency resolution and handoff closure*.
-Check actual pending commands, completed checkpoints, dependency release conditions and verified worker activity.
-Release cleared holds in the same handling turn and verify the same worker starts, or resolve the precise admission refusal.
-Do not answer the reminder with only an acknowledgement, status explanation, or unsupported mode claim.
+When it fires, restart the timer at once. Then do one short check:
+
+1. Read `autopilot runs` once.
+2. A run is stuck when it shows no meaningful progress for ten minutes and has no valid wait (*Run health*, step 2).
+   Recover each stuck run with *Run health* and *Dependency resolution and handoff closure*.
+3. Release a handoff whose release condition cleared, and verify the same worker starts.
+4. Nothing is stuck or cleared: end the turn. Do not read logs, reports or files for a healthy run.
+
+Never use a timer shorter than ten minutes. The service scans every run each minute without the model
+and sends a stalled run its own nudge (*Run health*). This check is the backstop.
 Preserve legitimate owner approvals, running work, and the critical-only planning exception.
 An already-running notified test or repair stays pending until its own completion; do not poll it for this timer.
-Record the bounded check and concrete action or remaining verified wait in private scratch; send owner updates only when useful.
 After compaction or restoration, recover the recorded job IDs before starting another timer.
-If the actual background capability fails, record its exact error and repair the monitor; never silently omit the next minute.
+If the actual background capability fails, record its exact error and repair the timer.
 
 ## Run health (MUST FOLLOW)
 
@@ -253,9 +258,9 @@ On a genuine permission denial, record the exact command and error; never replac
 
 ## A small session (MUST FOLLOW)
 
-A finished request or fault never stays in this session for the next one. When this session waits
-for a line, is idle for 5 minutes and holds 100 000 tokens or more, the service types `/compact`
-into it, at most once in 30 minutes. The owner's draft holds it. After a compaction, read the
+A finished request, fault or stuck check never stays in this session for the next one. End the turn
+when the work is done. When this session waits for a line, is idle for 2 minutes and holds 60 000 tokens
+or more, the service types `/compact` into it, at most once in 10 minutes. The owner's draft holds it. After a compaction, read the
 references that the next line needs again. Keep the work small too: investigate a fault in a
 subagent, and keep only its result here.
 

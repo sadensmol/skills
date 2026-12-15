@@ -54,7 +54,7 @@ func (f *trimFixture) quiet(d time.Duration) {
 func TestControlTrim_AnIdleLargeControlRoomIsCompactedOnce(t *testing.T) {
 	f := newTrimFixture(t, claudeIdle)
 
-	f.quiet(10 * time.Minute)
+	f.quiet(9 * time.Minute)
 
 	require.Len(t, f.room.lines(), 1)
 	require.True(t, strings.HasPrefix(f.room.lines()[0], "/compact Keep only what is still open"))
@@ -69,7 +69,16 @@ func TestControlTrim_OpenCodeReadsTheSizeOnItsScreen(t *testing.T) {
 func TestControlTrim_LaterItCompactsAgain(t *testing.T) {
 	f := newTrimFixture(t, claudeIdle)
 
-	f.quiet(31 * time.Minute)
+	f.quiet(11 * time.Minute)
+
+	require.Len(t, f.room.lines(), 2)
+}
+
+func TestControlTrim_AMidSizeContextIsCompacted(t *testing.T) {
+	f := newTrimFixture(t, claudeIdle)
+	f.tokens = 70_000
+
+	f.quiet(11 * time.Minute)
 
 	require.Len(t, f.room.lines(), 2)
 }

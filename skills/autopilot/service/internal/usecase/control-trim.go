@@ -11,11 +11,11 @@ import (
 
 const (
 	// trimTokens is the context size from which an idle control room compacts its conversation.
-	trimTokens = 100_000
+	trimTokens = 60_000
 	// trimQuiet is how long the control room must be idle first, so a talk with the owner is not cut.
-	trimQuiet = 5 * time.Minute
+	trimQuiet = 2 * time.Minute
 	// trimAgain is the pause between two compactions.
-	trimAgain = 30 * time.Minute
+	trimAgain = 10 * time.Minute
 	// openCodeCompact is the compaction command of OpenCode, which takes no text.
 	openCodeCompact = "/compact"
 	claudeCompact   = "/compact Keep only what is still open: this session is the autopilot control room, its running " +
