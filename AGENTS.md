@@ -17,3 +17,4 @@
 - Authenticate existing native Markdown full-review rejections for fixture replacement; preserve their reports and the same native QA and reviewer lineage.
 - Keep Go source compileable between atomic edits; update each file’s imports and dependent code together before concurrent workers run checks.
 - Ordinary project or issue priority may reorder admission and safe checkpoints, but must preserve tracked running red proofs and gates in both harnesses.
+- Every OpenCode subagent runs on its parent session's provider, with that provider's model for its role; never fall back to another provider.

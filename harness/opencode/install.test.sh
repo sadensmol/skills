@@ -195,7 +195,8 @@ eq "$(cat "$cfg")" '{"lsp": true}' "unparseable cli.json: opencode config not ha
 # --- 10b. the server plugins are registered as directories, other plugins kept --
 DECISIONS_URL="file://$REPO/harness/opencode/plugin/task-decisions"
 QUOTE_URL="file://$REPO/harness/opencode/plugin/quote-question"
-OURS="$(jq -cn --arg d "$DECISIONS_URL" --arg q "$QUOTE_URL" '[$d, $q]')"
+PROVIDER_URL="file://$REPO/harness/opencode/plugin/provider-follow"
+OURS="$(jq -cn --arg d "$DECISIONS_URL" --arg q "$QUOTE_URL" --arg p "$PROVIDER_URL" '[$d, $q, $p]')"
 h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"
 jq -n --arg stale "file://$REPO/harness/opencode/old/index.js" --arg shell "file://$REPO/harness/opencode/plugin/background-shell/index.js" \
   '{plugin: ["some-npm-plugin", ["tuple-plugin", {"a": 1}], $stale, $shell]}' > "$cfg"
@@ -256,7 +257,7 @@ JSON
   after="$(OPENCODE_CONFIG_DIR="$h/.config/opencode" HOME="$h" "$REAL_OC" debug config --standalone 2>/dev/null | jq -cS '[.[] | select(.type=="document") | .info.agents] | add')"
   eq "$after" "$before" "real OpenCode: agent models and variants resolve as before"
   eq "$(printf '%s' "$after" | jq -r '.planning.model | "\(.providerID)/\(.model)#\(.variant)"')" "openai/gpt-6.3-astra#medium" "real OpenCode: OpenAI model and variant of the planning agent"
-  eq "$(OPENCODE_CONFIG_DIR="$h/.config/opencode" HOME="$h" "$REAL_OC" debug config --standalone 2>/dev/null | jq -r '[.[] | select(.type=="document") | .info.plugins // [] | .[]] | length')" "2" "real OpenCode: both server plugin entries are read"
+  eq "$(OPENCODE_CONFIG_DIR="$h/.config/opencode" HOME="$h" "$REAL_OC" debug config --standalone 2>/dev/null | jq -r '[.[] | select(.type=="document") | .info.plugins // [] | .[]] | length')" "3" "real OpenCode: every server plugin entry is read"
   case "$out" in *'no "planning" agent'*|*'no "main" agent'*) bad "real OpenCode: agent check finds the v1 agent key" "$out" ;;
                  *) ok "real OpenCode: agent check finds the v1 agent key" ;; esac
 fi

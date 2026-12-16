@@ -51,7 +51,9 @@ work (`pair.md` → *Idle*).
 - `init`: create `.pair/` at the worktree base (cleanup removes it with the base), and
   the task's OpenCode config `.opencode/opencode.json` there: the `review` agent of the
   stage (`provider/model#variant`; read-only through `permissions: [edit deny]`, the
-  v2 rule list, which allows nothing) and the pair plugin folder. It refuses when
+  v2 rule list, which allows nothing), the pair plugin folder and, for a provider that
+  does not inherit the user's config, its `small_model` from
+  `harness/opencode/provider-models.json` (the session titles). It refuses when
   the repository tracks that file, when the file is a config that pair mode did not write,
   or when `.opencode` or the file is a symbolic link; it writes a temporary file in the
   checked folder and renames it into place, and excludes the file from git. It prints
@@ -60,8 +62,10 @@ work (`pair.md` → *Idle*).
   file, never through a link) and the `.opencode` folder when nothing else is in it.
   `cleanup-task.sh` runs it before it removes the base.
 - `brief`: the start text for a role.
-- `launch`: with an OpenCode reviewer it rewrites the config, reloads the location, waits
-  until the server lists the `review` agent there, and creates the reviewer session on
+- `launch`: with an OpenCode reviewer it rewrites the config, waits until the server
+  lists the `review` agent there (the server watches the location's config and reloads
+  that location alone; `pair.py` never calls `POST /api/location/reload`, which rebuilds
+  every location of the server and cancels pending permissions and forms), and creates the reviewer session on
   the stage profile first (`POST /api/session`), with the restrict-only session rules a
   thread gets (below), so a subagent it starts cannot edit either (a kept session gets
   them by `PATCH`); the pane then runs `opencode --auto

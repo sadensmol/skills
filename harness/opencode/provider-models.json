@@ -1,0 +1,28 @@
+{
+  "openai": {
+    "providerID": "openai",
+    "inherit": true
+  },
+  "google": {
+    "providerID": "google-ai-plan",
+    "model": "google-ai-plan/gemini-4-neon#high",
+    "small_model": "google-ai-plan/gemini-3.5-flash-lite#low",
+    "agents": {
+      "main": "google-ai-plan/gemini-4-neon#high",
+      "planning": "google-ai-plan/gemini-4-carbon#high",
+      "plan": "google-ai-plan/gemini-4-carbon#high",
+      "task-planner": "google-ai-plan/gemini-4-carbon#high",
+      "runner": "google-ai-plan/gemini-3.5-flash-lite#low",
+      "review": "google-ai-plan/gemini-4-neon#high",
+      "security": "google-ai-plan/gemini-4-carbon#high",
+      "quality": "google-ai-plan/gemini-4-neon#high",
+      "implementation": "google-ai-plan/gemini-4-neon#high",
+      "testing": "google-ai-plan/gemini-4-neon#high",
+      "documentation": "google-ai-plan/gemini-4-hydrogen#high",
+      "simplification": "google-ai-plan/gemini-4-hydrogen#high",
+      "autopilot-builder": "google-ai-plan/gemini-4-neon#high",
+      "autopilot-qa": "google-ai-plan/gemini-4-neon#high",
+      "autopilot-reviewer": "google-ai-plan/gemini-4-carbon#high"
+    }
+  }
+}

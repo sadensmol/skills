@@ -194,6 +194,9 @@ provider (`openai` or `google`) is chosen once, when the pair or the session is 
 uses it. Before a Google session is created, `pair.py` checks that `opencode auth list`
 has a `google-ai-plan` sign-in; without one it stops with the `opencode auth login
 google-ai-plan` hint and never falls back to OpenAI.
+The Google models come from `harness/opencode/provider-models.json` (OpenAI inherits the
+user's config). A subagent of any OpenCode session runs on its parent's provider: the
+`provider-follow` server plugin picks its model from that table.
 
 After the approval (MUST FOLLOW):
 

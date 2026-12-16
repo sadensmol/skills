@@ -47,7 +47,7 @@ body. All three harnesses read that format, so the same folder serves all of the
 │       ├── install.sh                writes that entry into the config, and the
 │       │                             status plugin into cli.json (OpenCode 2 only)
 │       ├── install.test.sh           its checks; hermetic, a fake OpenCode stands in
-│       ├── plugin/                   server plugins: task-decisions, quote-question
+│       ├── plugin/                   server plugins: task-decisions, quote-question, provider-follow
 │       └── tui/codex-resets/         TUI plugin: Codex limit reset countdown, context and remote device use
 │                                     on the prompt's model line, its bottom row hidden;
 │                                     index.js is built from the .tsx (npm run build)
@@ -251,7 +251,8 @@ harness/claude-code/install.test.sh    # the status line merge and both status l
 ```
 
 It owns two keys of the config — `instructions` and `skills.paths` — the same ground the
-plugin's hook covers on the Claude Code side, and the server plugin entries (`plugin/task-decisions`, `plugin/quote-question`, written as
+plugin's hook covers on the Claude Code side, and the server plugin entries (`plugin/task-decisions`, `plugin/quote-question`,
+`plugin/provider-follow`: a subagent runs on its parent session's provider, written as
 plugin directories into the list the file already uses, `plugin` or `plugins`, else `plugins`).
 It needs OpenCode 2 and exits with a one-line message on OpenCode 1. Your `agent`, `agents`, `permission`, `model` and `mcp`
 blocks are left alone, other namespaces' routers already in `instructions` are kept, and an

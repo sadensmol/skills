@@ -1304,10 +1304,9 @@ class LaunchTests(PairTestCase):
                 self.assertEqual(c["argv"][2:], ["--stdin", "--target", "SID-1", "--pane", "right"])
         self.assertIn("you are the REVIEWER", brief_file.read_text())
         location = os.path.realpath(self.base_dir)
-        # the overlay loads, the session starts on the stage profile, then the pane, then
-        # the brief
+        # the overlay loads (the server's own watcher, never a reload of every location),
+        # the session starts on the stage profile, then the pane, then the brief
         self.assertEqual(self.stub.calls(), [
-            ("POST", "/api/location/reload", None),
             ("POST", "/api/session", {**PLAN_REVIEWER, "title": "pair reviewer",
                                       "permissions": REVIEWER_RULES,
                                       "location": {"directory": location}}),
@@ -1659,6 +1658,57 @@ class ProviderTests(PairTestCase):
             "agent": "main", "model": GOOGLE_NEON,
             "location": {"directory": os.path.realpath(self.base_dir)}})])
 
+    def test_the_google_profiles_come_from_the_shared_table(self):
+        sys.path.insert(0, str(HERE))
+        import pair
+        table = self.root / "provider-models.json"
+        table.write_text(json.dumps({"openai": {"providerID": "openai", "inherit": True},
+                                     "google": {"providerID": "google-ai-plan", "agents": {
+                                         "planning": "google-ai-plan/p1#low",
+                                         "main": "google-ai-plan/m1",
+                                         "review": "google-ai-plan/r1#high"}}}))
+        with unittest.mock.patch.dict(os.environ, {"PAIR_PROVIDER_MODELS": str(table)}):
+            pair.provider_table.cache_clear()
+            try:
+                self.assertEqual(pair.profile("plan", "writer", "google")["model"],
+                                 {"providerID": "google-ai-plan", "id": "p1", "variant": "low"})
+                self.assertEqual(pair.profile("impl", "writer", "google")["model"],
+                                 {"providerID": "google-ai-plan", "id": "m1"})
+                self.assertEqual(pair.profile("impl", "reviewer", "google")["model"]["id"], "r1")
+                # OpenAI never reads the table
+                self.assertEqual(pair.profile("impl", "writer", "openai")["model"]["id"],
+                                 "gpt-6.1-sol")
+                # no small_model in the table: none in the overlay
+                self.assertNotIn("small_model", pair.profile("impl", "reviewer", "google")["overlay"])
+            finally:
+                pair.provider_table.cache_clear()
+
+    def test_the_repository_table_gives_the_google_role_models(self):
+        sys.path.insert(0, str(HERE))
+        import pair
+        pair.provider_table.cache_clear()
+        self.assertEqual(pair.opencode_model("google", "plan", "writer"),
+                         {"model": "google-ai-plan/gemini-4-carbon", "variant": "high"})
+        self.assertEqual(pair.opencode_model("google", "impl", "writer"),
+                         {"model": "google-ai-plan/gemini-4-neon", "variant": "high"})
+        for stage in ("plan", "impl"):
+            self.assertEqual(pair.opencode_model("google", stage, "reviewer"),
+                             {"model": "google-ai-plan/gemini-4-neon", "variant": "high"})
+        # the titles of a Google pair stay on Google; OpenAI keeps the user's own
+        self.assertEqual(pair.profile("impl", "reviewer", "google")["overlay"]["small_model"],
+                         "google-ai-plan/gemini-3.5-flash-lite#low")
+        self.assertNotIn("small_model", pair.profile("impl", "reviewer", "openai")["overlay"])
+
+    def test_a_missing_table_stops_google_and_leaves_openai_alone(self):
+        self.signed_in("google-ai-plan")
+        stub = self.serve_opencode()
+        self.env["PAIR_PROVIDER_MODELS"] = str(self.root / "missing.json")
+        r = self.opencode_args("--single", "--provider", "google")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("cannot read the OpenCode provider models", r.stderr)
+        self.assertEqual(stub.created, 0)
+        self.assertEqual(self.opencode_args("--single", "--provider", "openai").returncode, 0)
+
     def test_a_google_thread_runs_the_google_reviewer_profile(self):
         self.signed_in("google-ai-plan")
         stub = self.serve_opencode()
@@ -1865,8 +1915,8 @@ class ThreadTests(PairTestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("lists no agent review", r.stderr)
         self.assertEqual(self.stub.created, 0)
-        # a cold folder is reloaded once before the open gives up
-        self.assertIn(("POST", "/api/location/reload", None), self.stub.calls())
+        # it waits for the folder; it never reloads every location of the server
+        self.assertNotIn(("POST", "/api/location/reload", None), self.stub.calls())
         self.assertFalse((self.base / ".pair/threads/t1").exists())
 
     def test_open_creates_an_archived_thread_session_and_sends_brief_then_proposal(self):
@@ -2483,7 +2533,6 @@ class RealOpencodeTests(PairTestCase):
 
     def test_the_overlay_gives_the_task_folder_its_openai_reviewer_agent(self):
         self.pair.write_overlay(self.base_dir, "impl", "openai")
-        self.pair.reload_location(self.api, self.location)
         deadline = time.monotonic() + 30
         agents = []
         while time.monotonic() < deadline:
@@ -2508,7 +2557,6 @@ class RealOpencodeTests(PairTestCase):
         """The same prompt writes the file on the main agent and not on the review agent:
         OpenCode drops a fully denied tool from the model's tool list."""
         self.pair.write_overlay(self.base_dir, "impl", "google")
-        self.pair.reload_location(self.api, self.location)
         self.pair.wait_until(lambda: "review" in self.pair.location_agents(self.api, self.location),
                              "the review agent", 30)
         target = self.location / "made-by-agent.txt"
@@ -2606,7 +2654,6 @@ class RealOpencodeTests(PairTestCase):
         """A subagent runs its own agent's rules plus the session's rules of its parent: the
         review agent's edit ban stops at the subagent, the reviewer session's rules do not."""
         self.pair.write_overlay(self.base_dir, "impl", "google")
-        self.pair.reload_location(self.api, self.location)
         self.pair.wait_until(lambda: "review" in self.pair.location_agents(self.api, self.location),
                              "the review agent", 30)
         wanted = self.pair.profile("impl", "reviewer", "google")

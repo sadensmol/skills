@@ -5,8 +5,8 @@
 # through the `instructions` list in the global config. This script owns exactly
 # those two keys — `instructions` and `skills.paths` — the same ground the Claude
 # Code plugin covers with its UserPromptSubmit hook — and its own entries in the
-# server plugin list (plugin/task-decisions, plugin/quote-question, as plugin
-# directories). The list keeps the spelling the file already uses (`plugin` or
+# server plugin list (plugin/task-decisions, plugin/quote-question,
+# plugin/provider-follow, as plugin directories). The list keeps the spelling the file already uses (`plugin` or
 # `plugins`), else `plugins`. Everything else in the config (models, agents,
 # permissions, mcp) is yours and is left untouched unless --workspace-mcp
 # explicitly registers a workspace-selected server; it only migrates the known
@@ -92,6 +92,8 @@ DECISIONS_PLUGIN="$REPO/harness/opencode/plugin/task-decisions"
 [ -f "$DECISIONS_PLUGIN/index.js" ] || DECISIONS_PLUGIN=""
 QUOTE_PLUGIN="$REPO/harness/opencode/plugin/quote-question"
 [ -f "$QUOTE_PLUGIN/index.js" ] || QUOTE_PLUGIN=""
+PROVIDER_PLUGIN="$REPO/harness/opencode/plugin/provider-follow"
+[ -f "$PROVIDER_PLUGIN/index.js" ] || PROVIDER_PLUGIN=""
 
 CONFIG_NEW=0
 if [ -f "$CONFIG" ]; then
@@ -117,6 +119,7 @@ MERGED="$(jq \
   --arg repo "$REPO" \
   --arg decisions "$DECISIONS_PLUGIN" \
   --arg quote "$QUOTE_PLUGIN" \
+  --arg provider "$PROVIDER_PLUGIN" \
   --argjson servers "$WORKSPACE_MCPS" \
   '(.["$schema"] //= $schema)
     | if .agent.planner.mode == "subagent"
@@ -132,7 +135,8 @@ MERGED="$(jq \
         + [$router, $runtime])
    | (if has("plugins") then "plugins" elif has("plugin") then "plugin" else "plugins" end) as $key
    | ((if $decisions == "" then [] else ["file://" + $decisions] end)
-      + (if $quote == "" then [] else ["file://" + $quote] end)) as $ours
+      + (if $quote == "" then [] else ["file://" + $quote] end)
+      + (if $provider == "" then [] else ["file://" + $provider] end)) as $ours
    | def foreign: map(select((type == "string" and startswith("file://" + $harness)) | not));
      if ($ours | length) == 0 then .
      else .[$key] = (((.[$key] // []) | foreign) + $ours)

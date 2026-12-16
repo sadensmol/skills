@@ -81,17 +81,9 @@ MODELS = {
 # by every later launch, stage change, reviewer and thread of the task
 PROVIDERS = ("openai", "google")
 DEFAULT_PROVIDER = "openai"
-# the OpenCode model of each provider, stage and role; OpenAI runs both roles on the stage
-# model of MODELS
-OPENCODE_MODELS = {
-    "openai": {stage: {role: MODELS[stage]["opencode"] for role in ROLES} for stage in STAGES},
-    "google": {
-        "plan": {"writer": {"model": "google-ai-plan/gemini-4-carbon", "variant": "high"},
-                 "reviewer": {"model": "google-ai-plan/gemini-4-neon", "variant": "high"}},
-        "impl": {role: {"model": "google-ai-plan/gemini-4-neon", "variant": "high"}
-                 for role in ROLES},
-    },
-}
+# the per-role OpenCode models of each provider (harness/opencode/provider-models.json):
+# a provider with "inherit" runs the user's own config and the stage models of MODELS
+PROVIDER_MODELS_FILE = "harness/opencode/provider-models.json"
 # the providers whose sign-in is checked before a session is created on them: a session
 # without it fails its first turn, after the pair has started
 SIGN_IN_CHECKED = ("google-ai-plan",)
@@ -1834,24 +1826,75 @@ def profile(stage: str, role: str, provider: str = DEFAULT_PROVIDER) -> dict:
         raise PairError(f"unknown role {role}: use writer or reviewer")
     check_provider(provider)
     stage_models = MODELS[stage]
-    wanted = OPENCODE_MODELS[provider][stage][role]
+    wanted = opencode_model(provider, stage, role)
     provider_id, _, model_id = wanted["model"].partition("/")
-    model = {"providerID": provider_id, "id": model_id, "variant": wanted["variant"]}
+    model = {"providerID": provider_id, "id": model_id,
+             **({"variant": wanted["variant"]} if wanted.get("variant") else {})}
     if role == "writer":
         return {"agent": stage_models["writer_agent"], "model": model, "overlay": None}
     # the v2 key `agents` drops a separate "variant": it rides on the model as "#variant"
     agent = {"description": f"Read-only reviewer in task pair mode, {stage} stage",
              # "all": a thread's session runs it as a subagent too
              "mode": "all",
-             "model": f"{provider_id}/{model_id}#{model['variant']}",
+             "model": f"{provider_id}/{model_id}"
+                      + (f"#{model['variant']}" if model.get("variant") else ""),
              # v2 `agents` take a rule list after the config's own rules, and the last
              # match wins; the old `permission` map is ignored. Nothing is allowed here:
              # the user's own rules stay in force.
              "permissions": [REVIEWER_EDIT_DENY]}
     # the pair pane plugin keeps each OpenCode pane of the pair on its pair session
-    return {"agent": REVIEWER_AGENT, "model": model,
-            "overlay": {"agents": {REVIEWER_AGENT: agent},
-                        "plugins": [PAIR_PANE_PLUGIN.as_uri()]}}
+    overlay = {"agents": {REVIEWER_AGENT: agent}, "plugins": [PAIR_PANE_PLUGIN.as_uri()]}
+    small = small_model(provider)
+    if small:
+        # session titles: OpenCode cannot move them to another provider by a plugin
+        overlay["small_model"] = small
+    return {"agent": REVIEWER_AGENT, "model": model, "overlay": overlay}
+
+
+@functools.cache
+def provider_table(provider: str) -> dict:
+    """The entry of a provider in the shared per-role model table."""
+    path = Path(os.environ.get("PAIR_PROVIDER_MODELS")
+                or PAIR_PY.parents[3] / PROVIDER_MODELS_FILE)
+    try:
+        table = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PairError(f"cannot read the OpenCode provider models {path}: {exc}") from exc
+    entry = table.get(provider) if isinstance(table, dict) else None
+    if not isinstance(entry, dict):
+        raise PairError(f"{path} has no entry for the provider {provider}")
+    return entry
+
+
+def split_model(spec: str) -> dict:
+    """`provider/model#variant` as the profile's {"model", "variant"}."""
+    model, _, variant = spec.partition("#")
+    return {"model": model, "variant": variant or None}
+
+
+def small_model(provider: str) -> str | None:
+    """The title model of a provider that does not inherit the user's config."""
+    if provider == DEFAULT_PROVIDER:
+        return None
+    entry = provider_table(provider)
+    small = entry.get("small_model")
+    return None if entry.get("inherit") or not isinstance(small, str) else small
+
+
+def opencode_model(provider: str, stage: str, role: str) -> dict:
+    """The model of a role: the stage model of MODELS for an inheriting provider, else the
+    table's model of the agent the role runs (the writer agent of the stage, or review)."""
+    if provider == DEFAULT_PROVIDER:
+        # never the table: OpenAI stays exactly what MODELS says
+        return MODELS[stage]["opencode"]
+    entry = provider_table(provider)
+    if entry.get("inherit"):
+        return MODELS[stage]["opencode"]
+    agent = MODELS[stage]["writer_agent"] if role == "writer" else REVIEWER_AGENT
+    spec = (entry.get("agents") or {}).get(agent)
+    if not isinstance(spec, str):
+        raise PairError(f"the {provider} provider models name no model for the {agent} agent")
+    return split_model(spec)
 
 
 @functools.cache
@@ -2374,7 +2417,7 @@ def pair_overlay(path: Path) -> bool:
         config = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    return (isinstance(config, dict) and set(config) <= {"agents", "plugins"}
+    return (isinstance(config, dict) and set(config) <= {"agents", "plugins", "small_model"}
             and PAIR_PANE_PLUGIN.as_uri() in (config.get("plugins") or []))
 
 
@@ -2654,21 +2697,6 @@ def reviewer_command(base: Path, cfg: dict, reopen: bool) -> str:
     return f"sh {shlex.quote(str(script))}"
 
 
-def reload_location(api: OpenCodeApi, location: Path) -> None:
-    """Load the rewritten overlay now; the server also picks the file up by itself.
-
-    A reload fails once when a folder the server loaded is gone (a removed worktree), so
-    it runs twice, and a failure only warns: the agent check decides.
-    """
-    for _attempt in range(2):
-        try:
-            api.request("POST", "/api/location/reload", directory=location)
-            return
-        except PairError as exc:
-            failure = exc
-    print(f"pair.py: OpenCode did not reload {location}: {failure}", file=sys.stderr)
-
-
 def location_agents(api: OpenCodeApi, location: Path) -> set[str]:
     """The agent ids of a folder; a folder the server has not loaded yet has none."""
     agents = api.request("GET", "/api/agent", directory=location) or []
@@ -2686,7 +2714,9 @@ def bind_reviewer_session(base: Path, cfg: dict, reopen: bool, wait_seconds: flo
     stage = record_stage(cfg)
     provider = record_provider(cfg, None)
     write_overlay(base, stage, provider)
-    reload_location(api, location)
+    # never POST /api/location/reload: it rebuilds every location of the shared server
+    # and cancels the user's pending permissions and forms. The server watches the
+    # location's config and reloads that location alone; a cold one reads it on load.
     wait_until(lambda: REVIEWER_AGENT in location_agents(api, location),
                f"the {REVIEWER_AGENT} agent of {base / OVERLAY_FILE}", wait_seconds * 2)
     resume = cfg.get("reviewer_resume") if reopen else None
@@ -3073,8 +3103,7 @@ def reviewer_permissions(api: OpenCodeApi, base: Path, agent: str) -> list[dict]
 
     info = listed()
     if info is None:
-        # a folder the server has not loaded yet lists no agents
-        reload_location(api, location)
+        # a folder the server is still loading lists no agents, or only built-in ones
         try:
             info = wait_until(listed, f"the {agent} agent", THREAD_AGENT_SECONDS)
         except PairError:
