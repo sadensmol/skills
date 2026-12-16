@@ -116,6 +116,12 @@ class StubOpencode:
         self.sessions = {}
         self.agents = [{"id": "main", "name": "main"}, {"id": "review", "name": "review"}]
         self.commands = [{"name": "task", "description": "task"}]
+        # the command route answers a server error after it stored the command, or
+        # (drop_commands) without storing it
+        self.fail_commands = False
+        self.drop_commands = False
+        # GET /api/session/<id> answers a body that is not JSON
+        self.garbled_sessions = False
         self.created = 0
         self.fail_prompts = False
         # the request fails after the prompt was queued and delivered
@@ -214,6 +220,13 @@ class StubOpencode:
                     found.sort(key=lambda info: -(info.get("time") or {}).get("updated", 0))
                     self._reply(200, {"data": found, "cursor": {"previous": None, "next": None}})
                     return
+                if session and self.path == f"/api/session/{session}" and stub.garbled_sessions:
+                    body = b"<html>bad gateway</html>"
+                    self.send_response(200)
+                    self.send_header("content-length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if session and self.path == f"/api/session/{session}":
                     self._reply(200, {"data": stub.sessions.get(
                         session, {"id": session, "agent": "review"})})
@@ -287,7 +300,13 @@ class StubOpencode:
                 elif self.path.endswith("/interrupt"):
                     self._reply(200, {"interrupted": session in stub.active})
                 elif session and self.path == f"/api/session/{session}/command":
-                    self._reply(204, None)
+                    if not stub.drop_commands:
+                        stored = stub.messages.setdefault(session, [])
+                        stored.append({"id": f"msg_{len(stored) + 1}", "type": "user",
+                                       "text": f"/{body['name']} {body['text']}"})
+                    failed = stub.fail_commands or stub.drop_commands
+                    self._reply(500 if failed else 204,
+                                {"_tag": "UnknownError"} if failed else None)
                 elif self.path == "/api/location/reload":
                     self._reply(204, None)
                 else:
@@ -1745,11 +1764,23 @@ class OpencodeRunTests(PairTestCase):
         self.env["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
         self.env["PAIR_OPENCODE_LOAD_SECONDS"] = "1"
 
-    def run_opencode(self, *extra):
+    def run_opencode(self, *extra, stdin="\n"):
         # the pane may start in a link to the folder: the terminal opens the real one
         link = self.root / "link"
         link.symlink_to(self.base_dir)
-        return self.run_pair("opencode-run", "--session", "ses_w", *extra, cwd=link)
+        return self.run_pair("opencode-run", "--session", "ses_w", *extra, cwd=link,
+                             stdin=stdin)
+
+    def assert_kept_on_the_pane(self, r, error):
+        """A failure before the terminal: exit 1, the error and an Enter prompt on the pane
+        (agterm closes the session when the command exits), nothing sent, nothing opened."""
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(error, r.stderr)
+        self.assertIn("Press Enter to close this pane", r.stderr)
+        self.assertEqual([q for q in self.stub.requests
+                          if q[0] == "POST" and q[1].endswith(("/prompt", "/command"))
+                          and not self.stub.fail_prompts], [])
+        self.assertFalse((self.root / "exec.log").exists())
 
     def opened(self):
         return (self.root / "exec.log").read_text().splitlines()
@@ -1775,20 +1806,66 @@ class OpencodeRunTests(PairTestCase):
         self.assertEqual(self.stub.prompts(), [])
         self.assertEqual(self.opened(), [self.location, "--auto --session ses_w"])
 
-    def test_an_agent_the_location_never_lists_sends_nothing_and_opens_nothing(self):
+    def test_an_agent_the_location_never_lists_stays_on_the_pane(self):
         self.stub.agents = [a for a in self.stub.agents if a["id"] != "planning"]
         r = self.run_opencode("--prompt", "task plan")
+        self.assert_kept_on_the_pane(r, "planning agent")
+        self.assertIn("waiting for OpenCode to load the planning agent", r.stderr)
+
+    def test_an_unknown_command_stays_on_the_pane(self):
+        r = self.run_opencode("--prompt", "/nope x")
+        self.assert_kept_on_the_pane(r, "/nope command")
+
+    def test_a_prompt_the_server_does_not_take_stays_on_the_pane(self):
+        self.stub.fail_prompts = True
+        self.env["PAIR_CONFIRM_SECONDS"] = "0.5"
+        r = self.run_opencode("--prompt", "task plan")
+        self.assert_kept_on_the_pane(r, "did not take the prompt")
+
+    def test_a_subagent_mode_agent_stays_on_the_pane(self):
+        self.stub.agents = [{"id": "planning", "name": "planning", "mode": "subagent"}]
+        r = self.run_opencode("--prompt", "task plan")
+        self.assert_kept_on_the_pane(r, "not a visible primary agent")
+
+    def test_a_missing_opencode_binary_starts_no_turn(self):
+        self.env["PATH"] = "/usr/bin:/bin"
+        r = self.run_opencode("--prompt", "task plan")
+        self.assert_kept_on_the_pane(r, "opencode is not on PATH")
+
+    def test_a_command_whose_reply_is_lost_counts_once_the_session_stores_it(self):
+        self.stub.fail_commands = True
+        self.env["PAIR_CONFIRM_SECONDS"] = "1"
+        r = self.run_opencode("--prompt", "/task plan")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.opened(), [self.location, "--auto --session ses_w"])
+
+    def test_a_running_turn_does_not_count_as_a_lost_command(self):
+        # the session already runs a turn, and the command never arrived
+        self.stub.drop_commands = True
+        self.stub.messages["ses_w"] = [{"id": "msg_1", "type": "user", "text": "earlier"}]
+        self.stub.active = {"ses_w": {"type": "running"}}
+        self.env["PAIR_CONFIRM_SECONDS"] = "1"
+        r = self.run_opencode("--prompt", "/task plan")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("planning agent", r.stderr)
-        self.assertEqual(self.stub.prompts(), [])
+        self.assertIn("did not run /task", r.stderr)
+        self.assertIn("Press Enter to close this pane", r.stderr)
         self.assertFalse((self.root / "exec.log").exists())
 
-    def test_an_unknown_command_sends_nothing(self):
-        r = self.run_opencode("--prompt", "/nope x")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("/nope command", r.stderr)
-        self.assertEqual([r for r in self.stub.requests if r[0] == "POST"], [])
-        self.assertFalse((self.root / "exec.log").exists())
+    def test_a_reply_that_is_not_json_stays_on_the_pane(self):
+        self.stub.garbled_sessions = True
+        r = self.run_opencode("--prompt", "task plan")
+        self.assert_kept_on_the_pane(r, "pair.py: ")
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_a_path_prompt_goes_as_text(self):
+        r = self.run_opencode("--prompt", "/tmp/notes.md read it")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.stub.prompts(), [{"text": "/tmp/notes.md read it"}])
+
+    def test_a_bad_wait_in_the_environment_keeps_the_default(self):
+        self.env["PAIR_OPENCODE_LOAD_SECONDS"] = "soon"
+        r = self.run_opencode()
+        self.assertEqual(r.returncode, 0, r.stderr)
 
 
 class ReviewFixTests(PairTestCase):

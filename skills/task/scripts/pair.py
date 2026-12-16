@@ -2171,23 +2171,127 @@ def cmd_opencode_args(args: argparse.Namespace) -> int:
     return 0
 
 
+def env_seconds(name: str, default: float) -> float:
+    """A wait from the environment; a value that is not a number keeps the default."""
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
 # how long `opencode-run` waits for the server to load the session's agent and command
-OPENCODE_LOAD_SECONDS = float(os.environ.get("PAIR_OPENCODE_LOAD_SECONDS", "60"))
+OPENCODE_LOAD_SECONDS = env_seconds("PAIR_OPENCODE_LOAD_SECONDS", 60)
 
 
 def split_command(prompt: str) -> tuple[str, str]:
     """`/name arguments` as the OpenCode terminal reads it: (name, arguments); plain text
-    gives ("", text). Only the command route runs a command's template."""
+    gives ("", text). Only the command route runs a command's template. A name with a `/`
+    or a `.` is a path, which the terminal sends as text."""
     if not prompt.startswith("/"):
         return "", prompt
     name, _, rest = prompt[1:].partition(" ")
     name = name.strip()
-    return (name, rest.strip()) if name else ("", prompt)
+    if not name or "/" in name or "." in name:
+        return "", prompt
+    return name, rest.strip()
 
 
 def location_commands(api: OpenCodeApi, location: Path) -> set[str]:
     commands = api.request("GET", "/api/command", directory=location) or []
     return {c.get("name") for c in commands if isinstance(c, dict)}
+
+
+def answered(read):
+    """`read()`, or None while the server does not answer yet (a 5xx while it warms up, a
+    CLI timeout); a session that does not exist still fails at once."""
+    try:
+        return read()
+    except OpenCodeNotFound:
+        raise
+    except PairError:
+        return None
+
+
+def wait_for(read, what: str):
+    """Poll `read` until it gives a value, with one progress line when it has to wait."""
+    value = answered(read)
+    if value:
+        return value
+    print(f"pair.py: waiting for {what}...", file=sys.stderr, flush=True)
+    return wait_until(lambda: answered(read), what, OPENCODE_LOAD_SECONDS)
+
+
+def prepare_opencode_run(args: argparse.Namespace) -> list[str]:
+    """Everything before the terminal starts: the folder, the agent, the first prompt."""
+    api = OpenCodeApi()
+    api.require_v2()
+    info = wait_for(lambda: api.request("GET", f"/api/session/{args.session}"),
+                    f"OpenCode to answer for the session {args.session}")
+    if not isinstance(info, dict) or info.get("id") != args.session:
+        raise PairError(f"OpenCode has no session {args.session}")
+    agent = info.get("agent")
+    directory = (info.get("location") or {}).get("directory")
+    location = Path(directory) if directory else Path(os.path.realpath("."))
+    if agent:
+        def listed():
+            agents = api.request("GET", "/api/agent", directory=location) or []
+            return next((a for a in agents if isinstance(a, dict) and a.get("id") == agent),
+                        None)
+        found = wait_for(listed, f"OpenCode to load the {agent} agent of {location}")
+        if found.get("mode") == "subagent" or found.get("hidden"):
+            # the terminal lists only visible primary agents: it would pick another one
+            raise PairError(f"the {agent} agent is not a visible primary agent at {location}: "
+                            "the OpenCode terminal would switch the session to another")
+    # checked before any prompt: a turn must never start without its terminal
+    if not shutil.which("opencode"):
+        raise PairError("opencode is not on PATH")
+    os.chdir(location)
+    if args.prompt:
+        name, text = split_command(args.prompt)
+        if name:
+            wait_for(lambda: name in location_commands(api, location),
+                     f"OpenCode to load the /{name} command of {location}")
+            run_command(api, args.session, name, text)
+        else:
+            prompt_session(args.session, args.prompt)
+    return ["opencode", "--auto", "--session", args.session]
+
+
+def latest_user_input(api: OpenCodeApi, session: str) -> tuple:
+    """The newest user message and the inbox items of a session: a command the server took
+    adds one of them."""
+    messages = api.request("GET", f"/api/session/{session}/message?limit=1&type=user") or []
+    inbox = api.request("GET", f"/api/session/{session}/inbox") or []
+    newest = next((m.get("id") for m in messages if isinstance(m, dict)), None)
+    return newest, tuple(sorted(str(i.get("id")) for i in inbox if isinstance(i, dict)))
+
+
+def run_command(api: OpenCodeApi, session: str, name: str, text: str) -> None:
+    """The command route answers 204 with no message; a reply lost after the server took
+    the command counts once the session stores a new user message or inbox item (a turn
+    that already runs proves nothing)."""
+    before = latest_user_input(api, session)
+    try:
+        api.request("POST", f"/api/session/{session}/command", {"name": name, "text": text})
+    except OpenCodeNotFound:
+        raise
+    except PairError as exc:
+        try:
+            wait_until(lambda: answered(lambda: latest_user_input(api, session) != before),
+                       f"session {session} to take /{name}", CONFIRM_SECONDS)
+        except PairError:
+            raise PairError(f"OpenCode did not run /{name} in session {session}: {exc}") from None
+
+
+def pane_failure(error: BaseException) -> int:
+    """The pane's command failed before the terminal started: agterm closes a session whose
+    command exits, so the error stays on screen until the user presses Enter."""
+    print(f"pair.py: {error}", file=sys.stderr)
+    print("pair.py: the OpenCode terminal did not start. Press Enter to close this pane.",
+          file=sys.stderr, flush=True)
+    with contextlib.suppress(OSError, ValueError):
+        sys.stdin.readline()
+    return 1
 
 
 def cmd_opencode_run(args: argparse.Namespace) -> int:
@@ -2197,34 +2301,17 @@ def cmd_opencode_run(args: argparse.Namespace) -> int:
     its list while the location still loads (`build`, which the user may disable), and it
     switches the session to it. So the first prompt goes through the server instead, once
     the location lists the session's agent (and the command of a `/name` prompt), and the
-    terminal then opens with `--session` alone, in the session's physical folder.
+    terminal then opens with `--session` alone, in the session's physical folder. A failure
+    before that stays on the pane until the user presses Enter.
     """
-    api = OpenCodeApi()
-    api.require_v2()
-    info = api.request("GET", f"/api/session/{args.session}")
-    if not isinstance(info, dict) or info.get("id") != args.session:
-        raise PairError(f"OpenCode has no session {args.session}")
-    agent = info.get("agent")
-    directory = (info.get("location") or {}).get("directory")
-    location = Path(directory) if directory else Path(os.path.realpath("."))
-    if agent:
-        wait_until(lambda: agent in location_agents(api, location),
-                   f"OpenCode to load the {agent} agent of {location}", OPENCODE_LOAD_SECONDS)
-    if args.prompt:
-        name, text = split_command(args.prompt)
-        if name:
-            wait_until(lambda: name in location_commands(api, location),
-                       f"OpenCode to load the /{name} command of {location}",
-                       OPENCODE_LOAD_SECONDS)
-            api.request("POST", f"/api/session/{args.session}/command",
-                        {"name": name, "text": text})
-        else:
-            prompt_session(args.session, args.prompt)
-    os.chdir(location)
-    argv = ["opencode", "--auto", "--session", args.session]
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os.execvp(argv[0], argv)
+    try:
+        argv = prepare_opencode_run(args)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execvp(argv[0], argv)
+    except (PairError, OSError, ValueError) as exc:
+        # ValueError: a reply that is not JSON
+        return pane_failure(exc)
     return 1  # not reached
 
 
