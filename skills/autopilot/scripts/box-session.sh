@@ -46,12 +46,15 @@ fi
 
 # --- OpenCode 2 helpers (box-session.test.sh sources this block) ---
 opencode_major() { opencode --version 2>/dev/null | sed -n 's/^[^0-9]*\([0-9][0-9]*\)\..*/\1/p' | head -n 1; }
-# a run is active when the service of any workspace in the box lists one
+# a run is active when the service of any workspace in the box lists one; a service that cannot answer counts as
+# active, since the upgrade it would allow is one-way. A box without the autopilot program runs nothing.
 runs_active() {
-  local d
+  local d out
+  command -v autopilot >/dev/null 2>&1 || return 1
   for d in "$HOME"/workspaces/*/; do
     [ -f "$d/.workspace/autopilot/config.yaml" ] || continue
-    [ -z "$(cd "$d" && autopilot runs 2>/dev/null)" ] || return 0
+    out="$(cd "$d" && autopilot runs 2>/dev/null)" || return 0
+    [ -z "$out" ] || return 0
   done
   return 1
 }
@@ -71,18 +74,29 @@ opencode_signed_in() {
   opencode auth list --format json 2>/dev/null \
     | jq -e --arg p "${1:-}" 'any(.[]; ($p == "" or .id == $p) and ((.connections // []) | length > 0))' >/dev/null 2>&1
 }
-# quote_question_ready DIR CONFIG...: a config names the quote-question plugin and the server of DIR lists it. The
-# config watcher of the location loads a changed config in about a second; no reload call, since a reload rebuilds
-# every location of the shared server and cancels its pending permissions and forms.
-quote_question_ready() {
-  local dir="$1" i; shift
-  jq -e '((.plugins // []) + (.plugin // [])) | any(.[]; type == "string" and endswith("/quote-question"))' "$@" >/dev/null 2>&1 \
-    || return 1
-  for i in $(seq "${QUOTE_QUESTION_POLLS:-10}"); do
-    (cd "$dir" && opencode api GET /api/plugin 2>/dev/null | jq -e 'any(.data[]?; .id == "quote-question")' >/dev/null 2>&1) && return 0
-    [ "$i" = "${QUOTE_QUESTION_POLLS:-10}" ] || sleep 0.5
+# plugin_ready ID DIR CONFIG...: a config names the plugin directory ID and the server lists the plugin ID as active
+# at the location DIR (the header names it: the service's own folder is another location). The config watcher of
+# the location loads a changed config in about a second; no reload call, since a reload rebuilds every location of
+# the shared server and cancels its pending permissions and forms.
+plugin_ready() {
+  local id="$1" dir="$2" i polls="${PLUGIN_POLLS:-10}" f configs=(); shift 2
+  # only the configs that exist: a missing one fails jq as a whole
+  for f in "$@"; do [ ! -f "$f" ] || configs+=("$f"); done
+  [ "${#configs[@]}" -gt 0 ] || return 1
+  jq -e --arg id "/$id" '((.plugins // []) + (.plugin // [])) | any(.[]; type == "string" and endswith($id))' "${configs[@]}" \
+    >/dev/null 2>&1 || return 1
+  for i in $(seq "$polls"); do
+    opencode api -H "x-opencode-directory:$(jq -rn --arg d "$dir" '$d | @uri')" GET /api/plugin 2>/dev/null \
+      | jq -e --arg id "$id" 'any(.data[]?; .id == $id and .state.status == "active")' >/dev/null 2>&1 && return 0
+    [ "$i" = "$polls" ] || sleep 0.5
   done
   return 1
+}
+quote_question_ready() { plugin_ready quote-question "$@"; }
+# provider_follow_needed PROVIDER: a control room and its runs on PROVIDER need the provider-follow plugin, which
+# keeps every subagent on its parent session's provider; the owner's config (none, openai) does not
+provider_follow_needed() {
+  case "${1:-}" in ""|openai) return 1 ;; *) return 0 ;; esac
 }
 # control_room_line PROVIDER: the shell line of the OpenCode control room, as opencode.StartLine builds it: no
 # permissions mode on a private server, on the models of PROVIDER; openai keeps the owner's config, the one provider
@@ -443,6 +457,10 @@ if [ "$harness" = opencode ] && ! old_provider="$(provider_record "$provider_fil
   old_provider=broken
 fi
 new_provider="${run_provider:-$old_provider}"
+if [ "$harness" = opencode ] && provider_follow_needed "$new_provider" \
+  && ! plugin_ready provider-follow "$dest" "$agent_home"/opencode.jsonc "$agent_home"/opencode.json; then
+  die "the OpenCode plugin provider-follow is not loaded in the box, so the subagents of a $new_provider control room would run on another provider: the skill edits of this Mac did not reach it"
+fi
 provider_changed=0
 if [ "$harness" = opencode ] && provider_switches "$old_provider" "$new_provider"; then provider_changed=1; fi
 rm -f "$provider_file.before"

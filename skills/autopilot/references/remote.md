@@ -21,7 +21,8 @@ waits for a person when a line arrives for it. The box records its choice in
 (`scripts/provider.sh`, the caller's session): the box records it in `.workspace/autopilot/provider`,
 starts `auto main` on it, and every new run there takes it. Another caller keeps the box's provider. A new
 provider moves `auto main` as a new harness does (`autopilot switch`); a run keeps the provider it started on.
-Before it starts a control room on a provider other than the owner's config, the box checks that provider's sign-in.
+Before it starts a control room on a provider other than the owner's config, the box checks that provider's sign-in,
+and that its OpenCode server lists the `provider-follow` plugin at the workspace: without it, it stops with one line.
 
 For OpenCode, the transfer uses `~/.agents/skills` and `~/.config/opencode`, including
 commands, agents, config, and standing instructions. It runs `harness/opencode/install.sh`

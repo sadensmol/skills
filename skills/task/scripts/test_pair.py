@@ -123,6 +123,11 @@ class StubOpencode:
         # GET /api/session/<id> answers a body that is not JSON
         self.garbled_sessions = False
         self.created = 0
+        # the server plugins of every location: provider-follow is installed
+        self.plugins = [{"id": "provider-follow", "source": {"type": "local", "path": "/x"},
+                         "state": {"status": "active"}}]
+        # how many plugin lists are empty first, as a cold location answers
+        self.cold_plugin_reads = 0
         self.fail_prompts = False
         # the request fails after the prompt was queued and delivered
         self.lost_replies = False
@@ -231,9 +236,14 @@ class StubOpencode:
                     self._reply(200, {"data": stub.sessions.get(
                         session, {"id": session, "agent": "review"})})
                     return
+                if self.path == "/api/plugin" and stub.cold_plugin_reads:
+                    stub.cold_plugin_reads -= 1
+                    self._reply(200, {"data": []})
+                    return
                 replies = {"/api/info": {"version": "2.5.1"},
                            "/api/session/active": {"data": stub.active},
                            "/api/agent": {"data": stub.agents},
+                           "/api/plugin": {"data": stub.plugins},
                            "/api/command": {"data": stub.commands}}
                 if self.path in replies:
                     self._reply(200, replies[self.path])
@@ -1398,6 +1408,20 @@ class LaunchTests(PairTestCase):
         self.assertEqual(self.stub.calls()[-1],
                          ("POST", "/api/session/ses_kept/prompt", {"text": brief}))
 
+    def test_reopen_with_a_kept_reviewer_refuses_another_provider(self):
+        self.setup_pair("claude")
+        cfg = self.cfg()
+        cfg["reviewer_resume"] = "ses_kept"
+        self.write_cfg(cfg)
+        r = self.launch("--reopen", "--provider", "google")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip(), "pair.py: this re-open keeps the reviewer session on "
+                         "openai: re-open without --provider")
+        self.assertEqual(self.cfg()["opencode_provider"], "openai")
+        self.assertEqual(self.stub.calls(), [])
+        # the same provider is no change
+        self.assertEqual(self.launch("--reopen", "--provider", "openai").returncode, 0)
+
     def test_reopen_with_a_deleted_kept_session_starts_a_new_one(self):
         self.setup_pair("claude")
         cfg = self.cfg()
@@ -1612,8 +1636,10 @@ class ProviderTests(PairTestCase):
         location = {"directory": os.path.realpath(self.base_dir)}
         r = self.opencode_args("--provider", "google")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "--session ses_created1"), r.stderr)
-        self.assertEqual(stub.api_calls(), [("POST", "/api/session", {
+        # the provider-follow plugin is checked at the location, once, before the session
+        self.assertEqual(stub.api_calls(), [("GET", "/api/plugin", None), ("POST", "/api/session", {
             "agent": "planning", "model": GOOGLE_CARBON, "location": location})])
+        self.assertIn(("GET", "/api/plugin", location["directory"]), stub.locations)
         self.assertEqual(self.single()["opencode_provider"], "google")
         # no flag: the stored provider, never a silent switch to OpenAI
         self.assertEqual(self.opencode_args().stdout.strip(), "--session ses_created1")
@@ -1654,6 +1680,7 @@ class ProviderTests(PairTestCase):
 
     def test_a_single_google_session_turned_into_a_pair_keeps_google(self):
         self.signed_in("google-ai-plan")
+        self.serve_opencode()
         (self.base_dir / ".task-stage").write_text(json.dumps({"opencode_provider": "google"}))
         self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude")
         cfg = json.loads((self.base_dir / ".pair/config.json").read_text())
@@ -1666,7 +1693,7 @@ class ProviderTests(PairTestCase):
                       "--provider", "google")
         r = self.opencode_args("--single")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(stub.api_calls(), [("POST", "/api/session", {
+        self.assertEqual(stub.api_calls()[-1:], [("POST", "/api/session", {
             "agent": "planning", "model": GOOGLE_CARBON,
             "location": {"directory": os.path.realpath(self.base_dir)}})])
         self.assertEqual(self.single()["opencode_provider"], "google")
@@ -1677,7 +1704,7 @@ class ProviderTests(PairTestCase):
         (self.base_dir / ".task-stage").write_text(json.dumps({"stage": "impl"}))
         r = self.opencode_args("--provider", "google")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "--session ses_created1"), r.stderr)
-        self.assertEqual(stub.api_calls(), [("POST", "/api/session", {
+        self.assertEqual(stub.api_calls(), [("GET", "/api/plugin", None), ("POST", "/api/session", {
             "agent": "main", "model": GOOGLE_NEON,
             "location": {"directory": os.path.realpath(self.base_dir)}})])
 
@@ -1743,6 +1770,101 @@ class ProviderTests(PairTestCase):
                           "--files", "a.go", "--stdin", stdin="PROPOSAL: add a retry")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(stub.calls()[0][2]["model"], GOOGLE_NEON)
+
+
+    # provider-follow (I1): a session on a provider with its own models needs the plugin
+    NO_FOLLOW = ("pair.py: the OpenCode plugin provider-follow is not loaded at {}, so the "
+                 "subagents of a google-ai-plan session would run on another provider: run "
+                 "harness/opencode/install.sh, then start the task again")
+
+    def without_follow(self, stub, state=None):
+        self.env["PAIR_PROVIDER_FOLLOW_SETTLE_SECONDS"] = "0.3"
+        stub.plugins = ([{"id": "opencode.agent", "state": {"status": "active"}}]
+                        + ([{"id": "provider-follow", "state": state}] if state else []))
+
+    def test_a_google_pair_without_provider_follow_stops_before_anything_is_written(self):
+        self.signed_in("google-ai-plan")
+        for state in (None, {"status": "failed", "error": "x"}):
+            stub = self.serve_opencode()
+            self.without_follow(stub, state)
+            r = self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude",
+                              "--provider", "google")
+            self.assertEqual(r.returncode, 1)
+            self.assertEqual(r.stderr.strip(),
+                             self.NO_FOLLOW.format(os.path.realpath(self.base_dir)))
+            self.assertFalse((self.base_dir / ".pair").exists())
+            self.assertFalse((self.base_dir / ".opencode").exists())
+            self.assertEqual(stub.calls(), [])
+
+    def test_a_google_session_without_provider_follow_is_not_created(self):
+        self.signed_in("google-ai-plan")
+        stub = self.serve_opencode()
+        self.without_follow(stub)
+        r = self.opencode_args("--provider", "google")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.strip(), self.NO_FOLLOW.format(os.path.realpath(self.base_dir)))
+        self.assertEqual(stub.calls(), [])
+
+    def test_a_recorded_session_is_not_switched_to_google_without_provider_follow(self):
+        self.signed_in("google-ai-plan")
+        stub = self.serve_opencode()
+        self.assertEqual(self.opencode_args().returncode, 0)
+        self.without_follow(stub)
+        r = self.opencode_args("--provider", "google")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual([c for c in stub.calls() if c[1] != "/api/session"], [])
+
+    def test_a_cold_location_is_waited_for_before_provider_follow_is_judged(self):
+        self.signed_in("google-ai-plan")
+        stub = self.serve_opencode()
+        stub.cold_plugin_reads = 2
+        r = self.opencode_args("--provider", "google")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([c[1] for c in stub.api_calls()],
+                         ["/api/plugin", "/api/plugin", "/api/plugin", "/api/session"])
+
+    def test_openai_never_needs_provider_follow(self):
+        stub = self.serve_opencode()
+        self.without_follow(stub)
+        self.env["PAIR_PROVIDER_MODELS"] = str(self.root / "missing.json")
+        self.assertEqual(self.run_pair("init", "--base", str(self.base_dir), "--writer",
+                                       "claude").returncode, 0)
+        r = self.opencode_args("--single")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("/api/plugin", [c[1] for c in stub.requests])
+
+    # the single session beside a live pair (I2): pair.py records it where the pair pane
+    # plugin looks, and the plugin leaves it alone
+    @unittest.skipUnless(shutil.which("node"), "node is not installed")
+    def test_the_pair_pane_plugin_leaves_the_single_session_beside_a_pair_alone(self):
+        self.serve_opencode()
+        self.assertEqual(self.run_pair("init", "--base", str(self.base_dir), "--writer",
+                                       "claude").returncode, 0)
+        cfg = json.loads((self.base_dir / ".pair/config.json").read_text())
+        cfg["opencode"]["session"] = "ses_pair"
+        (self.base_dir / ".pair/config.json").write_text(json.dumps(cfg))
+        r = self.opencode_args("--single")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        single = r.stdout.strip().removeprefix("--session ")
+        self.assertEqual(self.single()["opencode_session"], single)
+        self.assertEqual(json.loads((self.base_dir / ".pair/config.json").read_text())
+                         ["opencode"]["session"], "ses_pair")
+        plugin = HERE / "pair-opencode-plugin"
+        script = (
+            f"import {{ forwardText }} from {json.dumps((plugin / 'server.js').as_uri())}\n"
+            f"import {{ shouldReturn }} from {json.dumps((plugin / 'tui.js').as_uri())}\n"
+            f"import {{ singleSession }} from {json.dumps((plugin / 'pair-config.js').as_uri())}\n"
+            "const [dir, single] = process.argv.slice(1)\n"
+            "const get = async () => ({ location: { directory: dir } })\n"
+            "const run = (id) => forwardText({ directory: dir, sessionID: id, prompt: { text: 'hi' }, get })\n"
+            "const route = (id) => shouldReturn({ type: 'session', sessionID: id }, 'ses_pair', () => null, singleSession(dir))\n"
+            "console.log(JSON.stringify([await run(single), await run('ses_stray'), route(single), route('ses_stray')]))\n")
+        out = subprocess.run(["node", "--input-type=module", "-e", script,
+                              os.path.realpath(self.base_dir), single],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(json.loads(out.stdout),
+                         [None, {"pair": "ses_pair", "text": "hi"}, False, True])
 
 
 class OpencodeRunTests(PairTestCase):
@@ -4642,6 +4764,33 @@ def sse_events(path):
 
 
 class OpenCodeV2Fixtures(unittest.TestCase):
+    def test_no_recorded_fixture_holds_a_local_path_or_a_private_name(self):
+        """The repository is public: the recorded OpenCode fixtures of the task and the
+        autopilot skills hold no home, temp or scratch path and no private name, as raw text
+        or base64. The private names come from .workspace/private-names.txt above the clone,
+        when it exists; a hit names the file only."""
+        import base64
+        roots = [OPENCODE_V2, HERE.parents[1] / "autopilot/service/tests/testdata/opencode-v2"]
+        patterns = [re.compile(rb"/Users/|/home/[a-z]|/private/(tmp|var)|/var/folders")]
+        for folder in HERE.parents:
+            names = folder / ".workspace" / "private-names.txt"
+            if names.is_file():
+                patterns += [re.compile(re.escape(n.strip().encode()), re.I)
+                             for n in names.read_text(encoding="utf-8").splitlines() if n.strip()]
+                break
+        encoded = re.compile(rb"[A-Za-z0-9+/]{16,}={0,2}")
+        files = [f for root in roots for f in sorted(root.rglob("*")) if f.is_file()]
+        self.assertGreater(len(files), 10)
+        for path in files:
+            data = path.read_bytes()
+            texts = [data]
+            for match in encoded.finditer(data):
+                raw = match.group(0)
+                with contextlib.suppress(ValueError):
+                    texts.append(base64.b64decode(raw + b"=" * (-len(raw) % 4)))
+            hit = any(p.search(t) for p in patterns for t in texts)
+            self.assertFalse(hit, f"{path.relative_to(HERE.parents[2])} holds a local path or a private name")
+
     def test_every_json_fixture_parses(self):
         files = sorted(OPENCODE_V2.glob("*/*.json"))
         self.assertGreater(len(files), 0)

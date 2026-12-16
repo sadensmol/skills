@@ -26,7 +26,7 @@ run starts on that provider's session and small model, and each subagent follows
 parent session. The models of each role live in one table for every mode,
 `harness/opencode/provider-models.json` of this repository; the `openai` provider keeps the models of the
 owner's OpenCode config, and needs no table. A run on another provider checks its sign-in where it runs,
-and never falls back to another provider.
+and that the OpenCode server there lists the `provider-follow` plugin, and never falls back to another provider.
 
 **Autopilot is not the task flow (MUST FOLLOW).** Never load `sadensmol-task` or a
 `<workspace>-task` skill, never run their scripts or gates, and never use `.worktrees/`.

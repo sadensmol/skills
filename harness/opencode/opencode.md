@@ -120,7 +120,9 @@ the missing agent.
 ## planner-subagent
 
 The `subagent` tool with `agent: "task-planner"`. The global config defines that agent on
-the planning model at the `medium` variant, with edits allowed. Pass its `sessionID` to
+the planning model at the `medium` variant (the OpenAI variant: under a parent on another
+provider, provider-follow gives it that provider's model and variant from
+`harness/opencode/provider-models.json`), with edits allowed. Pass its `sessionID` to
 continue the same planner for a revision. The definition in `agents/task/task-planner.md`
 serves the task flow and standalone plans. If it is missing, report the installation
 fault; never substitute an Autopilot agent or ask permission to use `general` instead.
@@ -137,7 +139,8 @@ The remote box installs OpenCode, uses its own provider login, and keeps the cal
 The `subagent` tool with `agent: "general"`. It has no model of its own, so it runs on the
 model of the session that starts it: the model of the task stage. The global config
 must also define the primary agent `planning` beside `main`, `runner` and `task-planner`: the
-planning model at the `medium` variant, with the permissions of `main`. A task session
+planning model at the `medium` variant (OpenAI; a task session on another provider runs the
+model of `harness/opencode/provider-models.json`), with the permissions of `main`. A task session
 starts on `planning` in the PLAN stage and on `main` in IMPL (task skill → *Stages*). If
 `planning` does not exist, stop and report the missing agent.
 
@@ -162,6 +165,11 @@ never arrives. The tool is in the registry only with the `full_codemode` flag. W
 interrupt the child with `shell`: `opencode api POST /api/session/<child sessionID>/interrupt`
 (add `-H "x-opencode-directory:<dir>"` outside the server's folder). Do not promise a stop when
 neither is available.
+
+## write-file
+
+A native file write is `write` or `edit`, or one `patch` operation that adds exactly that file,
+as the model family allows. A file written by `shell` is no native write.
 
 ## isolate-work
 

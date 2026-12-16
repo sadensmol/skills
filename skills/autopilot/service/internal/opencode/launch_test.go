@@ -48,6 +48,10 @@ type fakeServer struct {
 	notSignedIn bool
 	// noTable makes the per-role model table unreadable
 	noTable bool
+	// noFollow leaves the provider-follow plugin out of the plugin list; failedFollow lists it as failed
+	noFollow, failedFollow bool
+	// coldPluginReads is how many plugin lists are empty before the location loads its plugins.
+	coldPluginReads int
 
 	mu       sync.Mutex
 	requests []request
@@ -59,8 +63,11 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	user, password, _ := r.BasicAuth()
 	f.mu.Lock()
 	f.requests = append(f.requests, request{Method: r.Method, Path: r.URL.Path, Directory: r.Header.Get("x-opencode-directory"), User: user, Password: password, Body: string(body)}) // pragma: allowlist secret
-	reads, commandReads := 0, 0
+	reads, commandReads, pluginReads := 0, 0, 0
 	for _, q := range f.requests {
+		if q.Path == "/api/plugin" {
+			pluginReads++
+		}
 		if strings.HasPrefix(q.Path, "/api/agent/") {
 			reads++
 		}
@@ -70,6 +77,19 @@ func (f *fakeServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.mu.Unlock()
 	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/api/plugin":
+		plugins := []map[string]any{}
+		if pluginReads > f.coldPluginReads {
+			plugins = append(plugins, map[string]any{"id": "opencode.agent", "state": map[string]any{"status": "active"}})
+			status := "active"
+			if f.failedFollow {
+				status = "failed"
+			}
+			if !f.noFollow {
+				plugins = append(plugins, map[string]any{"id": opencode.ProviderFollowPlugin, "state": map[string]any{"status": status}})
+			}
+		}
+		f.write(w, http.StatusOK, map[string]any{"location": map[string]any{"directory": sessionDir}, "data": plugins})
 	case r.Method == http.MethodGet && r.URL.Path == "/api/config":
 		var docs []map[string]any
 		for _, agent := range f.defaultAgents {
@@ -167,9 +187,10 @@ func run(t *testing.T, fake *fakeServer, d opencode.LaunchData) (*launch, error)
 			got.argv, got.execEnv, got.lease = argv, env, l
 			return nil
 		},
-		Client:   server.Client(),
-		Poll:     time.Millisecond,
-		LoadWait: 500 * time.Millisecond,
+		Client:       server.Client(),
+		Poll:         time.Millisecond,
+		LoadWait:     500 * time.Millisecond,
+		PluginSettle: 50 * time.Millisecond,
 		SignedIn: func(_ context.Context, provider string) error {
 			got.signedIn = append(got.signedIn, provider)
 			if fake.notSignedIn {
@@ -477,9 +498,9 @@ func wantOverlay(t *testing.T, provider string) string {
 
 func TestReadProviders_RefusesAnInvalidEntry(t *testing.T) {
 	cases := map[string]struct{ table, want string }{
-		"no models":            {table: `{"x":{"providerID":"x"}}`, want: "entry x needs providerID, and model or inherit"},
-		"another inherits":     {table: `{"x":{"providerID":"x","inherit":true}}`, want: "entry x: only openai inherits the owner's config"},
-		"openai does not":      {table: `{"openai":{"providerID":"openai","model":"openai/m"}}`, want: "entry openai: only openai inherits the owner's config"},
+		"no models":        {table: `{"x":{"providerID":"x"}}`, want: "entry x needs providerID, and model or inherit"},
+		"another inherits": {table: `{"x":{"providerID":"x","inherit":true}}`, want: "entry x: only openai inherits the owner's config"},
+		"openai does not":  {table: `{"openai":{"providerID":"openai","model":"openai/m"}}`, want: "entry openai: only openai inherits the owner's config"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -510,8 +531,9 @@ func TestLaunch_GoogleProvider_RunsEveryRoleOnItsGoogleModel(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{google}, got.signedIn)
 	calls := fake.calls()
-	require.Equal(t, "POST /api/session", fmt.Sprintf("%s %s", calls[3].Method, calls[3].Path))
-	require.JSONEq(t, `{"agent":"main","model":{"providerID":"google-ai-plan","id":"gemini-4-neon","variant":"high"},"location":{"directory":"/work/runs/ACM-7"}}`, calls[3].Body)
+	require.Equal(t, "GET /api/plugin", fmt.Sprintf("%s %s", calls[0].Method, calls[0].Path))
+	require.Equal(t, "POST /api/session", fmt.Sprintf("%s %s", calls[4].Method, calls[4].Path))
+	require.JSONEq(t, `{"agent":"main","model":{"providerID":"google-ai-plan","id":"gemini-4-neon","variant":"high"},"location":{"directory":"/work/runs/ACM-7"}}`, calls[4].Body)
 	overlay, _ := envValue(got.execEnv, "OPENCODE_CONFIG_CONTENT")
 	require.JSONEq(t, wantOverlay(t, google), overlay)
 	serverOverlay, _ := envValue(got.serverEnv, "OPENCODE_CONFIG_CONTENT")
@@ -531,7 +553,7 @@ func TestLaunch_GoogleProvider_ExplicitModelWins(t *testing.T) {
 	_, err := run(t, fake, opencode.LaunchData{Provider: google, Agent: "main", Model: "google-ai-plan/gemini-3.5-flash-lite#low", Prompt: runPrompt})
 
 	require.NoError(t, err)
-	require.JSONEq(t, `{"agent":"main","model":{"providerID":"google-ai-plan","id":"gemini-3.5-flash-lite","variant":"low"},"location":{"directory":"/work/runs/ACM-7"}}`, fake.calls()[2].Body)
+	require.JSONEq(t, `{"agent":"main","model":{"providerID":"google-ai-plan","id":"gemini-3.5-flash-lite","variant":"low"},"location":{"directory":"/work/runs/ACM-7"}}`, fake.calls()[3].Body)
 }
 
 func TestLaunch_GoogleProvider_ResumeKeepsTheSessionModelAndGetsTheOverlay(t *testing.T) {
@@ -540,7 +562,7 @@ func TestLaunch_GoogleProvider_ResumeKeepsTheSessionModelAndGetsTheOverlay(t *te
 	got, err := run(t, fake, opencode.LaunchData{Provider: google, Session: "ses_old"})
 
 	require.NoError(t, err)
-	require.Empty(t, fake.calls())
+	require.Equal(t, []string{"GET /api/plugin"}, routes(fake.calls()))
 	require.Equal(t, []string{"--auto", "--session", "ses_old"}, got.argv[3:])
 	overlay, _ := envValue(got.execEnv, "OPENCODE_CONFIG_CONTENT")
 	require.JSONEq(t, wantOverlay(t, google), overlay)
@@ -557,6 +579,8 @@ func TestLaunch_OpenAIProvider_KeepsTheOwnersConfig(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Empty(t, got.signedIn)
+			// the owner's config needs no provider-follow plugin either
+			require.NotContains(t, routes(fake.calls()), "GET /api/plugin")
 			require.JSONEq(t, `{"agent":"main","location":{"directory":"/work/runs/ACM-7"}}`, fake.calls()[3].Body)
 			overlay, _ := envValue(got.execEnv, "OPENCODE_CONFIG_CONTENT")
 			require.Equal(t, opencode.AllowAll, overlay)
@@ -583,6 +607,36 @@ func TestLaunch_ProviderFailuresStartNoServer(t *testing.T) {
 			require.ErrorContains(t, err, c.want)
 			require.Nil(t, got.serverEnv)
 			require.Nil(t, got.argv)
+		})
+	}
+}
+
+func TestLaunch_GoogleProvider_WaitsForTheColdPluginList(t *testing.T) {
+	fake := &fakeServer{t: t, agents: []string{"main"}, commands: []string{"autopilot"}, coldPluginReads: 2}
+
+	_, err := run(t, fake, opencode.LaunchData{Provider: google, Agent: "main", Prompt: runPrompt})
+
+	require.NoError(t, err)
+	require.Equal(t, []string{"GET /api/plugin", "GET /api/plugin", "GET /api/plugin"}, routes(fake.calls())[:3])
+}
+
+func TestLaunch_GoogleProvider_WithoutProviderFollowStartsNoSession(t *testing.T) {
+	cases := map[string]*fakeServer{
+		"not listed":     {noFollow: true},
+		"failed to load": {failedFollow: true},
+	}
+	for name, fake := range cases {
+		t.Run(name, func(t *testing.T) {
+			fake.t, fake.agents, fake.commands = t, []string{"main"}, []string{"autopilot"}
+
+			got, err := run(t, fake, opencode.LaunchData{Provider: google, Agent: "main", Prompt: runPrompt})
+
+			require.EqualError(t, err, "the OpenCode plugin provider-follow is not loaded at /work/runs/ACM-7, so the subagents of a google-ai-plan pane would run on another provider: run harness/opencode/install.sh, then start again")
+			require.True(t, got.stopped)
+			require.Nil(t, got.argv)
+			for _, c := range fake.calls() {
+				require.Equal(t, "GET /api/plugin", fmt.Sprintf("%s %s", c.Method, c.Path))
+			}
 		})
 	}
 }

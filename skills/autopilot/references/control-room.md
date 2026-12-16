@@ -59,7 +59,9 @@ First do *Find the local data* in `SKILL.md`. It gives `<workspace>`, `<settings
    Detect the caller first: `bash <this-skill-dir>/scripts/harness.sh`. Keep its result
    (`claude` or `opencode`) as `<harness>` for the supervisor. A detection error stops startup.
    With `opencode`, detect the caller's provider too, and record it for the runs:
-   `bash <this-skill-dir>/scripts/provider.sh --record "<settings>/provider"`. It writes the record only
+   `bash <this-skill-dir>/scripts/provider.sh --record "<settings>/provider"`. It reads the provider of the model the
+   session runs on: its stored model, else its agent's model, else the config's default model (an OpenAI control
+   room of `autopilot opencode` stores no model). It writes the record only
    after the detection succeeded; never redirect its output into the record. With `claude`, remove
    `<settings>/provider`. A detection error stops startup and keeps the previous record. Step 7 refuses
    an empty record and a provider that has no models; the service never reads an empty record as OpenAI.

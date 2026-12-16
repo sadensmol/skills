@@ -173,3 +173,47 @@ test("tui: does not navigate for other sessions, the pair route, home, a child o
   assert.equal(shouldReturn(undefined, "p", () => null), false)
   for (const d of [dir, none]) rmSync(d, { recursive: true })
 })
+
+const withSingle = (dir, session) =>
+  writeFileSync(join(dir, ".task-stage"), JSON.stringify({ stage: "plan", opencode_session: session }))
+
+test("server: the task's single session beside a live pair keeps its prompt and is never removed", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const dir = project("ses_pair")
+  withSingle(dir, "ses_single")
+  const f = fakeServerCtx(dir, { ses_single: stray(dir), ses_stray: stray(dir), ses_pair: stray(dir) })
+  server.setup(f.ctx)
+  await f.hooks.prompt({ sessionID: "ses_single", prompt: { text: "plan the task" } })
+  t.mock.timers.tick(5000)
+  await Promise.resolve()
+  assert.deepEqual(f.calls, [])
+  // another top-level session is still a stray one
+  await f.hooks.prompt({ sessionID: "ses_stray", prompt: { text: "hello" } })
+  assert.deepEqual(f.calls, [["prompt", { sessionID: "ses_pair", text: "Message from the user: hello" }]])
+  rmSync(dir, { recursive: true })
+})
+
+test("server: a single record without a session, or a broken one, protects nothing", async () => {
+  const dir = project("ses_pair")
+  const info = { ses_x: stray(dir), ses_pair: stray(dir) }
+  const run = () => forwardText({ directory: dir, sessionID: "ses_x", prompt: { text: "hi" }, get: async (i) => info[i.sessionID] })
+  for (const record of [JSON.stringify({ stage: "plan" }), JSON.stringify({ opencode_session: "" }), "{not json"]) {
+    writeFileSync(join(dir, ".task-stage"), record)
+    assert.deepEqual(await run(), { pair: "ses_pair", text: "hi" })
+  }
+  rmSync(dir, { recursive: true })
+})
+
+test("tui: a pane on the task's single session stays when the pair session gets a message", () => {
+  const dir = project("ses_pair")
+  withSingle(dir, "ses_single")
+  const f = fakeTuiCtx(dir, { type: "session", sessionID: "ses_single" })
+  tui.setup(f.ctx)
+  f.handlers["session.inbox.enqueued"]({ data: { sessionID: "ses_pair" } })
+  assert.deepEqual(f.navigated, [])
+  const g = fakeTuiCtx(dir, { type: "session", sessionID: "ses_stray" })
+  tui.setup(g.ctx)
+  g.handlers["session.inbox.enqueued"]({ data: { sessionID: "ses_pair" } })
+  assert.deepEqual(g.navigated, [{ type: "session", sessionID: "ses_pair" }])
+  rmSync(dir, { recursive: true })
+})

@@ -254,6 +254,9 @@ It owns two keys of the config — `instructions` and `skills.paths` — the sam
 plugin's hook covers on the Claude Code side, and the server plugin entries (`plugin/task-decisions`, `plugin/quote-question`,
 `plugin/provider-follow`: a subagent runs on its parent session's provider, written as
 plugin directories into the list the file already uses, `plugin` or `plugins`, else `plugins`).
+The per-role models of each provider are in `harness/opencode/provider-models.json`. Its entry
+key (`openai`, `google`) is the name the task skill takes (`pair.py --provider`); its
+`providerID` (`openai`, `google-ai-plan`) is the name autopilot records and takes.
 It needs OpenCode 2 and exits with a one-line message on OpenCode 1. Your `agent`, `agents`, `permission`, `model` and `mcp`
 blocks are left alone, other namespaces' routers already in `instructions` are kept, and an
 entry from an earlier location of the runtime file is replaced rather than duplicated. It
@@ -318,10 +321,10 @@ are in, so nothing has to detect anything.
 
 The differences are real, not cosmetic. Claude Code fans out with concurrent `Agent` calls
 or an opted-in `Workflow` script, backgrounds by default, stops work with `TaskStop` and
-isolates it with `isolation: "worktree"`. OpenCode has `task` with foreground as the
-default, needs `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true` before it will background
-one, offers no orchestration script, no stop tool and no worktree tool, and expects
-`todowrite` to be kept live — which Claude Code does not have in this build at all.
+isolates it with `isolation: "worktree"`. OpenCode 2 has `subagent`, which always runs in the
+background and reports back when the child goes idle, stops a child with `cancel` only behind
+a flag, offers no orchestration script and no worktree tool, and has `todowrite` only when its
+`todo` flag is on.
 
 Codex is a third shape again. It has no skill tool at all: skills arrive as a catalog of
 names, descriptions and paths, and loading one means reading that `SKILL.md` and following

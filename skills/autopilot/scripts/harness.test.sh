@@ -44,16 +44,50 @@ cp "$work/known-tree.json" "$work/tree.json"
 echo 'caller and pane detection: PASS'
 
 # provider.sh reads the model of the calling OpenCode session from the background service, without the password
-# of a private server; FAKE_SESSION_PROVIDER is the provider of the fake session
+# of a private server; FAKE_SESSION_PROVIDER is the provider of the fake session's stored model (empty: no stored
+# model, as an OpenAI control room of `autopilot opencode` has). Without one, the session runs on its agent's model
+# (FAKE_SESSION_AGENT, "-" for none; FAKE_AGENT_PROVIDER, empty for an agent with no model), else on the config's
+# default model (FAKE_CONFIG_MODEL); FAKE_AGENT_LATE answers that many reads of the agent with a 404 first, as a cold
+# location does. An earlier config document sets FAKE_EARLY_MODEL (default other/early), which a later one overrides.
+# Every read but the session's must name the session's location.
 cat > "$work/bin/opencode" <<'SH'
 #!/bin/bash
 [ -z "${OPENCODE_PASSWORD:-}" ] || { echo 'the password of a private server went to the service' >&2; exit 7; }
 [ "$1" = api ] || exit 9; shift
 # FAKE_NO_SERVICE: no background service answers; a standalone server still reads the store
 if [ "$1" = --standalone ]; then shift; elif [ -n "${FAKE_NO_SERVICE:-}" ]; then echo 'no service' >&2; exit 1; fi
+header=""
+if [ "$1" = -H ]; then header="$2"; shift 2; fi
 [ "$1" = GET ] || exit 9
-[ "$2" = "/api/session/$FAKE_SESSION_ID" ] || { echo '{"_tag":"SessionNotFoundError"}'; exit 1; }
-printf '{"data":{"id":"%s","agent":"main","model":{"id":"m","providerID":"%s","variant":"high"}}}\n' "$FAKE_SESSION_ID" "$FAKE_SESSION_PROVIDER"
+if [ "$2" = "/api/session/$FAKE_SESSION_ID" ]; then
+  jq -cn --arg id "$FAKE_SESSION_ID" --arg p "${FAKE_SESSION_PROVIDER:-}" --arg a "${FAKE_SESSION_AGENT:-main}" \
+    '{data: ({id: $id, location: {directory: "/work/the room"}}
+      + (if $a == "-" then {} else {agent: $a} end)
+      + (if $p == "" then {} else {model: {id: "m", providerID: $p, variant: "high"}} end))}'
+  exit 0
+fi
+case "$2" in /api/session/*) echo '{"_tag":"SessionNotFoundError"}'; exit 1 ;; esac
+[ "$header" = "x-opencode-directory:%2Fwork%2Fthe%20room" ] || { echo "no location: $header $2" >&2; exit 9; }
+case "$2" in
+  /api/config)
+    jq -cn --arg m "${FAKE_CONFIG_MODEL:-}" --arg d "${FAKE_DEFAULT_AGENT:-}" --arg e "${FAKE_EARLY_MODEL-other/early}" \
+      '[{type: "document", info: (if $e == "" then {} else {model: $e} end)},
+        {type: "document", info: ((if $m == "" then {} elif ($m | startswith("{")) then {model: ($m | fromjson)} else {model: $m} end)
+          + (if $d == "" then {} else {default_agent: $d} end))},
+        {type: "directory"}]' ;;
+  /api/agent/*)
+    agent="${2#/api/agent/}"
+    echo "$agent" >> "$FAKE_AUTOPILOT_TEST/agent-reads"
+    [ -z "${FAKE_AGENT_ERROR:-}" ] || { echo '{"_tag":"ServiceUnavailableError"}'; exit 1; }
+    late="$(cat "$FAKE_AUTOPILOT_TEST/agent-late" 2>/dev/null || echo "${FAKE_AGENT_LATE:-0}")"
+    if [ "$late" -gt 0 ]; then
+      echo $((late - 1)) > "$FAKE_AUTOPILOT_TEST/agent-late"
+      echo "{\"_tag\":\"AgentNotFoundError\",\"agentID\":\"$agent\"}"; exit 1
+    fi
+    jq -cn --arg a "$agent" --arg p "${FAKE_AGENT_PROVIDER:-}" \
+      '{data: ({id: $a, mode: "primary"} + (if $p == "" then {} else {model: {id: "m", providerID: $p}} end))}' ;;
+  *) exit 9 ;;
+esac
 SH
 chmod +x "$work/bin/opencode"
 export FAKE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan
@@ -74,6 +108,34 @@ FAKE_SESSION_PROVIDER=openai OPENCODE_SESSION_ID=ses_caller bash "$here/provider
 [ "$(cat "$rec")" = openai ] || { echo "the detection did not replace the record" >&2; exit 1; }
 [ "$(ls "$work/record")" = provider ] || { echo "the record write left a temp file" >&2; exit 1; }
 echo 'caller provider detection: PASS'
+# a session with no stored model: its agent's model, else the config's default model, read at its location
+nomodel() { rm -f "$work/agent-reads" "$work/agent-late"; FAKE_SESSION_PROVIDER= OPENCODE_SESSION_ID=ses_caller \
+  PROVIDER_AGENT_WAIT=0 PROVIDER_AGENT_POLLS=3 bash "$here/provider.sh" "$@"; }
+[ "$(FAKE_AGENT_PROVIDER=openai nomodel)" = openai ] || { echo 'the agent model did not give openai' >&2; exit 1; }
+[ "$(cat "$work/agent-reads")" = main ] || { echo "the session agent was not read: $(cat "$work/agent-reads")" >&2; exit 1; }
+[ "$(FAKE_AGENT_PROVIDER=google-ai-plan FAKE_CONFIG_MODEL=openai/gpt nomodel)" = google-ai-plan ] \
+  || { echo 'the config model won over the agent model' >&2; exit 1; }
+[ "$(FAKE_CONFIG_MODEL=openai/gpt nomodel)" = openai ] || { echo 'a config model string did not give openai' >&2; exit 1; }
+[ "$(FAKE_CONFIG_MODEL='{"providerID":"openai","model":"gpt"}' nomodel)" = openai ] \
+  || { echo 'a config model object did not give openai' >&2; exit 1; }
+[ "$(FAKE_SESSION_AGENT=- FAKE_DEFAULT_AGENT=planning FAKE_AGENT_PROVIDER=openai nomodel)" = openai ]
+[ "$(cat "$work/agent-reads")" = planning ] || { echo "the default agent was not read: $(cat "$work/agent-reads")" >&2; exit 1; }
+[ "$(FAKE_SESSION_AGENT=- FAKE_AGENT_PROVIDER=openai nomodel)" = openai ]
+[ "$(cat "$work/agent-reads")" = build ] || { echo "the fallback agent was not build: $(cat "$work/agent-reads")" >&2; exit 1; }
+[ "$(FAKE_AGENT_LATE=2 FAKE_AGENT_PROVIDER=openai nomodel)" = openai ] || { echo 'a late agent was not waited for' >&2; exit 1; }
+if FAKE_AGENT_LATE=10 FAKE_AGENT_PROVIDER=openai FAKE_CONFIG_MODEL=openai/gpt nomodel >/dev/null 2>&1; then
+  echo 'an agent that never loaded fell back to the config model' >&2; exit 1
+fi
+if FAKE_AGENT_ERROR=1 FAKE_CONFIG_MODEL=openai/gpt nomodel >/dev/null 2>&1; then
+  echo 'a failed agent read fell back to the config model' >&2; exit 1
+fi
+if FAKE_EARLY_MODEL= nomodel >/dev/null 2>&1; then echo 'a session with no model anywhere was given a provider' >&2; exit 1; fi
+if FAKE_SESSION_AGENT='a/b' FAKE_AGENT_PROVIDER=openai nomodel >/dev/null 2>&1; then echo 'a bad agent id was used' >&2; exit 1; fi
+[ "$(FAKE_NO_SERVICE=1 FAKE_AGENT_PROVIDER=openai nomodel)" = openai ] || { echo 'the standalone chain failed' >&2; exit 1; }
+FAKE_AGENT_PROVIDER=openai nomodel --record "$rec"
+[ "$(cat "$rec")" = openai ] || { echo "a session with no model did not record openai" >&2; exit 1; }
+echo 'caller provider detection, session with no stored model: PASS'
+
 
 cat > "$work/bin/ssh" <<'SH'
 #!/bin/bash
@@ -185,5 +247,7 @@ FAKE_BOX_PROVIDER=google-ai-plan run_remote
 case "$(box_args)" in "sync example "*" opencode old-main '' ") ;; *) fail "a caller outside OpenCode changed the provider of the box: $(box_args)" ;; esac
 FAKE_BOX_PROVIDER= OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=openai run_remote
 case "$(box_args)" in "switch example "*" opencode old-main openai ") ;; *) fail "an empty box record was read as openai: $(box_args)" ;; esac
+FAKE_BOX_PROVIDER=google-ai-plan OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER= FAKE_AGENT_PROVIDER=openai run_remote
+case "$(box_args)" in "switch example "*" opencode old-main openai ") ;; *) fail "an OpenAI caller with no stored model did not switch a Google box: $(box_args)" ;; esac
 if (cd "$work/ws" && OPENCODE_SESSION_ID=ses_other bash "$here/remote.sh") >/dev/null 2>&1; then fail 'an OpenCode caller whose provider is unknown went on'; fi
 echo 'the box takes the provider of an OpenCode caller: PASS'

@@ -6,7 +6,7 @@
 // stray session. The TUI side (tui.js) puts the pane back on the pair session.
 // Default export `{ id, setup }`; no import outside node.
 import { realpathSync } from "node:fs"
-import { pairSession } from "./pair-config.js"
+import { pairSession, singleSession } from "./pair-config.js"
 
 const physical = (path) => {
   try {
@@ -21,11 +21,13 @@ const hasExtraParts = (prompt) => ["files", "agents", "skills"].some((k) => Arra
 
 // Pure helper: what to do with a prompt typed into `sessionID`: the pair session and text to forward,
 // or null to do nothing. It acts only for a top-level session of this very directory while the bound
-// pair session still exists, and only for a prompt that is text alone.
+// pair session still exists, and only for a prompt that is text alone. The task's single-agent
+// session (.task-stage) is the user's own, never a stray one.
 export const forwardText = async ({ directory, sessionID, prompt, get }) => {
   const pair = pairSession(directory)
   // unbound yet: this is the first session, the one pair.py launch binds
   if (!pair || sessionID === pair) return null
+  if (sessionID === singleSession(directory)) return null
   const text = String(prompt?.text ?? "").trim()
   if (!text || hasExtraParts(prompt)) return null
   const info = await get({ sessionID })

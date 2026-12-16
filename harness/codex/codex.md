@@ -104,6 +104,11 @@ a loop and do not duplicate its work meanwhile.
 
 `interrupt_agent`.
 
+## write-file
+
+A native file write is one `apply_patch` operation. A file written by the shell is no native
+write.
+
 ## isolate-work
 
 No worktree tool. Create one with plain git in the shell and keep every path under it for

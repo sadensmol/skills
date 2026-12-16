@@ -32,7 +32,8 @@ type ProviderModels struct {
 	Model string `json:"model"`
 	// SmallModel is the small model of OpenCode: titles and summaries.
 	SmallModel string `json:"small_model"`
-	// Agents is the model of each agent role; the provider-follow plugin of OpenCode routes the subagents with it.
+	// Agents is the model of each agent role; only the provider-follow plugin of OpenCode reads it, to route the
+	// subagents. The service parses it to keep one table shape.
 	Agents map[string]string `json:"agents"`
 }
 
@@ -99,6 +100,7 @@ func (p Providers) Profile(provider string) (Profile, error) {
 	if err != nil {
 		return Profile{}, err
 	}
+	// unreachable today (ReadProviders lets only openai inherit, and openai returned above): a guard for the table
 	if models.Inherit {
 		return DefaultProfile(), nil
 	}

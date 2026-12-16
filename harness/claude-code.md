@@ -114,6 +114,11 @@ pending agent's result, and never poll for it.
 
 `TaskStop`.
 
+## write-file
+
+A native file write is the `Write` tool, or `Edit` on a file that exists. A file written by
+`Bash` is no native write.
+
 ## isolate-work
 
 `isolation: "worktree"` on an `Agent` call gives that agent its own git worktree, cleaned up

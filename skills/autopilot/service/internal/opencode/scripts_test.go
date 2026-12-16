@@ -93,6 +93,31 @@ func TestControlRoomScripts_RefuseAnInvalidProvider(t *testing.T) {
 	})
 }
 
+func TestStartWorkspaces_OneBadRecordDoesNotStopTheOtherWorkspaces(t *testing.T) {
+	home := t.TempDir()
+	out := filepath.Join(home, "line")
+	writeExecutable(t, filepath.Join(home, ".local", "bin", "agtermctl"), fakeAgtermctl)
+	writeExecutable(t, filepath.Join(home, "bin", "mountpoint"), "#!/bin/sh\nexit 0\n")
+	for ws, provider := range map[string]string{"acme": emptyRecord, "zeta": opencode.ProviderOpenAI} {
+		settings := filepath.Join(home, "workspaces", ws, ".workspace", "autopilot")
+		writeProvider(t, settings, provider)
+		require.NoError(t, os.WriteFile(filepath.Join(settings, "config.yaml"), nil, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(settings, "harness"), []byte("opencode\n"), 0o600))
+	}
+	cmd := exec.Command("bash", filepath.Join(skillDir, "remote", "autopilot-start-workspaces"))
+	cmd.Env = append(os.Environ(), "OUT="+out, "HOME="+home,
+		"PATH="+filepath.Join(home, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	output, err := cmd.CombinedOutput()
+
+	require.Error(t, err)
+	require.Contains(t, string(output), "acme: invalid autopilot provider: the record is empty or invalid")
+	require.Contains(t, string(output), "zeta: auto main started")
+	require.NotContains(t, string(output), "no workspace needed a start")
+	// the OpenAI start line, byte for byte the line of the service
+	require.Equal(t, opencode.StartLine(opencode.DefaultProfile(), "/autopilot"), readLine(t, out))
+}
+
 // watchLine is the line that watch.sh starts for an OpenCode control room whose provider file holds provider.
 func watchLine(t *testing.T, provider string) (string, string, error) {
 	t.Helper()

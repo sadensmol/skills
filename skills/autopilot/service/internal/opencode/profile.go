@@ -10,7 +10,8 @@ import (
 // permission rule of the owner's OpenCode config.
 const AllowAll = `{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}`
 
-// Profile is what an unattended OpenCode session runs with.
+// Profile is what an unattended OpenCode session runs with. Agent and Model are the profile hook of design D6: no
+// caller sets them today, and the provider of a run picks its models instead; they stay for a role that pins one.
 type Profile struct {
 	// Agent is empty for the default agent of the owner's config.
 	Agent string

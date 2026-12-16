@@ -27,6 +27,14 @@ const fallbackAgent = "build"
 // removeWait bounds the delete of a session that did not get its first prompt.
 const removeWait = 10 * time.Second
 
+// ProviderFollowPlugin is the OpenCode server plugin that keeps every subagent on its parent session's provider
+// (harness/opencode/plugin/provider-follow). A pane on a provider that runs its own models needs it: without it the
+// owner's agents keep their own models, on another provider.
+const ProviderFollowPlugin = "provider-follow"
+
+// defaultPluginSettle is how long a loaded plugin list may still lack ProviderFollowPlugin.
+const defaultPluginSettle = 2 * time.Second
+
 // LaunchData is one pane: a new session that gets Prompt, or the existing Session.
 type LaunchData struct {
 	Agent   string
@@ -62,6 +70,8 @@ type Launcher struct {
 	Poll   time.Duration
 	// LoadWait bounds the wait for the server to load the agent and the command of the session.
 	LoadWait time.Duration
+	// PluginSettle is how long a loaded plugin list may still lack ProviderFollowPlugin; zero is 2 seconds.
+	PluginSettle time.Duration
 	// SignedIn fails when OpenCode on this machine has no sign-in for a provider.
 	SignedIn func(ctx context.Context, provider string) error
 	// Providers reads the per-role model table.
@@ -79,9 +89,10 @@ func (l Launcher) Launch(ctx context.Context, d LaunchData) error {
 	}
 	password := base64.RawURLEncoding.EncodeToString(key)
 	inherited := l.Env
+	follow := false
 	if d.Provider != "" && d.Provider != ProviderOpenAI {
 		var err error
-		if inherited, err = l.withProvider(ctx, &d); err != nil {
+		if inherited, follow, err = l.withProvider(ctx, &d); err != nil {
 			return err
 		}
 	}
@@ -101,6 +112,12 @@ func (l Launcher) Launch(ctx context.Context, d LaunchData) error {
 		return fmt.Errorf("cannot start the private OpenCode server: %w", err)
 	}
 	api := client{http: l.Client, url: server.URL, password: password, dir: l.Dir} // pragma: allowlist secret
+	if follow {
+		if err := l.requireProviderFollow(ctx, api, d.Provider); err != nil {
+			server.Stop()
+			return err
+		}
+	}
 	session, err := l.ready(ctx, api, d)
 	if err != nil {
 		server.Stop()
@@ -115,21 +132,23 @@ func (l Launcher) Launch(ctx context.Context, d LaunchData) error {
 }
 
 // withProvider checks the sign-in of the provider where the pane runs, picks its main model for a new session, and
-// returns the environment whose config overlay holds the provider's per-role models.
-func (l Launcher) withProvider(ctx context.Context, d *LaunchData) ([]string, error) {
+// returns the environment whose config overlay holds the provider's per-role models, and whether the pane needs
+// ProviderFollowPlugin.
+func (l Launcher) withProvider(ctx context.Context, d *LaunchData) ([]string, bool, error) {
 	providers, err := l.Providers()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	models, err := providers.models(d.Provider)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	// unreachable today (ReadProviders lets only openai inherit, and Launch skips openai): a guard for the table
 	if models.Inherit {
-		return l.Env, nil
+		return l.Env, false, nil
 	}
 	if err := l.SignedIn(ctx, d.Provider); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if d.Session == "" && d.Model == "" {
 		d.Model = models.Model
@@ -146,9 +165,40 @@ func (l Launcher) withProvider(ctx context.Context, d *LaunchData) ([]string, er
 	}
 	overlay, err := models.overlay(base)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return append(env, fmt.Sprintf("%s%s", overlayKey, overlay)), nil
+	return append(env, fmt.Sprintf("%s%s", overlayKey, overlay)), true, nil
+}
+
+// requireProviderFollow fails unless the private server lists ProviderFollowPlugin as active. A cold location lists
+// no plugin at first and all of them a moment later: an empty list waits within LoadWait, and a loaded list without
+// the plugin gets PluginSettle.
+func (l Launcher) requireProviderFollow(ctx context.Context, api client, provider string) error {
+	settle := l.PluginSettle
+	if settle == 0 {
+		settle = defaultPluginSettle
+	}
+	missing := fmt.Errorf("the OpenCode plugin %s is not loaded at %s, so the subagents of a %s pane would run on another provider: run harness/opencode/install.sh, then start again", ProviderFollowPlugin, l.Dir, provider)
+	var settleBy time.Time
+	err := l.wait(ctx, fmt.Sprintf("the plugin %s", ProviderFollowPlugin), func(ctx context.Context) (bool, error) {
+		loaded, found, err := api.hasPlugin(ctx, ProviderFollowPlugin)
+		switch {
+		case err != nil || found:
+			return found, err
+		case !loaded:
+			return false, nil
+		case settleBy.IsZero():
+			settleBy = time.Now().Add(settle)
+		case time.Now().After(settleBy):
+			return false, missing
+		}
+		return false, nil
+	})
+	if err != nil && ctx.Err() == nil && !settleBy.IsZero() {
+		// LoadWait ended within the settle time: the list was loaded and still lacks the plugin
+		return missing
+	}
+	return err
 }
 
 // ready returns the session that the terminal opens. A new session is made once the server has loaded its agent and
@@ -306,6 +356,27 @@ func (c client) defaultAgent(ctx context.Context) (string, error) {
 		}
 	}
 	return agent, nil
+}
+
+// hasPlugin reports whether the server has listed its plugins yet, and whether id is among them and active.
+func (c client) hasPlugin(ctx context.Context, id string) (loaded, found bool, err error) {
+	var reply struct {
+		Data []struct {
+			ID    string `json:"id"`
+			State struct {
+				Status string `json:"status"`
+			} `json:"state"`
+		} `json:"data"`
+	}
+	if err := c.call(ctx, http.MethodGet, "/api/plugin", nil, &reply); err != nil {
+		return false, false, err
+	}
+	for _, p := range reply.Data {
+		if p.ID == id && p.State.Status == "active" {
+			return true, true, nil
+		}
+	}
+	return len(reply.Data) > 0, false, nil
 }
 
 func (c client) hasAgent(ctx context.Context, agent string) (bool, error) {

@@ -60,9 +60,9 @@ until the user approves the plan.
    question (`SKILL.md` → *Autonomy*) goes into the brief for the planner, which writes
    it to `## Open questions`. The planner cannot ask the user.
 5. **Planner writes `<worktree-base>/PLAN.md`** — a `planner-subagent` (`references/session-branches.md`,
-   tier **planner**). In Claude Code run it in the foreground. In OpenCode the `subagent` call
-   returns at once: end the turn and continue on its `<background-result kind="subagent">`
-   notice. Its brief: load `sadensmol-plan` and follow its
+   tier **planner**). In Claude Code run it in the foreground. In OpenCode the spawn
+   returns at once (*spawn-subagent* in the harness file): end the turn and continue on its
+   background notice. Its brief: load `sadensmol-plan` and follow its
    structure (it owns the content of `PLAN.md`), `Workflow: task`, the base and
    repos, the ticket facts from step 2–3, the decisions from step 4, and the
    output path. `PLAN.md` must carry all of them: it is the only context left after the

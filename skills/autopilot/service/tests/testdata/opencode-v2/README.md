@@ -107,7 +107,13 @@ Measured on 2.5.1 with a Google and an OpenAI sign-in; the probe sessions were d
   /api/session/<id>` on the background service returns `{data:{agent, model:{id, providerID, variant}}}`;
   `.data.model.providerID` is the provider (`openai`, `google-ai-plan`). It also answers for a session of a
   private server, because both use one session store; the private server's `OPENCODE_PASSWORD` must not go
-  along (`scripts/provider.sh` unsets it). Every one of the 40 most recent sessions in the store had a model.
+  along (`scripts/provider.sh` unsets it). Every one of the 40 most recent sessions in the store had a model, but
+  a session made through the API without a model (`POST /api/session` with no `model`, as an OpenAI control room of
+  `autopilot opencode` is) stores none: its `GET /api/session/<id>` has no `model` key. Such a session runs on its
+  agent's model, else the config's default model; `provider.sh` reads that chain at the session's location
+  (`x-opencode-directory`). On a cold location `GET /api/agent` first answers `[]` and `GET /api/model/default` the
+  model of the latest session anywhere, while `GET /api/config` is already complete, so the script waits for the
+  agent and reads the default model from the config.
 - Overlay: `OPENCODE_CONFIG_CONTENT` is a separate config document. Its `agents.<name>.model`
   `provider/model#variant` becomes `{providerID, model, variant}` and wins over the owner's `agent` (v1)
   entry of the same name; its top-level `model` sets the default. `small_model` accepts `#variant`: OpenCode

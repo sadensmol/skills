@@ -84,9 +84,16 @@ DEFAULT_PROVIDER = "openai"
 # the per-role OpenCode models of each provider (harness/opencode/provider-models.json):
 # a provider with "inherit" runs the user's own config and the stage models of MODELS
 PROVIDER_MODELS_FILE = "harness/opencode/provider-models.json"
-# the providers whose sign-in is checked before a session is created on them: a session
-# without it fails its first turn, after the pair has started
-SIGN_IN_CHECKED = ("google-ai-plan",)
+# the OpenCode provider id of the OpenAI models of MODELS: it inherits the user's config, so
+# no sign-in or plugin check, and no read of the provider table, applies to it
+OPENAI_PROVIDER_ID = MODELS["impl"]["opencode"]["model"].partition("/")[0]
+# the OpenCode server plugin that keeps every subagent on its parent session's provider
+# (harness/opencode/plugin/provider-follow). A session on a provider that does not inherit
+# the user's config needs it: without it the user's agents run their own models, on another
+# provider (AGENTS.md).
+PROVIDER_FOLLOW_PLUGIN = "provider-follow"
+# the locations and provider ids this run already found provider-follow loaded at
+FOLLOW_CHECKED: set = set()
 # the stage record of a single-agent session, at the worktree base
 STAGE_FILE = ".task-stage"
 # the OpenCode config of a pair task, at the worktree base (OpenCode 2 reads a project's
@@ -1999,9 +2006,63 @@ def require_signed_in(provider_id: str) -> None:
                         f"login {provider_id}, then start the task again")
 
 
+def follows_parent(provider_id: str) -> bool:
+    """Whether sessions on this OpenCode provider id need their sign-in and the
+    provider-follow plugin checked: every provider of the table that does not inherit the
+    user's config. A session without its sign-in fails its first turn, after the pair has
+    started."""
+    if provider_id == OPENAI_PROVIDER_ID:
+        return False
+    return provider_id in own_model_provider_ids()
+
+
+@functools.cache
+def own_model_provider_ids() -> frozenset:
+    """The provider ids of the table entries that run their own models (no "inherit")."""
+    return frozenset(provider_table(key).get("providerID") for key in PROVIDERS
+                     if key != DEFAULT_PROVIDER and not provider_table(key).get("inherit"))
+
+
 def check_sign_in(wanted: dict) -> None:
-    if wanted["model"]["providerID"] in SIGN_IN_CHECKED:
+    if follows_parent(wanted["model"]["providerID"]):
         require_signed_in(wanted["model"]["providerID"])
+
+
+def require_provider_follow(api: "OpenCodeApi", base: Path, provider_id: str) -> None:
+    """Refuse a session on a provider that runs its own models when the location of `base`
+    has not loaded the provider-follow plugin: its subagents would run on another provider.
+
+    A cold location lists no plugin at first and all of them a moment later, so an empty
+    list waits for the load; a loaded list without the plugin gets a short settle time."""
+    if not follows_parent(provider_id):
+        return
+    location = Path(os.path.realpath(base))
+    if (location, provider_id) in FOLLOW_CHECKED:
+        return
+
+    def state():
+        plugins = api.request("GET", "/api/plugin", directory=location) or []
+        if not isinstance(plugins, list) or not plugins:
+            return None
+        return any(isinstance(p, dict) and p.get("id") == PROVIDER_FOLLOW_PLUGIN
+                   and (p.get("state") or {}).get("status") == "active" for p in plugins)
+
+    load_by = time.monotonic() + OPENCODE_LOAD_SECONDS
+    settle_by = None
+    while True:
+        loaded = answered(state)
+        if loaded:
+            FOLLOW_CHECKED.add((location, provider_id))
+            return
+        now = time.monotonic()
+        if loaded is False:
+            settle_by = settle_by or now + PROVIDER_FOLLOW_SETTLE_SECONDS
+        if (settle_by and now >= settle_by) or now >= load_by:
+            raise PairError(
+                f"the OpenCode plugin {PROVIDER_FOLLOW_PLUGIN} is not loaded at {location}, so the "
+                f"subagents of a {provider_id} session would run on another provider: run "
+                "harness/opencode/install.sh, then start the task again")
+        time.sleep(0.25)
 
 
 def check_provider_sign_in(provider: str) -> None:
@@ -2020,6 +2081,7 @@ def create_opencode_session(api: OpenCodeApi, base: Path, wanted: dict,
     agent the user may have disabled.
     """
     check_sign_in(wanted)
+    require_provider_follow(api, base, wanted["model"]["providerID"])
     created = api.request("POST", "/api/session", {
         "agent": wanted["agent"], "model": wanted["model"], **(extra or {}),
         "location": {"directory": os.path.realpath(base)}})
@@ -2149,6 +2211,8 @@ def cmd_opencode_args(args: argparse.Namespace) -> int:
     wanted = profile(record_stage(rec), "writer", record_provider(rec, provider))
     api = OpenCodeApi()
     api.require_v2()
+    # a recorded session switched to the provider needs the plugin as a new one does
+    require_provider_follow(api, base, wanted["model"]["providerID"])
     session = rec.get("opencode_session")
     if not session and args.resume and not rec.get("fresh"):
         session = latest_opencode_session(base)
@@ -2181,6 +2245,8 @@ def env_seconds(name: str, default: float) -> float:
 
 # how long `opencode-run` waits for the server to load the session's agent and command
 OPENCODE_LOAD_SECONDS = env_seconds("PAIR_OPENCODE_LOAD_SECONDS", 60)
+# how long a loaded plugin list may still lack provider-follow before a session is refused
+PROVIDER_FOLLOW_SETTLE_SECONDS = env_seconds("PAIR_PROVIDER_FOLLOW_SETTLE_SECONDS", 2)
 
 
 def split_command(prompt: str) -> tuple[str, str]:
@@ -2625,6 +2691,8 @@ def init_pair(base: Path, writer: str, provider: str | None = None) -> None:
     provider = (provider or known.get("opencode_provider")
                 or single_record(base).get("opencode_provider") or DEFAULT_PROVIDER)
     check_provider_sign_in(provider)
+    require_provider_follow(OpenCodeApi(), base,
+                            profile(STAGES[0], "writer", provider)["model"]["providerID"])
     (root / "files").mkdir(parents=True, exist_ok=True)
     bus_file(base).touch(exist_ok=True)
     with bus_lock(base):
@@ -2883,13 +2951,19 @@ def launch(base: Path, sid: str, reopen: bool, wait_seconds: float,
            provider: str | None = None) -> dict:
     cfg = load_config(base)
     before = cfg.get("opencode_provider") or DEFAULT_PROVIDER
+    if (reopen and provider and provider != before and cfg.get("reviewer_resume")
+            and cfg["roles"]["reviewer"]["kind"] == "opencode"):
+        # the kept reviewer session would stay on the old provider's model
+        raise PairError(f"this re-open keeps the reviewer session on {before}: re-open "
+                        "without --provider")
     chosen = record_provider(cfg, provider)
     if (chosen != before and cfg["roles"]["writer"]["kind"] == "opencode"
             and cfg.get("opencode_session")):
         # the record and the running writer session never differ
         api = OpenCodeApi()
-        apply_writer_profile(api, cfg, cfg["opencode_session"],
-                             profile(record_stage(cfg), "writer", chosen))
+        wanted = profile(record_stage(cfg), "writer", chosen)
+        require_provider_follow(api, base, wanted["model"]["providerID"])
+        apply_writer_profile(api, cfg, cfg["opencode_session"], wanted)
     cfg["agterm_session"] = sid
     save_config(base, cfg)
     start_reviewer(base, cfg, sid, reopen, wait_seconds)

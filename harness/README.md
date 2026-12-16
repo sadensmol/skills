@@ -37,6 +37,7 @@ the capability is absent.
 | `fan-out` | Run several subagents over independent inputs |
 | `background-subagent` | Delegate without blocking, and be told when it finishes |
 | `stop-subagent` | Abandon work already started |
+| `write-file` | Write a file through the harness's own file operation, not the shell |
 | `isolate-work` | Give work its own checkout or session |
 | `session-transcript` | Find the full transcript of the current session, or say that only a labelled partial snapshot from context is possible |
 

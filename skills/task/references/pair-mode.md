@@ -176,7 +176,9 @@ work (`pair.md` → *Idle*).
   After `/clear` it stops the stale waiter and re-arms the agent (the pair plugin keeps
   an OpenCode peer's pane on its pair session). `wait` also retires the stale waiter of its role.
 - `pair-opencode-plugin/`: loaded by the task's OpenCode config; keeps the pane on
-  the pair session after a `/new` there and forwards the user's text to it.
+  the pair session after a `/new` there and forwards the user's text to it. It leaves the
+  task's single-agent session alone: the one `pair.py opencode-args --single` records as
+  `opencode_session` in `.task-stage`.
 - A workspace's `new-task.sh` calls `pair.py init` and `brief` before `agtermctl session
   new`, and `pair.py launch` after it — only when it creates the session, never for an
   existing one.
@@ -203,7 +205,7 @@ stashes and rebases every repo. All of them behave like this:
   companion. Tell the user the old session is being replaced first.
 
 `switch --single` on a worktree started in pair mode opens a separate single-agent
-session and keeps the paired one open. The workspace skill gives it a distinct name and
+session and keeps the paired one open; the pair plugin never forwards its prompts or moves its pane. The workspace skill gives it a distinct name and
 includes it in cleanup.
 
 ## `pair`

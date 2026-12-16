@@ -19,7 +19,9 @@ cat > "$work/bin/opencode" <<'SH'
 case "$1" in
   --version) cat "$FAKE/version" ;;
   auth) [ "$2" = list ] && cat "$FAKE/auth.json" ;;
-  api) case "$2 $3" in
+  api) shift
+       if [ "$1" = -H ]; then echo "$2" > "$FAKE/plugin-location"; shift 2; fi
+       case "$1 $2" in
          'GET /api/plugin') cat "$FAKE/plugins.json" ;;
          *) echo '{}' ;;
        esac ;;
@@ -38,6 +40,7 @@ esac
 SH
 cat > "$work/bin/autopilot" <<'SH'
 #!/bin/bash
+[ ! -e "$FAKE/runs-fail" ] || { echo 'the service does not answer' >&2; exit 1; }
 [ "$1" = runs ] && cat "$FAKE/runs"
 exit 0
 SH
@@ -68,6 +71,14 @@ if out="$( (ensure_opencode) 2>&1)"; then fail "the upgrade ran during a run"; f
 case "$out" in *"a run is active"*) ;; *) fail "no refusal message: $out" ;; esac
 [ ! -e "$work/npm.log" ] || fail "npm ran during a run"
 
+# a service that cannot list its runs counts as running: the upgrade is refused
+rm -f "$work/npm.log"; : > "$work/runs"; touch "$work/runs-fail"
+runs_active || fail "a failing run list read as no run"
+if (ensure_opencode) >/dev/null 2>&1; then fail "the upgrade ran while the run list failed"; fi
+[ ! -e "$work/npm.log" ] || fail "npm ran while the run list failed"
+rm -f "$work/runs-fail"
+runs_active && fail "an empty run list read as a run"
+
 # the stored logins of both providers are accepted; a missing one is not; the shape is the real one
 cat > "$work/auth.json" <<'JSON'
 [{"id":"google-ai-plan","name":"Google AI Ultra plan","connections":[{"type":"credential","id":"cred_1","label":"","method":"oauth"}]},
@@ -82,17 +93,35 @@ opencode_signed_in other && fail "a provider with no connections was accepted"
 echo '[]' > "$work/auth.json"
 opencode_signed_in && fail "an empty login list was accepted"
 
-# the plugin check needs the config entry and the server listing, and never reloads every location
-export QUOTE_QUESTION_POLLS=2
+# the plugin check needs the config entry and the server listing at the folder, and never reloads every location
+export PLUGIN_POLLS=2
 cfg="$work/opencode.json"
 echo '{"plugins":["file:///x/harness/opencode/plugin/quote-question"]}' > "$cfg"
-echo '{"data":[{"id":"quote-question"}]}' > "$work/plugins.json"
-quote_question_ready "$work" "$cfg" || fail "a configured and loaded plugin was refused"
-echo '{"data":[{"id":"other"}]}' > "$work/plugins.json"
+echo '{"data":[{"id":"quote-question","state":{"status":"active"}}]}' > "$work/plugins.json"
+quote_question_ready "$work/a room" "$work/missing.jsonc" "$cfg" || fail "a configured and loaded plugin was refused"
+[ "$(cat "$work/plugin-location")" = "x-opencode-directory:$(jq -rn --arg d "$work/a room" '$d | @uri')" ] \
+  || fail "the plugin list was not read at the folder: $(cat "$work/plugin-location")"
+echo '{"data":[{"id":"other","state":{"status":"active"}}]}' > "$work/plugins.json"
 quote_question_ready "$work" "$cfg" && fail "an unloaded plugin was accepted"
-echo '{"data":[{"id":"quote-question"}]}' > "$work/plugins.json"
+echo '{"data":[{"id":"quote-question","state":{"status":"failed","error":"x"}}]}' > "$work/plugins.json"
+quote_question_ready "$work" "$cfg" && fail "a plugin that failed to load was accepted"
+echo '{"data":[{"id":"quote-question","state":{"status":"active"}}]}' > "$work/plugins.json"
 echo '{"plugins":["file:///x/background-shell"]}' > "$cfg"
 quote_question_ready "$work" "$cfg" && fail "a config without the plugin was accepted"
+quote_question_ready "$work" "$work/missing.jsonc" && fail "no config at all was accepted"
+# a control room off the owner's config needs provider-follow; the owner's config (none, openai) does not
+provider_follow_needed "" && fail "no provider needed provider-follow"
+provider_follow_needed openai && fail "openai needed provider-follow"
+provider_follow_needed google-ai-plan || fail "google-ai-plan did not need provider-follow"
+echo '{"plugin":["file:///x/harness/opencode/plugin/quote-question","file:///x/harness/opencode/plugin/provider-follow"]}' > "$cfg"
+echo '{"data":[{"id":"provider-follow","state":{"status":"active"}}]}' > "$work/plugins.json"
+plugin_ready provider-follow "$work" "$cfg" || fail "a configured and loaded provider-follow was refused"
+echo '{"data":[{"id":"quote-question","state":{"status":"active"}}]}' > "$work/plugins.json"
+plugin_ready provider-follow "$work" "$cfg" && fail "an unloaded provider-follow was accepted"
+# the script checks provider-follow for an OpenCode box off the owner's config, before it records the provider
+check_line="$(grep -n 'provider_follow_needed "$new_provider"' "$here/box-session.sh" | cut -d: -f1)"
+record_line="$(grep -n 'write_provider_record "$provider_file"' "$here/box-session.sh" | cut -d: -f1)"
+[ -n "$check_line" ] && [ "$check_line" -lt "$record_line" ] || fail "box-session.sh does not check provider-follow before the record"
 
 # the provider record: missing is the owner's config; empty or invalid fails closed; a write replaces it at once
 rec="$work/provider"
@@ -120,6 +149,10 @@ provider_switches broken google-ai-plan || fail "a broken record did not switch"
 # the control room line refuses an invalid provider
 if control_room_line "x'; touch pwned; '" >/dev/null 2>&1; then fail "control_room_line took an invalid provider"; fi
 
+# the helpers are called where the box needs them (the call lines, not only the helpers)
+grep -q '^if \[ "$harness" = opencode \]; then ensure_opencode; fi$' "$here/box-session.sh" || fail "ensure_opencode is not called"
+grep -q '^  if ! opencode_signed_in "$provider"; then$' "$here/box-session.sh" || fail "the OpenCode sign-in is not checked"
+grep -q '^  quote_question_ready "$dest" ' "$here/box-session.sh" || fail "the quote-question plugin is not checked"
 ! grep -q 'location/reload' "$here/box-session.sh" || fail "box-session.sh still reloads every location"
 
 # the script no longer carries the v1 pieces

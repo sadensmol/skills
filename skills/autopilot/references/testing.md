@@ -233,8 +233,7 @@ The service independently checks the binding against Git and its own suites; a b
 #### Audit reports and native completion
 
 Reuse the run's two distinct native `autopilot-qa` and `autopilot-reviewer` children.
-Each auditor creates its own complete JSON report through a native file-write operation.
-OpenCode does this with `write` or `edit`, or with one `patch` operation that adds exactly that report file, as the model family allows.
+Each auditor creates its own complete JSON report through one native file write (*write-file* in the harness file).
 Shell output, copied reports, caller `--role`, role labels, and signatures cannot establish independent authorship.
 
 Both reports use this shape. `files` lists every changed path in sorted order, with actual Git blob IDs.
@@ -263,7 +262,7 @@ No other unquoted text is allowed before or after the marker. A marker only insi
 Mixed or contradictory unquoted text still fails; matching a hash somewhere in a response is insufficient.
 The service checks the actual successful report write and native completion, not the report label.
 An asynchronous launch receipt alone is insufficient. Never launch replacement auditors to bypass missing provenance.
-OpenCode continues the same child through its `sessionID` (the `subagent` tool), retaining its original parent and role. Its result is always a `<background-result kind="subagent">` notice.
+OpenCode continues the same child (*spawn-subagent* in the harness file), retaining its original parent and role. Its result is always the background notice that section names.
 In Claude Code, foreground completion retains its strict invocation-return timing checks.
 An explicit background launch needs matching native background/job metadata and the current continuation's authenticated completion.
 The service binds its original typed launch, coordinator messages, report write, and native child final to the existing synthetic completion.
