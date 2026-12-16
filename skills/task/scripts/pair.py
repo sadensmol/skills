@@ -2171,6 +2171,63 @@ def cmd_opencode_args(args: argparse.Namespace) -> int:
     return 0
 
 
+# how long `opencode-run` waits for the server to load the session's agent and command
+OPENCODE_LOAD_SECONDS = float(os.environ.get("PAIR_OPENCODE_LOAD_SECONDS", "60"))
+
+
+def split_command(prompt: str) -> tuple[str, str]:
+    """`/name arguments` as the OpenCode terminal reads it: (name, arguments); plain text
+    gives ("", text). Only the command route runs a command's template."""
+    if not prompt.startswith("/"):
+        return "", prompt
+    name, _, rest = prompt[1:].partition(" ")
+    name = name.strip()
+    return (name, rest.strip()) if name else ("", prompt)
+
+
+def location_commands(api: OpenCodeApi, location: Path) -> set[str]:
+    commands = api.request("GET", "/api/command", directory=location) or []
+    return {c.get("name") for c in commands if isinstance(c, dict)}
+
+
+def cmd_opencode_run(args: argparse.Namespace) -> int:
+    """Open the OpenCode terminal on a session that keeps its agent and model.
+
+    The 2.5.1 terminal sends its `--prompt` with the agent it picks itself: the first one of
+    its list while the location still loads (`build`, which the user may disable), and it
+    switches the session to it. So the first prompt goes through the server instead, once
+    the location lists the session's agent (and the command of a `/name` prompt), and the
+    terminal then opens with `--session` alone, in the session's physical folder.
+    """
+    api = OpenCodeApi()
+    api.require_v2()
+    info = api.request("GET", f"/api/session/{args.session}")
+    if not isinstance(info, dict) or info.get("id") != args.session:
+        raise PairError(f"OpenCode has no session {args.session}")
+    agent = info.get("agent")
+    directory = (info.get("location") or {}).get("directory")
+    location = Path(directory) if directory else Path(os.path.realpath("."))
+    if agent:
+        wait_until(lambda: agent in location_agents(api, location),
+                   f"OpenCode to load the {agent} agent of {location}", OPENCODE_LOAD_SECONDS)
+    if args.prompt:
+        name, text = split_command(args.prompt)
+        if name:
+            wait_until(lambda: name in location_commands(api, location),
+                       f"OpenCode to load the /{name} command of {location}",
+                       OPENCODE_LOAD_SECONDS)
+            api.request("POST", f"/api/session/{args.session}/command",
+                        {"name": name, "text": text})
+        else:
+            prompt_session(args.session, args.prompt)
+    os.chdir(location)
+    argv = ["opencode", "--auto", "--session", args.session]
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os.execvp(argv[0], argv)
+    return 1  # not reached
+
+
 SESSION_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 
 
@@ -3508,7 +3565,7 @@ COMMANDS = {"send": cmd_send, "wait": cmd_wait, "status": cmd_status, "log": cmd
             "plan-log-flush": cmd_plan_log_flush,
             "thread": cmd_thread, "threads": cmd_threads, "stage": cmd_stage, "fresh": cmd_fresh,
             "stage-handoff": cmd_stage_handoff, "claude-args": cmd_claude_args,
-            "opencode-args": cmd_opencode_args}
+            "opencode-args": cmd_opencode_args, "opencode-run": cmd_opencode_run}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3702,6 +3759,12 @@ def build_parser() -> argparse.ArgumentParser:
                                help="no session recorded: take the newest of the base")
     opencode_args.add_argument("--provider", help="the OpenCode provider: openai or google "
                                                   "(default: the stored one, else openai)")
+
+    opencode_run = sub.add_parser(
+        "opencode-run", help="send the first prompt through the server, then open the "
+                             "OpenCode terminal on the session with --session alone")
+    opencode_run.add_argument("--session", required=True)
+    opencode_run.add_argument("--prompt", help="the first prompt; `/name args` runs a command")
 
     for p in (stage, fresh, handoff, claude_args, opencode_args):
         p.add_argument("--base", required=True)

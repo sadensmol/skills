@@ -64,9 +64,15 @@ skill's `new-task.sh` names the color), and `pair.py respawn` carries the tint o
 ## Task autonomy
 
 Claude Code launches with `--dangerously-skip-permissions` and the appended task-flow
-prompt. OpenCode (`OPENCODE=1`, where the workspace supports it) launches with `--auto`
-and always a first `--prompt` (`task plan`, or a resume prompt), so it never sits on its
-start screen. The launch line carries the stage (`SKILL.md` → *Stages*): Claude Code the
+prompt. OpenCode (`OPENCODE=1`, where the workspace supports it) launches through
+`pair.py opencode-run --session <id> --prompt <first prompt>` (`task plan`, or a resume
+prompt), so it never sits on its start screen. `opencode-run` waits until the server lists
+the session's agent at its folder, sends the first prompt through the server (a `/name
+args` prompt through the command route, once the command is listed), and then starts
+`opencode --auto --session <id>` in the physical folder, with no `--prompt`: the 2.5.1
+terminal sends its own `--prompt` on the agent it picks itself (the first of its list while
+the folder still loads, `build`) and switches the session to it. The launch line carries the
+stage (`SKILL.md` → *Stages*): Claude Code the
 flags `pair.py claude-args` prints (`--session-id`/`--resume`, `--model`, `--effort`),
 OpenCode the `--session <id>` that `pair.py opencode-args` prints. OpenCode 2 has no start
 flag for the agent or the model, so `opencode-args` first creates the session on the

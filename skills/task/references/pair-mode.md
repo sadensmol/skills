@@ -94,6 +94,10 @@ work (`pair.md` → *Idle*).
   and model. An interrupt is best effort: a server that does not answer runs no turn. On IMPL `stage plan` refuses (`stages.md`). `claude-args` /
   `opencode-args` print the stage flags of a launch and record the session id and the
   launcher.
+- `opencode-run --session <id> [--prompt <text>]`: the OpenCode writer's pane command (see
+  `new.md` → *Task autonomy*): the first prompt goes through the server once the location
+  lists the session's agent, then `opencode --auto --session <id>` starts without
+  `--prompt`, so the session keeps its stage agent and model.
 - `fresh [--then impl|finish|reviews]`: the same restart, in new conversations
   (`fresh.md`). It drops the recorded sessions (`--then finish`: the writer's only; the
   reviewer resumes its own with `--resume` or `--session`), marks the unread and held messages as

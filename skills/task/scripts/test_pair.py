@@ -115,6 +115,7 @@ class StubOpencode:
         self.locations = []
         self.sessions = {}
         self.agents = [{"id": "main", "name": "main"}, {"id": "review", "name": "review"}]
+        self.commands = [{"name": "task", "description": "task"}]
         self.created = 0
         self.fail_prompts = False
         # the request fails after the prompt was queued and delivered
@@ -219,7 +220,8 @@ class StubOpencode:
                     return
                 replies = {"/api/info": {"version": "2.5.1"},
                            "/api/session/active": {"data": stub.active},
-                           "/api/agent": {"data": stub.agents}}
+                           "/api/agent": {"data": stub.agents},
+                           "/api/command": {"data": stub.commands}}
                 if self.path in replies:
                     self._reply(200, replies[self.path])
                 else:
@@ -284,6 +286,8 @@ class StubOpencode:
                         "payload": {"text": body["text"]}, "delivery": "steer"}})
                 elif self.path.endswith("/interrupt"):
                     self._reply(200, {"interrupted": session in stub.active})
+                elif session and self.path == f"/api/session/{session}/command":
+                    self._reply(204, None)
                 elif self.path == "/api/location/reload":
                     self._reply(204, None)
                 else:
@@ -1720,6 +1724,71 @@ class ProviderTests(PairTestCase):
                           "--files", "a.go", "--stdin", stdin="PROPOSAL: add a retry")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(stub.calls()[0][2]["model"], GOOGLE_NEON)
+
+
+class OpencodeRunTests(PairTestCase):
+    """`opencode-run`: the first prompt goes through the server, then the terminal opens
+    with `--session` alone, so it never picks its own agent for that prompt."""
+
+    def setUp(self):
+        super().setUp()
+        self.stub = self.serve_opencode()
+        self.location = os.path.realpath(self.base_dir)
+        self.stub.sessions["ses_w"] = {"id": "ses_w", "agent": "planning",
+                                       "location": {"directory": self.location}}
+        self.stub.agents.append({"id": "planning", "name": "planning"})
+        bin_dir = self.root / "run-bin"
+        bin_dir.mkdir()
+        tool = bin_dir / "opencode"
+        tool.write_text(f"#!/bin/sh\n{{ pwd -P; echo \"$*\"; }} > {self.root / 'exec.log'}\n")
+        tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+        self.env["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+        self.env["PAIR_OPENCODE_LOAD_SECONDS"] = "1"
+
+    def run_opencode(self, *extra):
+        # the pane may start in a link to the folder: the terminal opens the real one
+        link = self.root / "link"
+        link.symlink_to(self.base_dir)
+        return self.run_pair("opencode-run", "--session", "ses_w", *extra, cwd=link)
+
+    def opened(self):
+        return (self.root / "exec.log").read_text().splitlines()
+
+    def test_a_text_prompt_goes_through_the_server_and_the_terminal_gets_no_prompt(self):
+        r = self.run_opencode("--prompt", "task plan")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.stub.prompts(), [{"text": "task plan"}])
+        self.assertIn(("GET", "/api/agent", self.location), self.stub.locations)
+        self.assertEqual(self.opened(), [self.location, "--auto --session ses_w"])
+
+    def test_a_slash_prompt_runs_its_command_once_the_server_lists_it(self):
+        r = self.run_opencode("--prompt", "/task plan the thing")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(("POST", "/api/session/ses_w/command", {"name": "task", "text": "plan the thing"}),
+                      self.stub.requests)
+        self.assertEqual(self.stub.prompts(), [])
+        self.assertEqual(self.opened(), [self.location, "--auto --session ses_w"])
+
+    def test_no_prompt_opens_the_session(self):
+        r = self.run_opencode()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.stub.prompts(), [])
+        self.assertEqual(self.opened(), [self.location, "--auto --session ses_w"])
+
+    def test_an_agent_the_location_never_lists_sends_nothing_and_opens_nothing(self):
+        self.stub.agents = [a for a in self.stub.agents if a["id"] != "planning"]
+        r = self.run_opencode("--prompt", "task plan")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("planning agent", r.stderr)
+        self.assertEqual(self.stub.prompts(), [])
+        self.assertFalse((self.root / "exec.log").exists())
+
+    def test_an_unknown_command_sends_nothing(self):
+        r = self.run_opencode("--prompt", "/nope x")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("/nope command", r.stderr)
+        self.assertEqual([r for r in self.stub.requests if r[0] == "POST"], [])
+        self.assertFalse((self.root / "exec.log").exists())
 
 
 class ReviewFixTests(PairTestCase):
