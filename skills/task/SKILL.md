@@ -182,8 +182,8 @@ writer and the pair reviewer, or the single session) run on the stage model:
 
 | Stage | Claude Code | OpenCode, OpenAI (default) | OpenCode, Google |
 |---|---|---|---|
-| PLAN | `claude-fable-5-2`, effort `medium` | `openai/gpt-6.3-astra`, variant `medium` (agent `planning`; reviewer `review`) | writer `google-ai-plan/gemini-4-carbon`, variant `high` (agent `planning`); reviewer `google-ai-plan/gemini-4-neon`, variant `high` |
-| IMPL | `claude-opus-5-5`, effort `high` | `openai/gpt-6.1-sol`, variant `high` (agent `main`; reviewer `review`) | `google-ai-plan/gemini-4-neon`, variant `high` (agent `main`; reviewer `review`) |
+| PLAN | `claude-opus-5-5`, effort `high` | `openai/gpt-6.3-astra`, variant `medium` (agent `planning`; reviewer `review`) | writer `google-ai-plan/gemini-4-carbon`, variant `high` (agent `planning`); reviewer `google-ai-plan/gemini-4-neon`, variant `high` |
+| IMPL | `claude-opus-5-5`, effort `medium` | `openai/gpt-6.1-sol`, variant `high` (agent `main`; reviewer `review`) | `google-ai-plan/gemini-4-neon`, variant `high` (agent `main`; reviewer `review`) |
 
 An OpenCode session gets its agent and model when it is created, not from start flags:
 `pair.py` takes them from the stage profile (`profile(stage, role, provider)`), and

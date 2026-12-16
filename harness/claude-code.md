@@ -84,13 +84,13 @@ starting a larger-model agent; return its exit code and relevant log lines first
 
 ## planner-subagent
 
-`Agent` with `subagent_type: "general-purpose"`, `model: "fable"` and `effort: "medium"`.
+`Agent` with `subagent_type: "general-purpose"`, `model: "opus"` and `effort: "high"`.
 `SendMessage` continues the same planner for a revision.
 
 ## main-subagent
 
 `Agent` with `subagent_type: "general-purpose"`, no `model:` (it runs on the session
-model, the model of the task stage) and `effort: "high"`. `--model` and `--effort` are
+model, the model of the task stage) and `effort: "medium"`. `--model` and `--effort` are
 launch flags: a running session cannot switch its model, so a stage change restarts the
 session (task skill → *Stages*).
 

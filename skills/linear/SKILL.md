@@ -226,8 +226,11 @@ No workspace fact is written in this skill. Two local files of the workspace fol
 - `.workspace/workspace.json` → `linear.server`: the MCP server. Call its tools as
   `mcp__<server>__*`. The claude.ai Linear connector is another account; never use it here.
   Claude Code loads the server from the MCP config file named by `linear.mcpConfig` (it asks
-  to approve it in the first session). OpenCode uses `opencode.mcp.linear` of the same
-  `workspace.json`, through the repository's `harness/opencode/workspace-mcp.py`. Both use the auth store named by `linear.authStore`.
+  to approve it in the first session, using `linear.authStore`). OpenCode V2 uses the same
+  named server (`linear.server`, e.g. `linear-<workspace>`) added as a remote OAuth server
+  (`opencode mcp add <server> --global --url https://mcp.linear.app/mcp`, then sign in via
+  `/mcps`). Do not route OpenCode Linear through a shared `linear` server (`workspace-mcp.py`):
+  the shared `opencode serve --service` daemon pins `AGTERM_WORKSPACE_ID` to one workspace.
 - the registry (`sadensmol-project` → *Registry*). `.workspace/settings.json` holds the Linear
   workspace (`linear.workspace`), the statuses (`linear.statuses`), the default type label
   (`linear.default_label`); `.workspace/projects/<project>.json` holds each project (Slack channel → team, Linear project,

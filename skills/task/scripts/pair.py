@@ -70,10 +70,10 @@ REVIEWER_EDIT_DENY = {"action": "edit", "resource": "*", "effect": "deny"}
 # model, so `stage` restarts the writer and the reviewer with these.
 STAGES = ("plan", "impl")
 MODELS = {
-    "plan": {"claude": {"model": "claude-fable-5-2", "effort": "medium"},
+    "plan": {"claude": {"model": "claude-opus-5-5", "effort": "high"},
              "opencode": {"model": "openai/gpt-6.3-astra", "variant": "medium"},
              "writer_agent": "planning"},
-    "impl": {"claude": {"model": "claude-opus-5-5", "effort": "high"},
+    "impl": {"claude": {"model": "claude-opus-5-5", "effort": "medium"},
              "opencode": {"model": "openai/gpt-6.1-sol", "variant": "high"},
              "writer_agent": "main"},
 }

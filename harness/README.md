@@ -33,7 +33,7 @@ the capability is absent.
 | `spawn-subagent` | Delegate one unit of work to a fresh context |
 | `cheap-subagent` | `spawn-subagent` on the harness's cheapest model that can still run commands and read their output |
 | `planner-subagent` | `spawn-subagent` on the harness's planning model, allowed to write the plan file |
-| `main-subagent` | `spawn-subagent` on the main session's model (the model of the task stage) at high effort |
+| `main-subagent` | `spawn-subagent` on the main session's model (the model of the task stage) at the IMPL stage's effort |
 | `fan-out` | Run several subagents over independent inputs |
 | `background-subagent` | Delegate without blocking, and be told when it finishes |
 | `stop-subagent` | Abandon work already started |

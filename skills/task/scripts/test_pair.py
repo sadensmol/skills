@@ -3055,9 +3055,9 @@ class StageTests(PairTestCase):
     def test_models_of_each_stage(self):
         sys.path.insert(0, str(HERE))
         import pair
-        self.assertEqual(pair.MODELS["plan"]["claude"], {"model": "claude-fable-5-2", "effort": "medium"})
+        self.assertEqual(pair.MODELS["plan"]["claude"], {"model": "claude-opus-5-5", "effort": "high"})
         self.assertEqual(pair.MODELS["impl"]["claude"],
-                         {"model": "claude-opus-5-5", "effort": "high"})
+                         {"model": "claude-opus-5-5", "effort": "medium"})
         self.assertEqual(pair.MODELS["plan"]["opencode"],
                          {"model": "openai/gpt-6.3-astra", "variant": "medium"})
         self.assertEqual(pair.MODELS["impl"]["opencode"],
@@ -3126,27 +3126,27 @@ class StageTests(PairTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         rec = self.single()
         sid = rec["claude_session"]
-        self.assertEqual(r.stdout.strip(), f"--session-id {sid} --model claude-fable-5-2 --effort medium")
+        self.assertEqual(r.stdout.strip(), f"--session-id {sid} --model claude-opus-5-5 --effort high")
         self.assertEqual(rec["stage"], "plan")
         self.assertEqual(rec["launcher"], {"script": str(self.launcher.resolve()),
                                            "branch": "abc-1-thing"})
         # recorded but never started: the id is still free
         self.assertEqual(self.run_pair("claude-args", "--base", base).stdout.strip(),
-                         f"--session-id {sid} --model claude-fable-5-2 --effort medium")
+                         f"--session-id {sid} --model claude-opus-5-5 --effort high")
         self.transcript(sid)
         rec = self.single()
         rec["stage"] = "impl"
         (self.base_dir / ".task-stage").write_text(json.dumps(rec))
         self.assertEqual(self.run_pair("claude-args", "--base", base).stdout.strip(),
-                         f"--resume {sid} --model claude-opus-5-5 --effort high")
+                         f"--resume {sid} --model claude-opus-5-5 --effort medium")
 
     def test_claude_args_of_a_pair_role_and_of_a_single_session_beside_it(self):
         make_base(self.base_dir, writer="claude", stage="impl")
         r = self.run_pair("claude-args", "--base", str(self.base_dir), "--role", "writer")
         sid = self.cfg()["claude_session"]["writer"]
-        self.assertEqual(r.stdout.strip(), f"--session-id {sid} --model claude-opus-5-5 --effort high")
+        self.assertEqual(r.stdout.strip(), f"--session-id {sid} --model claude-opus-5-5 --effort medium")
         r = self.run_pair("claude-args", "--base", str(self.base_dir), "--single")
-        self.assertIn("--model claude-opus-5-5 --effort high", r.stdout)
+        self.assertIn("--model claude-opus-5-5 --effort medium", r.stdout)
         self.assertNotEqual(self.single()["claude_session"], sid)
 
     def opencode_stub(self):
@@ -3374,7 +3374,7 @@ class StageTests(PairTestCase):
         self.assertEqual(self.launcher_log.read_text().split(), ["abc-1-thing", "--print-command"])
         self.assertEqual(self.new_commands(), [
             "zsh -lc 'claude --dangerously-skip-permissions "
-            f"--resume {WRITER_ID} --model claude-opus-5-5 --effort high'"])
+            f"--resume {WRITER_ID} --model claude-opus-5-5 --effort medium'"])
         argvs = [c["argv"] for c in self.agterm_calls()]
         new = next(a for a in argvs if a[:2] == ["session", "new"])
         self.assertEqual(new[:10], ["session", "new", "--cwd", str(base.resolve()), "--name",
@@ -3438,7 +3438,7 @@ class StageTests(PairTestCase):
             ("POST", "/api/session/ses_writer/model", {"model": {
                 "providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"}})])
         start = (base / ".pair/reviewer-start.sh").read_text()
-        self.assertIn(f"--resume {REVIEWER_ID} --model claude-opus-5-5 --effort high ", start)
+        self.assertIn(f"--resume {REVIEWER_ID} --model claude-opus-5-5 --effort medium ", start)
         self.assertNotIn("agent", self.cfg()["roles"]["reviewer"])
 
     def test_stage_needs_the_conversation_of_a_claude_writer(self):
@@ -3465,7 +3465,7 @@ class StageTests(PairTestCase):
         self.assertEqual(self.single()["stage"], "impl")
         self.assertEqual(self.new_commands()[-1],
                          "zsh -lc 'claude --dangerously-skip-permissions "
-                         f"--resume {WRITER_ID} --model claude-opus-5-5 --effort high'")
+                         f"--resume {WRITER_ID} --model claude-opus-5-5 --effort medium'")
         self.assertFalse(any(c["argv"][:2] == ["session", "split"] for c in self.agterm_calls()))
         self.assertFalse((self.base_dir / ".pair").exists())
 
@@ -3557,8 +3557,8 @@ class StageTests(PairTestCase):
         import pair
         # (recorded stage, --then, stage after, model flags): the same stage resets too, and
         # no --then keeps the recorded stage
-        impl = "claude-opus-5-5 --effort high"
-        plan = "claude-fable-5-2 --effort medium"
+        impl = "claude-opus-5-5 --effort medium"
+        plan = "claude-opus-5-5 --effort high"
         cases = (("impl", "impl", "impl", impl),
                  ("plan", "impl", "impl", impl), ("plan", "finish", "impl", impl),
                  ("impl", "finish", "impl", impl), ("impl", None, "impl", impl),
@@ -3644,7 +3644,7 @@ class StageTests(PairTestCase):
         self.assertEqual(self.stage(base, "impl").returncode, 0)
         self.assertEqual(self.new_commands()[-1],
                          "zsh -lc 'claude --dangerously-skip-permissions "
-                         f"--resume {sid} --model claude-opus-5-5 --effort high'")
+                         f"--resume {sid} --model claude-opus-5-5 --effort medium'")
         self.assertIn("This task was re-opened", (base / ".pair/reviewer-brief.txt").read_text())
 
     def test_fresh_with_an_opencode_writer_never_takes_an_old_or_the_latest_session(self):
@@ -3673,7 +3673,7 @@ class StageTests(PairTestCase):
         sid = cfg["claude_session"]["reviewer"]
         self.assertNotEqual(sid, REVIEWER_ID)
         start = (base / ".pair/reviewer-start.sh").read_text()
-        self.assertIn(f"--session-id {sid} --model claude-opus-5-5 --effort high ", start)
+        self.assertIn(f"--session-id {sid} --model claude-opus-5-5 --effort medium ", start)
         first = start.rstrip("\n").rsplit(" \"", 1)[1].rstrip("\"")
         # the router hooks skip it, and the reviewer pair hook never forwards it
         self.assertTrue(pair.FRESH_PROMPT_RE.match(first), first)
@@ -3694,7 +3694,7 @@ class StageTests(PairTestCase):
         self.assertEqual(self.stage(base, "impl").returncode, 0)
         self.assertEqual(self.new_commands()[-1],
                          "zsh -lc 'opencode --auto --session ses_created1'")
-        self.assertIn(f"--resume {sid} --model claude-opus-5-5 --effort high ",
+        self.assertIn(f"--resume {sid} --model claude-opus-5-5 --effort medium ",
                       (base / ".pair/reviewer-start.sh").read_text())
 
     def test_fresh_of_a_single_claude_session(self):
@@ -3716,7 +3716,7 @@ class StageTests(PairTestCase):
         prompt = pair.FRESH_PROMPTS["impl"].format(decisions=".task-decisions.md", stage="IMPL")
         self.assertEqual(self.new_commands(), [
             "zsh -lc 'claude --dangerously-skip-permissions "
-            f"--session-id {rec['claude_session']} --model claude-opus-5-5 --effort high "
+            f"--session-id {rec['claude_session']} --model claude-opus-5-5 --effort medium "
             f"\"{prompt}\"'"])
         self.assertFalse(any(c["argv"][:2] == ["session", "split"] for c in self.agterm_calls()))
         self.assertFalse((self.base_dir / ".pair").exists())
@@ -3835,7 +3835,7 @@ class StageTests(PairTestCase):
         prompt = pair.FRESH_PROMPTS["finish"].format(decisions=".task-decisions.md", stage="IMPL")
         self.assertEqual(self.new_commands(), [
             "zsh -lc 'claude --dangerously-skip-permissions "
-            f"--session-id {rec['claude_session']} --model claude-opus-5-5 --effort high "
+            f"--session-id {rec['claude_session']} --model claude-opus-5-5 --effort medium "
             f"\"{prompt}\"'"])
         self.assertEqual(self.launcher_log.read_text().split(),
                          ["abc-1-thing", "--print-command", "--single"])
@@ -3951,7 +3951,7 @@ class StageTests(PairTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.single()["stage"], "plan")
         self.assertEqual(self.cfg()["stage"], "plan")
-        self.assertIn("--model claude-fable-5-2 --effort medium", self.new_commands()[-1])
+        self.assertIn("--model claude-opus-5-5 --effort high", self.new_commands()[-1])
 
     def test_reviews_is_refused_before_any_change_while_a_companion_is_open(self):
         base = self.pair_base("impl")
@@ -3988,19 +3988,19 @@ class StageTests(PairTestCase):
         self.env["AGTERM_SESSION_ID"] = "OLD-1"
         self.assertEqual(self.fresh(base, "--single").returncode, 0)
         self.assertEqual(self.single()["stage"], "impl")
-        self.assertIn("--effort high", self.new_commands()[-1])
+        self.assertIn("--effort medium", self.new_commands()[-1])
 
     def test_a_stale_record_starts_on_the_impl_models(self):
         base = self.pair_base("plan")
         (base / ".task-stage").write_text(json.dumps({"stage": "impl"}))
         r = self.run_pair("claude-args", "--base", str(base))
-        self.assertIn("--effort high", r.stdout)
+        self.assertIn("--effort medium", r.stdout)
         self.assertEqual(self.cfg()["stage"], "impl")
 
     def test_a_pair_turned_into_a_single_session_keeps_impl(self):
         base = self.pair_base("impl")
         r = self.run_pair("claude-args", "--base", str(base), "--single")
-        self.assertIn("--effort high", r.stdout)
+        self.assertIn("--effort medium", r.stdout)
         self.assertEqual(self.single()["stage"], "impl")
 
     def test_a_reopened_pair_takes_impl_from_the_single_record(self):
@@ -4121,18 +4121,18 @@ class StageTests(PairTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         sid = self.cfg()["claude_session"]["reviewer"]
         start = (base / ".pair/reviewer-start.sh").read_text()
-        self.assertIn(f"--session-id {sid} --model claude-fable-5-2 --effort medium ", start)
+        self.assertIn(f"--session-id {sid} --model claude-opus-5-5 --effort high ", start)
         self.transcript(sid)
         r = self.run_pair("restart-reviewer", "--base", str(base), "--wait-seconds", "0.5")
         self.assertEqual(r.returncode, 0, r.stderr)
         start = (base / ".pair/reviewer-start.sh").read_text()
-        self.assertIn(f"--resume {sid} --model claude-fable-5-2 --effort medium ", start)
+        self.assertIn(f"--resume {sid} --model claude-opus-5-5 --effort high ", start)
 
     def test_claude_args_resume_id_records_the_running_conversation(self):
         make_base(self.base_dir, writer="claude", stage="plan")
         self.transcript(WRITER_ID)
         r = self.run_pair("claude-args", "--base", str(self.base_dir), "--resume-id", WRITER_ID)
-        self.assertEqual(r.stdout.strip(), f"--resume {WRITER_ID} --model claude-fable-5-2 --effort medium")
+        self.assertEqual(r.stdout.strip(), f"--resume {WRITER_ID} --model claude-opus-5-5 --effort high")
         self.assertEqual(self.cfg()["claude_session"]["writer"], WRITER_ID)
         r = self.run_pair("claude-args", "--base", str(self.base_dir), "--resume-id", "nope")
         self.assertEqual(r.returncode, 1)

@@ -14,7 +14,7 @@ Use the `Workflow` tool with the script below. Do not launch the reviewers by ha
   opt-in; "the user invoked a skill whose instructions tell you to call Workflow" *is* that
   opt-in. Do not ask for permission.
 - **Pass `model: 'claude-opus-5-5'` (the main model, task skill → *Stages*) and
-  `effort: 'high'` on every reviewer call** (the script below,
+  `effort: 'medium'` on every reviewer call** (the script below,
   and each `Agent` call in the fallbacks). The six agent files in `agents/code-reviewer/`
   carry no `model`: they are **shared with OpenCode** (`~/.config/opencode/agents` symlinks
   to the same directory), and a frontmatter `model` overrides OpenCode's `opencode.jsonc`.
@@ -338,7 +338,7 @@ const securityBranch = async () => {
         phase: 'Review',
         agentType: 'security',
         model: 'claude-opus-5-5',
-        effort: 'high',
+        effort: 'medium',
         schema: SECURITY_SCHEMA,
       }),
     ),
@@ -357,7 +357,7 @@ const securityBranch = async () => {
         phase: 'Verify',
         agentType: 'security',
         model: 'claude-opus-5-5',
-        effort: 'high',
+        effort: 'medium',
         schema: VERDICT_SCHEMA,
       })
     : { decisions: [] }
@@ -384,7 +384,7 @@ const [general, securityResult] = await Promise.all([
         phase: 'Review',
         agentType: r.type,
         model: 'claude-opus-5-5',
-        effort: 'high',
+        effort: 'medium',
         schema: FINDINGS_SCHEMA,
       }).then((res) => (res ? { area: r.area, ...res } : null)),
     ),
