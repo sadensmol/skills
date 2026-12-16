@@ -18,6 +18,8 @@ type Profile struct {
 	Model string
 	// Overlay is the config document that the private server reads on top of the owner's config.
 	Overlay string
+	// Provider is the provider whose per-role models the pane adds to the overlay; empty for the owner's config.
+	Provider string
 }
 
 // DefaultProfile runs the owner's default agent on its model, with no permission prompt.
@@ -30,6 +32,9 @@ func StartLine(p Profile, prompt string) string {
 	var b strings.Builder
 	b.WriteString(env(p))
 	b.WriteString(" autopilot opencode")
+	if p.Provider != "" {
+		fmt.Fprintf(&b, " --provider %s", word(p.Provider))
+	}
 	if p.Agent != "" {
 		fmt.Fprintf(&b, " --agent %s", word(p.Agent))
 	}
@@ -43,6 +48,9 @@ func StartLine(p Profile, prompt string) string {
 // ResumeLine is the shell line of a pane that opens an existing session on a private server; the session keeps its
 // own agent and model.
 func ResumeLine(p Profile, session string) string {
+	if p.Provider != "" {
+		return fmt.Sprintf("%s autopilot opencode --provider %s --session %s", env(p), word(p.Provider), word(session))
+	}
 	return fmt.Sprintf("%s autopilot opencode --session %s", env(p), word(session))
 }
 

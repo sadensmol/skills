@@ -111,6 +111,7 @@ type IStartSlack interface {
 type IStartRuns interface {
 	SetSession(ctx context.Context, key domain.IssueKey, sessionID, worktreeBase string, now time.Time) error
 	SetAgentSession(ctx context.Context, key domain.IssueKey, agentSession string, now time.Time) error
+	SetProvider(ctx context.Context, key domain.IssueKey, provider string, now time.Time) error
 	SetIssueCreatedAt(ctx context.Context, key domain.IssueKey, createdAt, now time.Time) error
 	ListActive(ctx context.Context) ([]domain.Run, error)
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
@@ -177,9 +178,13 @@ type RunStarterData struct {
 	NewID func() string
 	// OpenCodeSession finds the newest OpenCode session of a folder, which a new run session resumes; empty when none.
 	OpenCodeSession func(ctx context.Context, dir string) (string, error)
-	// OpenCodeProfile is the agent, model and config overlay of a new OpenCode run session; the zero value is
-	// opencode.DefaultProfile.
-	OpenCodeProfile opencode.Profile
+	// ControlProvider is the OpenCode provider of the control room, which a run takes at its first OpenCode start;
+	// empty when the control room has none. Nil is empty.
+	ControlProvider func() (string, error)
+	// SignedIn fails when OpenCode on this machine has no sign-in for a provider; nil is opencode.SignedIn.
+	SignedIn func(ctx context.Context, provider string) error
+	// Providers reads the per-role model table; nil is opencode.LoadProviders.
+	Providers func() (opencode.Providers, error)
 }
 
 // RunStarter makes a run's worktrees and starts its session.
@@ -192,8 +197,14 @@ type RunStarter struct {
 
 func NewRunStarter(d RunStarterData) *RunStarter {
 	if d.Projects == nil { d.Projects = config.NewProjectStore(d.Registry) }
-	if d.OpenCodeProfile == (opencode.Profile{}) {
-		d.OpenCodeProfile = opencode.DefaultProfile()
+	if d.ControlProvider == nil {
+		d.ControlProvider = func() (string, error) { return "", nil }
+	}
+	if d.SignedIn == nil {
+		d.SignedIn = opencode.SignedIn
+	}
+	if d.Providers == nil {
+		d.Providers = opencode.LoadProviders
 	}
 	return &RunStarter{d: d}
 }
@@ -299,11 +310,17 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot find the OpenCode session of run %s: it starts with a new one", run.IssueKey)
 		}
 	}
+	var profile opencode.Profile
+	if harness == harnessOpenCode {
+		if profile, err = s.openCodeProfile(ctx, &run, resumed != ""); err != nil {
+			return err
+		}
+	}
 	switch {
 	case resumed != "":
-		command = opencode.ResumeLine(s.d.OpenCodeProfile, resumed)
+		command = opencode.ResumeLine(profile, resumed)
 	case harness == harnessOpenCode:
-		command = opencode.StartLine(s.d.OpenCodeProfile, fmt.Sprintf("/autopilot run %s", run.IssueKey))
+		command = opencode.StartLine(profile, fmt.Sprintf("/autopilot run %s", run.IssueKey))
 	case s.hasTranscript(ctx, run.AgentSession):
 		agentSession = run.AgentSession
 		command = fmt.Sprintf("claude --dangerously-skip-permissions --resume %s '%s'", agentSession, fmt.Sprintf(restartLine, run.IssueKey))
@@ -339,6 +356,62 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	s.wg.Add(1)
 	go s.watchSession(watch{run: run, sessionID: made.sessionID, harness: harness})
 	return nil
+}
+
+// openCodeProfile is the profile of the run's OpenCode session. A run takes the provider of the control room at its
+// first OpenCode start and keeps it: a resume or a revive never switches it. A run that has an OpenCode conversation
+// from before the provider record ran on the owner's config, openai, and keeps it, also in a later fresh session.
+func (s *RunStarter) openCodeProfile(ctx context.Context, run *domain.Run, resumes bool) (opencode.Profile, error) {
+	if run.Provider == "" {
+		provider := opencode.ProviderOpenAI
+		if !resumes {
+			var err error
+			if provider, err = s.d.ControlProvider(); err != nil {
+				return opencode.Profile{}, fmt.Errorf("cannot read the OpenCode provider of the control room: %w", err)
+			}
+			if provider == "" {
+				provider = opencode.ProviderOpenAI
+			}
+		}
+		providers, err := s.providers(provider)
+		if err != nil {
+			return opencode.Profile{}, err
+		}
+		if err := providers.Check(provider); err != nil {
+			return opencode.Profile{}, err
+		}
+		if err := s.d.Runs.SetProvider(ctx, run.IssueKey, provider, s.d.Now()); err != nil {
+			return opencode.Profile{}, fmt.Errorf("cannot store the OpenCode provider of run %s: %w", run.IssueKey, err)
+		}
+		run.Provider = provider
+	}
+	providers, err := s.providers(run.Provider)
+	if err != nil {
+		return opencode.Profile{}, err
+	}
+	profile, err := providers.Profile(run.Provider)
+	if err != nil {
+		return opencode.Profile{}, err
+	}
+	if profile.Provider != "" {
+		if err := s.d.SignedIn(ctx, profile.Provider); err != nil {
+			return opencode.Profile{}, err
+		}
+	}
+	return profile, nil
+}
+
+// providers is the per-role model table for a run on provider. OpenAI and a run from before the provider record
+// need none, so they never depend on it.
+func (s *RunStarter) providers(provider string) (opencode.Providers, error) {
+	if provider == "" || provider == opencode.ProviderOpenAI {
+		return nil, nil
+	}
+	providers, err := s.d.Providers()
+	if err != nil {
+		return nil, fmt.Errorf("cannot read the per-role models of %s: %w", provider, err)
+	}
+	return providers, nil
 }
 
 // hasTranscript reports whether Claude Code stored the transcript of the session, so that it can be resumed.

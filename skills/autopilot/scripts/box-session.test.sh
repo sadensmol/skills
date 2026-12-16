@@ -82,7 +82,8 @@ opencode_signed_in other && fail "a provider with no connections was accepted"
 echo '[]' > "$work/auth.json"
 opencode_signed_in && fail "an empty login list was accepted"
 
-# the plugin check needs the config entry and the server listing
+# the plugin check needs the config entry and the server listing, and never reloads every location
+export QUOTE_QUESTION_POLLS=2
 cfg="$work/opencode.json"
 echo '{"plugins":["file:///x/harness/opencode/plugin/quote-question"]}' > "$cfg"
 echo '{"data":[{"id":"quote-question"}]}' > "$work/plugins.json"
@@ -92,6 +93,34 @@ quote_question_ready "$work" "$cfg" && fail "an unloaded plugin was accepted"
 echo '{"data":[{"id":"quote-question"}]}' > "$work/plugins.json"
 echo '{"plugins":["file:///x/background-shell"]}' > "$cfg"
 quote_question_ready "$work" "$cfg" && fail "a config without the plugin was accepted"
+
+# the provider record: missing is the owner's config; empty or invalid fails closed; a write replaces it at once
+rec="$work/provider"
+[ -z "$(provider_record "$rec")" ] || fail "a missing record gave a provider"
+provider_record "$rec" >/dev/null || fail "a missing record failed"
+: > "$rec"
+if provider_record "$rec" >/dev/null 2>&1; then fail "an empty record was read as the owner's config"; fi
+case "$(provider_record "$rec" 2>&1)" in *"is empty or invalid"*) ;; *) fail "no clear line for an empty record" ;; esac
+printf '%s\n' "x'; touch pwned; '" > "$rec"
+if provider_record "$rec" >/dev/null 2>&1; then fail "an invalid record was accepted"; fi
+write_provider_record "$rec" google-ai-plan || fail "the record was not written"
+[ "$(provider_record "$rec")" = google-ai-plan ] || fail "the written record reads back as $(cat "$rec")"
+ls "$work" | grep -q 'provider.tmp' && fail "the write left a temp file"
+# a switch: none and openai are the owner's config
+provider_switches "" openai && fail "a box from before the record switched for an OpenAI caller"
+provider_switches openai openai && fail "the same provider switched"
+provider_switches "" google-ai-plan || fail "a Google caller did not switch a box on the owner's config"
+provider_switches google-ai-plan openai || fail "an OpenAI caller did not switch a Google box"
+provider_switches broken google-ai-plan || fail "a broken record did not switch"
+# the sign-in: the default of the owner's config, or the provider of a control room on another one
+[ "$(signin_provider openai "")" = openai ] || fail "no record: not the config default"
+[ "$(signin_provider openai openai)" = openai ] || fail "openai record: not the config default"
+[ "$(signin_provider openai google-ai-plan)" = google-ai-plan ] || fail "Google record: not Google"
+[ -z "$(signin_provider "" "")" ] || fail "no default and no record gave a provider"
+# the control room line refuses an invalid provider
+if control_room_line "x'; touch pwned; '" >/dev/null 2>&1; then fail "control_room_line took an invalid provider"; fi
+
+! grep -q 'location/reload' "$here/box-session.sh" || fail "box-session.sh still reloads every location"
 
 # the script no longer carries the v1 pieces
 ! grep -qE 'background-shell|auth login -p|auth\.json' "$here/box-session.sh" || fail "a v1 piece remains in box-session.sh"

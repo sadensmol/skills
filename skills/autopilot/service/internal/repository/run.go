@@ -12,7 +12,7 @@ import (
 )
 
 const runColumns = `issue_key, product, channel_id, request_ts, thread_ts, card_ts, session_id, agent_session, worktree_base,
-phase, previous_phase, last_post_at, ended_at, created_at, pause, pause_hit, paused_pids, priority, issue_created_at`
+phase, previous_phase, last_post_at, ended_at, created_at, pause, pause_hit, paused_pids, priority, issue_created_at, provider`
 
 type Run struct {
 	db *sql.DB
@@ -104,6 +104,11 @@ func (r *Run) SetSession(ctx context.Context, key domain.IssueKey, sessionID, wo
 func (r *Run) SetAgentSession(ctx context.Context, key domain.IssueKey, agentSession string, now time.Time) error {
 	return r.exec(ctx, key, `UPDATE run SET agent_session = ?, updated_at = ? WHERE issue_key = ?`,
 		agentSession, formatTime(now), key)
+}
+
+// SetProvider stores the OpenCode provider of the run.
+func (r *Run) SetProvider(ctx context.Context, key domain.IssueKey, provider string, now time.Time) error {
+	return r.exec(ctx, key, `UPDATE run SET provider = ?, updated_at = ? WHERE issue_key = ?`, provider, formatTime(now), key)
 }
 
 func (r *Run) SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error {
@@ -497,7 +502,7 @@ func scanRun(row rowScanner) (domain.Run, error) {
 	var createdAt, pausedPIDs string
 	err := row.Scan(&run.IssueKey, &run.Product, &run.ChannelID, &run.RequestTS, &run.ThreadTS, &run.CardTS, &run.SessionID,
 		&run.AgentSession, &run.WorktreeBase,&run.Phase, &run.PreviousPhase, &lastPostAt, &endedAt, &createdAt,
-		&run.Pause, &run.PauseHit, &pausedPIDs, &run.Priority, &issueCreatedAt)
+		&run.Pause, &run.PauseHit, &pausedPIDs, &run.Priority, &issueCreatedAt, &run.Provider)
 	if err != nil {
 		return domain.Run{}, err
 	}

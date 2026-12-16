@@ -30,11 +30,22 @@ sessions() { # <agterm workspace> <live|ended>: the ids of its `auto main` sessi
 }
 
 start_session() { # <dir> <agterm workspace> <harness>
-  local command id
+  local command id provider flag=""
   case "$3" in
     claude) command="AUTOPILOT_HARNESS=claude claude /autopilot" ;;
-    # no permissions mode on a private server, as scripts/box-session.sh starts it (opencode.StartLine)
-    opencode) command="AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\\''{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}'\\'' autopilot opencode --prompt /autopilot" ;;
+    # no permissions mode on a private server, as scripts/box-session.sh starts it (opencode.StartLine), on the
+    # provider of the control room (opencode.Providers.Profile): a missing record is the owner's config, openai; an
+    # empty or invalid one starts nothing, so a control room never falls back to the owner's config
+    opencode)
+      provider=""
+      if [ -e "$1/.workspace/autopilot/provider" ]; then
+        provider="$(cat "$1/.workspace/autopilot/provider" 2>/dev/null || true)"
+        case "$provider" in
+          ""|*[!a-z0-9-]*) log "$2: the provider record is empty or invalid: run /autopilot from OpenCode again"; return ;;
+        esac
+      fi
+      case "$provider" in ""|openai) ;; *) flag=" --provider $provider" ;; esac
+      command="AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\\''{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}'\\'' autopilot opencode$flag --prompt /autopilot" ;;
     *) log "$2: unknown harness $3"; return ;;
   esac
   sessions "$2" ended | while read -r id; do agtermctl session close --target "$id" >/dev/null; done

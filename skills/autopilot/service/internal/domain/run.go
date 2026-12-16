@@ -34,6 +34,9 @@ type Run struct {
 	SessionID     string
 	// AgentSession is the Claude Code session of the run session, which a new run session resumes; empty in OpenCode.
 	AgentSession  string
+	// Provider is the OpenCode provider whose per-role models the run uses, kept from its first OpenCode start;
+	// empty before that and in Claude Code.
+	Provider      string
 	WorktreeBase  string
 	Phase         Phase
 	PreviousPhase Phase

@@ -19,6 +19,15 @@ harness of the box from either caller; a box on OpenCode stays there until `--ha
 `AUTOPILOT_HARNESS`, because agterm-server may omit foreground argv. An older server
 without that marker keeps the existing Claude Code default. An unsupported program fails.
 
+**Keep the caller's provider (MUST FOLLOW).** In OpenCode, autopilot also keeps the provider of the
+caller's model (`scripts/provider.sh`), here and in the box: the control room records it, and each run
+takes it at its first start and keeps it through every resume, restart and revive. Each session of the
+run starts on that provider's session and small model, and each subagent follows the provider of its
+parent session. The models of each role live in one table for every mode,
+`harness/opencode/provider-models.json` of this repository; the `openai` provider keeps the models of the
+owner's OpenCode config, and needs no table. A run on another provider checks its sign-in where it runs,
+and never falls back to another provider.
+
 **Autopilot is not the task flow (MUST FOLLOW).** Never load `sadensmol-task` or a
 `<workspace>-task` skill, never run their scripts or gates, and never use `.worktrees/`.
 Autopilot uses the same shared skills (planning, programming, review, git, GitHub), and

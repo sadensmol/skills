@@ -11,7 +11,7 @@ mkdir -p "$HOME/.ssh" "$HOME/.local/bin" "$HOME/.agents/skills/example/one" \
   "$work/ws/.workspace/autopilot" "$work/ws/.workspace/projects"
 export PATH="$work/bin:$PATH" AGTERMCTL=agtermctl AGTERM_SESSION_ID=caller \
   AGTERM_WINDOW_ID=window AGTERM_SOCKET="$work/socket" AGTERM_PANE=left
-unset AUTOPILOT_HARNESS AGTERM_PANE_ID
+unset AUTOPILOT_HARNESS AGTERM_PANE_ID OPENCODE_SESSION_ID
 cat > "$work/bin/agtermctl" <<'SH'
 #!/bin/bash
 case "$1 $2" in
@@ -43,6 +43,38 @@ echo '{"result":{"tree":{"workspaces":[{"sessions":[{"id":"caller"}]}]}}}' > "$w
 cp "$work/known-tree.json" "$work/tree.json"
 echo 'caller and pane detection: PASS'
 
+# provider.sh reads the model of the calling OpenCode session from the background service, without the password
+# of a private server; FAKE_SESSION_PROVIDER is the provider of the fake session
+cat > "$work/bin/opencode" <<'SH'
+#!/bin/bash
+[ -z "${OPENCODE_PASSWORD:-}" ] || { echo 'the password of a private server went to the service' >&2; exit 7; }
+[ "$1" = api ] || exit 9; shift
+# FAKE_NO_SERVICE: no background service answers; a standalone server still reads the store
+if [ "$1" = --standalone ]; then shift; elif [ -n "${FAKE_NO_SERVICE:-}" ]; then echo 'no service' >&2; exit 1; fi
+[ "$1" = GET ] || exit 9
+[ "$2" = "/api/session/$FAKE_SESSION_ID" ] || { echo '{"_tag":"SessionNotFoundError"}'; exit 1; }
+printf '{"data":{"id":"%s","agent":"main","model":{"id":"m","providerID":"%s","variant":"high"}}}\n' "$FAKE_SESSION_ID" "$FAKE_SESSION_PROVIDER"
+SH
+chmod +x "$work/bin/opencode"
+export FAKE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan
+[ "$(OPENCODE_SESSION_ID=ses_caller OPENCODE_PASSWORD=private bash "$here/provider.sh")" = google-ai-plan ]
+[ "$(FAKE_SESSION_PROVIDER=openai OPENCODE_SESSION_ID=ses_caller bash "$here/provider.sh")" = openai ]
+[ "$(FAKE_NO_SERVICE=1 OPENCODE_SESSION_ID=ses_caller bash "$here/provider.sh")" = google-ai-plan ]
+if bash "$here/provider.sh" >/dev/null 2>&1; then echo 'a caller without a session was given a provider' >&2; exit 1; fi
+if OPENCODE_SESSION_ID=ses_other bash "$here/provider.sh" >/dev/null 2>&1; then echo 'an unknown session was given a provider' >&2; exit 1; fi
+if OPENCODE_SESSION_ID='ses_x;rm' bash "$here/provider.sh" >/dev/null 2>&1; then echo 'a bad session id was used' >&2; exit 1; fi
+if FAKE_SESSION_PROVIDER="x'y" OPENCODE_SESSION_ID=ses_caller bash "$here/provider.sh" >/dev/null 2>&1; then
+  echo 'a provider with quotes was printed' >&2; exit 1
+fi
+# --record: a failed detection keeps the previous record; a detection replaces it, with no temp file left
+rec="$work/record/provider"; mkdir -p "$work/record"; echo google-ai-plan > "$rec"
+if bash "$here/provider.sh" --record "$rec" >/dev/null 2>&1; then echo 'a failed detection wrote the record' >&2; exit 1; fi
+[ "$(cat "$rec")" = google-ai-plan ] || { echo "a failed detection changed the record: $(cat "$rec")" >&2; exit 1; }
+FAKE_SESSION_PROVIDER=openai OPENCODE_SESSION_ID=ses_caller bash "$here/provider.sh" --record "$rec"
+[ "$(cat "$rec")" = openai ] || { echo "the detection did not replace the record" >&2; exit 1; }
+[ "$(ls "$work/record")" = provider ] || { echo "the record write left a temp file" >&2; exit 1; }
+echo 'caller provider detection: PASS'
+
 cat > "$work/bin/ssh" <<'SH'
 #!/bin/bash
 cmd="${!#}"
@@ -56,6 +88,7 @@ case "$cmd" in
     if [ -f "$FAKE_AUTOPILOT_TEST/box-tree.json" ]; then cat "$FAKE_AUTOPILOT_TEST/box-tree.json"
     else echo '{"result":{"tree":{"workspaces":[]}}}'; fi ;;
   'cat '*'/.workspace/autopilot/harness'*) echo "$FAKE_BOX_HARNESS" ;;
+  'cat '*'/.workspace/autopilot/provider'*) if [ -n "${FAKE_BOX_PROVIDER+set}" ]; then echo "$FAKE_BOX_PROVIDER"; else echo missing; fi ;;
   'bash -s -- '*) bash -c "$cmd" ;;
   'tar -C '*)
     mkdir -p "$FAKE_AUTOPILOT_TEST/payload"
@@ -137,3 +170,20 @@ grep -q '^harness: "opencode"$' "$work/ws/.workspace/autopilot/remote.yaml" || f
 echo 'the other harness switches: PASS'
 
 if (cd "$work/ws" && bash "$here/remote.sh" --harness vim) >/dev/null 2>&1; then fail 'an unknown harness was accepted'; fi
+
+# the box takes the provider of an OpenCode caller; a new provider is a switch, the same one a sync
+export FAKE_BOX_HARNESS=opencode
+OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan run_remote
+case "$(box_args)" in "switch example "*" opencode old-main google-ai-plan ") ;; *) fail "a Google caller did not switch an OpenAI box: $(box_args)" ;; esac
+FAKE_BOX_PROVIDER=google-ai-plan OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan run_remote
+case "$(box_args)" in "sync example "*" opencode old-main google-ai-plan ") ;; *) fail "the same provider is not a sync: $(box_args)" ;; esac
+FAKE_BOX_PROVIDER=google-ai-plan OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=openai run_remote
+case "$(box_args)" in "switch example "*" opencode old-main openai ") ;; *) fail "an OpenAI caller did not switch a Google box: $(box_args)" ;; esac
+OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=openai run_remote
+case "$(box_args)" in "sync example "*" opencode old-main openai ") ;; *) fail "an OpenAI caller switched a box from before the provider record: $(box_args)" ;; esac
+FAKE_BOX_PROVIDER=google-ai-plan run_remote
+case "$(box_args)" in "sync example "*" opencode old-main '' ") ;; *) fail "a caller outside OpenCode changed the provider of the box: $(box_args)" ;; esac
+FAKE_BOX_PROVIDER= OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=openai run_remote
+case "$(box_args)" in "switch example "*" opencode old-main openai ") ;; *) fail "an empty box record was read as openai: $(box_args)" ;; esac
+if (cd "$work/ws" && OPENCODE_SESSION_ID=ses_other bash "$here/remote.sh") >/dev/null 2>&1; then fail 'an OpenCode caller whose provider is unknown went on'; fi
+echo 'the box takes the provider of an OpenCode caller: PASS'

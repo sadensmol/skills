@@ -17,6 +17,12 @@ service moves every run to the new harness: a working run at once, from its run 
 waits for a person when a line arrives for it. The box records its choice in
 `.workspace/autopilot/harness`, and `remote.yaml` records it for this Mac.
 
+**The provider of the box.** An OpenCode caller gives an OpenCode box the provider of its own model
+(`scripts/provider.sh`, the caller's session): the box records it in `.workspace/autopilot/provider`,
+starts `auto main` on it, and every new run there takes it. Another caller keeps the box's provider. A new
+provider moves `auto main` as a new harness does (`autopilot switch`); a run keeps the provider it started on.
+Before it starts a control room on a provider other than the owner's config, the box checks that provider's sign-in.
+
 For OpenCode, the transfer uses `~/.agents/skills` and `~/.config/opencode`, including
 commands, agents, config, and standing instructions. It runs `harness/opencode/install.sh`
 and rewrites Mac paths. Skill sync uses those same locations and skips Claude plugins.

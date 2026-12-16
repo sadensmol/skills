@@ -90,3 +90,69 @@ func TestLines_TheShellPassesEveryWordUnchanged(t *testing.T) {
 		})
 	}
 }
+
+func TestProviders_EachProviderGetsItsLines(t *testing.T) {
+	providers, err := opencode.ReadProviders(repoTable)
+	require.NoError(t, err)
+	cases := map[string]struct {
+		provider      string
+		start, start0 string
+		resume        string
+	}{
+		"no provider record": {
+			start:  `AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='` + allowAllOverlay + `' autopilot opencode --prompt '/autopilot run ACM-7'`,
+			start0: `AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='` + allowAllOverlay + `' autopilot opencode --prompt /autopilot`,
+			resume: `AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='` + allowAllOverlay + `' autopilot opencode --session ses_old`,
+		},
+		"openai keeps the lines of today": {
+			provider: opencode.ProviderOpenAI,
+			start:    `AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='` + allowAllOverlay + `' autopilot opencode --prompt '/autopilot run ACM-7'`,
+			start0:   `AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='` + allowAllOverlay + `' autopilot opencode --prompt /autopilot`,
+			resume:   `AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='` + allowAllOverlay + `' autopilot opencode --session ses_old`,
+		},
+		"google": {
+			provider: google,
+			start:    `AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='` + allowAllOverlay + `' autopilot opencode --provider google-ai-plan --prompt '/autopilot run ACM-7'`,
+			start0:   `AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='` + allowAllOverlay + `' autopilot opencode --provider google-ai-plan --prompt /autopilot`,
+			resume:   `AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='` + allowAllOverlay + `' autopilot opencode --provider google-ai-plan --session ses_old`,
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			profile, err := providers.Profile(c.provider)
+
+			require.NoError(t, err)
+			require.Equal(t, c.start, opencode.StartLine(profile, "/autopilot run ACM-7"))
+			require.Equal(t, c.start0, opencode.StartLine(profile, "/autopilot"))
+			require.Equal(t, c.resume, opencode.ResumeLine(profile, "ses_old"))
+		})
+	}
+}
+
+func TestProviders_UnknownProviderFails(t *testing.T) {
+	providers, err := opencode.ReadProviders(repoTable)
+	require.NoError(t, err)
+
+	_, err = providers.Profile("anthropic")
+
+	require.EqualError(t, err, `autopilot has no models for the OpenCode provider "anthropic": use google-ai-plan or openai`)
+	require.Error(t, providers.Check("anthropic"))
+	require.NoError(t, providers.Check(opencode.ProviderOpenAI))
+	require.NoError(t, providers.Check(google))
+}
+
+func TestProviders_OpenAIKeepsTheOwnersConfig(t *testing.T) {
+	providers, err := opencode.ReadProviders(repoTable)
+	require.NoError(t, err)
+
+	for _, provider := range []string{"", opencode.ProviderOpenAI} {
+		profile, err := providers.Profile(provider)
+
+		require.NoError(t, err)
+		require.Equal(t, opencode.DefaultProfile(), profile, provider)
+	}
+	// no table at all: OpenAI still gets the lines of today
+	profile, err := opencode.Providers(nil).Profile(opencode.ProviderOpenAI)
+	require.NoError(t, err)
+	require.Equal(t, opencode.DefaultProfile(), profile)
+}

@@ -7,13 +7,14 @@
 #      its command: disk passphrase and sign-ins typed by the owner there, then the workspace, repos,
 #      skills, plugins and checks, then the caller's harness in that same session (`auto main`).
 #      When `auto main` already runs, a short `autopilot sync` session does the same without starting an agent, and
-#      `auto main` is attached instead. When it runs the other harness, an `autopilot switch` session prepares
-#      everything first, then stops that control room and becomes `auto main` on the new harness.
+#      `auto main` is attached instead. When it runs the other harness or provider, an `autopilot switch` session
+#      prepares everything first, then stops that control room and becomes `auto main` on the new harness.
 #   3. This script sends the data the box cannot read from the Mac (manifest, .workspace/, skills and
 #      commands that are not in a git repo, the router routes files) once the session reports `connected`.
 # A workspace has one remote, so it takes no host: the box comes from .workspace/autopilot/remote.yaml, else
 # from --alias, else from the one `# autopilot-remote` block of ~/.ssh/config, which remote setup writes.
 # The harness is --harness, else OpenCode when the caller is OpenCode or the box already uses it, else Claude Code.
+# An OpenCode caller of an OpenCode box gives the box its provider (provider.sh); another caller keeps the box's.
 # --force moves .workspace/ in again (the box keeps a backup). Last line: `AUTO_MAIN=<local session id>`.
 set -euo pipefail
 
@@ -65,6 +66,10 @@ if [ -f "$remote_file" ]; then
   if [ -z "$harness" ] && [ "$(yaml_value harness)" = opencode ]; then harness=opencode; fi
 fi
 [ -n "$harness" ] || harness="$(bash "$here/harness.sh")" || exit 1
+provider=""
+if [ "$harness" = opencode ] && [ -n "${OPENCODE_SESSION_ID:-}" ]; then
+  provider="$(bash "$here/provider.sh")" || exit 1
+fi
 agent_home="$HOME/.claude" skills_source="$HOME/.claude/skills"
 if [ "$harness" = opencode ]; then
   agent_home="$HOME/.config/opencode" skills_source="$HOME/.agents/skills"
@@ -350,21 +355,27 @@ for old in $(B "$bctl tree --json" | jq -r --arg ws "$ws" --arg n "$failed_name"
   B "$bctl session close --target $old" >/dev/null 2>&1 || true
 done
 main_id="$(box_session_id "auto main")"
+# the box keeps its provider when this caller gives none; a box from before the provider record runs on openai. An
+# empty record is a failed detection: a caller with a provider replaces it, and box-session.sh refuses it otherwise.
+box_provider="$(B "cat '$dest/.workspace/autopilot/provider' 2>/dev/null || echo missing")"
+case "$box_provider" in missing) box_provider=openai ;; "") box_provider=broken ;; esac
+same_provider=1
+[ "$harness" != opencode ] || [ -z "$provider" ] || [ "$box_provider" = "$provider" ] || same_provider=0
 if [ -z "$main_id" ]; then
   mode=main name="auto main"
-elif [ "$(B "cat '$dest/.workspace/autopilot/harness' 2>/dev/null || echo claude")" = "$harness" ]; then
+elif [ "$(B "cat '$dest/.workspace/autopilot/harness' 2>/dev/null || echo claude")" = "$harness" ] && [ "$same_provider" = 1 ]; then
   mode=sync name="autopilot sync"
 else
   mode=switch name="autopilot switch"
-  echo "   auto main moves to $harness"
+  echo "   auto main moves to $harness${provider:+ on $provider}"
 fi
 token="$(openssl rand -hex 8)"  # pragma: allowlist secret
 b64="$(base64 < "$here/box-session.sh" | tr -d '\n')"
 echo "== box session \"$name\": the owner answers its prompts (disk passphrase, sign-ins) there"
 # shellcheck disable=SC2016
-rid="$(B "bash -s -- $(printf '%q ' "$b64" "$ws" "$name" "$mode" "$token" "$size" "$harness" "$main_id")" <<'EOS' | jq -r '.result.id'
-b64="$1" ws="$2" name="$3" mode="$4" token="$5" size="${6:-}" harness="$7" old_main="${8:-}"
-cmd="bash -c \"\$(printf %s $b64 | base64 -d)\" box-session $(printf '%q ' "$mode" "$ws" "$token" "$size" "$harness" "$old_main")"
+rid="$(B "bash -s -- $(printf '%q ' "$b64" "$ws" "$name" "$mode" "$token" "$size" "$harness" "$main_id" "$provider")" <<'EOS' | jq -r '.result.id'
+b64="$1" ws="$2" name="$3" mode="$4" token="$5" size="${6:-}" harness="$7" old_main="${8:-}" provider="${9:-}"
+cmd="bash -c \"\$(printf %s $b64 | base64 -d)\" box-session $(printf '%q ' "$mode" "$ws" "$token" "$size" "$harness" "$old_main" "$provider")"
 "$HOME/.local/bin/agtermctl" session new --workspace-name "$ws" --create-workspace --cwd "$HOME" --name "$name" \
   --no-select --json --command "zsh -lc $(printf %q "$cmd")"
 EOS

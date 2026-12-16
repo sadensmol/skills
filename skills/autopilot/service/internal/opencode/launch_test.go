@@ -3,11 +3,13 @@ package opencode_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -42,6 +44,10 @@ type fakeServer struct {
 	promptReply      int
 	commandReply     int
 	deleteReply      int
+	// notSignedIn makes the sign-in check of the machine fail
+	notSignedIn bool
+	// noTable makes the per-role model table unreadable
+	noTable bool
 
 	mu       sync.Mutex
 	requests []request
@@ -138,6 +144,8 @@ type launch struct {
 	argv      []string
 	execEnv   []string
 	lease     *os.File
+	// signedIn holds the providers whose sign-in the launch checked
+	signedIn []string
 }
 
 func run(t *testing.T, fake *fakeServer, d opencode.LaunchData) (*launch, error) {
@@ -162,6 +170,19 @@ func run(t *testing.T, fake *fakeServer, d opencode.LaunchData) (*launch, error)
 		Client:   server.Client(),
 		Poll:     time.Millisecond,
 		LoadWait: 500 * time.Millisecond,
+		SignedIn: func(_ context.Context, provider string) error {
+			got.signedIn = append(got.signedIn, provider)
+			if fake.notSignedIn {
+				return fmt.Errorf("OpenCode is not signed in to %s here", provider)
+			}
+			return nil
+		},
+		Providers: func() (opencode.Providers, error) {
+			if fake.noTable {
+				return nil, errors.New("the per-role model table is missing")
+			}
+			return opencode.ReadProviders(repoTable)
+		},
 	}
 	return got, l.Launch(t.Context(), d)
 }
@@ -417,6 +438,151 @@ func TestLaunch_NeedsEitherAPromptOrASession(t *testing.T) {
 
 			require.Error(t, err)
 			require.Nil(t, got.serverEnv)
+		})
+	}
+}
+
+const google = "google-ai-plan"
+
+// repoTable is the one per-role model table of the skills repository.
+var repoTable = filepath.Join("..", "..", "..", "..", "..", "harness", "opencode", "provider-models.json")
+
+// wantOverlay is the allow-all overlay with the default and the small model of the table entry of provider, read
+// with no code of the package; agents get no entry.
+func wantOverlay(t *testing.T, provider string) string {
+	t.Helper()
+	data, err := os.ReadFile(repoTable)
+	require.NoError(t, err)
+	var table map[string]struct {
+		ProviderID string `json:"providerID"`
+		Model      string `json:"model"`
+		SmallModel string `json:"small_model"`
+	}
+	require.NoError(t, json.Unmarshal(data, &table))
+	for _, e := range table {
+		if e.ProviderID != provider {
+			continue
+		}
+		want, err := json.Marshal(map[string]any{
+			"permissions": []map[string]string{{"action": "*", "resource": "*", "effect": "allow"}},
+			"model":       e.Model,
+			"small_model": e.SmallModel,
+		})
+		require.NoError(t, err)
+		return string(want)
+	}
+	t.Fatalf("the table has no entry for %s", provider)
+	return ""
+}
+
+func TestReadProviders_RefusesAnInvalidEntry(t *testing.T) {
+	cases := map[string]struct{ table, want string }{
+		"no models":            {table: `{"x":{"providerID":"x"}}`, want: "entry x needs providerID, and model or inherit"},
+		"another inherits":     {table: `{"x":{"providerID":"x","inherit":true}}`, want: "entry x: only openai inherits the owner's config"},
+		"openai does not":      {table: `{"openai":{"providerID":"openai","model":"openai/m"}}`, want: "entry openai: only openai inherits the owner's config"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "provider-models.json")
+			require.NoError(t, os.WriteFile(path, []byte(c.table), 0o600))
+
+			_, err := opencode.ReadProviders(path)
+
+			require.ErrorContains(t, err, c.want)
+		})
+	}
+}
+
+func TestLoadProviders_ReadsTheFileOfTheEnvironment(t *testing.T) {
+	t.Setenv(opencode.ProvidersEnv, repoTable)
+
+	providers, err := opencode.LoadProviders()
+
+	require.NoError(t, err)
+	require.NoError(t, providers.Check(google))
+}
+
+func TestLaunch_GoogleProvider_RunsEveryRoleOnItsGoogleModel(t *testing.T) {
+	fake := &fakeServer{t: t, defaultAgents: []string{"main"}, agents: []string{"main"}, commands: []string{"autopilot"}}
+
+	got, err := run(t, fake, opencode.LaunchData{Provider: google, Prompt: runPrompt})
+
+	require.NoError(t, err)
+	require.Equal(t, []string{google}, got.signedIn)
+	calls := fake.calls()
+	require.Equal(t, "POST /api/session", fmt.Sprintf("%s %s", calls[3].Method, calls[3].Path))
+	require.JSONEq(t, `{"agent":"main","model":{"providerID":"google-ai-plan","id":"gemini-4-neon","variant":"high"},"location":{"directory":"/work/runs/ACM-7"}}`, calls[3].Body)
+	overlay, _ := envValue(got.execEnv, "OPENCODE_CONFIG_CONTENT")
+	require.JSONEq(t, wantOverlay(t, google), overlay)
+	serverOverlay, _ := envValue(got.serverEnv, "OPENCODE_CONFIG_CONTENT")
+	require.JSONEq(t, wantOverlay(t, google), serverOverlay)
+	overlays := 0
+	for _, e := range got.execEnv {
+		if strings.HasPrefix(e, "OPENCODE_CONFIG_CONTENT=") {
+			overlays++
+		}
+	}
+	require.Equal(t, 1, overlays)
+}
+
+func TestLaunch_GoogleProvider_ExplicitModelWins(t *testing.T) {
+	fake := &fakeServer{t: t, agents: []string{"main"}, commands: []string{"autopilot"}}
+
+	_, err := run(t, fake, opencode.LaunchData{Provider: google, Agent: "main", Model: "google-ai-plan/gemini-3.5-flash-lite#low", Prompt: runPrompt})
+
+	require.NoError(t, err)
+	require.JSONEq(t, `{"agent":"main","model":{"providerID":"google-ai-plan","id":"gemini-3.5-flash-lite","variant":"low"},"location":{"directory":"/work/runs/ACM-7"}}`, fake.calls()[2].Body)
+}
+
+func TestLaunch_GoogleProvider_ResumeKeepsTheSessionModelAndGetsTheOverlay(t *testing.T) {
+	fake := &fakeServer{t: t}
+
+	got, err := run(t, fake, opencode.LaunchData{Provider: google, Session: "ses_old"})
+
+	require.NoError(t, err)
+	require.Empty(t, fake.calls())
+	require.Equal(t, []string{"--auto", "--session", "ses_old"}, got.argv[3:])
+	overlay, _ := envValue(got.execEnv, "OPENCODE_CONFIG_CONTENT")
+	require.JSONEq(t, wantOverlay(t, google), overlay)
+	require.Equal(t, []string{google}, got.signedIn)
+}
+
+func TestLaunch_OpenAIProvider_KeepsTheOwnersConfig(t *testing.T) {
+	// the owner's config needs no table: an unreadable one changes nothing
+	for name, provider := range map[string]string{"no provider": "", "openai": opencode.ProviderOpenAI} {
+		t.Run(name, func(t *testing.T) {
+			fake := &fakeServer{t: t, defaultAgents: []string{"main"}, agents: []string{"main"}, commands: []string{"autopilot"}, noTable: true}
+
+			got, err := run(t, fake, opencode.LaunchData{Provider: provider, Prompt: runPrompt})
+
+			require.NoError(t, err)
+			require.Empty(t, got.signedIn)
+			require.JSONEq(t, `{"agent":"main","location":{"directory":"/work/runs/ACM-7"}}`, fake.calls()[3].Body)
+			overlay, _ := envValue(got.execEnv, "OPENCODE_CONFIG_CONTENT")
+			require.Equal(t, opencode.AllowAll, overlay)
+		})
+	}
+}
+
+func TestLaunch_ProviderFailuresStartNoServer(t *testing.T) {
+	cases := map[string]struct {
+		fake     *fakeServer
+		provider string
+		want     string
+	}{
+		"not signed in":    {fake: &fakeServer{notSignedIn: true}, provider: google, want: "not signed in to google-ai-plan"},
+		"unknown provider": {fake: &fakeServer{}, provider: "anthropic", want: `no models for the OpenCode provider "anthropic": use google-ai-plan or openai`},
+		"no table":         {fake: &fakeServer{noTable: true}, provider: google, want: "the per-role model table is missing"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			c.fake.t = t
+
+			got, err := run(t, c.fake, opencode.LaunchData{Provider: c.provider, Prompt: runPrompt})
+
+			require.ErrorContains(t, err, c.want)
+			require.Nil(t, got.serverEnv)
+			require.Nil(t, got.argv)
 		})
 	}
 }

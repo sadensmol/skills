@@ -98,3 +98,27 @@ AUTOPILOT_HARNESS=opencode \
 Layout: the input box is the `┃` column above the bar `╹▀▀▀…`; its last line is the prompt bar
 `<Agent> auto · <Model> <Provider> · <variant>`. Session tabs are the first line, a side panel
 (title, context, MCP) is on the right. A draft is cleared with ctrl-U; `/compact` + Enter compacts.
+
+## The caller's provider (P1)
+
+Measured on 2.5.1 with a Google and an OpenAI sign-in; the probe sessions were deleted.
+
+- Detection: the shell of every OpenCode session has `OPENCODE_SESSION_ID`. `opencode api GET
+  /api/session/<id>` on the background service returns `{data:{agent, model:{id, providerID, variant}}}`;
+  `.data.model.providerID` is the provider (`openai`, `google-ai-plan`). It also answers for a session of a
+  private server, because both use one session store; the private server's `OPENCODE_PASSWORD` must not go
+  along (`scripts/provider.sh` unsets it). Every one of the 40 most recent sessions in the store had a model.
+- Overlay: `OPENCODE_CONFIG_CONTENT` is a separate config document. Its `agents.<name>.model`
+  `provider/model#variant` becomes `{providerID, model, variant}` and wins over the owner's `agent` (v1)
+  entry of the same name; its top-level `model` sets the default. `small_model` accepts `#variant`: OpenCode
+  turns it into `agents.title.model` `{providerID, model, variant:"low"}`.
+- `GET /api/agent` of a private server, owner config vs. owner config + the Google overlay of
+  `harness/opencode/provider-models.json` (and the same with the allow-all rule on both sides): every agent of
+  the owner's config changes only `model`; `mode`, `hidden`, `description`, the hash of `system` (the prompt)
+  and the hash of `permissions` stay. A table agent that the config does not define appears as a new agent:
+  `review` became a visible `primary` agent with no prompt. Autopilot sets only `model` and `small_model`; a
+  subagent follows the provider of its parent session through the provider-follow plugin.
+- Live run (local, Google): `autopilot opencode --provider google-ai-plan --prompt '/<probe command> 5K'` in a
+  scratch folder. `provider.sh` inside the run printed `google-ai-plan`. Stored models: the run session
+  `main` `{"id":"gemini-4-neon","providerID":"google-ai-plan","variant":"high"}`, its child `runner`
+  `{"id":"gemini-3.5-flash-lite","providerID":"google-ai-plan","variant":"low"}`, both `succeeded`.

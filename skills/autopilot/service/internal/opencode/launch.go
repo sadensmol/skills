@@ -33,6 +33,9 @@ type LaunchData struct {
 	Model   string
 	Prompt  string
 	Session string
+	// Provider starts the pane on a provider of the table: its session model for a new session when Model is empty,
+	// and its session and small model in the overlay; empty or openai keeps the owner's config.
+	Provider string
 }
 
 // Server is a private OpenCode server that lives while its lease is open.
@@ -59,6 +62,10 @@ type Launcher struct {
 	Poll   time.Duration
 	// LoadWait bounds the wait for the server to load the agent and the command of the session.
 	LoadWait time.Duration
+	// SignedIn fails when OpenCode on this machine has no sign-in for a provider.
+	SignedIn func(ctx context.Context, provider string) error
+	// Providers reads the per-role model table.
+	Providers func() (Providers, error)
 }
 
 // Launch runs the pane until the terminal takes over; it stops the server when it fails before that.
@@ -71,9 +78,16 @@ func (l Launcher) Launch(ctx context.Context, d LaunchData) error {
 		return fmt.Errorf("cannot make the server password: %w", err)
 	}
 	password := base64.RawURLEncoding.EncodeToString(key)
+	inherited := l.Env
+	if d.Provider != "" && d.Provider != ProviderOpenAI {
+		var err error
+		if inherited, err = l.withProvider(ctx, &d); err != nil {
+			return err
+		}
+	}
 	// the terminal gets this environment through execve, which keeps duplicates: an inherited value must go
 	var env []string
-	for _, e := range l.Env {
+	for _, e := range inherited {
 		if !strings.HasPrefix(e, "OPENCODE_PASSWORD=") && !strings.HasPrefix(e, fmt.Sprintf("%s=", PromptEnv)) {
 			env = append(env, e)
 		}
@@ -98,6 +112,43 @@ func (l Launcher) Launch(ctx context.Context, d LaunchData) error {
 		return fmt.Errorf("cannot start the OpenCode terminal: %w", err)
 	}
 	return nil
+}
+
+// withProvider checks the sign-in of the provider where the pane runs, picks its main model for a new session, and
+// returns the environment whose config overlay holds the provider's per-role models.
+func (l Launcher) withProvider(ctx context.Context, d *LaunchData) ([]string, error) {
+	providers, err := l.Providers()
+	if err != nil {
+		return nil, err
+	}
+	models, err := providers.models(d.Provider)
+	if err != nil {
+		return nil, err
+	}
+	if models.Inherit {
+		return l.Env, nil
+	}
+	if err := l.SignedIn(ctx, d.Provider); err != nil {
+		return nil, err
+	}
+	if d.Session == "" && d.Model == "" {
+		d.Model = models.Model
+	}
+	const overlayKey = "OPENCODE_CONFIG_CONTENT="
+	var base string
+	env := make([]string, 0, len(l.Env)+1)
+	for _, e := range l.Env {
+		if value, ok := strings.CutPrefix(e, overlayKey); ok {
+			base = value
+			continue
+		}
+		env = append(env, e)
+	}
+	overlay, err := models.overlay(base)
+	if err != nil {
+		return nil, err
+	}
+	return append(env, fmt.Sprintf("%s%s", overlayKey, overlay)), nil
 }
 
 // ready returns the session that the terminal opens. A new session is made once the server has loaded its agent and

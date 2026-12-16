@@ -13,10 +13,21 @@ for dir in "$HOME"/workspaces/*/; do
   ws="$(jq -r '.agterm_workspace // empty' "$dir/.workspace/settings.json" 2>/dev/null || true)"
   [ -n "$ws" ] || ws="$(basename "$dir")"
   harness="$(cat "$dir/.workspace/autopilot/harness" 2>/dev/null || echo claude)"
+  provider="" flag="" record="$dir/.workspace/autopilot/provider"
   case "$harness" in
     claude) command="AUTOPILOT_HARNESS=claude claude /autopilot" ;;
-    # no permissions mode on a private server, as scripts/box-session.sh starts it (opencode.StartLine)
-    opencode) command="AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\''{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}'\'' autopilot opencode --prompt /autopilot" ;;
+    # no permissions mode on a private server, as scripts/box-session.sh starts it (opencode.StartLine), on the
+    # provider of the control room (opencode.Providers.Profile): a missing record is the owner's config, openai; an
+    # empty or invalid one starts nothing, so a control room never falls back to the owner's config
+    opencode)
+      if [ -e "$record" ]; then
+        provider="$(cat "$record" 2>/dev/null || true)"
+        case "$provider" in
+          ""|*[!a-z0-9-]*) echo "$ws: invalid autopilot provider: the record is empty or invalid" >&2; exit 1 ;;
+        esac
+      fi
+      case "$provider" in ""|openai) ;; *) flag=" --provider $provider" ;; esac
+      command="AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\''{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}'\'' autopilot opencode$flag --prompt /autopilot" ;;
     *) echo "$ws: invalid autopilot harness" >&2; exit 1 ;;
   esac
   tree="$("$ctl" tree --json)"

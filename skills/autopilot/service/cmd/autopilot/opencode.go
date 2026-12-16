@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,6 +24,38 @@ const (
 	openCodeLoadWait       = 2 * time.Minute
 )
 
+// providerFile holds the OpenCode provider of the control room, in the settings folder; the control room's start
+// writes it from the provider of its caller.
+const providerFile = "provider"
+
+// controlProvider is the OpenCode provider of the control room; empty when the control room has no record, which is
+// the owner's config. An empty record is a failed detection: it fails, and never reads as the owner's config.
+func controlProvider(settingsDir string) (string, error) {
+	path := filepath.Join(settingsDir, providerFile)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("cannot read %s: %w", path, err)
+	}
+	provider := strings.TrimSpace(string(data))
+	if provider == "" {
+		return "", fmt.Errorf("the provider record %s is empty: start the control room from OpenCode again", path)
+	}
+	if provider == opencode.ProviderOpenAI {
+		return provider, nil
+	}
+	providers, err := opencode.LoadProviders()
+	if err != nil {
+		return "", err
+	}
+	if err := providers.Check(provider); err != nil {
+		return "", fmt.Errorf("%s: %w", path, err)
+	}
+	return provider, nil
+}
+
 // openCodeLauncher is the launcher of `autopilot opencode`; tests replace its server and its terminal.
 var openCodeLauncher = func(dir string) opencode.Launcher {
 	return opencode.Launcher{
@@ -31,6 +66,8 @@ var openCodeLauncher = func(dir string) opencode.Launcher {
 		Client:      &http.Client{Timeout: openCodeRequestTimeout},
 		Poll:        openCodeLoadPoll,
 		LoadWait:    openCodeLoadWait,
+		SignedIn:    opencode.SignedIn,
+		Providers:   opencode.LoadProviders,
 	}
 }
 
@@ -44,11 +81,12 @@ func openCode(args []string, stderr io.Writer) int {
 	fs.StringVar(&d.Model, "model", "", "model of a new session, provider/model#variant (default: the model of the agent)")
 	fs.StringVar(&d.Prompt, "prompt", "", "first prompt of a new session")
 	fs.StringVar(&d.Session, "session", "", "existing session to open")
+	fs.StringVar(&d.Provider, "provider", "", "provider whose per-role models the session uses (default: the OpenCode config)")
 	if err := fs.Parse(args); err != nil {
 		return exitUsage
 	}
 	if fs.NArg() > 0 || (d.Prompt == "") == (d.Session == "") {
-		fmt.Fprintln(stderr, "usage: autopilot opencode [--agent A] [--model provider/model#variant] --prompt TEXT | --session ID")
+		fmt.Fprintln(stderr, "usage: autopilot opencode [--provider P] [--agent A] [--model provider/model#variant] --prompt TEXT | --session ID")
 		return exitUsage
 	}
 	cwd, err := os.Getwd()

@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -267,6 +268,15 @@ func (s *StartRunTestSuite) SetupTest() {
 	s.starter = s.newStarter()
 }
 
+// repoTable is the one per-role model table of the skills repository.
+var repoTable = func() string {
+	path, err := filepath.Abs(filepath.Join("..", "..", "..", "..", "harness", "opencode", "provider-models.json"))
+	if err != nil {
+		panic(err)
+	}
+	return path
+}()
+
 func (s *StartRunTestSuite) newStarterWith(change func(*usecase.RunStarterData)) *usecase.RunStarter {
 	return s.buildStarter(change)
 }
@@ -298,6 +308,7 @@ func (s *StartRunTestSuite) buildStarter(change func(*usecase.RunStarterData)) *
 		Background:       s.Ctx,
 		PollInterval:     time.Millisecond,
 		RealizedAttempts: 5,
+		Providers:        func() (opencode.Providers, error) { return opencode.ReadProviders(repoTable) },
 		DialogAttempts:   3,
 		ClaudeProjects:   s.projects,
 		NewID: func() string {
@@ -926,18 +937,28 @@ func (s *StartRunTestSuite) TestRevive_OpenCodeRunWithASession_ResumesItAndPutsT
 	s.Equal([]string{restartLine}, inboxLines(s.T(), s.base()))
 }
 
-func (s *StartRunTestSuite) TestStart_OpenCodeRunTakesTheProfileOfTheStarter() {
+func (s *StartRunTestSuite) TestStart_OpenCodeRunTakesTheProviderOfTheControlRoom() {
+	allowAll := `OPENCODE_CONFIG_CONTENT='\''{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'\''`
 	cases := map[string]struct {
-		profile opencode.Profile
-		want    string
+		control  string
+		want     string
+		stored   string
+		signedIn []string
 	}{
+		"no provider record": {
+			want:   `zsh -lic 'AUTOPILOT_HARNESS=opencode ` + allowAll + ` autopilot opencode --prompt '\''/autopilot run ACM-7'\'''`,
+			stored: "openai",
+		},
 		"openai": {
-			profile: opencode.Profile{Agent: "main", Model: "openai/gpt-6.1-sol#high"},
-			want:    `zsh -lic 'AUTOPILOT_HARNESS=opencode autopilot opencode --agent main --model '\''openai/gpt-6.1-sol#high'\'' --prompt '\''/autopilot run ACM-7'\'''`,
+			control: "openai",
+			want:    `zsh -lic 'AUTOPILOT_HARNESS=opencode ` + allowAll + ` autopilot opencode --prompt '\''/autopilot run ACM-7'\'''`,
+			stored:  "openai",
 		},
 		"google": {
-			profile: opencode.Profile{Agent: "main", Model: "google-ai-plan/gemini-3.5-flash-lite#low", Overlay: opencode.AllowAll},
-			want:    `zsh -lic 'AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\''{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'\'' autopilot opencode --agent main --model '\''google-ai-plan/gemini-3.5-flash-lite#low'\'' --prompt '\''/autopilot run ACM-7'\'''`,
+			control:  "google-ai-plan",
+			want:     `zsh -lic 'AUTOPILOT_HARNESS=opencode ` + allowAll + ` autopilot opencode --provider google-ai-plan --prompt '\''/autopilot run ACM-7'\'''`,
+			stored:   "google-ai-plan",
+			signedIn: []string{"google-ai-plan"},
 		},
 	}
 	for name, c := range cases {
@@ -948,15 +969,204 @@ func (s *StartRunTestSuite) TestStart_OpenCodeRunTakesTheProfileOfTheStarter() {
 			defer child.TearDownTest()
 			child.T().Setenv("AUTOPILOT_HARNESS", "opencode")
 			child.writeFake("tree.json", treeServerLive)
-			child.starter = child.newStarterWith(func(d *usecase.RunStarterData) { d.OpenCodeProfile = c.profile })
+			var signedIn []string
+			child.starter = child.newStarterWith(func(d *usecase.RunStarterData) {
+				d.ControlProvider = func() (string, error) { return c.control, nil }
+				d.SignedIn = func(_ context.Context, provider string) error {
+					signedIn = append(signedIn, provider)
+					return nil
+				}
+			})
 
 			child.Require().NoError(child.start())
 
 			news := child.callsOf("session", "new")
 			child.Require().Len(news, 1)
 			child.Equal(c.want, news[0][len(news[0])-1])
+			child.Equal(c.stored, child.stored().Provider)
+			child.Equal(c.signedIn, signedIn)
 		})
 	}
+}
+
+func (s *StartRunTestSuite) TestStart_ClaudeRunStoresNoProvider() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "claude")
+	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
+		d.SignedIn = func(context.Context, string) error { return errors.New("no sign-in check for Claude Code") }
+	})
+
+	s.Require().NoError(s.start())
+
+	news := s.callsOf("session", "new")
+	s.Require().Len(news, 1)
+	s.Equal(`zsh -lic 'claude --dangerously-skip-permissions --session-id `+agentSession1+` '\''/autopilot run ACM-7'\'''`, news[0][len(news[0])-1])
+	s.Empty(s.stored().Provider)
+}
+
+func (s *StartRunTestSuite) TestStart_GoogleRunWithoutTheSignInIsStuckAndStartsNoSession() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+	s.writeFake("tree.json", treeServerLive)
+	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
+		d.SignedIn = func(context.Context, string) error {
+			return errors.New("OpenCode is not signed in to google-ai-plan here")
+		}
+	})
+
+	err := s.start()
+
+	s.Require().ErrorContains(err, "not signed in to google-ai-plan")
+	s.Empty(s.callsOf("session", "new"))
+	s.assertStuck("not signed in to google-ai-plan")
+}
+
+func (s *StartRunTestSuite) TestStart_UnknownProviderOfTheControlRoomIsStuckAndNotStored() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+	s.writeFake("tree.json", treeServerLive)
+	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.ControlProvider = func() (string, error) { return "anthropic", nil }
+	})
+
+	err := s.start()
+
+	s.Require().ErrorContains(err, `no models for the OpenCode provider "anthropic"`)
+	s.Empty(s.callsOf("session", "new"))
+	s.Empty(s.stored().Provider)
+}
+
+func (s *StartRunTestSuite) TestStart_GoogleRunWithoutTheModelTableStartsNoSession() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+	s.writeFake("tree.json", treeServerLive)
+	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
+		d.SignedIn = func(context.Context, string) error { return nil }
+		d.Providers = func() (opencode.Providers, error) { return nil, errors.New("the per-role model table is missing") }
+	})
+
+	err := s.start()
+
+	s.Require().ErrorContains(err, "cannot read the per-role models of google-ai-plan: the per-role model table is missing")
+	s.Empty(s.callsOf("session", "new"))
+	s.Empty(s.stored().Provider)
+}
+
+func (s *StartRunTestSuite) TestStart_OpenAIRunNeedsNoModelTable() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+	s.writeFake("tree.json", treeServerLive)
+	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.ControlProvider = func() (string, error) { return "openai", nil }
+		d.Providers = func() (opencode.Providers, error) { return nil, errors.New("the per-role model table is missing") }
+	})
+
+	s.Require().NoError(s.start())
+
+	news := s.callsOf("session", "new")
+	s.Require().Len(news, 1)
+	s.Equal(`zsh -lic 'AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\''{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'\'' autopilot opencode --prompt '\''/autopilot run ACM-7'\'''`, news[0][len(news[0])-1])
+	s.Equal("openai", s.stored().Provider)
+}
+
+func (s *StartRunTestSuite) TestRevive_KeepsTheProviderOfTheRunWhenTheControlRoomChanged() {
+	allowAll := `OPENCODE_CONFIG_CONTENT='\''{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'\''`
+	cases := map[string]struct {
+		first, later string
+		resumed      string
+		want         string
+	}{
+		"google run, openai control room, fresh session": {
+			first: "google-ai-plan", later: "openai",
+			want: `zsh -lic 'AUTOPILOT_HARNESS=opencode ` + allowAll + ` autopilot opencode --provider google-ai-plan --prompt '\''/autopilot run ACM-7'\'''`,
+		},
+		"google run, openai control room, resumed session": {
+			first: "google-ai-plan", later: "openai", resumed: "ses_old",
+			want: `zsh -lic 'AUTOPILOT_HARNESS=opencode ` + allowAll + ` autopilot opencode --provider google-ai-plan --session ses_old'`,
+		},
+		"openai run, google control room, resumed session": {
+			first: "openai", later: "google-ai-plan", resumed: "ses_old",
+			want: `zsh -lic 'AUTOPILOT_HARNESS=opencode ` + allowAll + ` autopilot opencode --session ses_old'`,
+		},
+	}
+	for name, c := range cases {
+		s.Run(name, func() {
+			child := new(StartRunTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			child.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+			child.writeFake("tree.json", treeServerLive)
+			control := c.first
+			child.starter = child.newStarterWith(func(d *usecase.RunStarterData) {
+				d.ControlProvider = func() (string, error) { return control, nil }
+				d.SignedIn = func(context.Context, string) error { return nil }
+			})
+			child.Require().NoError(child.start())
+			control = c.later
+			child.openCode = c.resumed
+			child.writeFake("tree.json", strings.Replace(treeServerLive, `"id":"sess-1"`, `"id":"sess-2"`, 1))
+
+			revived, err := child.revive()
+
+			child.Require().NoError(err)
+			child.True(revived)
+			news := child.callsOf("session", "new")
+			child.Require().Len(news, 2)
+			child.Equal(c.want, news[1][len(news[1])-1])
+			child.Equal(c.first, child.stored().Provider)
+		})
+	}
+}
+
+func (s *StartRunTestSuite) TestRevive_OpenCodeRunFromBeforeTheProviderRecordKeepsTheOwnersConfig() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+	s.writeFake("tree.json", treeServerLive)
+	s.openCode = "ses_old"
+	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
+		d.SignedIn = func(context.Context, string) error { return nil }
+	})
+	s.Require().NoError(s.start())
+	s.Require().NoError(s.runs.SetProvider(s.Ctx, s.run.IssueKey, "", s.Clock.Now()))
+	s.writeFake("tree.json", strings.Replace(treeServerLive, `"id":"sess-1"`, `"id":"sess-2"`, 1))
+
+	revived, err := s.revive()
+
+	s.Require().NoError(err)
+	s.True(revived)
+	news := s.callsOf("session", "new")
+	s.Require().Len(news, 2)
+	s.Equal(`zsh -lic 'AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\''{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'\'' autopilot opencode --session ses_old'`, news[1][len(news[1])-1])
+	s.Equal("openai", s.stored().Provider)
+
+	// the conversation is lost later: the fresh session stays on the owner's config, not the Google control room
+	s.openCode = ""
+	s.writeFake("tree.json", strings.Replace(treeServerLive, `"id":"sess-1"`, `"id":"sess-3"`, 1))
+
+	revived, err = s.revive()
+
+	s.Require().NoError(err)
+	s.True(revived)
+	news = s.callsOf("session", "new")
+	s.Require().Len(news, 3)
+	s.Equal(`zsh -lic 'AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\''{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'\'' autopilot opencode --prompt '\''/autopilot run ACM-7'\'''`, news[2][len(news[2])-1])
+	s.Equal("openai", s.stored().Provider)
+}
+
+func (s *StartRunTestSuite) TestStart_EmptyProviderRecordOfTheControlRoomIsStuckAndNotOpenAI() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+	s.writeFake("tree.json", treeServerLive)
+	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.ControlProvider = func() (string, error) {
+			return "", errors.New("the provider record /settings/provider is empty: start the control room from OpenCode again")
+		}
+	})
+
+	err := s.start()
+
+	s.Require().ErrorContains(err, "cannot read the OpenCode provider of the control room: the provider record /settings/provider is empty")
+	s.Empty(s.callsOf("session", "new"))
+	s.Empty(s.stored().Provider)
+	s.assertStuck("is empty")
 }
 
 func (s *StartRunTestSuite) TestRevivePreservesTheStoredFixtureGenerationBranchForBothHarnesses() {

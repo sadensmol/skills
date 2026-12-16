@@ -1,5 +1,5 @@
 #!/bin/bash
-# box-session.sh MODE WORKSPACE TOKEN [SIZE] [HARNESS] [OLD_MAIN] — the box side of `/autopilot remote`. remote.sh sends this file
+# box-session.sh MODE WORKSPACE TOKEN [SIZE] [HARNESS] [OLD_MAIN] [PROVIDER] — the box side of `/autopilot remote`. remote.sh sends this file
 # as the command of a new agterm-server session in the box, so it is never stored there, and the owner
 # watches and answers it in that session.
 #   1. Open the encrypted disk (the owner types the passphrase; SIZE for a new disk) and link the logins
@@ -9,13 +9,17 @@
 #      run the skills repo's harness settings installer,
 #      rewrite Mac paths, check the settings and the secret keys (names only), trust the folder.
 #   4. MODE main: run the harness in the workspace folder, in this session. MODE sync: end. MODE switch: stop
-#      the control room OLD_MAIN, which runs the other harness, then go on as MODE main.
+#      the control room OLD_MAIN, which runs the other harness or provider, then go on as MODE main.
+# PROVIDER is the OpenCode provider of the caller; the box keeps it for the control room and every new run, and
+# keeps its stored one when PROVIDER is empty.
 # ~/.autopilot-remote-TOKEN (outside the disk, so it works before the disk opens) tells the Mac the stage:
 # connected, done or failed. On a failure the session keeps a shell open, so the owner reads what is NOT READY.
 set -uo pipefail
 
 mode="${1:?mode}" ws="${2:?workspace}" token="${3:?token}" size="${4:-}" harness="${5:-claude}" old_main="${6:-}"  # pragma: allowlist secret
+run_provider="${7:-}"
 case "$harness" in claude|opencode) ;; *) echo "box: invalid harness" >&2; exit 1 ;; esac
+case "$run_provider" in *[!a-z0-9-]*) echo "box: invalid provider" >&2; exit 1 ;; esac
 export AUTOPILOT_HARNESS="$harness"
 dest="$HOME/workspaces/$ws"
 status="$HOME/.autopilot-remote-$token"
@@ -67,12 +71,54 @@ opencode_signed_in() {
   opencode auth list --format json 2>/dev/null \
     | jq -e --arg p "${1:-}" 'any(.[]; ($p == "" or .id == $p) and ((.connections // []) | length > 0))' >/dev/null 2>&1
 }
-# quote_question_ready DIR CONFIG...: a config names the quote-question plugin and the server of DIR lists it
+# quote_question_ready DIR CONFIG...: a config names the quote-question plugin and the server of DIR lists it. The
+# config watcher of the location loads a changed config in about a second; no reload call, since a reload rebuilds
+# every location of the shared server and cancels its pending permissions and forms.
 quote_question_ready() {
-  local dir="$1"; shift
+  local dir="$1" i; shift
   jq -e '((.plugins // []) + (.plugin // [])) | any(.[]; type == "string" and endswith("/quote-question"))' "$@" >/dev/null 2>&1 \
-    && (cd "$dir" && opencode api POST /api/location/reload >/dev/null 2>&1 || true
-        opencode api GET /api/plugin 2>/dev/null | jq -e 'any(.data[]?; .id == "quote-question")' >/dev/null 2>&1)
+    || return 1
+  for i in $(seq "${QUOTE_QUESTION_POLLS:-10}"); do
+    (cd "$dir" && opencode api GET /api/plugin 2>/dev/null | jq -e 'any(.data[]?; .id == "quote-question")' >/dev/null 2>&1) && return 0
+    [ "$i" = "${QUOTE_QUESTION_POLLS:-10}" ] || sleep 0.5
+  done
+  return 1
+}
+# control_room_line PROVIDER: the shell line of the OpenCode control room, as opencode.StartLine builds it: no
+# permissions mode on a private server, on the models of PROVIDER; openai keeps the owner's config, the one provider
+# that inherits it (the Go table loader refuses any other)
+control_room_line() {
+  local flag=""
+  case "${1:-}" in
+    ""|openai) ;;
+    *[!a-z0-9-]*) echo "box: invalid provider" >&2; return 1 ;;
+    *) flag=" --provider $1" ;;
+  esac
+  printf '%s' "AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}' autopilot opencode$flag --prompt /autopilot"
+}
+# provider_record FILE: the provider of the control room; nothing when FILE is missing (a control room from before
+# the record, on the owner's config). An empty or invalid record fails: it never falls back to the owner's config.
+provider_record() {
+  [ -e "$1" ] || return 0
+  local p
+  p="$(cat "$1")" || return 1
+  case "$p" in
+    ""|*[!a-z0-9-]*) echo "the provider record $1 is empty or invalid: run /autopilot remote from OpenCode again" >&2; return 1 ;;
+  esac
+  printf '%s\n' "$p"
+}
+# write_provider_record FILE PROVIDER: replaces the record at once, so no reader sees it half written
+write_provider_record() {
+  printf '%s\n' "$2" > "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"
+}
+# provider_switches OLD NEW: whether the control room moves to another provider; none is the owner's config, openai
+provider_switches() {
+  [ "${1:-openai}" != "${2:-openai}" ]
+}
+# signin_provider CONFIG ROOM: the provider that must be signed in, the default of the owner's config, or the
+# provider of the control room when it runs on another one
+signin_provider() {
+  case "${2:-}" in ""|openai) printf '%s' "${1:-}" ;; *) printf '%s' "$2" ;; esac
 }
 # --- end of the OpenCode 2 helpers ---
 
@@ -341,6 +387,12 @@ if [ "$harness" = opencode ]; then
   [ -f "$config" ] || config="$agent_home/opencode.json"
   # the provider of the default model; one that the config itself defines brings its own key
   provider="$(jq -r '(.model // "" | split("/")[0]) as $p | if .provider[$p]? then "" else $p // "" end' "$config" 2>/dev/null || true)"
+  # a control room on another provider than the owner's config runs every role there: that provider signs in
+  room_provider="$run_provider"
+  if [ -z "$room_provider" ]; then
+    room_provider="$(provider_record "$dest/.workspace/autopilot/provider")" || die "cannot read the provider of the control room"
+  fi
+  provider="$(signin_provider "$provider" "$room_provider")"
   if ! opencode_signed_in "$provider"; then
     echo "   OpenCode: pick a headless (device code) sign-in, a browser on your Mac cannot reach the box"
     opencode auth login ${provider:+"$provider"} \
@@ -382,8 +434,24 @@ rm -rf "$inc/copies" "$inc/copies.tar" "$inc/home"
 [ "$problems" = 0 ] || hold
 harness_file="$dest/.workspace/autopilot/harness"
 old_harness="$(cat "$harness_file" 2>/dev/null || echo claude)"
-if [ "$mode" != sync ] && [ "$old_harness" != "$harness" ]; then
-  echo "== stopping the service that runs on the other harness"
+provider_file="$dest/.workspace/autopilot/provider"
+# a caller that gives its provider repairs a broken record; without one, a broken record stops an OpenCode control
+# room. Claude Code does not read the record.
+old_provider=""
+if [ "$harness" = opencode ] && ! old_provider="$(provider_record "$provider_file")"; then
+  [ -n "$run_provider" ] || die "cannot read the provider of the control room"
+  old_provider=broken
+fi
+new_provider="${run_provider:-$old_provider}"
+provider_changed=0
+if [ "$harness" = opencode ] && provider_switches "$old_provider" "$new_provider"; then provider_changed=1; fi
+rm -f "$provider_file.before"
+[ ! -e "$provider_file" ] || cp -p "$provider_file" "$provider_file.before"
+if [ "$harness" = opencode ] && [ -n "$run_provider" ]; then
+  write_provider_record "$provider_file" "$run_provider" || die "cannot write the provider of the control room"
+fi
+if [ "$mode" != sync ] && { [ "$old_harness" != "$harness" ] || [ "$provider_changed" = 1 ]; }; then
+  echo "== stopping the service that runs on the other harness or provider"
   # first, so the watchdog brings everything back on the new harness
   printf '%s\n' "$harness" > "$harness_file"
   # by its command line: supervise.pid can be stale
@@ -392,9 +460,14 @@ if [ "$mode" != sync ] && [ "$old_harness" != "$harness" ]; then
   if runs_supervisor; then
     supervisor | xargs -r kill -TERM
     for _ in $(seq 60); do runs_supervisor || break; sleep 1; done
-    if runs_supervisor; then printf '%s\n' "$old_harness" > "$harness_file"; die "the service of the old control room did not stop"; fi
+    if runs_supervisor; then
+      printf '%s\n' "$old_harness" > "$harness_file"
+      if [ -e "$provider_file.before" ]; then mv -f "$provider_file.before" "$provider_file"; else rm -f "$provider_file"; fi
+      die "the service of the old control room did not stop"
+    fi
   fi
 fi
+rm -f "$provider_file.before"
 if [ "$mode" = switch ]; then
   ctl="$HOME/.local/bin/agtermctl"
   "$ctl" session close --target "$old_main" >/dev/null || die "cannot close the old control room $old_main"
@@ -410,14 +483,13 @@ if [ "$mode" = main ]; then
   if [ -f "$watch" ]; then bash "$watch" install || echo "   the watchdog did not start: $watch"; fi
   if [ "$harness" = opencode ]; then
     # `autopilot opencode` starts the control room, before the control room builds the binary: build it now when
-    # the box has none, or one that predates the verb
-    zsh -lc 'autopilot opencode 2>&1 | grep -q "usage: autopilot opencode" || { make -C "$1" build >/dev/null \
+    # the box has none, or one that predates the verb or its --provider
+    zsh -lc 'autopilot opencode 2>&1 | grep -q "usage: autopilot opencode \[--provider" || { make -C "$1" build >/dev/null \
       && mkdir -p "$HOME/.local/bin" && ln -sf "$1/bin/autopilot" "$HOME/.local/bin/autopilot"; }' zsh "$src" \
       || die "cannot build the autopilot binary in $src"
-    # no permissions mode, by the owner's decision: autopilot runs unattended, on a private server with this overlay
-    cd "$dest" && export AUTOPILOT_HARNESS=opencode \
-      OPENCODE_CONFIG_CONTENT='{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}' \
-      && exec zsh -lc 'autopilot opencode --prompt /autopilot'
+    # no permissions mode, by the owner's decision: autopilot runs unattended, on a private server with its overlay
+    line="$(control_room_line "$new_provider")" || die "cannot start the control room on $new_provider"
+    cd "$dest" && exec zsh -lc "$line"
   fi
   cd "$dest" && exec zsh -lc 'claude /autopilot'
 fi

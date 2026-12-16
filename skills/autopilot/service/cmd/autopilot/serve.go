@@ -34,6 +34,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/gh"
 	"github.com/sadensmol/autopilot/internal/git"
 	"github.com/sadensmol/autopilot/internal/linear"
+	"github.com/sadensmol/autopilot/internal/opencode"
 	"github.com/sadensmol/autopilot/internal/proc"
 	"github.com/sadensmol/autopilot/internal/repository"
 	"github.com/sadensmol/autopilot/internal/shell"
@@ -185,6 +186,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		ClaudeProjects:   claudeProjects(),
 		NewID:            uuid.NewString,
 		OpenCodeSession:  transcript.OpenCodeSession,
+		ControlProvider:  func() (string, error) { return controlProvider(settingsDir) },
+		SignedIn:         opencode.SignedIn,
 	})
 	defer func() {
 		// the watches end with starterCtx; a serve that fails earlier must stop them before the store closes

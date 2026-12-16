@@ -118,7 +118,9 @@ Google:
   succeeded/failed, `error` on failure), `compaction`, `agent-switched`, `model-switched`.
 - `opencode session export <id>` → `{info, messages}`; tool calls are items of an assistant
   message's `content` (`type:"tool"`, `name`, `state.input`, `state.metadata`, `time`).
-- `POST /api/location/reload` with the location header reloads a folder's config and plugins.
+- `POST /api/location/reload` rebuilds every location of the shared server, not one folder, and cancels its
+  pending permissions and forms: never call it. The config watcher of a location loads a changed config file in
+  about 0.7 s.
 - `GET /api/plugin` lists every plugin of the location (about 100 built-ins); a local one reads
   `{"id":…,"source":{"type":"local","path":…},"features":{"server":true},"state":{"status":"active"}}`.
   `opencode plugin list` printed `No plugins found` at the same time.
