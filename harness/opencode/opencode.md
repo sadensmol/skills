@@ -127,7 +127,7 @@ fault; never substitute an Autopilot agent or ask permission to use `general` in
 
 Autopilot roles use distinct `autopilot-*` agent ids from `agents/autopilot/`.
 Their mission protocol never applies to a task-flow planner.
-An autopilot run is one `opencode --auto` session. Its roles run as `subagent` children of that
+An autopilot run is one unattended session on a private server (`autopilot opencode`). Its roles run as `subagent` children of that
 session; pass the `sessionID` of a role to continue it. The rows under the session show the
 state of each item only: there is no Claude Code transcript to follow.
 The remote box installs OpenCode, uses its own provider login, and keeps the caller's harness.

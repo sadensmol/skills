@@ -15,7 +15,8 @@ for dir in "$HOME"/workspaces/*/; do
   harness="$(cat "$dir/.workspace/autopilot/harness" 2>/dev/null || echo claude)"
   case "$harness" in
     claude) command="AUTOPILOT_HARNESS=claude claude /autopilot" ;;
-    opencode) command="AUTOPILOT_HARNESS=opencode opencode --prompt /autopilot" ;;
+    # no permissions mode on a private server, as scripts/box-session.sh starts it (opencode.StartLine)
+    opencode) command="AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\''{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}'\'' autopilot opencode --prompt /autopilot" ;;
     *) echo "$ws: invalid autopilot harness" >&2; exit 1 ;;
   esac
   tree="$("$ctl" tree --json)"

@@ -24,7 +24,7 @@ type Activity struct {
 	OpenCodeDB     string
 }
 
-func (a Activity) Progress(ctx context.Context, dir, agent string) (Progress, error) {
+func (a Activity) Progress(ctx context.Context, dir, agent string) (progress Progress, err error) {
 	if agent != "" {
 		return a.claudeProgress(ctx, agent)
 	}
@@ -39,7 +39,7 @@ func (a Activity) Progress(ctx context.Context, dir, agent string) (Progress, er
 	if err != nil {
 		return Progress{}, fmt.Errorf("cannot open OpenCode activity: %w", err)
 	}
-	defer store.close()
+	defer func() { err = errors.Join(err, store.close()) }()
 	workers, err := openCodeWorkers(ctx, store, dir)
 	if err != nil {
 		return Progress{}, fmt.Errorf("cannot find the OpenCode workers: %w", err)
@@ -48,11 +48,15 @@ func (a Activity) Progress(ctx context.Context, dir, agent string) (Progress, er
 	if err != nil {
 		return Progress{}, fmt.Errorf("cannot read OpenCode worker activity: %w", err)
 	}
-	var progress Progress
 	for _, call := range calls {
 		command, _ := call.inputText("command")
 		path, _ := call.inputText("path")
-		if !workTool(call.Name, command, path) {
+		name, paths := call.Name, []string{path}
+		if call.Name == "patch" {
+			patch, _ := call.inputText("patchText")
+			name, paths = "edit", patchFiles(patch)
+		}
+		if !slices.ContainsFunc(paths, func(path string) bool { return workTool(name, command, path) }) {
 			continue
 		}
 		at := time.UnixMilli(call.Updated)
@@ -134,6 +138,19 @@ func openCodeWorkers(ctx context.Context, store openCodeStore, dir string) ([]st
 
 func shellTool(tool string) bool {
 	return tool == "bash" || tool == "Bash" || tool == "shell"
+}
+
+// patchFiles are the files that the file headers of an OpenCode patch name.
+func patchFiles(patch string) []string {
+	var files []string
+	for _, line := range strings.Split(patch, "\n") {
+		for _, header := range []string{"*** Add File: ", "*** Delete File: ", "*** Update File: ", "*** Move to: "} {
+			if file, ok := strings.CutPrefix(strings.TrimSpace(line), header); ok {
+				files = append(files, strings.TrimSpace(file))
+			}
+		}
+	}
+	return files
 }
 
 func workTool(tool, command, path string) bool {

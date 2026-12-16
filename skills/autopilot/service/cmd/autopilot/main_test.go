@@ -27,6 +27,8 @@ func TestRun_ExitCodes(t *testing.T) {
 		"serve":          {args: []string{"serve"}, want: exitUsage},
 		"supervise":      {args: []string{"supervise"}, want: exitUsage},
 		"check-products": {args: []string{"check-products"}, want: exitUsage},
+		"opencode":       {args: []string{"opencode"}, want: exitUsage},
+		"opencode both":  {args: []string{"opencode", "--prompt", "/autopilot", "--session", "ses_1"}, want: exitUsage},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {

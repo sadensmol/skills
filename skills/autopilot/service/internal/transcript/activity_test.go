@@ -174,6 +174,37 @@ func TestActivity_OpenCodeExcludesCrossRunDescendants(t *testing.T) {
 	require.False(t, progress.Busy)
 }
 
+func TestActivity_OpenCodeCountsPatchEditsOfWorkFiles(t *testing.T) {
+	// GPT models edit files only through the patch tool
+	for name, c := range map[string]struct {
+		patch string
+		work  bool
+	}{
+		"added file":        {patch: "*** Begin Patch\n*** Add File: internal/app.go\n+package app\n*** End Patch", work: true},
+		"updated file":      {patch: "*** Begin Patch\n*** Update File: run/status.json\n@@\n-a\n+b\n*** Update File: main.go\n@@\n-a\n+b\n*** End Patch", work: true},
+		"run file only":     {patch: "*** Begin Patch\n*** Update File: run/plan.json\n@@\n-a\n+b\n*** End Patch"},
+		"housekeeping only": {patch: "*** Begin Patch\n*** Add File: inbox.md\n+note\n*** End Patch"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			db, activity := activityStore(t)
+			base := t.TempDir()
+			tests.AddOpenCodeV2Session(t, db, tests.OpenCodeV2Session{ID: "coordinator", Directory: base, Created: 1})
+			addActivityTool(t, db, activityToolData{session: "coordinator", id: "patch", updated: 3000, tool: tests.OpenCodeV2ToolData{Name: "patch", Status: "completed", Input: map[string]any{"patchText": c.patch}}})
+
+			progress, err := activity.Progress(t.Context(), base, "")
+
+			require.NoError(t, err)
+			if c.work {
+				require.Equal(t, time.UnixMilli(3000), progress.At)
+			} else {
+				require.True(t, progress.At.IsZero())
+			}
+			require.False(t, progress.Busy)
+		})
+	}
+}
+
 func TestActivity_OpenCodeReadsTheRecordedShellCallOfAGoogleRun(t *testing.T) {
 	t.Parallel()
 	db, activity := activityStore(t)

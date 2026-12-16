@@ -18,6 +18,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/git"
 	"github.com/sadensmol/autopilot/internal/linear"
+	"github.com/sadensmol/autopilot/internal/opencode"
 	"github.com/sadensmol/autopilot/internal/slackpost"
 )
 
@@ -86,9 +87,6 @@ const (
 	maxSessionTitle = 50
 	// controlSession is the name of the control room session; run sessions sit right after it, at the top.
 	controlSession = "auto main"
-	// openCodeEnv gives an OpenCode run session background subagents, and with --auto the no permissions mode that Claude
-	// Code gets from its flag: it overrides every permission rule of the owner's OpenCode config.
-	openCodeEnv = `AUTOPILOT_HARNESS=opencode OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true OPENCODE_PERMISSION='{"*":"allow"}'`
 	stuckNote      = "%s is stuck: %s. Fix it, then reply `retry` in this thread; a restart of the service retries it too."
 	// restartLine tells a resumed or still living run session to go on from its run log.
 	restartLine = "autopilot restarted %s: continue the run"
@@ -179,6 +177,9 @@ type RunStarterData struct {
 	NewID func() string
 	// OpenCodeSession finds the newest OpenCode session of a folder, which a new run session resumes; empty when none.
 	OpenCodeSession func(ctx context.Context, dir string) (string, error)
+	// OpenCodeProfile is the agent, model and config overlay of a new OpenCode run session; the zero value is
+	// opencode.DefaultProfile.
+	OpenCodeProfile opencode.Profile
 }
 
 // RunStarter makes a run's worktrees and starts its session.
@@ -191,6 +192,9 @@ type RunStarter struct {
 
 func NewRunStarter(d RunStarterData) *RunStarter {
 	if d.Projects == nil { d.Projects = config.NewProjectStore(d.Registry) }
+	if d.OpenCodeProfile == (opencode.Profile{}) {
+		d.OpenCodeProfile = opencode.DefaultProfile()
+	}
 	return &RunStarter{d: d}
 }
 
@@ -297,9 +301,9 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	}
 	switch {
 	case resumed != "":
-		command = fmt.Sprintf("%s opencode --auto --session %s", openCodeEnv, resumed)
+		command = opencode.ResumeLine(s.d.OpenCodeProfile, resumed)
 	case harness == harnessOpenCode:
-		command = fmt.Sprintf("%s opencode --auto --prompt '/autopilot run %s'", openCodeEnv, run.IssueKey)
+		command = opencode.StartLine(s.d.OpenCodeProfile, fmt.Sprintf("/autopilot run %s", run.IssueKey))
 	case s.hasTranscript(ctx, run.AgentSession):
 		agentSession = run.AgentSession
 		command = fmt.Sprintf("claude --dangerously-skip-permissions --resume %s '%s'", agentSession, fmt.Sprintf(restartLine, run.IssueKey))
@@ -326,7 +330,7 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 		return fmt.Errorf("cannot set the session context: %w", err)
 	}
 	if resumed != "" {
-		// opencode ignores --prompt with --session, so the restart line goes through the inbox
+		// a resumed OpenCode session gets no prompt at its start, so the restart line goes through the inbox
 		run.WorktreeBase = base
 		if err := s.d.Inbox.Put(run, fmt.Sprintf(restartLine, run.IssueKey)); err != nil {
 			return err

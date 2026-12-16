@@ -409,9 +409,15 @@ if [ "$mode" = main ]; then
   watch="$(dirname "$src")/scripts/watch.sh"
   if [ -f "$watch" ]; then bash "$watch" install || echo "   the watchdog did not start: $watch"; fi
   if [ "$harness" = opencode ]; then
-    # no permissions mode, by the owner's decision: autopilot runs unattended
-    cd "$dest" && export OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true OPENCODE_PERMISSION='{"*":"allow"}' \
-      && exec zsh -lc 'opencode --auto --prompt /autopilot'
+    # `autopilot opencode` starts the control room, before the control room builds the binary: build it now when
+    # the box has none, or one that predates the verb
+    zsh -lc 'autopilot opencode 2>&1 | grep -q "usage: autopilot opencode" || { make -C "$1" build >/dev/null \
+      && mkdir -p "$HOME/.local/bin" && ln -sf "$1/bin/autopilot" "$HOME/.local/bin/autopilot"; }' zsh "$src" \
+      || die "cannot build the autopilot binary in $src"
+    # no permissions mode, by the owner's decision: autopilot runs unattended, on a private server with this overlay
+    cd "$dest" && export AUTOPILOT_HARNESS=opencode \
+      OPENCODE_CONFIG_CONTENT='{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}' \
+      && exec zsh -lc 'autopilot opencode --prompt /autopilot'
   fi
   cd "$dest" && exec zsh -lc 'claude /autopilot'
 fi

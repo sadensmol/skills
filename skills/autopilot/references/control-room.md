@@ -120,7 +120,9 @@ the watchdog starts it again; elsewhere do not restart it unless the owner says 
 At each start, `serve` checks every working run. A run whose session died or never got a
 terminal gets a new run session in its run base, with no step by the control room. The new
 session resumes the old conversation of its harness: in Claude Code the `agent_session` of the
-run, in OpenCode the newest session of the run base. A run session of another harness than this
+run, in OpenCode the newest session of the run base. An OpenCode run session runs `autopilot opencode`: a private
+server that ends with its pane, with the no permissions overlay. A new session gets its first prompt once that server
+has loaded the agent, and runs `/autopilot run <KEY>` as a command; a session whose first prompt fails is deleted. A run session of another harness than this
 control room is closed first, and its run goes on in this one. A working run whose session lives and shows its prompt gets the line `autopilot restarted
 <KEY>: continue the run` in its inbox. A session that shows a dialog gets nothing. A run that
 waits for a person (phase `pr` or `blocked`) gets its session only when a line for it arrives:

@@ -143,7 +143,7 @@ MERGED="$(jq \
    | reduce $servers[] as $name (.; .mcp[$name] = {
        type: "local", command: ["python3", ($repo + "/harness/opencode/workspace-mcp.py"), $name], enabled: true
      })' \
-  "$CONFIG")"
+  "$CONFIG" 2>/dev/null)" || { echo "could not merge $CONFIG (unexpected shape of a key this script edits) — merge by hand" >&2; exit 1; }
 
 # The status plugin: drop entries pointing into this repository's harness/ (an
 # earlier location), keep every other plugin, then append ours. A clone without
@@ -163,12 +163,46 @@ if [ -f "$PLUGIN/tui.js" ]; then
     '(.["$schema"] //= $schema)
      | (if has("plugins") then "plugins" elif has("plugin") then "plugin" else "plugins" end) as $key
      | .[$key] = (((.[$key] // []) | map(select((type == "string" and startswith($harness)) | not)))
-                  + [$plugin])')"
+                  + [$plugin])' 2>/dev/null)" || { echo "could not merge $CLI (unexpected shape of its plugin list) — merge by hand" >&2; exit 1; }
 fi
 
+# Never print a value of a key this script does not own: the config holds tokens (mcp
+# environment, provider options). Reports show only entries this script owns (its own
+# paths and plugin directories) and COUNT the rest. $OWN says what "ours" means.
+OWN='def own: type == "string" and (startswith($repo + "/harness/") or startswith("file://" + $repo + "/harness/") or . == $router or . == $skills);
+     def mine(l): [(l // [])[] | select(own)];
+     def other(l): [(l // [])[] | select(own | not)] | length;'
+report() { # report <label> <old-json-file> <new-json-file> <jq path expr>
+  jq -n -r --arg repo "$REPO" --arg router "$ROUTER" --arg skills "$SKILLS" --arg label "$1" \
+    --slurpfile old "$2" --slurpfile new "$3" \
+    "$OWN"' ($old[0] | '"$4"') as $o | ($new[0] | '"$4"') as $n
+     | "  \($label): ours before \(mine($o) | tojson), after \(mine($n) | tojson); other entries kept: \(other($n))"' 2>/dev/null \
+    || echo "  $1: not readable" >&2
+}
+
 if [ "$DRY_RUN" -eq 1 ]; then
-  printf '%s\n' "$MERGED"
-  [ -n "$CLI_MERGED" ] && echo "would register file://$PLUGIN in $CLI" >&2
+  OLD_F="$(mktemp)"; NEW_F="$(mktemp)"; trap 'rm -f "$OLD_F" "$NEW_F"' EXIT
+  cp "$CONFIG" "$OLD_F"; printf '%s\n' "$MERGED" > "$NEW_F"
+  echo "would change $CONFIG (only the keys this script owns are shown):"
+  report "instructions" "$OLD_F" "$NEW_F" '.instructions'
+  report "skills.paths" "$OLD_F" "$NEW_F" '.skills.paths'
+  report "plugin" "$OLD_F" "$NEW_F" '.plugin'
+  report "plugins" "$OLD_F" "$NEW_F" '.plugins'
+  for name in $(printf '%s' "$WORKSPACE_MCPS" | jq -r '.[]'); do
+    echo "  mcp.$name: set to the repository helper (workspace-mcp.py $name)"
+  done
+  if [ "$(jq -r 'has("agent") and (.agent | has("planner"))' "$OLD_F" 2>/dev/null)" = "true" ] \
+     && [ "$(jq -r '.agent | has("planner")' "$NEW_F" 2>/dev/null)" = "false" ]; then
+    echo "  agent.planner: migrated to agent.task-planner"
+  fi
+  if [ -n "$CLI_MERGED" ]; then
+    CLI_OLD="$(mktemp)"; CLI_NEW="$(mktemp)"; trap 'rm -f "$OLD_F" "$NEW_F" "$CLI_OLD" "$CLI_NEW"' EXIT
+    if [ -f "$CLI" ]; then cp "$CLI" "$CLI_OLD"; else echo '{}' > "$CLI_OLD"; fi
+    printf '%s\n' "$CLI_MERGED" > "$CLI_NEW"
+    echo "would change $CLI (only its plugin list is shown):"
+    report "plugin" "$CLI_OLD" "$CLI_NEW" '.plugin'
+    report "plugins" "$CLI_OLD" "$CLI_NEW" '.plugins'
+  fi
   exit 0
 fi
 
@@ -208,5 +242,7 @@ for agent in planning main task-planner; do
 done
 
 echo "wired $NS into $CONFIG (backup: $CONFIG.bak)"
-jq -r '"  skills.paths: \(.skills.paths | join(", "))",
-       "  instructions:", (.instructions[] | "    \(.)")' "$CONFIG"
+# Show only what this script owns; the rest of the config may hold secrets.
+jq -r --arg repo "$REPO" --arg router "$ROUTER" --arg skills "$SKILLS" \
+  "$OWN"' "  skills.paths (ours): \(mine(.skills.paths) | join(", "))",
+   "  instructions (ours):", (mine(.instructions)[] | "    \(.)")' "$CONFIG" 2>/dev/null || true

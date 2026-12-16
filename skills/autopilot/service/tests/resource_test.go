@@ -1998,7 +1998,7 @@ func (s *StartRunTestSuite) TestNativePlanningRestoresTheSameResourceClosedCoord
 				if harness == "claude" {
 					child.Contains(news[1][len(news[1])-1], fmt.Sprintf("--resume %s", before.AgentSession))
 				} else {
-					child.Contains(news[1][len(news[1])-1], "opencode --auto --session ses_model")
+					child.Contains(news[1][len(news[1])-1], "autopilot opencode --session ses_model")
 				}
 				child.Contains(inboxLines(child.T(), child.base()), "autopilot resumed ACM-7: continue the run")
 				body, err := os.ReadFile(checkpoint)

@@ -19,6 +19,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/git"
 	"github.com/sadensmol/autopilot/internal/linear"
+	"github.com/sadensmol/autopilot/internal/opencode"
 	"github.com/sadensmol/autopilot/internal/repository"
 	"github.com/sadensmol/autopilot/internal/slackpost"
 	"github.com/sadensmol/autopilot/internal/usecase"
@@ -493,7 +494,7 @@ func (s *StartRunTestSuite) TestStart_UsesTheControlRoomHarnessRatherThanTheSele
 
 	news := s.callsOf("session", "new")
 	s.Require().Len(news, 1)
-	s.Contains(news[0][13], "opencode --auto --prompt")
+	s.Contains(news[0][13], "autopilot opencode --prompt")
 	s.Contains(news[0][13], "/autopilot run ACM-7")
 	s.NotContains(news[0][13], "claude")
 	s.Empty(s.callsOf("session", "type"))
@@ -506,7 +507,7 @@ func (s *StartRunTestSuite) TestStart_ServerWithoutForegroundUsesTheTransportedH
 
 	s.Require().NoError(s.start())
 
-	s.Contains(s.callsOf("session", "new")[0][13], "opencode --auto --prompt")
+	s.Contains(s.callsOf("session", "new")[0][13], "autopilot opencode --prompt")
 	s.Empty(s.callsOf("session", "text"))
 }
 
@@ -517,7 +518,7 @@ func (s *StartRunTestSuite) TestStart_KeepsTheHarnessOfThePaneThatStartedTheCont
 
 	s.Require().NoError(s.start())
 
-	s.Contains(s.callsOf("session", "new")[0][13], "opencode --auto --prompt")
+	s.Contains(s.callsOf("session", "new")[0][13], "autopilot opencode --prompt")
 }
 
 func (s *StartRunTestSuite) TestStart_UnsupportedControlRoomProgramDoesNotLaunchAnotherHarness() {
@@ -902,7 +903,7 @@ func (s *StartRunTestSuite) TestRevive_OpenCodeRun_StartsAFreshSessionWithoutACl
 	s.True(revived)
 	news := s.callsOf("session", "new")
 	s.Require().Len(news, 2)
-	s.Contains(news[1][len(news[1])-1], "opencode --auto --prompt '\\''/autopilot run ACM-7'\\''")
+	s.Contains(news[1][len(news[1])-1], "autopilot opencode --prompt '\\''/autopilot run ACM-7'\\''")
 	s.Empty(s.stored().AgentSession)
 }
 
@@ -919,12 +920,43 @@ func (s *StartRunTestSuite) TestRevive_OpenCodeRunWithASession_ResumesItAndPutsT
 	s.True(revived)
 	news := s.callsOf("session", "new")
 	s.Require().Len(news, 2)
-	s.Contains(news[0][len(news[0])-1], "opencode --auto --prompt '\\''/autopilot run ACM-7'\\''")
-	s.Contains(news[1][len(news[1])-1], "opencode --auto --session ses_old")
-	for _, command := range []string{news[0][len(news[0])-1], news[1][len(news[1])-1]} {
-		s.Contains(command, `OPENCODE_PERMISSION='\''{"*":"allow"}'\''`)
-	}
+	overlay := `OPENCODE_CONFIG_CONTENT='\''{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'\''`
+	s.Equal(`zsh -lic 'AUTOPILOT_HARNESS=opencode `+overlay+` autopilot opencode --prompt '\''/autopilot run ACM-7'\'''`, news[0][len(news[0])-1])
+	s.Equal(`zsh -lic 'AUTOPILOT_HARNESS=opencode `+overlay+` autopilot opencode --session ses_old'`, news[1][len(news[1])-1])
 	s.Equal([]string{restartLine}, inboxLines(s.T(), s.base()))
+}
+
+func (s *StartRunTestSuite) TestStart_OpenCodeRunTakesTheProfileOfTheStarter() {
+	cases := map[string]struct {
+		profile opencode.Profile
+		want    string
+	}{
+		"openai": {
+			profile: opencode.Profile{Agent: "main", Model: "openai/gpt-6.1-sol#high"},
+			want:    `zsh -lic 'AUTOPILOT_HARNESS=opencode autopilot opencode --agent main --model '\''openai/gpt-6.1-sol#high'\'' --prompt '\''/autopilot run ACM-7'\'''`,
+		},
+		"google": {
+			profile: opencode.Profile{Agent: "main", Model: "google-ai-plan/gemini-3.5-flash-lite#low", Overlay: opencode.AllowAll},
+			want:    `zsh -lic 'AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\''{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'\'' autopilot opencode --agent main --model '\''google-ai-plan/gemini-3.5-flash-lite#low'\'' --prompt '\''/autopilot run ACM-7'\'''`,
+		},
+	}
+	for name, c := range cases {
+		s.Run(name, func() {
+			child := new(StartRunTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			child.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+			child.writeFake("tree.json", treeServerLive)
+			child.starter = child.newStarterWith(func(d *usecase.RunStarterData) { d.OpenCodeProfile = c.profile })
+
+			child.Require().NoError(child.start())
+
+			news := child.callsOf("session", "new")
+			child.Require().Len(news, 1)
+			child.Equal(c.want, news[0][len(news[0])-1])
+		})
+	}
 }
 
 func (s *StartRunTestSuite) TestRevivePreservesTheStoredFixtureGenerationBranchForBothHarnesses() {
@@ -964,7 +996,7 @@ func (s *StartRunTestSuite) TestRevivePreservesTheStoredFixtureGenerationBranchF
 			news := child.callsOf("session", "new")
 			child.Require().Len(news, 2)
 			command := news[1][len(news[1])-1]
-			if harness == "opencode" { child.Contains(command, "opencode --auto --session ses_fixture") } else { child.Contains(command, fmt.Sprintf("--resume %s", agentSession1)); child.Equal(agentSession1, child.stored().AgentSession) }
+			if harness == "opencode" { child.Contains(command, "autopilot opencode --session ses_fixture") } else { child.Contains(command, fmt.Sprintf("--resume %s", agentSession1)); child.Equal(agentSession1, child.stored().AgentSession) }
 		})
 	}
 }
@@ -987,7 +1019,7 @@ func (s *StartRunTestSuite) TestReviveStuck_RunOfAnotherHarness_StartsAgainInThe
 	s.Contains(closed[0], "sess-1")
 	news := s.callsOf("session", "new")
 	s.Require().Len(news, 2)
-	s.Contains(news[1][len(news[1])-1], "opencode --auto")
+	s.Contains(news[1][len(news[1])-1], "autopilot opencode --prompt")
 	s.Equal("sess-2", s.stored().SessionID)
 }
 

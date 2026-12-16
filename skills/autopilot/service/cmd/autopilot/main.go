@@ -38,7 +38,7 @@ func main() {
 
 func run(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: autopilot version | check-config | check-linear | check-products | serve | supervise | work | criteria | item | <verb>")
+		fmt.Fprintln(os.Stderr, "usage: autopilot version | check-config | check-linear | check-products | serve | supervise | opencode | work | criteria | item | <verb>")
 		return exitUsage
 	}
 	switch args[0] {
@@ -61,6 +61,8 @@ func run(args []string) int {
 		return serve(ctx, args[1:], os.Stderr)
 	case "supervise":
 		return supervise(args[1:], os.Stderr)
+	case "opencode":
+		return openCode(args[1:], os.Stderr)
 	default:
 		if cli.IsEngineCommand(args[0]) {
 			return cli.RunEngine(args, cli.Env{Getenv: os.Getenv, Getwd: os.Getwd}, os.Stdout, os.Stderr)

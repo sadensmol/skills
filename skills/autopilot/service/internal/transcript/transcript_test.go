@@ -356,7 +356,26 @@ func TestNativeOpenCodeAuditsRejectStaleInvocationTimingAndAncestry(t *testing.T
 }
 
 func TestNativeOpenCodeAuditsBindOnlyTheWriteOfTheReport(t *testing.T) {
-	for name, path := range map[string]string{"relative path": "reviewer.json", "other file": "other.json", "edited file": ""} {
+	// GPT models write through the patch tool, every other model through the write tool (OpenCode 2.5.1 model policy)
+	const toPatch = `update session_part set data=json_set(data,'$.name','patch','$.state.input',json_object('patchText',?)) where call_id='write-1'`
+	cases := map[string]struct {
+		query string
+		patch func(report string) string
+		valid bool
+	}{
+		"relative path": {query:`update session_part set data=json_set(data,'$.state.input.path',?) where call_id='write-1'`, patch:func(string) string { return "reviewer.json" }, valid:true},
+		"other file": {query:`update session_part set data=json_set(data,'$.state.input.path',?) where call_id='write-1'`, patch:func(string) string { return "other.json" }},
+		"edited file": {query:`update session_part set data=json_set(data,'$.name','edit','$.state.input',json_object('path',?,'oldString','x','newString','Reviewer audit')) where call_id='write-1'`, patch:func(report string) string { return report }},
+		"patch add file": {query:toPatch, patch:func(report string) string { return fmt.Sprintf("*** Begin Patch\n*** Add File: %s\n+Reviewer audit\n*** End Patch", report) }, valid:true},
+		"patch relative add file": {query:toPatch, patch:func(string) string { return "*** Begin Patch\n*** Add File: reviewer.json\n+Reviewer audit\n*** End Patch\n" }, valid:true},
+		"patch extra file": {query:toPatch, patch:func(report string) string { return fmt.Sprintf("*** Begin Patch\n*** Add File: %s\n+Reviewer audit\n*** Add File: other.json\n+unrelated\n*** End Patch", report) }},
+		"patch other file": {query:toPatch, patch:func(string) string { return "*** Begin Patch\n*** Add File: other.json\n+Reviewer audit\n*** End Patch" }},
+		"patch update file": {query:toPatch, patch:func(report string) string { return fmt.Sprintf("*** Begin Patch\n*** Update File: %s\n@@\n-x\n+Reviewer audit\n*** End Patch", report) }},
+		"patch without frame": {query:toPatch, patch:func(report string) string { return fmt.Sprintf("*** Add File: %s\n+Reviewer audit", report) }},
+		"patch wrong content": {query:toPatch, patch:func(report string) string { return fmt.Sprintf("*** Begin Patch\n*** Add File: %s\n+Reviewer audit two\n*** End Patch", report) }},
+		"later patch of the report": {patch:func(report string) string { return fmt.Sprintf("*** Begin Patch\n*** Update File: %s\n@@\n-Reviewer audit\n+Reviewer audit\n*** End Patch", report) }},
+	}
+	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			base := t.TempDir()
@@ -364,12 +383,40 @@ func TestNativeOpenCodeAuditsBindOnlyTheWriteOfTheReport(t *testing.T) {
 			bodies := []string{"QA audit\n", "Reviewer audit\n"}
 			for i, report := range reports { require.NoError(t, os.WriteFile(report, []byte(bodies[i]), 0o600)) }
 			fx := tests.NewNativeAuditFixture(t, tests.NativeAuditFixtureData{Base:base, Reports:reports, Bodies:bodies, Harness:"opencode"})
-			query := `update session_part set data=json_set(data,'$.state.input.path',?) where call_id='write-1'`
-			if path == "" { query = `update session_part set data=json_set(data,'$.name','edit','$.state.input',json_object('path',?,'oldString','x','newString','Reviewer audit')) where call_id='write-1'`; path = reports[1] }
-			_, err := fx.DB.Exec(query, path)
+			if c.query != "" {
+				_, err := fx.DB.Exec(c.query, c.patch(reports[1]))
+				require.NoError(t, err)
+			} else {
+				tests.AddOpenCodeV2Part(t, fx.DB, tests.OpenCodeV2Part{Message:"write-message-1", Session:"child-1", Ordinal:1, Created:212, Updated:218, Data:tests.OpenCodeV2Tool(tests.OpenCodeV2ToolData{ID:"patch-1", Name:"patch", Status:"completed", Input:map[string]any{"patchText":c.patch(reports[1])}, Created:212, Completed:218})})
+			}
+			_, err := fx.Activity.VerifyAudits(t.Context(), transcript.AuditData{Run:fx.Run, Reports:reports})
+			if c.valid { require.NoError(t, err) } else { require.Error(t, err) }
+		})
+	}
+}
+
+func TestNativeOpenCodeAuditsReadTheVerdictAsOpenCodeReportsIt(t *testing.T) {
+	// OpenCode reports the non-empty text parts of the child's last message joined by a blank line
+	for name, separator := range map[string]string{"blank line join": "\n\n", "plain join": ""} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base := t.TempDir()
+			reports := []string{filepath.Join(base, "qa.json"), filepath.Join(base, "reviewer.json")}
+			bodies := []string{"QA audit\n", "Reviewer audit\n"}
+			for i, report := range reports { require.NoError(t, os.WriteFile(report, []byte(bodies[i]), 0o600)) }
+			fx := tests.NewNativeAuditFixture(t, tests.NativeAuditFixtureData{Base:base, Reports:reports, Bodies:bodies, Harness:"opencode"})
+			var verdict string
+			require.NoError(t, fx.DB.QueryRow(`select json_extract(data,'$.text') from session_part where message_id='final-1' and type='text'`).Scan(&verdict))
+			_, err := fx.DB.Exec(`update session_part set data=json_set(data,'$.text','> Report written.') where message_id='final-1' and type='text'`)
+			require.NoError(t, err)
+			tests.AddOpenCodeV2Part(t, fx.DB, tests.OpenCodeV2Part{Message:"final-1", Session:"child-1", Ordinal:1, Created:260, Data:map[string]any{"type":"text", "text":""}})
+			tests.AddOpenCodeV2Part(t, fx.DB, tests.OpenCodeV2Part{Message:"final-1", Session:"child-1", Ordinal:2, Created:260, Data:map[string]any{"type":"text", "text":verdict}})
+			tests.AddOpenCodeV2Part(t, fx.DB, tests.OpenCodeV2Part{Message:"final-1", Session:"other", Ordinal:3, Created:260, Data:map[string]any{"type":"text", "text":"Text of another session"}})
+			notice := fmt.Sprintf("<background-result kind=\"subagent\" sessionID=\"child-1\" state=\"completed\" description=\"Independent fixture role mission\">\n> Report written.%s%s\n</background-result>", separator, verdict)
+			_, err = fx.DB.Exec(`update session_message set data=json_set(data,'$.text',?) where id='notice-1'`, notice)
 			require.NoError(t, err)
 			_, err = fx.Activity.VerifyAudits(t.Context(), transcript.AuditData{Run:fx.Run, Reports:reports})
-			if name == "relative path" { require.NoError(t, err) } else { require.Error(t, err) }
+			if separator != "" { require.NoError(t, err) } else { require.Error(t, err) }
 		})
 	}
 }

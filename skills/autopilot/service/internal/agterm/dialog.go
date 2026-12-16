@@ -51,8 +51,11 @@ const (
 	openCodeFoot = "╹▀"
 )
 
-// a queued OpenCode compaction starts on its own, so its screen is not idle although no turn runs yet.
-var blockedInputMarkers = []string{"esc to interrupt", "esc interrupt", "esc to cancel", "enter to confirm", "compaction queued"}
+var blockedInputMarkers = []string{"esc to interrupt", "esc interrupt", "esc to cancel", "enter to confirm"}
+
+// openCodeQueuedCompaction is the rule OpenCode draws above its input box while a compaction waits; the compaction
+// starts on its own, so that screen is not idle although no turn runs yet.
+var openCodeQueuedCompaction = regexp.MustCompile(`^─+ ◇ Compaction queued ─+$`)
 
 // openCodeUsage is the context size in the OpenCode footer, such as `45.2K (23%)`.
 var openCodeUsage = regexp.MustCompile(`([\d.,]+)([KM]?) \(\d+%\)`)
@@ -74,7 +77,11 @@ func Idle(screen string) bool {
 		return false
 	}
 	text, found := inputBox(screen)
-	return found && text == "" && !slices.ContainsFunc(blockedInputMarkers, func(m string) bool { return strings.Contains(strings.ToLower(screen), m) })
+	if !found || text != "" || slices.ContainsFunc(blockedInputMarkers, func(m string) bool { return strings.Contains(strings.ToLower(screen), m) }) {
+		return false
+	}
+	return !strings.Contains(screen, openCodeFoot) ||
+		!slices.ContainsFunc(strings.Split(screen, "\n"), func(line string) bool { return openCodeQueuedCompaction.MatchString(strings.TrimSpace(line)) })
 }
 
 // OpenCodeTokens reads the context size of the session from the footer of an OpenCode screen; false for another screen.

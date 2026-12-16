@@ -31,7 +31,9 @@ All work runs in three subagents of this session (`spawn-subagent`, as a `backgr
 - Never start another agent session: no `claude` or `opencode` command. The rows under this
   session only show the work (*Rows*).
 - Start a mission, then end the turn. Its notification wakes the session, and the owner's
-  messages are answered in between. Never poll a subagent.
+  messages are answered in between. Never poll a subagent. In OpenCode every subagent runs in
+  the background: the launch returns at once, and the session goes on when its
+  `<background-result kind="subagent">` notice arrives.
 
 **Keep this session small.** It re-reads its whole context on every turn.
 

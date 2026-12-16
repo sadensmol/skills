@@ -1,0 +1,92 @@
+package opencode_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/sadensmol/autopilot/internal/opencode"
+)
+
+const allowAllOverlay = `{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}`
+
+func TestStartLine_DefaultProfileRunsTheConfiguredAgentWithTheAllowAllOverlay(t *testing.T) {
+	line := opencode.StartLine(opencode.DefaultProfile(), "/autopilot run ACM-7")
+
+	require.Equal(t, `AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='`+allowAllOverlay+`' autopilot opencode --prompt '/autopilot run ACM-7'`, line)
+}
+
+func TestStartLine_ControlRoomPromptStaysBare(t *testing.T) {
+	line := opencode.StartLine(opencode.DefaultProfile(), "/autopilot")
+
+	require.Equal(t, `AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='`+allowAllOverlay+`' autopilot opencode --prompt /autopilot`, line)
+}
+
+func TestStartLine_CarriesTheAgentAndModelOfTheProfile(t *testing.T) {
+	cases := map[string]struct {
+		profile opencode.Profile
+		want    string
+	}{
+		"openai": {
+			profile: opencode.Profile{Agent: "main", Model: "openai/gpt-6.1-sol#high", Overlay: opencode.AllowAll},
+			want:    `autopilot opencode --agent main --model 'openai/gpt-6.1-sol#high' --prompt '/autopilot run ACM-7'`,
+		},
+		"google": {
+			profile: opencode.Profile{Agent: "main", Model: "google-ai-plan/gemini-3.5-flash-lite#low", Overlay: opencode.AllowAll},
+			want:    `autopilot opencode --agent main --model 'google-ai-plan/gemini-3.5-flash-lite#low' --prompt '/autopilot run ACM-7'`,
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			line := opencode.StartLine(c.profile, "/autopilot run ACM-7")
+
+			require.Equal(t, `AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='`+allowAllOverlay+`' `+c.want, line)
+		})
+	}
+}
+
+func TestResumeLine_OpensTheSessionWithTheOverlayAndNoPrompt(t *testing.T) {
+	line := opencode.ResumeLine(opencode.DefaultProfile(), "ses_old")
+
+	require.Equal(t, `AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='`+allowAllOverlay+`' autopilot opencode --session ses_old`, line)
+}
+
+func TestResumeLine_NoOverlaySetsOnlyTheHarness(t *testing.T) {
+	line := opencode.ResumeLine(opencode.Profile{}, "ses_old")
+
+	require.Equal(t, `AUTOPILOT_HARNESS=opencode autopilot opencode --session ses_old`, line)
+}
+
+// TestLines_TheShellPassesEveryWordUnchanged runs each line with a fake autopilot that prints what it got.
+func TestLines_TheShellPassesEveryWordUnchanged(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\nprintf 'harness=%s\\n' \"$AUTOPILOT_HARNESS\"\nprintf 'overlay=%s\\n' \"$OPENCODE_CONFIG_CONTENT\"\nfor a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done\n"
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "autopilot"), []byte(script), 0o755))
+	profile := opencode.Profile{Agent: "it's", Model: "google-ai-plan/gemini-3.5-flash-lite#low", Overlay: opencode.AllowAll}
+	line := opencode.StartLine(profile, "say 'hi' $HOME #now")
+	shells := [][]string{{"sh", "-c", line}}
+	if _, err := exec.LookPath("zsh"); err == nil {
+		shells = append(shells, []string{"zsh", "-o", "extendedglob", "-c", line})
+	}
+	for _, shell := range shells {
+		t.Run(shell[0], func(t *testing.T) {
+			cmd := exec.Command(shell[0], shell[1:]...)
+			cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			out, err := cmd.CombinedOutput()
+
+			require.NoError(t, err, string(out))
+			require.Equal(t, strings.Join([]string{
+				"harness=opencode",
+				"overlay=" + allowAllOverlay,
+				"arg=opencode", "arg=--agent", "arg=it's",
+				"arg=--model", "arg=google-ai-plan/gemini-3.5-flash-lite#low",
+				"arg=--prompt", "arg=say 'hi' $HOME #now",
+			}, "\n")+"\n", string(out))
+		})
+	}
+}

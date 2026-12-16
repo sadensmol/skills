@@ -14,8 +14,20 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// storeRowLimit bounds the rows one audit query reads; a query that returns more fails.
-const storeRowLimit = 10000
+// storeLimit bounds the rows and the bytes one audit query reads; a query that reads more fails with its own error.
+type storeLimit struct {
+	rows     int
+	overflow string
+	oversize string
+}
+
+var (
+	invocationLimit = storeLimit{rows: 10000, overflow: "native invocation limit exceeded", oversize: "native invocation data exceeds limit"}
+	auditPartLimit  = storeLimit{rows: 10000, overflow: "native audit part limit exceeded", oversize: "native audit data exceeds limit"}
+	messageLimit    = storeLimit{rows: 10000, overflow: "native message limit exceeded", oversize: "native message data exceeds limit"}
+	noticeLimit     = storeLimit{rows: 1000, overflow: "native background completion data exceeds limit", oversize: "native background completion data exceeds limit"}
+	verdictLimit    = storeLimit{rows: 10000, overflow: "native verdict part limit exceeded", oversize: "native verdict data exceeds limit"}
+)
 
 // openCodeStore reads the OpenCode 2 session tables (session_v2, session_message, session_part) in one read-only
 // snapshot. It is the only code that knows their layout and JSON paths; the tables of OpenCode 1 are not read.
@@ -211,11 +223,11 @@ func (s openCodeStore) workCalls(ctx context.Context, sessions []string) ([]open
 }
 
 // missionCalls are the tool calls of one session with their stored data, all of them or those of one tool name.
-// They are bounded by storeRowLimit rows and auditLimit bytes.
-func (s openCodeStore) missionCalls(ctx context.Context, session, name string) ([]openCodeCall, error) {
+// They are bounded by the rows of limit and auditLimit bytes.
+func (s openCodeStore) missionCalls(ctx context.Context, session, name string, limit storeLimit) ([]openCodeCall, error) {
 	rows, err := s.tx.QueryContext(ctx, fmt.Sprintf(`select %s, data from session_part
 		where type = 'tool' and session_id = ? and (? = '' or json_extract(data, '$.name') = ?)
-		order by time_created, message_id, ordinal limit %d`, openCodeCallColumns, storeRowLimit+1), session, name, name)
+		order by time_created, message_id, ordinal limit %d`, openCodeCallColumns, limit.rows+1), session, name, name)
 	if err != nil {
 		return nil, fmt.Errorf("cannot query the OpenCode tool calls: %w", err)
 	}
@@ -231,7 +243,7 @@ func (s openCodeStore) missionCalls(ctx context.Context, session, name string) (
 		}
 		size += len(call.raw)
 		if size > auditLimit {
-			return nil, errors.New("native invocation data exceeds limit")
+			return nil, errors.New(limit.oversize)
 		}
 		if json.Unmarshal([]byte(input), &call.Input) != nil {
 			call.Input = nil
@@ -241,17 +253,17 @@ func (s openCodeStore) missionCalls(ctx context.Context, session, name string) (
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("cannot list the OpenCode tool calls: %w", err)
 	}
-	if len(calls) > storeRowLimit {
-		return nil, errors.New("native invocation limit exceeded")
+	if len(calls) > limit.rows {
+		return nil, errors.New(limit.overflow)
 	}
 	return calls, nil
 }
 
 // messages are the messages of a session written at or after from, in their order, all of them or those of one type.
-// They are bounded by storeRowLimit rows and auditLimit bytes.
-func (s openCodeStore) messages(ctx context.Context, session, kind string, from int64) ([]openCodeStoreMessage, error) {
+// They are bounded by the rows of limit and auditLimit bytes.
+func (s openCodeStore) messages(ctx context.Context, session, kind string, from int64, limit storeLimit) ([]openCodeStoreMessage, error) {
 	rows, err := s.tx.QueryContext(ctx, fmt.Sprintf(`select id, type, time_created, data from session_message
-		where session_id = ? and (? = '' or type = ?) and time_created >= ? order by seq, id limit %d`, storeRowLimit+1), session, kind, kind, from)
+		where session_id = ? and (? = '' or type = ?) and time_created >= ? order by seq, id limit %d`, limit.rows+1), session, kind, kind, from)
 	if err != nil {
 		return nil, fmt.Errorf("cannot query the OpenCode messages: %w", err)
 	}
@@ -265,7 +277,7 @@ func (s openCodeStore) messages(ctx context.Context, session, kind string, from 
 		}
 		size += len(message.raw)
 		if size > auditLimit {
-			return nil, errors.New("native message data exceeds limit")
+			return nil, errors.New(limit.oversize)
 		}
 		if err := json.Unmarshal([]byte(message.raw), &message); err != nil {
 			return nil, fmt.Errorf("cannot decode OpenCode message %s: %w", message.ID, err)
@@ -275,8 +287,8 @@ func (s openCodeStore) messages(ctx context.Context, session, kind string, from 
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("cannot list the OpenCode messages: %w", err)
 	}
-	if len(messages) > storeRowLimit {
-		return nil, errors.New("native message limit exceeded")
+	if len(messages) > limit.rows {
+		return nil, errors.New(limit.overflow)
 	}
 	return messages, nil
 }
@@ -289,7 +301,7 @@ func (s openCodeStore) message(ctx context.Context, session, id string) (openCod
 		return openCodeStoreMessage{}, fmt.Errorf("cannot read OpenCode message %s: %w", id, err)
 	}
 	if len(message.raw) > auditLimit {
-		return openCodeStoreMessage{}, errors.New("native message data exceeds limit")
+		return openCodeStoreMessage{}, errors.New(messageLimit.oversize)
 	}
 	if err := json.Unmarshal([]byte(message.raw), &message); err != nil {
 		return openCodeStoreMessage{}, fmt.Errorf("cannot decode OpenCode message %s: %w", id, err)
@@ -297,9 +309,9 @@ func (s openCodeStore) message(ctx context.Context, session, id string) (openCod
 	return message, nil
 }
 
-func (s openCodeStore) texts(ctx context.Context, message string) ([]openCodeText, error) {
+func (s openCodeStore) texts(ctx context.Context, session, message string) ([]openCodeText, error) {
 	rows, err := s.tx.QueryContext(ctx, fmt.Sprintf(`select time_created, coalesce(json_extract(data, '$.text'), '') from session_part
-		where message_id = ? and type = 'text' order by ordinal limit %d`, storeRowLimit+1), message)
+		where session_id = ? and message_id = ? and type = 'text' order by ordinal limit %d`, verdictLimit.rows+1), session, message)
 	if err != nil {
 		return nil, fmt.Errorf("cannot query the OpenCode message text: %w", err)
 	}
@@ -313,15 +325,15 @@ func (s openCodeStore) texts(ctx context.Context, message string) ([]openCodeTex
 		}
 		size += len(text.Text)
 		if size > auditLimit {
-			return nil, errors.New("native verdict data exceeds limit")
+			return nil, errors.New(verdictLimit.oversize)
 		}
 		texts = append(texts, text)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("cannot list the OpenCode message text: %w", err)
 	}
-	if len(texts) > storeRowLimit {
-		return nil, errors.New("native verdict part limit exceeded")
+	if len(texts) > verdictLimit.rows {
+		return nil, errors.New(verdictLimit.overflow)
 	}
 	return texts, nil
 }

@@ -153,6 +153,16 @@ func TestClaudeScreen_DraftsAndIdle(t *testing.T) {
 	}
 }
 
+func TestIdle_OnlyTheOpenCodeQueuedCompactionRuleBlocksTheBox(t *testing.T) {
+	t.Parallel()
+	claude := fmt.Sprintf("The control room waits while a compaction queued on OpenCode starts.\n%s", screenWithInput(""))
+	openCode := strings.Replace(recordedScreen(t, "idle.txt"), "┃\n", "┃\nThe control room waits while a compaction queued on OpenCode starts.\n", 1)
+
+	assert.True(t, agterm.Idle(claude))
+	assert.True(t, agterm.Idle(openCode))
+	assert.False(t, agterm.Idle(recordedScreen(t, "compact-queued.txt")))
+}
+
 func TestIdle_AScreenWithoutAnInputBoxIsNotIdle(t *testing.T) {
 	assert.False(t, agterm.Idle("starting"))
 }

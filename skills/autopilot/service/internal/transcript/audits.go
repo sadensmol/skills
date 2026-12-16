@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -94,19 +95,19 @@ type nativeAuditData struct {
 	body []byte
 }
 
-func (a Activity) openCodeAudit(ctx context.Context, d nativeAuditData) (domain.NativeAudit, error) {
+func (a Activity) openCodeAudit(ctx context.Context, d nativeAuditData) (audit domain.NativeAudit, err error) {
 	path, err := a.openCodeStorePath()
 	if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot resolve native data: %w", err) }
 	store, err := openOpenCodeStore(ctx, path)
 	if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot snapshot native tasks: %w", err) }
-	defer store.close()
+	defer func() { err = errors.Join(err, store.close()) }()
 	sessions, err := store.runSessions(ctx, d.run.WorktreeBase)
 	if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot identify native coordinator: %w", err) }
 	var parents []openCodeStoreSession
 	for _, session := range sessions { if session.Parent == "" && session.Archived == 0 { parents = append(parents, session) } }
 	if len(parents) != 1 { return domain.NativeAudit{}, errors.New("native run coordinator is missing or ambiguous") }
 	coordinator := parents[0]
-	calls, err := store.missionCalls(ctx, coordinator.ID, "subagent")
+	calls, err := store.missionCalls(ctx, coordinator.ID, "subagent", invocationLimit)
 	if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot read native invocations: %w", err) }
 	hash := fmt.Sprintf("%x", sha256.Sum256(d.body))
 	marker := fmt.Sprintf("fixture-audit equivalent %s", hash)
@@ -147,7 +148,7 @@ func (a Activity) openCodeAudit(ctx context.Context, d nativeAuditData) (domain.
 		}
 		if launches != 1 { continue }
 		// the first idle record after the call ends the child's turn for it; the last assistant message before it holds the verdict
-		messages, err := store.messages(ctx, child, "", call.Created)
+		messages, err := store.messages(ctx, child, "", call.Created, messageLimit)
 		if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot read native completion: %w", err) }
 		idle, final := -1, -1
 		for j, message := range messages {
@@ -158,7 +159,7 @@ func (a Activity) openCodeAudit(ctx context.Context, d nativeAuditData) (domain.
 		end, message := messages[idle], messages[final]
 		if end.Outcome != "succeeded" || end.failed() { continue }
 		if message.Agent != d.role || message.Finish != "stop" || message.Time.Completed == 0 || message.Time.Completed < call.Created || message.Time.Completed > end.Created || message.failed() { continue }
-		tools, err := store.missionCalls(ctx, child, "")
+		tools, err := store.missionCalls(ctx, child, "", auditPartLimit)
 		if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot read native audit writes: %w", err) }
 		writeID, writeEvidence := "", ""
 		for _, tool := range tools {
@@ -176,17 +177,19 @@ func (a Activity) openCodeAudit(ctx context.Context, d nativeAuditData) (domain.
 				if matches && tool.Created > 0 && tool.Created >= call.Created { writeID, writeEvidence = tool.ID, tool.raw }
 			}
 		}
-		texts, err := store.texts(ctx, message.ID)
+		texts, err := store.texts(ctx, child, message.ID)
 		if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot read native verdict: %w", err) }
-		var verdict strings.Builder
+		// the verdict is the report OpenCode builds from the message: its non-empty text parts joined by a blank line
+		var parts []string
 		for _, text := range texts {
 			if text.Created < call.Created || text.Created > message.Time.Completed { return domain.NativeAudit{}, errors.New("native verdict lies outside its audit mission") }
-			verdict.WriteString(text.Text)
+			if text.Text != "" { parts = append(parts, text.Text) }
 		}
-		if writeID == "" || !nativeAuditVerdict(verdict.String(), d, marker) { continue }
-		notice, err := openCodeCompletion(ctx, openCodeCompletionData{store:store, coordinator:coordinator, original:original, call:call, end:end, verdict:verdict.String()})
+		verdict := strings.Join(parts, "\n\n")
+		if writeID == "" || !nativeAuditVerdict(verdict, d, marker) { continue }
+		notice, err := openCodeCompletion(ctx, openCodeCompletionData{store:store, coordinator:coordinator, original:original, call:call, end:end, verdict:verdict})
 		if err != nil { return domain.NativeAudit{}, err }
-		evidence := fmt.Sprintf("%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s", original.raw, call.raw, message.raw, end.raw, writeEvidence, verdict.String(), notice.launches, notice.evidence)
+		evidence := fmt.Sprintf("%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s", original.raw, call.raw, message.raw, end.raw, writeEvidence, verdict, notice.launches, notice.evidence)
 		verified = append(verified, domain.NativeAudit{EvidenceHash: fmt.Sprintf("%x", sha256.Sum256([]byte(evidence))), Harness: "opencode", Coordinator: coordinator.ID, Child: child, Invocation: call.ID, Write: writeID, Completion: notice.id, Report: d.report, ReportHash: hash, StartedAt: call.Created, CompletedAt: notice.created, Evidence: evidence})
 	}
 	if len(verified) != 1 { return domain.NativeAudit{}, errors.New("missing or ambiguous completed native role audit; asynchronous launch alone is not completion") }
@@ -221,7 +224,7 @@ func openCodeCompletion(ctx context.Context, d openCodeCompletionData) (openCode
 		if message.Type != "assistant" || message.Agent != d.coordinator.Agent || message.Finish != "tool-calls" || message.Created <= 0 || message.Time.Created != message.Created || call.Stored < message.Created || call.Stored > call.Created || message.Time.Completed < call.Completed || message.failed() { return openCodeNotice{}, errors.New("native background launch lacks authenticated coordinator message boundaries") }
 		fmt.Fprintf(&launches, "%s\n%s\n", message.ID, message.raw)
 	}
-	notices, err := d.store.messages(ctx, d.coordinator.ID, "synthetic", d.end.Created)
+	notices, err := d.store.messages(ctx, d.coordinator.ID, "synthetic", d.end.Created, noticeLimit)
 	if err != nil { return openCodeNotice{}, fmt.Errorf("cannot read native background completion: %w", err) }
 	head := fmt.Sprintf("<background-result kind=\"subagent\" sessionID=\"%s\" state=\"completed\" description=\"%s\">\n", d.call.Child, description)
 	var matches []openCodeNotice
@@ -528,9 +531,37 @@ func auditWrite(tool string, input map[string]json.RawMessage, d nativeAuditData
 		key := "path"
 		if tool == "Write" { key = "file_path" }
 		if json.Unmarshal(input[key], &path) != nil || json.Unmarshal(input["content"], &content) != nil { return false, false }
+	case "patch":
+		var patch string
+		if json.Unmarshal(input["patchText"], &patch) != nil { return false, false }
+		return auditPatch(patch, d)
 	default:
 		return false, false
 	}
+	return auditPath(path, d) == d.report, content == string(d.body)
+}
+
+func auditPath(path string, d nativeAuditData) string {
 	if !filepath.IsAbs(path) { path = filepath.Join(d.run.WorktreeBase, path) }
-	return realPath(filepath.Clean(path)) == d.report, content == string(d.body)
+	return realPath(filepath.Clean(path))
+}
+
+// auditPatch reads an OpenCode patch as its parser does: it targets the report when any of its file headers names the
+// report, and it writes the report only as one Add File hunk of the report whose + lines are the report.
+func auditPatch(patch string, d nativeAuditData) (bool, bool) {
+	lines := strings.Split(strings.TrimSpace(patch), "\n")
+	for i, line := range lines { lines[i] = strings.TrimSuffix(line, "\r") }
+	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "*** Begin Patch" || strings.TrimSpace(lines[len(lines)-1]) != "*** End Patch" { return false, false }
+	body := lines[1:len(lines)-1]
+	target := slices.ContainsFunc(patchFiles(strings.Join(body, "\n")), func(file string) bool { return auditPath(file, d) == d.report })
+	name, ok := strings.CutPrefix(strings.TrimSpace(body[0]), "*** Add File: ")
+	if !ok || len(body) < 2 || auditPath(strings.TrimSpace(name), d) != d.report { return target, false }
+	var content strings.Builder
+	for _, line := range body[1:] {
+		text, ok := strings.CutPrefix(line, "+")
+		if !ok { return target, false }
+		content.WriteString(text)
+		content.WriteByte('\n')
+	}
+	return target, content.String() == string(d.body)
 }

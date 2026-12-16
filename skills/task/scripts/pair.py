@@ -64,6 +64,8 @@ PAIR_REMINDER_DIRECT = (
 REVIEWER_AGENT = "review"
 # the title of the pair reviewer's OpenCode session
 REVIEWER_TITLE = "pair reviewer"
+# the rule that keeps an OpenCode reviewer read-only: every file edit tool asks for `edit`
+REVIEWER_EDIT_DENY = {"action": "edit", "resource": "*", "effect": "deny"}
 # the models of each task stage (SKILL.md, Stages). A running session cannot switch its
 # model, so `stage` restarts the writer and the reviewer with these.
 STAGES = ("plan", "impl")
@@ -1842,7 +1844,10 @@ def profile(stage: str, role: str, provider: str = DEFAULT_PROVIDER) -> dict:
              # "all": a thread's session runs it as a subagent too
              "mode": "all",
              "model": f"{provider_id}/{model_id}#{model['variant']}",
-             "permission": {"edit": "deny", "bash": "allow"}}
+             # v2 `agents` take a rule list after the config's own rules, and the last
+             # match wins; the old `permission` map is ignored. Nothing is allowed here:
+             # the user's own rules stay in force.
+             "permissions": [REVIEWER_EDIT_DENY]}
     # the pair pane plugin keeps each OpenCode pane of the pair on its pair session
     return {"agent": REVIEWER_AGENT, "model": model,
             "overlay": {"agents": {REVIEWER_AGENT: agent},
@@ -2689,8 +2694,13 @@ def bind_reviewer_session(base: Path, cfg: dict, reopen: bool, wait_seconds: flo
         print(f"pair.py: the kept reviewer session {resume} no longer exists; starting a new "
               "one", file=sys.stderr)
         resume = None
+    # session rules, so a subagent the reviewer starts cannot edit either
+    rules = reviewer_permissions(api, base, REVIEWER_AGENT)
+    if resume:
+        api.request("PATCH", f"/api/session/{resume}", {"permissions": rules})
     cfg["opencode"]["session"] = resume or create_opencode_session(
-        api, base, profile(stage, "reviewer", provider), {"title": REVIEWER_TITLE})
+        api, base, profile(stage, "reviewer", provider),
+        {"title": REVIEWER_TITLE, "permissions": rules})
     cfg["roles"]["reviewer"]["agent"] = REVIEWER_AGENT
     drop_thread_sessions(base, cfg["opencode"]["session"])
 
@@ -2918,10 +2928,12 @@ def restart_reviewer(base: Path, wait_seconds: float) -> dict:
 
 
 THREAD_STATUSES = ("open", "agreed", "disputed", "closed")
-# the rules a thread session adds on top of the reviewer agent's: the last matching rule
-# wins, so everything is allowed but an edit
-THREAD_PERMISSIONS = [{"action": "*", "resource": "*", "effect": "allow"},
-                      {"action": "edit", "resource": "*", "effect": "deny"}]
+# how long thread open waits for a cold folder to list the agent of its session
+THREAD_AGENT_SECONDS = float(os.environ.get("PAIR_THREAD_AGENT_SECONDS", "15"))
+# what a reviewer session denies besides its agent's asks: edits, and the actions a blanket
+# allow does not grant (OpenCode 2.5.1 `explicitActions`), whose ask nobody answers
+REVIEWER_DENIES = [{"action": "artifact_publish", "resource": "*", "effect": "deny"},
+                   REVIEWER_EDIT_DENY]
 THREAD_BRIEF = (
     "PAIR THREAD {id}: you are the REVIEWER of this one decision only, in a subagent "
     "session of the pair reviewer. Topic: {topic}. Files: {files}. Read {thread_md} and "
@@ -3042,6 +3054,42 @@ def flush_thread(base: Path, cfg: dict, path: Path, meta: dict) -> None:
     mark_read(base, "reviewer", records[-1]["id"], meta["id"])
 
 
+def reviewer_permissions(api: OpenCodeApi, base: Path, agent: str) -> list[dict]:
+    """The rules a reviewer session (the pair reviewer or a thread) adds to its agent's:
+    restrictions only.
+
+    OpenCode 2 puts a session's rules after its agent's, and the last matching rule wins,
+    so an allow here would override the agent's and the user's own denies. A subagent the
+    session starts runs its own agent's rules plus these session rules, so the edit ban
+    reaches it too: the agent's own ban does not. No terminal answers a thread session,
+    so an `ask` would wait forever: each ask rule of the agent comes back as a deny. An
+    allow of the agent after an overlapping ask is denied too, which is the safe side.
+    """
+    location = Path(os.path.realpath(base))
+
+    def listed() -> dict | None:
+        agents = api.request("GET", "/api/agent", directory=location) or []
+        return next((a for a in agents if isinstance(a, dict) and a.get("id") == agent), None)
+
+    info = listed()
+    if info is None:
+        # a folder the server has not loaded yet lists no agents
+        reload_location(api, location)
+        try:
+            info = wait_until(listed, f"the {agent} agent", THREAD_AGENT_SECONDS)
+        except PairError:
+            raise PairError(f"the OpenCode server lists no agent {agent} for {base}") from None
+    asks = []
+    for rule in info.get("permissions") or []:
+        if not isinstance(rule, dict) or rule.get("effect") != "ask":
+            continue
+        if not isinstance(rule.get("action"), str) or not isinstance(rule.get("resource"), str):
+            raise PairError(f"the {agent} agent has a permission rule without an action or a "
+                            f"resource: {json.dumps(rule)}")
+        asks.append({"action": rule["action"], "resource": rule["resource"], "effect": "deny"})
+    return [*asks, *REVIEWER_DENIES]
+
+
 def cmd_thread_open(args: argparse.Namespace) -> int:
     base = resolve_base(args.base)
     cfg = load_config(base)
@@ -3061,12 +3109,11 @@ def cmd_thread_open(args: argparse.Namespace) -> int:
         # child session wakes its parent after each turn, which costs the reviewer a turn
         wanted = profile(record_stage(cfg), "reviewer", record_provider(cfg, None))
         pair_info = api.request("GET", f"/api/session/{parent}") or {}
+        agent = pair_info.get("agent") or wanted["agent"]
         session = create_opencode_session(
-            api, base, {"agent": pair_info.get("agent") or wanted["agent"],
-                        "model": pair_info.get("model") or wanted["model"]},
+            api, base, {"agent": agent, "model": pair_info.get("model") or wanted["model"]},
             {"title": f"pair {tid}: {args.topic}", "metadata": {"pair": parent, "thread": tid},
-             # no terminal answers its permission requests: allow what --auto allows
-             "permissions": THREAD_PERMISSIONS})
+             "permissions": reviewer_permissions(api, base, agent)})
     except PairError as exc:
         shutil.rmtree(path, ignore_errors=True)
         raise PairError(f"could not create the reviewer session of the thread: {exc}") from exc
@@ -3135,6 +3182,12 @@ def cmd_thread_resume(args: argparse.Namespace) -> int:
             raise PairError(f"thread {args.id} is open: its liaison still runs. Send it the "
                             "follow-up with SendMessage instead", code=5)
         refuse_overlap(base, meta["files"], skip=args.id)
+        # the rules of thread open may be stale: a later ask of the agent would hang it
+        api = OpenCodeApi()
+        session = meta["reviewer_session"]
+        agent = (api.request("GET", f"/api/session/{session}") or {}).get("agent")
+        api.request("PATCH", f"/api/session/{session}",
+                    {"permissions": reviewer_permissions(api, base, agent or REVIEWER_AGENT)})
         meta["status"] = "open"
         meta.pop("closed_ms", None)
         save_meta(path, meta)

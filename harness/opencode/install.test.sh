@@ -121,7 +121,7 @@ h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"
 echo '{"lsp": true}' > "$cfg"; before="$(cat "$cfg")"
 out="$(run "$h" --dry-run 2>/dev/null)"; rc=$?
 eq "$rc" "0" "--dry-run: exits 0"
-eq "$(printf '%s' "$out" | jq -r '.instructions | length')" "2" "--dry-run: prints the merged config"
+case "$out" in *"instructions: ours before []"*"$RUNTIME"*) ok "--dry-run: prints the change of the owned keys" ;; *) bad "--dry-run: prints the change of the owned keys" "$out" ;; esac
 eq "$(cat "$cfg")" "$before" "--dry-run: leaves the config unchanged"
 [ -f "$cfg.bak" ] && bad "--dry-run: writes no .bak" "a backup was made anyway" || ok "--dry-run: writes no .bak"
 
@@ -311,7 +311,7 @@ once="$(cat "$cfg")"
 run "$h" --workspace-mcp tracker >/dev/null 2>&1
 eq "$(cat "$cfg")" "$once" "workspace MCP: idempotent"
 out="$(run "$h" --workspace-mcp extra --dry-run 2>/dev/null)"
-eq "$(printf '%s' "$out" | jq -r .mcp.extra.type)" "local" "workspace MCP: dry-run shows entry"
+case "$out" in *"mcp.extra:"*) ok "workspace MCP: dry-run shows entry" ;; *) bad "workspace MCP: dry-run shows entry" "$out" ;; esac
 eq "$(cat "$cfg")" "$once" "workspace MCP: dry-run leaves config unchanged"
 run "$h" --workspace-mcp '../invalid' >/dev/null 2>&1; rc=$?
 eq "$rc" "1" "workspace MCP: invalid name refused"
@@ -364,6 +364,28 @@ rm -rf "$h/ws/gamma/.git"
 rm "$h/ws/gamma/.workspace/workspace.json"; echo '{}' > "$h/ws/gamma/.workspace/workspace.json"
 out="$(HOME="$h" PATH="$h/bin:$PATH" AGTERM_WORKSPACE_ID=g python3 "$REPO/harness/opencode/workspace-mcp.py" tracker 2>/dev/null)"
 eq "$out" "skills" "workspace MCP: no local entry falls back to the workspace's skills"
+
+# --- 12. a secret in a key the installer does not own never reaches the output ---
+SENT="sentinel-secret-123"
+foreign_cfg() { jq -n --arg s "$SENT" '{mcp:{x:{type:"local",command:["x"],environment:{SOME_TOKEN:$s}}},
+  plugin:["some-npm-plugin",["tuple",{"token":$s}]], instructions:["/elsewhere/r.md"], provider:{p:{options:{apiKey:$s}}}}'; }
+leak() { case "$1" in *"$SENT"*) bad "$2: no secret in output" "sentinel printed" ;; *) ok "$2: no secret in output" ;; esac; }
+h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"; foreign_cfg > "$cfg"
+out="$(run "$h" --dry-run 2>&1)"; rc=$?
+eq "$rc" "0" "foreign keys: --dry-run exits 0"; leak "$out" "foreign keys: --dry-run"
+case "$out" in *"$RUNTIME"*) ok "foreign keys: --dry-run still shows owned entries" ;; *) bad "foreign keys: --dry-run still shows owned entries" "$out" ;; esac
+out="$(run "$h" --dry-run --workspace-mcp tracker 2>&1)"; leak "$out" "foreign keys: --dry-run --workspace-mcp"
+out="$(run "$h" 2>&1)"; rc=$?
+eq "$rc" "0" "foreign keys: normal run exits 0"; leak "$out" "foreign keys: normal run"
+eq "$(jq -r '.mcp.x.environment.SOME_TOKEN' "$cfg")" "$SENT" "foreign keys: normal run keeps the foreign value in the file"
+h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"; foreign_cfg | jq '. + {"rejected-by-opencode": 1}' > "$cfg"
+out="$(run "$h" 2>&1)"; rc=$?
+eq "$rc" "1" "foreign keys: rejected config exits 1"; leak "$out" "foreign keys: rejected config"
+h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"; jq -n --arg s "$SENT" '{skills:$s, mcp:{x:{environment:{T:$s}}}}' > "$cfg"
+out="$(run "$h" 2>&1)"; rc=$?
+eq "$rc" "1" "foreign keys: unmergeable shape exits 1"; leak "$out" "foreign keys: unmergeable shape"
+h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"; printf '{"mcp":{"x":{"environment":{"T":"%s"}}}, broken' "$SENT" > "$cfg"
+out="$(run "$h" 2>&1)"; leak "$out" "foreign keys: unparseable config"
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

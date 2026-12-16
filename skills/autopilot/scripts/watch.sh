@@ -33,8 +33,8 @@ start_session() { # <dir> <agterm workspace> <harness>
   local command id
   case "$3" in
     claude) command="AUTOPILOT_HARNESS=claude claude /autopilot" ;;
-    # no permissions mode, as scripts/box-session.sh starts it
-    opencode) command="AUTOPILOT_HARNESS=opencode OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true OPENCODE_PERMISSION='\\''{\"*\":\"allow\"}'\\'' opencode --auto --prompt /autopilot" ;;
+    # no permissions mode on a private server, as scripts/box-session.sh starts it (opencode.StartLine)
+    opencode) command="AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\\''{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}'\\'' autopilot opencode --prompt /autopilot" ;;
     *) log "$2: unknown harness $3"; return ;;
   esac
   sessions "$2" ended | while read -r id; do agtermctl session close --target "$id" >/dev/null; done

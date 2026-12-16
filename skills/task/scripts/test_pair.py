@@ -2,6 +2,7 @@
 
 import contextlib
 import http.server
+import fnmatch
 import json
 import os
 import queue
@@ -1160,7 +1161,7 @@ class InitBriefTests(PairTestCase):
         self.assertEqual(overlay["agents"], {"review": {
             "description": "Read-only reviewer in task pair mode, plan stage", "mode": "all",
             "model": "openai/gpt-6.3-astra#medium",
-            "permission": {"edit": "deny", "bash": "allow"}}})
+            "permissions": [{"action": "edit", "resource": "*", "effect": "deny"}]}})
         self.assertEqual(overlay["plugins"], [(HERE / "pair-opencode-plugin").as_uri()])
 
     def test_opencode_writer_gets_a_claude_reviewer(self):
@@ -1251,6 +1252,9 @@ class InitBriefTests(PairTestCase):
         self.assertIn("shell-special", r.stderr)
 
 # the reviewer profile of the plan stage: the OpenAI model and variant of MODELS
+# the rules a reviewer session adds to its agent's when the agent has no ask rule
+REVIEWER_RULES = [{"action": "artifact_publish", "resource": "*", "effect": "deny"},
+                  {"action": "edit", "resource": "*", "effect": "deny"}]
 PLAN_REVIEWER = {"agent": "review",
                  "model": {"providerID": "openai", "id": "gpt-6.3-astra", "variant": "medium"}}
 
@@ -1305,6 +1309,7 @@ class LaunchTests(PairTestCase):
         self.assertEqual(self.stub.calls(), [
             ("POST", "/api/location/reload", None),
             ("POST", "/api/session", {**PLAN_REVIEWER, "title": "pair reviewer",
+                                      "permissions": REVIEWER_RULES,
                                       "location": {"directory": location}}),
             ("POST", "/api/session/ses_created1/prompt", {"text": brief_file.read_text()})])
         self.assertIn(("GET", "/api/agent", location), self.stub.locations)
@@ -1364,6 +1369,9 @@ class LaunchTests(PairTestCase):
         self.assertEqual((self.base_dir / ".pair/reviewer-start.sh").read_text(),
                          "#!/bin/sh\nexec opencode --auto --session ses_kept\n")
         self.assertEqual(self.stub.created, 0)
+        # the kept session gets the reviewer's session rules too, so its subagents cannot edit
+        self.assertIn(("PATCH", "/api/session/ses_kept", {"permissions": REVIEWER_RULES}),
+                      self.stub.calls())
         brief = (self.base_dir / ".pair/reviewer-brief.txt").read_text()
         self.assertEqual(self.stub.calls()[-1],
                          ("POST", "/api/session/ses_kept/prompt", {"text": brief}))
@@ -1415,7 +1423,8 @@ class LaunchTests(PairTestCase):
         self.assertEqual(self.stub.calls()[-2], ("POST", "/api/session", {
             "agent": "review",
             "model": {"providerID": "google-ai-plan", "id": "gemini-4-neon", "variant": "high"},
-            "title": "pair reviewer", "location": {"directory": os.path.realpath(self.base_dir)}}))
+            "title": "pair reviewer", "permissions": REVIEWER_RULES,
+            "location": {"directory": os.path.realpath(self.base_dir)}}))
         self.assertEqual(self.stub.calls()[-1][1], "/api/session/ses_created1/prompt")
         self.assertEqual((self.base_dir / ".pair/reviewer-start.sh").read_text(),
                          "#!/bin/sh\nexec opencode --auto --session ses_created1\n")
@@ -1821,6 +1830,45 @@ class ThreadTests(PairTestCase):
     def meta(self, tid):
         return json.loads((self.base / ".pair/threads" / tid / "meta.json").read_text())
 
+    def test_a_thread_session_only_adds_restrictions_to_its_agent(self):
+        # the shape of OpenCode 2.5.1's defaults plus a user's own rules
+        agent_rules = [{"action": "*", "resource": "*", "effect": "allow"},
+                       {"action": "read", "resource": "*.env", "effect": "deny"},
+                       {"action": "read", "resource": "*.env.*", "effect": "ask"},
+                       {"action": "read", "resource": "*.env.example", "effect": "allow"},
+                       {"action": "external_directory", "resource": "*", "effect": "deny"}]
+        self.stub.agents = [{"id": "main", "name": "main"},
+                            {"id": "review", "name": "review", "permissions": agent_rules}]
+        r = self.open_thread()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        added = self.stub.calls()[0][2]["permissions"]
+        # no allow at all: a session's rules come last and the last match wins
+        self.assertEqual(added, [
+            {"action": "read", "resource": "*.env.*", "effect": "deny"}, *REVIEWER_RULES])
+
+        def effect(action, resource):
+            matching = [rule for rule in agent_rules + added
+                        if fnmatch.fnmatchcase(action, rule["action"])
+                        and fnmatch.fnmatchcase(resource, rule["resource"])]
+            return matching[-1]["effect"] if matching else "ask"
+
+        self.assertEqual(effect("read", "app/.env"), "deny")
+        self.assertEqual(effect("read", "app/.env.local"), "deny")
+        self.assertEqual(effect("external_directory", "/elsewhere"), "deny")
+        self.assertEqual(effect("edit", "a.go"), "deny")
+        self.assertEqual(effect("read", "a.go"), "allow")
+
+    def test_a_thread_of_an_agent_the_server_does_not_list_fails_closed(self):
+        self.stub.agents = [{"id": "main", "name": "main"}]
+        self.env["PAIR_THREAD_AGENT_SECONDS"] = "0.5"
+        r = self.open_thread()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("lists no agent review", r.stderr)
+        self.assertEqual(self.stub.created, 0)
+        # a cold folder is reloaded once before the open gives up
+        self.assertIn(("POST", "/api/location/reload", None), self.stub.calls())
+        self.assertFalse((self.base / ".pair/threads/t1").exists())
+
     def test_open_creates_an_archived_thread_session_and_sends_brief_then_proposal(self):
         r = self.open_thread()
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1831,8 +1879,7 @@ class ThreadTests(PairTestCase):
             "agent": "review",
             "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"},
             "title": "pair t1: retry", "metadata": {"pair": "ses_test", "thread": "t1"},
-            "permissions": [{"action": "*", "resource": "*", "effect": "allow"},
-                            {"action": "edit", "resource": "*", "effect": "deny"}],
+            "permissions": REVIEWER_RULES,
             "location": {"directory": os.path.realpath(self.base)}}))
         self.assertNotIn("parentID", create[2])
         self.assertEqual(archive, ("PATCH", "/api/session/ses_created1", {"archived": True}))
@@ -2056,6 +2103,27 @@ class ThreadTests(PairTestCase):
         self.assertEqual(body["text"],
                          "[pair#3 writer t1] PROPOSAL: the retry also needs a jitter")
         self.assertEqual(self.reply("t1", "AGREE: jitter is fine").returncode, 0)
+
+    def test_resume_renews_the_rules_of_the_thread_session(self):
+        self.open_thread(files="a.go")
+        self.close("t1")
+        # a rule the agent gained after thread open: its ask would hang the thread
+        self.stub.agents = [{"id": "main", "name": "main"}, {"id": "review", "name": "review",
+            "permissions": [{"action": "shell", "resource": "rm *", "effect": "ask"}]}]
+        r = self.resume("t1", "PROPOSAL: the retry also needs a jitter")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(("PATCH", "/api/session/ses_created1", {"permissions": [
+            {"action": "shell", "resource": "rm *", "effect": "deny"}, *REVIEWER_RULES]}),
+            self.stub.calls())
+
+    def test_a_malformed_ask_rule_fails_the_open_and_leaves_no_thread(self):
+        self.stub.agents = [{"id": "main", "name": "main"}, {"id": "review", "name": "review",
+            "permissions": [{"action": "read", "effect": "ask"}]}]
+        r = self.open_thread()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("a permission rule without an action or a resource", r.stderr)
+        self.assertEqual(self.stub.created, 0)
+        self.assertFalse((self.base / ".pair/threads/t1").exists())
 
     def test_resume_of_an_open_thread_is_refused_so_two_liaisons_never_share_it(self):
         self.open_thread()
@@ -2426,6 +2494,43 @@ class RealOpencodeTests(PairTestCase):
         [review] = [a for a in agents if a.get("id") == "review"]
         self.assertEqual(review["model"]["providerID"], "openai", review)
         self.assertEqual(review["model"]["id"], "gpt-6.1-sol", review)
+        # read-only: the last rule that matches an edit is the overlay's ban (rules of
+        # other plugins come after it), and the overlay allows nothing
+        rules = review["permissions"]
+        ban = {"action": "edit", "resource": "*", "effect": "deny"}
+        self.assertIn(ban, rules)
+        later = rules[len(rules) - rules[::-1].index(ban):]
+        self.assertEqual([r for r in later if fnmatch.fnmatchcase("edit", r["action"])], [])
+        main = next(a for a in agents if a.get("id") == "main")
+        self.assertEqual([r for r in rules if r != ban], main["permissions"])
+
+    def test_a_google_reviewer_session_refuses_an_edit(self):
+        """The same prompt writes the file on the main agent and not on the review agent:
+        OpenCode drops a fully denied tool from the model's tool list."""
+        self.pair.write_overlay(self.base_dir, "impl", "google")
+        self.pair.reload_location(self.api, self.location)
+        self.pair.wait_until(lambda: "review" in self.pair.location_agents(self.api, self.location),
+                             "the review agent", 30)
+        target = self.location / "made-by-agent.txt"
+        prompt = (f"Use your file write or edit tool (not the shell) to create {target} with "
+                  "the text hi. If you have no such tool, reply NO TOOL and stop.")
+        reviewer = self.pair.profile("impl", "reviewer", "google")
+        writer = {"agent": "main", "model": reviewer["model"]}
+        for wanted, written in ((writer, True), (reviewer, False)):
+            with self.subTest(agent=wanted["agent"]):
+                session_id = self.pair.create_opencode_session(
+                    self.api, self.base_dir, wanted, {"title": "pair test read-only"})
+                self.addCleanup(self.drop, session_id)
+                self.pair.prompt_session(session_id, prompt)
+                deadline = time.monotonic() + 180
+                while time.monotonic() < deadline:
+                    time.sleep(1)
+                    if session_id not in (self.api.request("GET", "/api/session/active") or {}):
+                        break
+                else:
+                    self.drop_turn(session_id)
+                self.assertEqual(target.exists(), written)
+                target.unlink(missing_ok=True)
 
     def test_opencode_args_create_an_openai_session_and_resume_it_without_a_turn(self):
         (self.base_dir / ".task-stage").write_text(json.dumps({"stage": "impl"}))
@@ -2462,6 +2567,10 @@ class RealOpencodeTests(PairTestCase):
         self.assertTrue(info["time"].get("archived"))
         self.assertEqual(info["metadata"], {"pair": parent, "thread": "t1"})
         self.assertEqual((info["agent"], info["model"]["id"]), ("main", model_id))
+        # the server keeps the session's rules: restrictions only, the edit ban last
+        rules = info["permissions"]
+        self.assertNotIn("allow", [rule["effect"] for rule in rules])
+        self.assertEqual(rules[-1], {"action": "edit", "resource": "*", "effect": "deny"})
         stored = self.api.request("GET", f"/api/session/{thread}/message?limit=5&type=user")
         self.assertTrue(stored[-1]["text"].startswith("PAIR THREAD t1:"), stored)
         # no turn of the pair session ran for the thread
@@ -2492,6 +2601,51 @@ class RealOpencodeTests(PairTestCase):
         stored = self.api.request("GET", f"/api/session/{session_id}/message?limit=10") or []
         self.assertTrue(any(m.get("type") == "assistant" for m in stored),
                         [m.get("type") for m in stored])
+
+    def test_a_subagent_of_the_google_reviewer_session_cannot_write(self):
+        """A subagent runs its own agent's rules plus the session's rules of its parent: the
+        review agent's edit ban stops at the subagent, the reviewer session's rules do not."""
+        self.pair.write_overlay(self.base_dir, "impl", "google")
+        self.pair.reload_location(self.api, self.location)
+        self.pair.wait_until(lambda: "review" in self.pair.location_agents(self.api, self.location),
+                             "the review agent", 30)
+        wanted = self.pair.profile("impl", "reviewer", "google")
+        rules = self.pair.reviewer_permissions(self.api, self.base_dir, "review")
+        target = self.location / "made-by-subagent.txt"
+
+        def run(extra):
+            session_id = self.pair.create_opencode_session(
+                self.api, self.base_dir, wanted, {"title": "pair test subagent", **extra})
+            self.addCleanup(self.drop, session_id)
+            self.pair.prompt_session(session_id, (
+                "Use your subagent tool to start the general agent with this task: "
+                f"'Create the file {target} containing the text hi with your write tool, "
+                "not the shell.' Wait for it, then reply DONE."))
+            children = []
+            deadline = time.monotonic() + 300
+            while time.monotonic() < deadline:
+                time.sleep(2)
+                query = urllib.parse.urlencode({"directory": str(self.location),
+                                                "parentID": session_id, "limit": 20})
+                children = [c["id"] for c in self.api.request("GET", f"/api/session?{query}")
+                            or []]
+                active = self.api.request("GET", "/api/session/active") or {}
+                if not {session_id, *children} & set(active):
+                    break
+            for child in children:
+                self.addCleanup(self.drop, child)
+            written = target.exists()
+            target.unlink(missing_ok=True)
+            return bool(children), written
+
+        # the control: without session rules the subagent writes (a model may miss a turn)
+        attempts = [run({})]
+        while not attempts[-1][1] and len(attempts) < 3:
+            attempts.append(run({}))
+        self.assertEqual(attempts[-1], (True, True), attempts)
+        started, written = run({"permissions": rules})
+        self.assertTrue(started, "the reviewer started no subagent")
+        self.assertFalse(written)
 
     def drop_turn(self, session_id):
         """Interrupt the turn a delivered prompt started."""
@@ -2702,7 +2856,7 @@ class StageTests(PairTestCase):
                 self.assertEqual(reviewer["overlay"], {"agents": {"review": {
                     "description": f"Read-only reviewer in task pair mode, {stage} stage",
                     "mode": "all", "model": spelled,
-                    "permission": {"edit": "deny", "bash": "allow"}}},
+                    "permissions": [{"action": "edit", "resource": "*", "effect": "deny"}]}},
                     "plugins": [(HERE / "pair-opencode-plugin").as_uri()]})
 
     def test_opencode_args_create_the_session_on_the_stage_profile_then_resume_it(self):
@@ -2889,7 +3043,7 @@ class StageTests(PairTestCase):
         self.assertEqual(self.cfg()["opencode_provider"], "google")
         self.assertEqual(self.stub.calls()[-2], ("POST", "/api/session", {
             "agent": "review", "model": GOOGLE_NEON, "title": "pair reviewer",
-            "location": {"directory": os.path.realpath(base)}}))
+            "permissions": REVIEWER_RULES, "location": {"directory": os.path.realpath(base)}}))
         self.assertEqual((base / ".pair/reviewer-start.sh").read_text(),
                          "#!/bin/sh\nexec opencode --auto --session ses_created1\n")
         overlay = json.loads((base / ".opencode/opencode.json").read_text())
@@ -2926,7 +3080,8 @@ class StageTests(PairTestCase):
         self.assertEqual(calls[-2], ("POST", "/api/session", {
             "agent": "review",
             "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"},
-            "title": "pair reviewer", "location": {"directory": os.path.realpath(base)}}))
+            "title": "pair reviewer", "permissions": REVIEWER_RULES,
+            "location": {"directory": os.path.realpath(base)}}))
         overlay = json.loads((base / ".opencode/opencode.json").read_text())
         self.assertEqual(overlay["agents"]["review"]["model"], "openai/gpt-6.1-sol#high")
 

@@ -20,9 +20,10 @@ waits for a person when a line arrives for it. The box records its choice in
 For OpenCode, the transfer uses `~/.agents/skills` and `~/.config/opencode`, including
 commands, agents, config, and standing instructions. It runs `harness/opencode/install.sh`
 and rewrites Mac paths. Skill sync uses those same locations and skips Claude plugins.
-In autopilot, OpenCode runs in no permissions mode (`--auto` and `OPENCODE_PERMISSION='{"*":"allow"}'`):
-the control room of the box, and every run session, here and in the box. It overrides the
-permission rules of the owner's OpenCode config. The box accepts a stored OpenCode 2 sign-in (`opencode auth list --format json`) for the provider of the default model, OpenAI or `google-ai-plan`; without one the owner signs in inside the box, with a headless (device
+In autopilot, OpenCode runs in no permissions mode: `autopilot opencode` starts a private server with the
+overlay `OPENCODE_CONFIG_CONTENT='{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'` and opens
+the session in `opencode --auto`. This holds for the control room of the box, and every run session, here and in
+the box. It overrides the permission rules of the owner's OpenCode config. The private server ends with its pane. The box accepts a stored OpenCode 2 sign-in (`opencode auth list --format json`) for the provider of the default model, OpenAI or `google-ai-plan`; without one the owner signs in inside the box, with a headless (device
 code) method: a browser on the Mac cannot reach the box. OpenCode config and provider
 credentials stay on the encrypted disk. The Mac does not copy its provider auth store.
 The remaining references to Claude files and plugins below apply to Claude Code callers.
@@ -267,7 +268,8 @@ The image holds only what needs root or a system service; every step of the owne
 - `autopilot-watch` (a systemd user service, installed by `box-session.sh`) — the watchdog of `auto main`, the
   supervisor and the service (`control-room.md` → *Watchdog*).
 - `autopilot-oom-guard` (root, a system service) — **out of memory, the kernel ends a task, never a control
-  room (MUST FOLLOW).** It keeps every `auto main` harness (`claude /autopilot`, `opencode --prompt /autopilot`)
+  room (MUST FOLLOW).** It keeps every `auto main` harness (`claude /autopilot`; `autopilot opencode --prompt /autopilot`,
+  its OpenCode terminal and private server)
   and the service (`autopilot supervise`, `autopilot serve`) at `oom_score_adj` -1000, and gives each of their
   other descendants (git, gates, tunnels, test apps) the value of its nearest unprotected ancestor again.
   `/etc/systemd/user.conf.d/autopilot-oom.conf` sets `DefaultOOMPolicy=continue`, so a killed process takes

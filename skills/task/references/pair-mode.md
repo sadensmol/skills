@@ -50,7 +50,8 @@ work (`pair.md` → *Idle*).
   `openai`. An unknown provider fails with one line before anything is written.
 - `init`: create `.pair/` at the worktree base (cleanup removes it with the base), and
   the task's OpenCode config `.opencode/opencode.json` there: the `review` agent of the
-  stage (`provider/model#variant`, read-only) and the pair plugin folder. It refuses when
+  stage (`provider/model#variant`; read-only through `permissions: [edit deny]`, the
+  v2 rule list, which allows nothing) and the pair plugin folder. It refuses when
   the repository tracks that file, when the file is a config that pair mode did not write,
   or when `.opencode` or the file is a symbolic link; it writes a temporary file in the
   checked folder and renames it into place, and excludes the file from git. It prints
@@ -61,7 +62,9 @@ work (`pair.md` → *Idle*).
 - `brief`: the start text for a role.
 - `launch`: with an OpenCode reviewer it rewrites the config, reloads the location, waits
   until the server lists the `review` agent there, and creates the reviewer session on
-  the stage profile first (`POST /api/session`); the pane then runs `opencode --auto
+  the stage profile first (`POST /api/session`), with the restrict-only session rules a
+  thread gets (below), so a subagent it starts cannot edit either (a kept session gets
+  them by `PATCH`); the pane then runs `opencode --auto
   --session <id>`, and `pair.py` sends the brief as the session's first prompt before it
   flushes any queued peer message. With a Claude Code reviewer it binds the OpenCode
   writer session that `opencode-args` recorded, by id. OpenCode 2 runs one shared server:
@@ -129,8 +132,13 @@ work (`pair.md` → *Idle*).
 - `thread open|send|resume|wait|close` / `threads`: one decision per thread, discussed
   with a reviewer subagent, in parallel with other threads. Its OpenCode session is a
   top-level, archived session on the agent and model of the pair reviewer session, with
-  metadata `{"pair": <reviewer session>, "thread": <id>}` and permissions that allow all
-  but edits (no terminal answers its permission requests); a child session would wake
+  metadata `{"pair": <reviewer session>, "thread": <id>}`. Its permissions only restrict
+  the agent's own rules: they deny edits and `artifact_publish` (an action a blanket allow
+  does not grant) and turn each `ask` of the agent into a deny, since no terminal answers
+  its permission requests; `thread resume` renews them. A broad ask of the user's (`shell
+  ask *`) therefore leaves a thread unable to answer. They never add an allow, because a
+  session's rules come after the agent's and the last match wins. An agent the server does
+  not list fails the open. A child session would wake
   the pair reviewer after each of its turns. `thread close` keeps the session for
   `thread resume`; when the pair reviewer gets a new session, the thread sessions of the
   old one are deleted.
