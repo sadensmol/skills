@@ -61,9 +61,22 @@ func TestControlTrim_AnIdleLargeControlRoomIsCompactedOnce(t *testing.T) {
 }
 
 func TestControlTrim_OpenCodeReadsTheSizeOnItsScreen(t *testing.T) {
-	f := newTrimFixture(t, openCodeScreen("", "/work/acme    120.5K (60%)"))
+	f := newTrimFixture(t, strings.Replace(recordedScreen(t, "idle.txt"), "28.1K (3%)", "120.5K (60%)", 1))
 
 	require.Equal(t, []string{"/compact"}, f.room.lines())
+}
+
+func TestControlTrim_OpenCodeWaitsForAQueuedCompaction(t *testing.T) {
+	large := func(name string) string {
+		return strings.Replace(recordedScreen(t, name), "28.1K (3%)", "120.5K (60%)", 1)
+	}
+	f := newTrimFixture(t, large("idle.txt"))
+	f.room.show(large("compact-queued.txt"))
+
+	f.quiet(31 * time.Minute)
+	f.quiet(6 * time.Minute)
+
+	require.Len(t, f.room.lines(), 1, "only the compaction before it was queued")
 }
 
 func TestControlTrim_LaterItCompactsAgain(t *testing.T) {

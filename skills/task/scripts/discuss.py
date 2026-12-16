@@ -98,8 +98,10 @@ def claude_transcript(session_id: str) -> str | None:
 
 def latest_opencode_session(base: Path) -> str | None:
     try:
+        # v2 lists the sessions of the project of the cwd
         out = subprocess.run(["opencode", "session", "list", "--format", "json", "-n", "50"],
-                             capture_output=True, text=True, timeout=30, check=False).stdout
+                             cwd=base, capture_output=True, text=True, timeout=30,
+                             check=False).stdout
         sessions = json.loads(out or "[]")
     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
         return None
@@ -155,18 +157,35 @@ def claude_messages(path: str) -> list[tuple[str, str]]:
 
 
 def opencode_messages(session: str) -> list[tuple[str, str]]:
-    result = subprocess.run(["opencode", "export", session], capture_output=True, text=True,
-                            timeout=60, check=False)
+    """The user and assistant texts of an OpenCode 2 session export, oldest first."""
+    command = ["opencode", "session", "export", session]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=60,
+                                check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise DiscussError(f"{' '.join(command)}: {exc}") from exc
+    if result.returncode != 0:
+        raise DiscussError(f"{' '.join(command)}: {(result.stderr or result.stdout).strip()}")
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
-        raise DiscussError(f"opencode export {session}: {exc}") from exc
+        raise DiscussError(f"{' '.join(command)}: {exc}") from exc
+    return export_messages(data)
+
+
+def export_messages(data: dict) -> list[tuple[str, str]]:
+    """A user message holds `text`; an assistant message holds `content[]` items, of
+    which the `text` ones are its answer (tool calls, reasoning and notices are not)."""
     out = []
     for m in data.get("messages", []):
-        role = (m.get("info") or {}).get("role")
-        text = "\n".join(p.get("text", "") for p in m.get("parts", [])
-                         if p.get("type") == "text").strip()
-        if role in ("user", "assistant") and text and not text.startswith(NOISE):
+        role = m.get("type")
+        if role == "user":
+            text = str(m.get("text") or "").strip()
+        elif role == "assistant":
+            text = text_of(m.get("content")).strip()
+        else:
+            continue
+        if text and not text.startswith(NOISE):
             out.append((role, text))
     return out
 

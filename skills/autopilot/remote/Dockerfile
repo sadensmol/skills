@@ -28,7 +28,7 @@ RUN arch="$(dpkg --print-architecture)" \
  && apt-get install -y -qq --no-install-recommends nodejs \
  && rm -rf /var/lib/apt/lists/* \
  && curl -fsSL https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin INSTALLER_NO_MODIFY_PATH=1 sh \
- && npm install -g --silent @anthropic-ai/claude-code opencode-ai \
+ && npm install -g --silent @anthropic-ai/claude-code @opencode/cli \
  && npm cache clean --force
 ENV PATH=/usr/local/go/bin:$PATH
 

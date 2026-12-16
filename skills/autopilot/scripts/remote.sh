@@ -213,6 +213,7 @@ done
 if [ "$harness" = opencode ]; then
   for entry in "$agent_home"/*.json "$agent_home"/*.jsonc; do
     [ -f "$entry" ] || continue
+    [ "$(basename "$entry")" != tui.json ] || continue
     mkdir -p "$data/home/.config/opencode"
     cp "$entry" "$data/home/.config/opencode/$(basename "$entry")"
   done

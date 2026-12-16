@@ -1,0 +1,16 @@
+                                                                                                                                                       • browser-a                 Connected
+     Planning · Gemini 4 Hydrogen · 13.6s · 234.7 tok/s                                                                                                • browser-b                 Connected
+  ┃
+  ┃  reply with one word: ok
+  ┃
+     + 1 thought
+     │ reply with one word: ok
+     ok
+     Planning · Gemini 4 Hydrogen · 3.5s · 527.3 tok/s
+  ────────────────────────────────────────────────────────────────── ⠼ Compaction ─────────────────────────────────────────────────────────────────
+  ┃
+  ┃
+  ┃
+  ┃  Planning auto · Gemini 4 Hydrogen Google AI Ultra plan · high
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+   ⬝⬝⬝⬝⬝⬝⬝⬝ esc interrupt                                                                                               28.5K (3%)  ctrl+p commands    /…/work/probe:master                  

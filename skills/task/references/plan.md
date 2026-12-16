@@ -4,8 +4,8 @@
 worktree; it also runs manually from inside a worktree. These rules bind every
 workspace, including new ones.
 
-**OpenCode mode:** Start and run this flow in the write-enabled `task` mode, including
-when a new session begins with `task plan`. Do not use OpenCode's read-only `plan` mode.
+**OpenCode mode:** Start and run this flow in the write-enabled agent of the stage (`planning`), including
+when a new session begins with `task plan`. Do not use a read-only plan agent.
 This flow writes `PLAN.md` and opens an approval gate; it does not edit application code
 until the user approves the plan.
 
@@ -60,7 +60,9 @@ until the user approves the plan.
    question (`SKILL.md` → *Autonomy*) goes into the brief for the planner, which writes
    it to `## Open questions`. The planner cannot ask the user.
 5. **Planner writes `<worktree-base>/PLAN.md`** — a `planner-subagent` (`references/session-branches.md`,
-   tier **planner**), in the foreground. Its brief: load `sadensmol-plan` and follow its
+   tier **planner**). In Claude Code run it in the foreground. In OpenCode the `subagent` call
+   returns at once: end the turn and continue on its `<background-result kind="subagent">`
+   notice. Its brief: load `sadensmol-plan` and follow its
    structure (it owns the content of `PLAN.md`), `Workflow: task`, the base and
    repos, the ticket facts from step 2–3, the decisions from step 4, and the
    output path. `PLAN.md` must carry all of them: it is the only context left after the

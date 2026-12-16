@@ -234,7 +234,7 @@ The service independently checks the binding against Git and its own suites; a b
 
 Reuse the run's two distinct native `autopilot-qa` and `autopilot-reviewer` children.
 Each auditor creates its own complete JSON report through a native file-write operation.
-OpenCode also accepts one native patch operation that adds exactly that report file.
+OpenCode does this with `write` or `edit`, or with one `patch` operation that adds exactly that report file, as the model family allows.
 Shell output, copied reports, caller `--role`, role labels, and signatures cannot establish independent authorship.
 
 Both reports use this shape. `files` lists every changed path in sorted order, with actual Git blob IDs.
@@ -263,8 +263,8 @@ No other unquoted text is allowed before or after the marker. A marker only insi
 Mixed or contradictory unquoted text still fails; matching a hash somewhere in a response is insufficient.
 The service checks the actual successful report write and native completion, not the report label.
 An asynchronous launch receipt alone is insufficient. Never launch replacement auditors to bypass missing provenance.
-OpenCode continues the same child through its native task ID, retaining its original parent and role.
-Foreground completion retains its strict invocation-return timing checks.
+OpenCode continues the same child through its `sessionID` (the `subagent` tool), retaining its original parent and role. Its result is always a `<background-result kind="subagent">` notice.
+In Claude Code, foreground completion retains its strict invocation-return timing checks.
 An explicit background launch needs matching native background/job metadata and the current continuation's authenticated completion.
 The service binds its original typed launch, coordinator messages, report write, and native child final to the existing synthetic completion.
 The completion must match the child, mission description, final body, and timing after the child finishes and launch returns.
@@ -272,7 +272,7 @@ Synthetic flags, copied task text, stale same-child notices, and launch-only rec
 Claude accepts a completed native subagent result, or a native completion notice for the same existing child.
 The latter requires the native `session-task` producer stamp, matching task/invocation IDs, completed status, and report hash.
 The recognized native completion note must confirm no live background children; copied text and interim notices fail.
-Keep the original typed launch and exact child ID when continuing a foreground auditor.
+Keep the original typed launch and exact child ID when continuing a foreground auditor (Claude Code).
 A native resume cannot establish a new role: its child, coordinator ancestry, and resolved role must match that original launch.
 Current audit boundaries come from native invocation/reply timestamps and the child's native mission input, not report labels or caller claims.
 Background notices may retain the original sidecar invocation ID; the verifier still binds them to the current child mission.

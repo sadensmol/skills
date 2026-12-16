@@ -7,7 +7,7 @@ worktree(s)", "task new <branch> --pair".
 work:
 
 ```bash
-bash <workspace-skill-dir>/scripts/new-task.sh <branch> [--base <branch> | --base <repo>:<branch>]... [--pair | --single]
+bash <workspace-skill-dir>/scripts/new-task.sh <branch> [--base <branch> | --base <repo>:<branch>]... [--pair [--provider openai|google] | --single]
 ```
 
 - **Branch does not exist** → cut a new branch and worktree(s), refresh deps per the
@@ -33,6 +33,14 @@ the mode — `.pair/config.json` at the base means pair, no `.pair/` means singl
 every later open reuses it without asking (`switch`, `new <existing>`, a re-run after a
 closed session). `--single` is an explicit answer and never removes `.pair/`. Pair
 mechanics: `references/pair-mode.md`.
+
+**Pair provider.** A pair always runs one OpenCode agent. When the user chose Pair (or
+`--pair`) for a worktree whose `.pair/config.json` does not exist yet, and has not named
+a provider, ask the user once through `ask-user`: **pair with OpenAI** or **pair with
+Google**. Pass the answer as `--provider openai` or `--provider google` to `new-task.sh`
+with `--pair`; without `--pair` the script refuses it. A pair that already exists keeps its
+recorded provider: do not ask again. `pair.py init` checks the Google sign-in before the
+session opens; on a missing sign-in, show its one line to the user and stop.
 
 ## Terminal session
 
@@ -60,8 +68,17 @@ prompt. OpenCode (`OPENCODE=1`, where the workspace supports it) launches with `
 and always a first `--prompt` (`task plan`, or a resume prompt), so it never sits on its
 start screen. The launch line carries the stage (`SKILL.md` → *Stages*): Claude Code the
 flags `pair.py claude-args` prints (`--session-id`/`--resume`, `--model`, `--effort`),
-OpenCode the agent `pair.py opencode-args` prints (`--agent planning` in PLAN, `--agent
-main` in IMPL). The workspace `new-task.sh` also answers `--print-command`, the writer
+OpenCode the `--session <id>` that `pair.py opencode-args` prints. OpenCode 2 has no start
+flag for the agent or the model, so `opencode-args` first creates the session on the
+stage profile (agent `planning` in PLAN, `main` in IMPL, with the stage model and
+variant) through `opencode api`, at the physical path of the worktree base, and records
+its id. A recorded session resumes; after a stage change `opencode-args` switches it to
+the new agent and model first; a recorded session that no longer exists is replaced by
+a new one on the profile, with a one-line note. An OpenCode 1 binary gets one message:
+OpenCode 2 is required. In pair mode the OpenCode reviewer has no port either: `pair.py
+init` writes the task's OpenCode config to `.opencode/opencode.json` at the base (the
+reviewer agent and the pair plugin), and `pair.py launch` creates the reviewer session
+before its pane starts with `opencode --auto --session <id>`. The workspace `new-task.sh` also answers `--print-command`, the writer
 start line that `pair.py stage` uses. Both resolve routine questions alone and ask the
 user only at the three points of `SKILL.md` → *Autonomy*: the plan gate, the pre-PR diff
 gate, and a critical decision.

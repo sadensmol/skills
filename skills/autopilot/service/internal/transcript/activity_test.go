@@ -12,40 +12,46 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/sadensmol/autopilot/internal/transcript"
+	"github.com/sadensmol/autopilot/tests"
 )
 
 func activityStore(t *testing.T) (*sql.DB, transcript.Activity) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "native.db")
+	path := tests.NewOpenCodeV2Store(t)
 	db, err := sql.Open("sqlite", path)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
-	_, err = db.Exec(`create table session (
-		id text primary key, project_id text, parent_id text, directory text,
-		agent text, time_archived integer, time_created integer);
-		create index session_parent_idx on session(parent_id);
-		create index session_project_idx on session(project_id);
-		create table message (id text primary key, session_id text, time_created integer, data text);
-		create index message_session_time_created_id_idx on message(session_id,time_created,id);
-		create table part (
-		id text primary key, session_id text, message_id text,
-		time_created integer, time_updated integer, data text);
-		create index part_session_idx on part(session_id);
-		create index part_message_id_id_idx on part(message_id,id);`)
-	require.NoError(t, err)
 	return db, transcript.Activity{OpenCodeDB: path}
+}
+
+type activityToolData struct {
+	session string
+	id      string
+	updated int64
+	tool    tests.OpenCodeV2ToolData
+}
+
+// addActivityTool stores a tool call as the only part of its own message.
+func addActivityTool(t *testing.T, db *sql.DB, d activityToolData) {
+	t.Helper()
+	d.tool.ID = d.id
+	tests.AddOpenCodeV2Part(t, db, tests.OpenCodeV2Part{Message: fmt.Sprintf("message-%s", d.id), Session: d.session, Created: d.updated, Data: tests.OpenCodeV2Tool(d.tool)})
+}
+
+func shellCall(status, command string) tests.OpenCodeV2ToolData {
+	return tests.OpenCodeV2ToolData{Name: "shell", Status: status, Input: map[string]any{"command": command}}
 }
 
 func TestActivity_OpenCodeDoesNotReadOtherRunsPayloads(t *testing.T) {
 	t.Parallel()
 	db, activity := activityStore(t)
 	base := t.TempDir()
-	_, err := db.Exec(`insert into session(id,parent_id,directory,time_created) values
-		('coordinator',null,?,1),('builder','coordinator',?,2),('other',null,'/other-run',3);
-		insert into part(id,session_id,time_updated,data) values
-		('outside','other',9000,'unrelated incomplete native payload'),
-		('work','builder',2000,'{"type":"tool","tool":"bash","state":{"status":"running","input":{"command":"make test"}}}');`, base, base)
+	tests.AddOpenCodeV2Session(t, db, tests.OpenCodeV2Session{ID: "coordinator", Directory: base, Created: 1})
+	tests.AddOpenCodeV2Session(t, db, tests.OpenCodeV2Session{ID: "builder", Parent: "coordinator", Directory: base, Created: 2})
+	tests.AddOpenCodeV2Session(t, db, tests.OpenCodeV2Session{ID: "other", Directory: "/other-run", Created: 3})
+	_, err := db.Exec(`insert into session_part values ('outside', 'other', 0, 'tool', 'outside', 9000, 9000, 'unrelated incomplete native payload')`)
 	require.NoError(t, err)
+	addActivityTool(t, db, activityToolData{session: "builder", id: "work", updated: 2000, tool: shellCall("running", "make test")})
 
 	progress, err := activity.Progress(t.Context(), base, "")
 
@@ -66,69 +72,74 @@ func TestActivity_OpenCodeRestoredWorkersRequireNativeRunLineage(t *testing.T) {
 			t.Parallel()
 			db, activity := activityStore(t)
 			base := t.TempDir()
-			_, err := db.Exec(`insert into session values
-				('original','project',null,?,'main',null,1),
-				('worker','project','original',?,'autopilot-builder',null,2),
-				('sibling','project','original',?,'autopilot-qa',null,3),
-				('coordinator','project',null,?,'main',null,10),
-				('other','project',null,'/other-run','main',null,11);
-				insert into part(id,session_id,time_updated,data) values
-				('current','coordinator',1000,'{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"go test ./..."}}}'),
-				('old','original',9000,'{"type":"tool","tool":"bash","state":{"status":"running","input":{"command":"make test"}}}'),
-				('sibling-work','sibling',10000,'{"type":"tool","tool":"bash","state":{"status":"running","input":{"command":"make test"}}}'),
-				('worker-work','worker',2000,'{"type":"tool","tool":"bash","state":{"status":"running","input":{"command":"make test"}}}'),
-				('launch','original',4,'{"type":"tool","tool":"task","state":{"status":"completed","input":{"subagent_type":"autopilot-builder"},"metadata":{"sessionId":"worker","parentSessionId":"original"},"time":{"start":2,"end":4}}}'),
-				('resume','coordinator',12,'{"type":"tool","tool":"task","state":{"status":"completed","input":{"subagent_type":"autopilot-builder","task_id":"worker"},"metadata":{"sessionId":"worker","parentSessionId":"coordinator"},"time":{"start":11,"end":12}}}');`, base, base, base, base)
-			require.NoError(t, err)
+			for _, session := range []tests.OpenCodeV2Session{
+				{ID: "original", Directory: base, Agent: "main", Created: 1},
+				{ID: "worker", Parent: "original", Directory: base, Agent: "autopilot-builder", Created: 2},
+				{ID: "sibling", Parent: "original", Directory: base, Agent: "autopilot-qa", Created: 3},
+				{ID: "coordinator", Directory: base, Agent: "main", Created: 10},
+				{ID: "other", Directory: "/other-run", Agent: "main", Created: 11},
+			} {
+				tests.AddOpenCodeV2Session(t, db, session)
+			}
+			for _, call := range []activityToolData{
+				{session: "coordinator", id: "current", updated: 1000, tool: shellCall("completed", "go test ./...")},
+				{session: "original", id: "old", updated: 9000, tool: shellCall("running", "make test")},
+				{session: "sibling", id: "sibling-work", updated: 10000, tool: shellCall("running", "make test")},
+				{session: "worker", id: "worker-work", updated: 2000, tool: shellCall("running", "make test")},
+				{session: "original", id: "launch", updated: 4, tool: tests.OpenCodeV2ToolData{Name: "subagent", Status: "completed", Input: map[string]any{"agent": "autopilot-builder", "description": "build", "prompt": "build"}, Metadata: map[string]any{"sessionID": "worker", "status": "running"}, Created: 2, Completed: 4}},
+				{session: "coordinator", id: "resume", updated: 12, tool: tests.OpenCodeV2ToolData{Name: "subagent", Status: "completed", Input: map[string]any{"agent": "autopilot-builder", "sessionID": "worker", "description": "build", "prompt": "continue"}, Metadata: map[string]any{"sessionID": "worker", "status": "running"}, Created: 11, Completed: 12}},
+			} {
+				addActivityTool(t, db, call)
+			}
 			query := ""
 			switch change {
 			case "running continuation":
-				query = `update part set data=json_set(data,'$.state.status','running') where id='resume'`
+				query = `update session_part set data=json_set(data,'$.state.status','running') where call_id='resume'`
 			case "archived original":
-				query = `update session set time_archived=9 where id='original'`
+				query = `update session_v2 set time_archived=9 where id='original'`
 			case "QA continuation":
-				query = `update part set data=json_set(data,'$.state.input.subagent_type','autopilot-qa') where id in ('launch','resume'); update session set agent='autopilot-qa' where id='worker'`
+				query = `update session_part set data=json_set(data,'$.state.input.agent','autopilot-qa') where call_id in ('launch','resume'); update session_v2 set agent='autopilot-qa' where id='worker'`
 			case "reviewer continuation":
-				query = `update part set data=json_set(data,'$.state.input.subagent_type','autopilot-reviewer') where id in ('launch','resume'); update session set agent='autopilot-reviewer' where id='worker'`
+				query = `update session_part set data=json_set(data,'$.state.input.agent','autopilot-reviewer') where call_id in ('launch','resume'); update session_v2 set agent='autopilot-reviewer' where id='worker'`
 			case "physical run path":
 				link := filepath.Join(t.TempDir(), "run-link")
 				require.NoError(t, os.Symlink(base, link))
 				base = link
 			case "unbound report id":
-				query = `update part set data='{"type":"tool","tool":"write","state":{"status":"completed","input":{"filePath":"run/builder-1.md","content":"worker"}}}' where id='resume'`
+				query = `update session_part set data=json_set(data,'$.name','write','$.state.input',json_object('path','run/builder-1.md','content','worker')) where call_id='resume'`
 			case "missing original":
-				query = `delete from part where id='launch'`
+				query = `delete from session_part where call_id='launch'`
 			case "duplicate original":
-				query = `insert into part select 'duplicate',session_id,message_id,time_created,time_updated,data from part where id='launch'`
+				query = `insert into session_part select 'message-duplicate',session_id,ordinal,type,'duplicate',time_created,time_updated,data from session_part where call_id='launch'`
 			case "original belongs elsewhere":
-				query = `update part set session_id='other' where id='launch'`
+				query = `update session_part set session_id='other' where call_id='launch'`
 			case "original parent mismatch":
-				query = `update part set data=json_set(data,'$.state.metadata.parentSessionId','other') where id='launch'`
+				query = `update session_v2 set parent_id='sibling' where id='worker'`
 			case "original role mismatch":
-				query = `update part set data=json_set(data,'$.state.input.subagent_type','autopilot-qa') where id='launch'`
+				query = `update session_part set data=json_set(data,'$.state.input.agent','autopilot-qa') where call_id='launch'`
 			case "original is continuation":
-				query = `update part set data=json_set(data,'$.state.input.task_id','worker') where id='launch'`
+				query = `update session_part set data=json_set(data,'$.state.input.sessionID','worker') where call_id='launch'`
 			case "original overlaps continuation":
-				query = `update part set data=json_set(data,'$.state.time.end',15) where id='launch'`
+				query = `update session_part set data=json_set(data,'$.time.completed',15) where call_id='launch'`
 			case "failed original":
-				query = `update part set data=json_set(data,'$.state.status','error') where id='launch'`
+				query = `update session_part set data=json_set(data,'$.state.status','error') where call_id='launch'`
 			case "continuation parent mismatch":
-				query = `update part set data=json_set(data,'$.state.metadata.parentSessionId','other') where id='resume'`
+				query = `update session_part set session_id='other' where call_id='resume'`
 			case "continuation child mismatch":
-				query = `update part set data=json_set(data,'$.state.metadata.sessionId','sibling') where id='resume'`
+				query = `update session_part set data=json_set(data,'$.state.metadata.sessionID','sibling') where call_id='resume'`
 			case "continuation role mismatch":
-				query = `update part set data=json_set(data,'$.state.input.subagent_type','general') where id='resume'`
+				query = `update session_part set data=json_set(data,'$.state.input.agent','general') where call_id='resume'`
 			case "failed continuation":
-				query = `update part set data=json_set(data,'$.state.status','error') where id='resume'`
+				query = `update session_part set data=json_set(data,'$.state.status','error') where call_id='resume'`
 			case "missing continuation timing":
-				query = `update part set data=json_remove(data,'$.state.time.start') where id='resume'`
+				query = `update session_part set data=json_remove(data,'$.time.created') where call_id='resume'`
 			case "child belongs elsewhere":
-				query = `update session set directory='/other-run' where id='worker'`
+				query = `update session_v2 set directory='/other-run' where id='worker'`
 			case "origin belongs elsewhere":
-				query = `update session set directory='/other-run' where id='original'`
+				query = `update session_v2 set directory='/other-run' where id='original'`
 			}
 			if query != "" {
-				_, err = db.Exec(query)
+				_, err := db.Exec(query)
 				require.NoError(t, err)
 			}
 
@@ -151,18 +162,37 @@ func TestActivity_OpenCodeExcludesCrossRunDescendants(t *testing.T) {
 	t.Parallel()
 	db, activity := activityStore(t)
 	base := t.TempDir()
-	_, err := db.Exec(`insert into session(id,parent_id,directory,time_created) values
-		('coordinator',null,?,1),('helper','coordinator','/other-run',2);
-		insert into part(id,session_id,time_updated,data) values
-		('current','coordinator',1000,'{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"go test ./..."}}}'),
-		('outside','helper',9000,'{"type":"tool","tool":"bash","state":{"status":"running","input":{"command":"make test"}}}');`, base)
-	require.NoError(t, err)
+	tests.AddOpenCodeV2Session(t, db, tests.OpenCodeV2Session{ID: "coordinator", Directory: base, Created: 1})
+	tests.AddOpenCodeV2Session(t, db, tests.OpenCodeV2Session{ID: "helper", Parent: "coordinator", Directory: "/other-run", Created: 2})
+	addActivityTool(t, db, activityToolData{session: "coordinator", id: "current", updated: 1000, tool: shellCall("completed", "go test ./...")})
+	addActivityTool(t, db, activityToolData{session: "helper", id: "outside", updated: 9000, tool: shellCall("running", "make test")})
 
 	progress, err := activity.Progress(t.Context(), base, "")
 
 	require.NoError(t, err)
 	require.Equal(t, time.UnixMilli(1000), progress.At)
 	require.False(t, progress.Busy)
+}
+
+func TestActivity_OpenCodeReadsTheRecordedShellCallOfAGoogleRun(t *testing.T) {
+	t.Parallel()
+	db, activity := activityStore(t)
+	// the private-server run on a Google model is the newest open coordinator of the recorded folder once the later one is archived
+	_, err := db.Exec(`update session_v2 set time_archived=1 where id='ses_d81ba4cbcffeS6Tr3jQoBnHOzE'`)
+	require.NoError(t, err)
+	var updated int64
+	require.NoError(t, db.QueryRow(`select time_updated from session_part where session_id='ses_d81bb3cc1ffeND45TDYUmV0ZlQ' and json_extract(data,'$.name')='shell'`).Scan(&updated))
+
+	progress, err := activity.Progress(t.Context(), "/work/tmp/probe", "")
+
+	require.NoError(t, err)
+	require.Equal(t, time.UnixMilli(updated), progress.At)
+	require.False(t, progress.Busy)
+	_, err = db.Exec(`update session_part set data=json_set(data,'$.state.status','running') where session_id='ses_d81bb3cc1ffeND45TDYUmV0ZlQ' and json_extract(data,'$.name')='shell'`)
+	require.NoError(t, err)
+	progress, err = activity.Progress(t.Context(), "/work/tmp/probe", "")
+	require.NoError(t, err)
+	require.True(t, progress.Busy)
 }
 
 func TestActivity_OpenCodeCancellationDoesNotExposePayloads(t *testing.T) {

@@ -10,9 +10,12 @@ set -euo pipefail
 # reads it and passes --product. A re-open finds the repo in the existing worktree,
 # and a branch whose key prefix is a repo name still resolves from its key.
 
-# Usage: new-task.sh <branch-name> --product <project> [--base <base>]... [--pair | --single]
+# Usage: new-task.sh <branch-name> --product <project> [--base <base>]... [--pair [--provider openai|google] | --single]
 #        new-task.sh <branch-name> --print-command
-#        new-task.sh <branch-name> --open [--pair | --single]
+#        new-task.sh <branch-name> --open [--pair [--provider openai|google] | --single]
+#
+# `--provider` is the OpenCode provider of a new pair (pair.py init): openai, the
+# default, or google. A pair that recorded one keeps it when the flag is left out.
 #
 # `--print-command` prints the start line that resumes the claude of an existing
 # task on the model of its recorded stage and changes nothing; `pair.py stage`
@@ -33,6 +36,7 @@ BRANCH_NAME=""
 PRODUCT_ARG=""
 BASE_ARGS=()
 PAIR=0
+PROVIDER_ARGS=()
 PRINT_COMMAND=0
 OPEN=0
 
@@ -50,6 +54,11 @@ while [ $# -gt 0 ]; do
       PRODUCT_ARG="${1#*=}"; shift ;;
     --pair)
       PAIR=1; shift ;;
+    --provider)
+      [ $# -ge 2 ] || { echo "ERROR: --provider needs openai or google"; exit 1; }
+      PROVIDER_ARGS=(--provider "$2"); shift 2 ;;
+    --provider=*)
+      PROVIDER_ARGS=(--provider "${1#*=}"); shift ;;
     --single)
       shift ;;  # explicit single mode: the default, and the recorded mode still wins
     --print-command)
@@ -66,10 +75,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "${#PROVIDER_ARGS[@]}" -gt 0 ] && [ "${PAIR}" != 1 ]; then
+  echo "ERROR: --provider chooses the OpenCode provider of a pair: add --pair"; exit 1
+fi
 if [ -z "${BRANCH_NAME}" ]; then
-  echo "Usage: new-task.sh <branch-name> --product <project> [--base <base>]... [--pair | --single]"
+  echo "Usage: new-task.sh <branch-name> --product <project> [--base <base>]... [--pair [--provider openai|google] | --single]"
   echo "       new-task.sh <branch-name> --print-command"
-  echo "       new-task.sh <branch-name> --open [--pair | --single]"
+  echo "       new-task.sh <branch-name> --open [--pair [--provider openai|google] | --single]"
   exit 1
 fi
 
@@ -527,8 +539,11 @@ if [ "${PAIR_REQUESTED}" = 1 ] && [ -n "${existing_id}" ] \
   fi
   PAIR_RESPAWN=1
 fi
+if [ "${#PROVIDER_ARGS[@]}" -gt 0 ] && [ -n "${existing_id}" ] && [ "${PAIR_RESPAWN}" != 1 ]; then
+  echo "NOTE: '${AGTERM_NAME}' is already paired and keeps its recorded provider; --provider changed nothing."
+fi
 if [ "${PAIR}" = 1 ] && { [ -z "${existing_id}" ] || [ "${PAIR_RESPAWN}" = 1 ]; }; then
-  python3 "${PAIR_PY}" init --base "${WORKTREE_BASE}" --writer claude >/dev/null
+  python3 "${PAIR_PY}" init --base "${WORKTREE_BASE}" --writer claude ${PROVIDER_ARGS[@]+"${PROVIDER_ARGS[@]}"} >/dev/null
   PAIR_BRIEF="$(python3 "${PAIR_PY}" brief --base "${WORKTREE_BASE}" --role writer)"
   # --settings: the pair hook forwards every user message to the reviewer
   CLAUDE_CMD="claude $(python3 "${PAIR_PY}" claude-args "${STAGE_ARGS[@]}" ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"}) --dangerously-skip-permissions --settings \"${WORKTREE_BASE}/.pair/claude-writer-settings.json\" --append-system-prompt \"${AUTOPILOT} ${PAIR_BRIEF}\""

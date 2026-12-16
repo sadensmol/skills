@@ -2,51 +2,58 @@ package tests
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/sadensmol/autopilot/internal/agterm"
 )
 
-// openCodeScreen is an OpenCode 1.19 screen with this text in its input box and this footer.
-func openCodeScreen(draft, footer string) string {
-	return strings.Join([]string{
-		"  ┃",
-		"  ┃  an earlier message                          Context",
-		"  ┃",
-		"",
-		"     a reply",
-		"",
-		"  ┃",
-		"  ┃  " + draft,
-		"  ┃                                              /work/acme",
-		"  ┃  Build auto · m mock                         acme",
-		"  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀",
-		"   " + footer,
-	}, "\n")
+// recordedScreen is the text of an OpenCode 2.5.1 pane recorded in testdata/opencode-v2/screens.
+func recordedScreen(t *testing.T, name string) string {
+	t.Helper()
+	body, err := os.ReadFile(filepath.Join("testdata", "opencode-v2", "screens", name))
+	require.NoError(t, err)
+	return string(body)
 }
 
-func TestOpenCodeScreen_EmptyInputIsIdle(t *testing.T) {
-	screen := openCodeScreen("", "/work/acme    105 (0%)  ctrl+p commands    • OpenCode 1.19.6")
+func TestOpenCodeScreen_RecordedStates(t *testing.T) {
+	t.Parallel()
+	for name, want := range map[string]struct {
+		draft  string
+		idle   bool
+		tokens int
+	}{
+		"idle.txt":                          {idle: true, tokens: 28100},
+		"busy.txt":                          {},
+		"draft.txt":                         {draft: "draft line not sent", tokens: 28100},
+		"slash-popup.txt":                   {draft: "/compact", tokens: 28100},
+		"compact-queued.txt":                {tokens: 28100},
+		"compact-in-progress.txt":           {tokens: 28500},
+		"compact-done.txt":                  {idle: true},
+		"openai-idle-no-prompt.txt":         {idle: true},
+		"standalone-typed-prompt-done.txt":  {idle: true, tokens: 27000},
+		"agent-not-found-cold-location.txt": {idle: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			screen := recordedScreen(t, name)
 
-	assert.Empty(t, agterm.Draft(screen))
-	assert.True(t, agterm.Idle(screen))
+			tokens, openCode := agterm.OpenCodeTokens(screen)
+
+			assert.Equal(t, want.draft, agterm.Draft(screen))
+			assert.Equal(t, want.idle, agterm.Idle(screen))
+			assert.True(t, openCode)
+			assert.Equal(t, want.tokens, tokens)
+		})
+	}
 }
 
-func TestOpenCodeScreen_TheOwnersDraftIsFound(t *testing.T) {
-	screen := openCodeScreen("my draft text", "/work/acme    105 (0%)")
-
-	assert.Equal(t, "my draft text", agterm.Draft(screen))
-	assert.False(t, agterm.Idle(screen))
-}
-
-func TestOpenCodeScreen_ARunningTurnIsNotIdle(t *testing.T) {
-	assert.False(t, agterm.Idle(openCodeScreen("", "⬝⬝■■■  esc interrupt    105 (0%)")))
-}
-
-var openCodeDeviceScreen = fmt.Sprintf("%s%s    • OpenCode 1.19.6", `  ┃  compatible; do not stop the owner's test.; continue the run
+var openCodeDeviceScreen = fmt.Sprintf("%s%s    ctrl+p commands", `  ┃  compatible; do not stop the owner's test.; continue the run
   ┃
 
   ┃
@@ -151,15 +158,16 @@ func TestIdle_AScreenWithoutAnInputBoxIsNotIdle(t *testing.T) {
 }
 
 func TestOpenCodeTokens(t *testing.T) {
-	for footer, want := range map[string]int{
-		"/work/acme    105 (0%)  ctrl+p":   105,
-		"/work/acme    45.2K (23%)  ctrl+p": 45200,
-		"/work/acme    1.5M (75%)  ctrl+p":  1500000,
-		"/work/acme    ctrl+p":              0,
+	idle := recordedScreen(t, "idle.txt")
+	for usage, want := range map[string]int{
+		"105 (0%)":   105,
+		"45.2K (23%)": 45200,
+		"1.5M (75%)":  1500000,
+		"         ":  0,
 	} {
-		got, ok := agterm.OpenCodeTokens(openCodeScreen("", footer))
+		got, ok := agterm.OpenCodeTokens(strings.Replace(idle, "28.1K (3%)", usage, 1))
 		assert.True(t, ok)
-		assert.Equal(t, want, got, footer)
+		assert.Equal(t, want, got, usage)
 	}
 	_, ok := agterm.OpenCodeTokens("─────\n❯ \n─────\n  main · 20% (3%)")
 	assert.False(t, ok)

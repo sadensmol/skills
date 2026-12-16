@@ -4,15 +4,17 @@
 The protocol both agents follow is in ../pair.md. Every message is one JSON line of
 <worktree-base>/.pair/bus.jsonl; .pair/bus-state.json holds the read cursors and the
 held FYIs. A Claude Code agent receives through a `wait` that wakes on each append
-(kqueue); an OpenCode agent is woken by prompt_async on its local server, and the
-server's /event stream tells the waiting side when the reviewer stops without a reply.
+(kqueue); an OpenCode agent gets each batch as a prompt through the OpenCode 2 server,
+and the server's event stream tells the waiting side when the reviewer stops without a reply.
 """
 
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import fcntl
+import functools
 import hashlib
 import http.client
 import io
@@ -25,15 +27,16 @@ import select
 import shlex
 import shutil
 import signal
-import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 ROLES = ("writer", "reviewer")
@@ -59,8 +62,8 @@ PAIR_REMINDER_DIRECT = (
     "only {peer} agreed. or Changed: <answer>. " + COMMAND_RULE)
 # the OpenCode agent names are what its prompt bar shows: Planning, Main, Review
 REVIEWER_AGENT = "review"
-# the reviewer agents before the rename: a reviewer started with one still runs on it
-LEGACY_REVIEWER_AGENTS = ("pair-reviewer", "pair-reviewer-plan")
+# the title of the pair reviewer's OpenCode session
+REVIEWER_TITLE = "pair reviewer"
 # the models of each task stage (SKILL.md, Stages). A running session cannot switch its
 # model, so `stage` restarts the writer and the reviewer with these.
 STAGES = ("plan", "impl")
@@ -72,8 +75,29 @@ MODELS = {
              "opencode": {"model": "openai/gpt-6.1-sol", "variant": "high"},
              "writer_agent": "main"},
 }
+# the OpenCode provider of a task: chosen when the pair or the session is created, and kept
+# by every later launch, stage change, reviewer and thread of the task
+PROVIDERS = ("openai", "google")
+DEFAULT_PROVIDER = "openai"
+# the OpenCode model of each provider, stage and role; OpenAI runs both roles on the stage
+# model of MODELS
+OPENCODE_MODELS = {
+    "openai": {stage: {role: MODELS[stage]["opencode"] for role in ROLES} for stage in STAGES},
+    "google": {
+        "plan": {"writer": {"model": "google-ai-plan/gemini-4-carbon", "variant": "high"},
+                 "reviewer": {"model": "google-ai-plan/gemini-4-neon", "variant": "high"}},
+        "impl": {role: {"model": "google-ai-plan/gemini-4-neon", "variant": "high"}
+                 for role in ROLES},
+    },
+}
+# the providers whose sign-in is checked before a session is created on them: a session
+# without it fails its first turn, after the pair has started
+SIGN_IN_CHECKED = ("google-ai-plan",)
 # the stage record of a single-agent session, at the worktree base
 STAGE_FILE = ".task-stage"
+# the OpenCode config of a pair task, at the worktree base (OpenCode 2 reads a project's
+# .opencode folder from the session's folder upward)
+OVERLAY_FILE = ".opencode/opencode.json"
 # the decisions log of a single session (SKILL.md, Model decisions log)
 SINGLE_DECISIONS_FILE = ".task-decisions.md"
 # the user decisions made after the plan approval, in both modes (SKILL.md, User decisions
@@ -136,8 +160,8 @@ LAUNCH_ATTEMPTS = 3
 MAX_BODY_BYTES = 4000
 POLL_SECONDS = 1.0
 HTTP_TIMEOUT = 10
-# prompt_async answers 204 before it runs: an accepted prompt is stored as a user message
-# within ~200 ms, a dropped one (unknown agent or model) never is
+# a prompt whose request failed may still be in the session's inbox: it is delivered as a
+# user message before the next model call, so it is looked for this long before it fails
 CONFIRM_SECONDS = float(os.environ.get("PAIR_CONFIRM_SECONDS", "5"))
 CONFIRM_POLL_SECONDS = 0.2
 # the user message is among the newest ones even while the session streams its answer
@@ -168,6 +192,8 @@ EDIT_TOOLS = "Edit|Write|MultiEdit|NotebookEdit"
 THREADS_LISTED = 12
 PAIR_PY = Path(__file__).resolve()
 SKILL_DIR = PAIR_PY.parent.parent
+# a folder: OpenCode 2 loads a local plugin from its server/tui entry files
+PAIR_PANE_PLUGIN = PAIR_PY.parent / "pair-opencode-plugin"
 
 
 class PairError(RuntimeError):
@@ -473,70 +499,58 @@ def mark_blocked(cfg: dict, role: str) -> None:
         pass
 
 
-def opencode_url(cfg: dict, path: str) -> str:
-    return f"http://127.0.0.1:{cfg['opencode']['port']}{path}"
+def stored_prompt(api: OpenCodeApi, session: str, text: str) -> bool:
+    """The prompt is in the session: delivered (a user message), or still in its inbox,
+    where a long tool call keeps it until the next model call."""
+    messages = api.request("GET", f"/api/session/{session}/message?limit={CONFIRM_MESSAGES}"
+                                  "&type=user") or []
+    inbox = api.request("GET", f"/api/session/{session}/inbox") or []
+    texts = [m.get("text") for m in (messages if isinstance(messages, list) else [])
+             if isinstance(m, dict)]
+    texts += [(i.get("payload") or {}).get("text") for i in (inbox if isinstance(inbox, list)
+                                                             else []) if isinstance(i, dict)]
+    return any(str(t or "").strip() == text.strip() for t in texts)
 
 
-def http_json(method: str, url: str, payload: dict | None = None) -> object:
-    data = None if payload is None else json.dumps(payload).encode("utf-8")
-    request = urllib.request.Request(url, data=data, method=method,
-                                     headers={"content-type": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
-            body = response.read()
-    except (urllib.error.URLError, OSError) as exc:
-        raise PairError(f"{method} {url}: {exc}") from exc
-    return json.loads(body) if body else None
+def prompt_session(session: str, text: str) -> None:
+    """Send a prompt; the inbox item the server returns proves it is queued.
 
-
-def stored_prompt(cfg: dict, session: str, text: str) -> bool:
-    messages = http_json("GET", opencode_url(
-        cfg, f"/session/{session}/message?limit={CONFIRM_MESSAGES}")) or []
-    for message in messages if isinstance(messages, list) else []:
-        if message.get("info", {}).get("role") != "user":
-            continue
-        for part in message.get("parts", []):
-            if part.get("type") == "text" and str(part.get("text", "")).strip() == text.strip():
-                return True
-    return False
-
-
-def prompt_session(cfg: dict, session: str, text: str, agent: str | None) -> None:
-    """prompt_async, then wait until the session stored the prompt.
-
-    prompt_async returns 204 before it runs the prompt and logs a failure only on the
-    server, so a dropped prompt looked delivered and its sender waited for a reply that
-    could never come.
+    A request that failed may still have queued it: then it counts once the session
+    stored it, and a prompt that never arrives fails here, so its sender never waits for
+    a reply that cannot come.
     """
-    payload: dict = {"parts": [{"type": "text", "text": text}]}
-    if agent:
-        payload["agent"] = agent
-    http_json("POST", opencode_url(cfg, f"/session/{session}/prompt_async"), payload)
+    api = OpenCodeApi()
+    try:
+        item = api.request("POST", f"/api/session/{session}/prompt", {"text": text})
+    except OpenCodeNotFound:
+        raise
+    except PairError as exc:
+        failure = str(exc)
+    else:
+        if isinstance(item, dict) and item.get("id") and item.get("type") == "user":
+            return
+        failure = f"it returned no inbox item: {item!r}"
     deadline = time.monotonic() + CONFIRM_SECONDS
-    while not stored_prompt(cfg, session, text):
+    while not stored_prompt(api, session, text):
         if time.monotonic() >= deadline:
-            raise PairError(f"opencode session {session} did not take the prompt (it answered "
-                            f"prompt_async but stored nothing in {CONFIRM_SECONDS:g}s; its log "
-                            "says prompt_async failed, e.g. for an unknown agent or model)")
+            raise PairError(f"opencode session {session} did not take the prompt ({failure}; "
+                            f"it stored nothing in {CONFIRM_SECONDS:g}s)")
         time.sleep(CONFIRM_POLL_SECONDS)
 
 
-def opencode_prompt(cfg: dict, role: str, text: str, agent: str | None = None) -> None:
+def opencode_prompt(cfg: dict, text: str) -> None:
     session = cfg["opencode"].get("session")
     if not session:
         raise PairError("the opencode session is not bound yet (pair.py launch binds it)")
-    prompt_session(cfg, session, text, agent or cfg["roles"][role].get("agent"))
+    prompt_session(session, text)
 
 
 def focus_opencode(cfg: dict) -> None:
-    """Show the pair session in the OpenCode pane.
+    """Show the pair session in the OpenCode pane: a no-op on OpenCode 2.
 
-    A /new in that pane, or a restart, leaves the TUI on another session while
-    prompt_async keeps feeding the pair one, so the pane looks dead.
+    OpenCode 2 has no server route that moves a terminal to a session; the pair pane
+    plugin keeps the pane on the pair session instead.
     """
-    session = cfg["opencode"].get("session")
-    if session:
-        http_json("POST", opencode_url(cfg, "/tui/select-session"), {"sessionID": session})
 
 
 def flush_opencode(base: Path, cfg: dict, role: str) -> None:
@@ -544,54 +558,98 @@ def flush_opencode(base: Path, cfg: dict, role: str) -> None:
     records = unread(base, role)
     if not records:
         return
-    try:
-        focus_opencode(cfg)
-    except PairError:
-        pass  # the prompt below reports a server that is down
-    opencode_prompt(cfg, role, render_all(records))
+    opencode_prompt(cfg, render_all(records))
     mark_read(base, role, records[-1]["id"])
 
 
-def opencode_busy(cfg: dict, session: str) -> bool | None:
+def opencode_busy(session: str) -> bool | None:
     """True while the session runs a turn; None when the server does not answer."""
     try:
-        statuses = http_json("GET", opencode_url(cfg, "/session/status"))
+        active = OpenCodeApi().request("GET", "/api/session/active")
     except PairError:
         return None
-    status = statuses.get(session) if isinstance(statuses, dict) else None
-    return isinstance(status, dict) and status.get("type") not in (None, "idle")
+    return isinstance(active, dict) and session in active
 
 
 def error_text(error: object) -> str:
     if not isinstance(error, dict):
         return str(error)
-    data = error.get("data") if isinstance(error.get("data"), dict) else {}
-    return ": ".join(str(x) for x in (error.get("name"), data.get("message")) if x)
+    return ": ".join(str(x) for x in (error.get("type"), error.get("message")) if x)
+
+
+# the `opencode api GET /api/event` children of this process; they outlive a killed parent
+# until their next heartbeat write fails, so every exit path stops them
+EVENT_STREAMS: set[subprocess.Popen] = set()
+
+
+def stop_event_streams() -> None:
+    for child in list(EVENT_STREAMS):
+        with contextlib.suppress(OSError):
+            child.kill()
+        EVENT_STREAMS.discard(child)
+
+
+atexit.register(stop_event_streams)
 
 
 class SessionEvents(threading.Thread):
-    """The /event stream of an OpenCode server, as (kind, session, detail) tuples.
+    """The event stream of the OpenCode server, as (kind, session, detail) tuples.
 
-    kind is busy, idle or error for a watched session, and up or down for the stream.
+    kind is busy, idle or error for a watched session, and up or down for the stream. A
+    turn ends with session.execution.succeeded, failed or interrupted.
     """
 
-    def __init__(self, cfg: dict, sessions: set[str]):
+    def __init__(self, sessions: set[str]):
         super().__init__(daemon=True)
-        self.url = opencode_url(cfg, "/event")
+        self.api = OpenCodeApi()
         self.sessions = sessions
         self.events: queue.Queue[tuple[str, str | None, str]] = queue.Queue()
+        self.closed = threading.Event()
+        self.child: subprocess.Popen | None = None
+
+    def close(self) -> None:
+        """Stop reading: the stream is not opened again, and its child is killed."""
+        self.closed.set()
+        if self.child is not None:
+            with contextlib.suppress(OSError):
+                self.child.kill()
 
     def run(self) -> None:
-        while True:
+        while not self.closed.is_set():
             try:
-                with urllib.request.urlopen(self.url) as stream:
-                    self.events.put(("up", None, ""))
-                    for raw in stream:
+                with self.stream() as lines:
+                    up = False
+                    for raw in lines:
+                        if not up:
+                            self.events.put(("up", None, ""))
+                            up = True
                         self.handle(raw.decode("utf-8", "replace").strip())
                 self.events.put(("down", None, "the event stream ended"))
-            except (OSError, ValueError, http.client.HTTPException) as exc:
+            except (OSError, ValueError, http.client.HTTPException, PairError) as exc:
                 self.events.put(("down", None, str(exc)))
-            time.sleep(SSE_RETRY_SECONDS)
+            self.closed.wait(SSE_RETRY_SECONDS)
+
+    @contextlib.contextmanager
+    def stream(self) -> Iterator[Iterable[bytes]]:
+        """The raw lines of GET /api/event: straight from PAIR_OPENCODE_URL, else from an
+        `opencode api` child, which finds the shared server and its password."""
+        if self.api.url:
+            with urllib.request.urlopen(self.api.url + "/api/event") as response:
+                yield response
+            return
+        self.api.require_v2()
+        child = subprocess.Popen(["opencode", "api", "GET", "/api/event"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        EVENT_STREAMS.add(child)
+        self.child = child
+        try:
+            yield child.stdout
+        finally:
+            with contextlib.suppress(OSError):
+                child.kill()
+            child.wait()
+            child.stdout.close()
+            EVENT_STREAMS.discard(child)
 
     def handle(self, line: str) -> None:
         if not line.startswith("data:"):
@@ -600,17 +658,17 @@ class SessionEvents(threading.Thread):
             event = json.loads(line[5:])
         except ValueError:
             return
-        props = event.get("properties") or {}
-        session = props.get("sessionID")
+        data = event.get("data") if isinstance(event.get("data"), dict) else {}
+        session = data.get("sessionID")
         if session not in self.sessions:
             return
         kind = event.get("type")
-        if kind == "session.idle":
-            self.events.put(("idle", session, ""))
-        elif kind == "session.error":
-            self.events.put(("error", session, error_text(props.get("error"))))
-        elif kind == "session.status" and (props.get("status") or {}).get("type") == "busy":
+        if kind == "session.execution.started":
             self.events.put(("busy", session, ""))
+        elif kind in ("session.execution.succeeded", "session.execution.interrupted"):
+            self.events.put(("idle", session, ""))
+        elif kind == "session.execution.failed":
+            self.events.put(("error", session, error_text(data.get("error"))))
 
     def drain(self) -> list[tuple[str, str | None, str]]:
         found = []
@@ -634,7 +692,7 @@ class ReviewerHealth:
     def start(self, cfg: dict) -> None:
         self.cfg = cfg
         self.session = cfg["opencode"].get("session")
-        self.watch = SessionEvents(cfg, {self.session})
+        self.watch = SessionEvents({self.session})
         self.watch.start()
         self.idle_at: float | None = None
         self.down_at: float | None = None
@@ -646,7 +704,8 @@ class ReviewerHealth:
             self.checked_cfg = now
             cfg = load_config(self.base)
             if cfg["opencode"] != self.cfg["opencode"]:
-                self.start(cfg)  # restart-reviewer moved it to a new server and session
+                self.watch.close()
+                self.start(cfg)  # restart-reviewer moved it to a new session
                 return
         for kind, _session, detail in self.watch.drain():
             if kind == "busy":
@@ -662,7 +721,7 @@ class ReviewerHealth:
                                    f"python3 {PAIR_PY} restart-reviewer --base {self.base}.")
         if self.idle_at is not None and now - self.idle_at >= IDLE_GRACE_SECONDS:
             self.idle_at = None
-            if opencode_busy(self.cfg, self.session) is False:
+            if opencode_busy(self.session) is False:
                 self.note("idle", "")
         if self.down_at is not None and now - self.down_at >= DOWN_GRACE_SECONDS:
             self.down_at = None
@@ -801,7 +860,7 @@ def release_held(base: Path, role: str) -> dict | None:
 def deliver(base: Path, cfg: dict, to: str, rec: dict, heal: bool = True) -> int:
     """Wake the recipient of a message already in the journal."""
     if cfg["roles"][to]["kind"] == "opencode":
-        if heal and to == "reviewer" and not (cfg["opencode"].get("session") and opencode_up(cfg)):
+        if heal and to == "reviewer" and not (cfg["opencode"].get("session") and opencode_up()):
             # never prompt a dead or unbound reviewer: restart it, and the restart delivers
             print(json.dumps({"sent": rec["id"], "delivered": True,
                               **heal_reviewer(base, rec)}))
@@ -1393,6 +1452,7 @@ def cmd_wait(args: argparse.Namespace) -> int:
         else:
             print(SUPERSEDED.format(role=role))
             sys.stdout.flush()
+        stop_event_streams()  # os._exit skips atexit
         # skip the finally below: the pid file is gone or belongs to the newer waiter
         os._exit(0)
 
@@ -1516,9 +1576,9 @@ def cmd_flush(args: argparse.Namespace) -> int:
     return 0
 
 
-def opencode_up(cfg: dict) -> bool:
+def opencode_up() -> bool:
     try:
-        http_json("GET", opencode_url(cfg, "/session/status"))
+        OpenCodeApi().request("GET", "/api/info")
     except PairError:
         return False
     return True
@@ -1545,7 +1605,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         out["stage_note"] = note
     for role in ROLES:
         kind = cfg["roles"][role]["kind"]
-        reachable = waiter_alive(base, role) if kind == "claude" else opencode_up(cfg)
+        reachable = waiter_alive(base, role) if kind == "claude" else opencode_up()
         out["roles"][role] = {"kind": kind, "pane": PANES[role], "reachable": reachable,
                               "unread": len(unread(base, role))}
     with bus_lock(base) as state:
@@ -1553,28 +1613,6 @@ def cmd_status(args: argparse.Namespace) -> int:
             out["pending"] = state["pending"]
     print(json.dumps(out, indent=2))
     return 0
-
-
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
-def reviewer_opencode_config(stage: str) -> dict:
-    return {
-        "$schema": "https://opencode.ai/config.json",
-        # one agent on the stage model: `stage` restarts the reviewer, which rewrites this
-        "agent": {REVIEWER_AGENT: {
-            "description": f"Read-only reviewer in task pair mode, {stage} stage",
-            # "all": a thread's child session runs it as a subagent too
-            "mode": "all",
-            **MODELS[stage]["opencode"],
-            "permission": {"edit": "deny", "bash": "allow"},
-        }},
-        # keeps the pane on the pair session after a /new there
-        "plugin": [(PAIR_PY.parent / "pair-opencode-plugin.js").as_uri()],
-    }
 
 
 def exclude_from_git(base: Path, entry: str = "/.pair/") -> None:
@@ -1758,17 +1796,254 @@ def fresh_claude_flags(base: Path, role: str, pair: bool) -> str:
     return " ".join([f"--settings \"{path}\"", *(f"--plugin-dir \"{d}\"" for d in dirs)])
 
 
-def latest_opencode_session(base: Path) -> str | None:
-    """The newest OpenCode session of this directory, for a writer that recorded none."""
+OPENCODE_V2_ONLY = ("this repository needs OpenCode 2; the last OpenCode 1 state is the tag "
+                    "opencode-v1")
+OPENCODE_CLI_TIMEOUT = 30
+# the location of a request: the folder whose config, agents and plugins it uses
+LOCATION_HEADER = "x-opencode-directory"
+
+
+def check_provider(provider: str) -> None:
+    if provider not in PROVIDERS:
+        raise PairError(f"unknown provider {provider}: use {' or '.join(PROVIDERS)}")
+
+
+def record_provider(rec: dict, wanted: str | None) -> str:
+    """The OpenCode provider of a record: `wanted` sets it, else the stored one stays, else
+    openai."""
+    if wanted is not None:
+        check_provider(wanted)
+    provider = wanted or rec.get("opencode_provider") or DEFAULT_PROVIDER
+    if wanted or "opencode_provider" in rec:
+        rec["opencode_provider"] = provider
+    return provider
+
+
+def profile(stage: str, role: str, provider: str = DEFAULT_PROVIDER) -> dict:
+    """What an OpenCode session of a task role starts on (SKILL.md, Stages).
+
+    `{agent, model: {providerID, id, variant}, overlay}`: `model` is the body of
+    `session.create` and `session.switchModel`; `overlay` is the config the role needs
+    beside the user's own (None for the writer, whose agents are the user's), written to
+    the task's `.opencode/opencode.json`. Every OpenCode launch takes this value; nothing
+    else reads MODELS for OpenCode.
+    """
+    if role not in ROLES:
+        raise PairError(f"unknown role {role}: use writer or reviewer")
+    check_provider(provider)
+    stage_models = MODELS[stage]
+    wanted = OPENCODE_MODELS[provider][stage][role]
+    provider_id, _, model_id = wanted["model"].partition("/")
+    model = {"providerID": provider_id, "id": model_id, "variant": wanted["variant"]}
+    if role == "writer":
+        return {"agent": stage_models["writer_agent"], "model": model, "overlay": None}
+    # the v2 key `agents` drops a separate "variant": it rides on the model as "#variant"
+    agent = {"description": f"Read-only reviewer in task pair mode, {stage} stage",
+             # "all": a thread's session runs it as a subagent too
+             "mode": "all",
+             "model": f"{provider_id}/{model_id}#{model['variant']}",
+             "permission": {"edit": "deny", "bash": "allow"}}
+    # the pair pane plugin keeps each OpenCode pane of the pair on its pair session
+    return {"agent": REVIEWER_AGENT, "model": model,
+            "overlay": {"agents": {REVIEWER_AGENT: agent},
+                        "plugins": [PAIR_PANE_PLUGIN.as_uri()]}}
+
+
+@functools.cache
+def require_opencode_v2() -> None:
+    """Refuse an OpenCode 1 binary with the one message that names the fix."""
     try:
-        out = subprocess.run(["opencode", "session", "list", "--format", "json", "-n", "50"],
-                             capture_output=True, text=True, timeout=30, check=False).stdout
-        sessions = json.loads(out or "[]")
-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+        out = subprocess.run(["opencode", "--version"], capture_output=True, text=True,
+                             timeout=OPENCODE_CLI_TIMEOUT, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PairError(f"opencode --version: {exc}") from exc
+    match = re.search(r"(\d+)\.\d+", out)
+    if not match:
+        raise PairError(f"cannot read the OpenCode version from: {out.strip()}")
+    if int(match.group(1)) < 2:
+        raise PairError(OPENCODE_V2_ONLY)
+
+
+class OpenCodeNotFound(PairError):
+    """The server has no such session (HTTP 404)."""
+
+
+class OpenCodeApi:
+    """Requests to the OpenCode 2 server.
+
+    By default through `opencode api`, which finds the shared background server and its
+    password. With PAIR_OPENCODE_URL (tests, a server the user runs with --server) the
+    requests go straight to that address. A reply is unwrapped from its `{"data": …}`.
+    `directory` is the location of a request that is not about one session (the agents
+    and the config of a folder); without it the server uses its own working directory.
+    """
+
+    def __init__(self, url: str | None = None) -> None:
+        if url is None:
+            url = os.environ.get("PAIR_OPENCODE_URL", "")
+        self.url = url.rstrip("/")
+
+    def require_v2(self) -> None:
+        """The version guard of the CLI path; the direct address needs no binary."""
+        if not self.url:
+            require_opencode_v2()
+
+    def request(self, method: str, path: str, body: dict | None = None,
+                directory: Path | None = None) -> object:
+        raw = (self._direct(method, path, body, directory) if self.url
+               else self._cli(method, path, body, directory))
+        reply = json.loads(raw) if raw.strip() else None
+        if isinstance(reply, dict) and "data" in reply:
+            return reply["data"]
+        return reply
+
+    def _cli(self, method: str, path: str, body: dict | None, directory: Path | None) -> str:
+        self.require_v2()
+        argv = ["opencode", "api", method, path]
+        if directory is not None:
+            argv += ["-H", f"{LOCATION_HEADER}:{directory}"]
+        if body is not None:
+            argv += ["-d", json.dumps(body)]
+        try:
+            result = subprocess.run(argv, capture_output=True, text=True,
+                                    timeout=OPENCODE_CLI_TIMEOUT, check=False)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise PairError(f"opencode api {method} {path}: {exc}") from exc
+        if result.returncode != 0:
+            # the reply body goes to stdout, the status line to stderr
+            detail = (result.stderr or result.stdout).strip()
+            error = OpenCodeNotFound if "HTTP 404" in result.stderr else PairError
+            raise error(f"opencode api {method} {path}: {detail}")
+        return result.stdout
+
+    def _direct(self, method: str, path: str, body: dict | None,
+                directory: Path | None) -> str:
+        data = None if body is None else json.dumps(body).encode("utf-8")
+        headers = {"content-type": "application/json"}
+        if directory is not None:
+            headers[LOCATION_HEADER] = str(directory)
+        request = urllib.request.Request(self.url + path, data=data, method=method,
+                                         headers=headers)
+        try:
+            with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as response:
+                return response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            error = OpenCodeNotFound if exc.code == 404 else PairError
+            raise error(f"{method} {self.url}{path}: HTTP {exc.code} "
+                        f"{exc.read().decode('utf-8', 'replace').strip()}") from exc
+        except (urllib.error.URLError, OSError) as exc:
+            raise PairError(f"{method} {self.url}{path}: {exc}") from exc
+
+
+@functools.cache
+def require_signed_in(provider_id: str) -> None:
+    """Refuse a session on a provider that OpenCode has no sign-in for."""
+    try:
+        out = subprocess.run(["opencode", "auth", "list", "--format", "json"],
+                             capture_output=True, text=True, timeout=OPENCODE_CLI_TIMEOUT,
+                             check=False).stdout
+        entries = json.loads(out or "[]")
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        raise PairError(f"opencode auth list: {exc}") from exc
+    if not any(isinstance(e, dict) and e.get("id") == provider_id and e.get("connections")
+               for e in (entries if isinstance(entries, list) else [])):
+        raise PairError(f"OpenCode is not signed in to {provider_id}: run opencode auth "
+                        f"login {provider_id}, then start the task again")
+
+
+def check_sign_in(wanted: dict) -> None:
+    if wanted["model"]["providerID"] in SIGN_IN_CHECKED:
+        require_signed_in(wanted["model"]["providerID"])
+
+
+def check_provider_sign_in(provider: str) -> None:
+    """Every sign-in the provider's profiles need, before a pair on it starts."""
+    for stage in STAGES:
+        for role in ROLES:
+            check_sign_in(profile(stage, role, provider))
+
+
+def create_opencode_session(api: OpenCodeApi, base: Path, wanted: dict,
+                            extra: dict | None = None) -> str:
+    """A new session on the profile, at the physical path of `base`; `extra` adds
+    session.create fields (title, metadata, permissions).
+
+    A symlinked path makes the terminal load a cold location, which falls back to an
+    agent the user may have disabled.
+    """
+    check_sign_in(wanted)
+    created = api.request("POST", "/api/session", {
+        "agent": wanted["agent"], "model": wanted["model"], **(extra or {}),
+        "location": {"directory": os.path.realpath(base)}})
+    if not isinstance(created, dict) or not created.get("id"):
+        raise PairError(f"opencode session.create returned no session: {created!r}")
+    return created["id"]
+
+
+def switch_opencode_session(api: OpenCodeApi, session: str, applied: dict | None,
+                            wanted: dict) -> None:
+    """Put a recorded session on the profile; `applied` is what it was set to before
+    (None when unknown: a session found by --resume, or bound by pair launch)."""
+    new_agent = not applied or applied.get("agent") != wanted["agent"]
+    new_model = not applied or applied.get("model") != wanted["model"]
+    if new_model:
+        check_sign_in(wanted)
+    if (new_agent or new_model) and opencode_busy(session):
+        # a running turn takes a switch at its next step: it stops first
+        stop_opencode_turns([session])
+    if new_agent:
+        api.request("POST", f"/api/session/{session}/agent", {"agent": wanted["agent"]})
+    if new_model:
+        api.request("POST", f"/api/session/{session}/model", {"model": wanted["model"]})
+
+
+def opencode_session_exists(api: OpenCodeApi, session: str) -> bool:
+    try:
+        api.request("GET", f"/api/session/{session}")
+    except OpenCodeNotFound:
+        return False
+    return True
+
+
+def stop_opencode_turns(sessions: Iterable[str]) -> None:
+    """Interrupt the running turns of these sessions; a gone session is skipped.
+
+    A session on the shared server keeps running when its pane closes, where an
+    OpenCode 1 turn died with its pane's private server.
+    """
+    api = OpenCodeApi()
+    for session in sessions:
+        try:
+            api.request("POST", f"/api/session/{session}/interrupt")
+        except OpenCodeNotFound:
+            pass
+        except PairError as exc:
+            # a server that does not answer runs no turn either
+            print(f"pair.py: could not stop the turn of {session}: {exc}", file=sys.stderr)
+
+
+def latest_opencode_session(base: Path) -> str | None:
+    """The newest OpenCode session of this directory, for a writer that recorded none.
+
+    Only a top-level session that is not archived and that pair mode did not create: the
+    pair reviewer and the thread sessions live at the same directory.
+    """
+    query = urllib.parse.urlencode({"directory": os.path.realpath(base), "parentID": "null",
+                                    "archived": "false", "order": "desc", "limit": "50"})
+    try:
+        sessions = OpenCodeApi().request("GET", f"/api/session?{query}") or []
+    except PairError:
         return None
-    mine = [x for x in sessions if isinstance(x, dict)
-            and Path(x.get("directory", "")).resolve() == base.resolve()]
-    return max(mine, key=lambda x: x.get("updated", 0))["id"] if mine else None
+    pair_sessions = {meta.get("reviewer_session") for _path, meta in all_threads(base)}
+    if (pair_dir(base) / "config.json").is_file():
+        cfg = load_config(base)
+        if cfg["roles"]["reviewer"]["kind"] == "opencode":
+            pair_sessions.add(cfg["opencode"].get("session"))
+    mine = [x for x in (sessions if isinstance(sessions, list) else [])
+            if isinstance(x, dict) and x.get("id") and x["id"] not in pair_sessions
+            and not x.get("parentID") and not (x.get("time") or {}).get("archived")
+            and "pair" not in (x.get("metadata") or {}) and x.get("title") != REVIEWER_TITLE]
+    return max(mine, key=lambda x: (x.get("time") or {}).get("updated", 0))["id"] if mine else None
 
 
 def record_launcher(rec: dict, args: argparse.Namespace) -> None:
@@ -1799,18 +2074,52 @@ def cmd_claude_args(args: argparse.Namespace) -> int:
     return 0
 
 
+def apply_writer_profile(api: OpenCodeApi, rec: dict, session: str, wanted: dict) -> None:
+    """Switch the recorded OpenCode writer session to `wanted` and record it."""
+    applied = rec.get("opencode_profile") or {}
+    switch_opencode_session(api, session,
+                            applied if applied.get("session") == session else None, wanted)
+    rec["opencode_profile"] = {"session": session, "agent": wanted["agent"],
+                               "model": wanted["model"]}
+
+
 def cmd_opencode_args(args: argparse.Namespace) -> int:
-    """Print the opencode writer flags of the task stage: its agent, and its session."""
+    """Print the opencode writer flags of the task stage: `--session <id>`.
+
+    OpenCode 2 has no start flag for the agent or the model, so the session carries them:
+    a new one is created on the stage profile, and a recorded one that ran another profile
+    is switched to it. `opencode_profile` records what the session was last set to.
+    """
     base = Path(args.base).resolve()
     rec = load_record(base, args.single)
     record_launcher(rec, args)
-    stage = record_stage(rec)
+    provider = args.provider
+    if (args.single and not provider and not rec.get("opencode_provider")
+            and (pair_dir(base) / "config.json").is_file()):
+        # beside a pair, the single session of the same task follows its provider
+        provider = load_config(base).get("opencode_provider")
+    wanted = profile(record_stage(rec), "writer", record_provider(rec, provider))
+    api = OpenCodeApi()
+    api.require_v2()
     session = rec.get("opencode_session")
     if not session and args.resume and not rec.get("fresh"):
         session = latest_opencode_session(base)
+    if session and not opencode_session_exists(api, session):
+        # deleted by cleanup or by hand: `--session` would make the terminal create it
+        # again on the default agent and model
+        gone = session
+        session = create_opencode_session(api, base, wanted)
+        print(f"pair.py: OpenCode session {gone} no longer exists; started {session} on the "
+              f"{record_stage(rec)} {wanted['agent']} profile", file=sys.stderr)
+    elif session:
+        apply_writer_profile(api, rec, session, wanted)
+    else:
+        session = create_opencode_session(api, base, wanted)
+    rec["opencode_session"] = session
+    rec["opencode_profile"] = {"session": session, "agent": wanted["agent"],
+                               "model": wanted["model"]}
     save_record(base, args.single, rec)
-    flags = f"--agent {MODELS[stage]['writer_agent']}"
-    print(f"{flags} --session {session}" if session else flags)
+    print(f"--session {session}")
     return 0
 
 
@@ -1880,7 +2189,10 @@ def restart(args: argparse.Namespace, rec: dict, stage: str, purpose: str | None
                 rec["reviewer_resume"] = rec["opencode"]["session"]
         else:
             rec.pop("claude_session", None)
-        rec.pop("opencode_session", None)
+        dropped = rec.pop("opencode_session", None)
+        if dropped:
+            # its turn runs on the shared server until stage-handoff stops it
+            rec["fresh_from"] = dropped
         rec["fresh"] = purpose
     elif (pair and rec["roles"]["writer"]["kind"] == "claude"
             and not rec.get("claude_session", {}).get("writer")):
@@ -1891,7 +2203,7 @@ def restart(args: argparse.Namespace, rec: dict, stage: str, purpose: str | None
         release_plan_log(base)
     if pair:
         if rec["roles"]["reviewer"]["kind"] == "opencode":
-            # every reader follows it: prompts, thread children, the pane plugin
+            # the agent of the reviewer session that launch creates
             rec["roles"]["reviewer"]["agent"] = REVIEWER_AGENT
         elif rec["opencode"].get("session") and not purpose:
             # the OpenCode writer resumes the session that launch bound
@@ -2002,8 +2314,16 @@ def cmd_stage_handoff(args: argparse.Namespace) -> int:
     kind = rec["roles"]["writer"]["kind"] if pair else agent_kind(node.get("foreground"))
     if kind == "none":
         raise PairError(f"no agent runs in agterm session {args.old}")
+    # a switch of agent or model reaches a running turn at its next step: the old turns
+    # stop before the launcher puts the recorded session on the new stage, as closing the
+    # pane stopped them with OpenCode 1
+    running = {rec.get("opencode_session") if kind == "opencode" else None,
+               rec.get("fresh_from"),
+               rec.get("opencode", {}).get("session") if pair else None} - {None}
+    if running:
+        stop_opencode_turns(sorted(running))
     if pair:
-        # fresh port and reviewer configs (both stage agents), as for a re-open
+        # the stage overlay, and no reviewer session until launch binds one
         init_pair(base, kind)
         if rec.get("fresh"):
             # the new conversations never get the old backlog: held FYIs and unread
@@ -2017,14 +2337,102 @@ def cmd_stage_handoff(args: argparse.Namespace) -> int:
     if rec.pop("fresh", None):
         # the new conversations are recorded: later restarts resume them again
         rec.pop("reviewer_resume", None)
+        rec.pop("fresh_from", None)
         save_record(base, args.single, rec)
     print(json.dumps({"stage": rec["stage"], "session": sid}))
     return 0
 
 
-def init_pair(base: Path, writer: str) -> int:
-    """Create or refresh .pair/ for a task; returns the opencode port."""
+def overlay_target(base: Path) -> Path:
+    """The overlay path, checked: no symbolic link on the way, and inside the base.
+
+    A link would make pair mode write or delete a file elsewhere, with the user's rights.
+    """
+    root = Path(os.path.realpath(base))
+    target = root / OVERLAY_FILE
+    for path in (target.parent, target):
+        if path.is_symlink():
+            raise PairError(f"{path} is a symbolic link: pair mode writes its OpenCode config "
+                            "only to a plain file in the worktree base")
+    if target.parent.exists() and not target.parent.is_dir():
+        raise PairError(f"{target.parent} is not a folder: pair mode cannot write its "
+                        "OpenCode config there")
+    if Path(os.path.realpath(target)).parent != target.parent:
+        raise PairError(f"{target} resolves outside {root}")
+    return target
+
+
+def pair_overlay(path: Path) -> bool:
+    """The file at `path` is an overlay that pair mode wrote: only the pair agents and the
+    pair plugin."""
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (isinstance(config, dict) and set(config) <= {"agents", "plugins"}
+            and PAIR_PANE_PLUGIN.as_uri() in (config.get("plugins") or []))
+
+
+def write_overlay(base: Path, stage: str, provider: str) -> None:
+    """Write the task's OpenCode config: the reviewer agent of the stage and the pair pane
+    plugin. OpenCode reads it for every session at the base; `pair.py end` removes it."""
+    tracked = subprocess.run(["git", "-C", str(base), "ls-files", "--error-unmatch",
+                              OVERLAY_FILE], capture_output=True, check=False).returncode == 0
+    if tracked:
+        raise PairError(f"{base / OVERLAY_FILE} is a file of the repository, and pair mode "
+                        "writes its own OpenCode config there: move that config out of the "
+                        "worktree base")
+    target = overlay_target(base)
+    if target.exists() and not pair_overlay(target):
+        raise PairError(f"{target} is an OpenCode config that pair mode did not write: move "
+                        "it out of the worktree base, then start the pair again")
+    target.parent.mkdir(exist_ok=True)
+    target = overlay_target(base)  # the folder may have been swapped for a link meanwhile
+    text = json.dumps(profile(stage, "reviewer", provider)["overlay"], indent=2) + "\n"
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".opencode.json.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as out:
+            out.write(text)
+        # a rename replaces a link at the target itself and never follows it
+        os.replace(tmp, target)
+    except OSError:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    exclude_from_git(base, f"/{OVERLAY_FILE}")
+
+
+def remove_overlay(base: Path) -> bool:
+    """Remove the overlay pair mode wrote, and its folder when nothing else is in it."""
+    target = overlay_target(base)
+    if not target.is_file() or not pair_overlay(target):
+        return False
+    target.unlink()
+    with contextlib.suppress(OSError):
+        target.parent.rmdir()  # only when empty
+    return True
+
+
+def cmd_end(args: argparse.Namespace) -> int:
+    """The end of a pair: its OpenCode config goes, so a later session at the base is a
+    plain one."""
+    print(json.dumps({"overlay_removed": remove_overlay(Path(args.base).resolve())}))
+    return 0
+
+
+def init_pair(base: Path, writer: str, provider: str | None = None) -> None:
+    """Create or refresh .pair/ and the OpenCode overlay of a task.
+
+    The provider is checked, and signed in, before anything is written: the launcher
+    opens the writer only after init succeeds.
+    """
+    if provider is not None:
+        check_provider(provider)
     root = pair_dir(base)
+    known = load_config(base) if (root / "config.json").is_file() else {}
+    # a single session turned into a pair keeps its provider too
+    provider = (provider or known.get("opencode_provider")
+                or single_record(base).get("opencode_provider") or DEFAULT_PROVIDER)
+    check_provider_sign_in(provider)
     (root / "files").mkdir(parents=True, exist_ok=True)
     bus_file(base).touch(exist_ok=True)
     with bus_lock(base):
@@ -2048,13 +2456,11 @@ def init_pair(base: Path, writer: str) -> int:
         if reviewer == "opencode":
             cfg["roles"]["reviewer"]["agent"] = REVIEWER_AGENT
     cfg["pair_py"] = str(PAIR_PY)
-    # launch looks for the opencode session created after this moment
-    cfg["started_ms"] = int(time.time() * 1000)
-    # a fresh port and no session: the previous opencode server is gone with its pane
-    cfg["opencode"] = {"port": int(os.environ.get("PAIR_FREE_PORT") or free_port()),
-                       "session": None}
-    (root / "opencode-reviewer.json").write_text(
-        json.dumps(reviewer_opencode_config(record_stage(cfg)), indent=2) + "\n")
+    cfg.pop("started_ms", None)
+    record_provider(cfg, provider)
+    # no session until launch binds one: a new reviewer session, or the writer's
+    cfg["opencode"] = {"session": None}
+    write_overlay(base, record_stage(cfg), cfg["opencode_provider"])
     for role in ROLES:
         if cfg["roles"][role]["kind"] == "claude":
             # the agent starts with --settings <this file>: its hook forwards user messages
@@ -2064,11 +2470,10 @@ def init_pair(base: Path, writer: str) -> int:
     for role in ROLES:
         waiter_pid_file(base, role).unlink(missing_ok=True)
     exclude_from_git(base)
-    return cfg["opencode"]["port"]
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    print(init_pair(Path(args.base).resolve(), args.writer))
+    init_pair(Path(args.base).resolve(), args.writer, args.provider)
     return 0
 
 
@@ -2215,9 +2620,9 @@ def runs(argv: list | None, kind: str) -> bool:
 def reviewer_command(base: Path, cfg: dict, reopen: bool) -> str:
     """Write the reviewer start script and return the short line typed to run it.
 
-    The env and the agent flags live in the script, never in the typed line: a keystroke
-    lost while the split shell starts must break the line, not silently drop
-    OPENCODE_CONFIG and start the reviewer on the default agent and model.
+    The flags live in the script, never in the typed line: a keystroke lost while the
+    split shell starts must break the line, not silently start the reviewer on another
+    session or without its brief. An OpenCode reviewer gets its brief from start_reviewer.
     """
     root = pair_dir(base)
     brief_file = root / "reviewer-brief.txt"
@@ -2237,51 +2642,70 @@ def reviewer_command(base: Path, cfg: dict, reopen: bool) -> str:
                  f"NotebookEdit --settings {settings} {flags} --append-system-prompt {brief_arg} "
                  f"\"{first}\"")
     else:
-        # the stage model: a reviewer started before the rename comes back on `review`
-        (root / "opencode-reviewer.json").write_text(
-            json.dumps(reviewer_opencode_config(record_stage(cfg)), indent=2) + "\n")
-        cfg["roles"]["reviewer"]["agent"] = agent = REVIEWER_AGENT
-        save_config(base, cfg)
-        # --prompt starts opencode straight in a session, never on its start screen.
-        # --session resumes the reviewer that `fresh --then finish` keeps; opencode drops
-        # --prompt there, so start_reviewer sends that brief over HTTP
-        resume = resumed_reviewer(cfg, reopen)
-        opening = f"--session {shlex.quote(resume)}" if resume else f"--prompt {brief_arg}"
-        start = (f"export OPENCODE_CONFIG={shlex.quote(str(root / 'opencode-reviewer.json'))}\n"
-                 f"exec opencode --auto --agent {agent} --port {cfg['opencode']['port']} "
-                 f"{opening}")
+        # the session exists before the pane starts, on the agent and model of the stage
+        start = f"exec opencode --auto --session {shlex.quote(cfg['opencode']['session'])}"
     script = root / "reviewer-start.sh"
     script.write_text(f"#!/bin/sh\n{start}\n", encoding="utf-8")
     return f"sh {shlex.quote(str(script))}"
 
 
-def resumed_reviewer(cfg: dict, reopen: bool) -> str | None:
-    """The OpenCode reviewer session a re-open resumes, or None for a new one."""
-    if not reopen or cfg["roles"]["reviewer"]["kind"] != "opencode":
-        return None
-    return cfg.get("reviewer_resume")
+def reload_location(api: OpenCodeApi, location: Path) -> None:
+    """Load the rewritten overlay now; the server also picks the file up by itself.
 
-
-def new_opencode_session(cfg: dict, base: Path) -> str | None:
-    """The session opencode runs for this base: newest one active since init.
-
-    `updated`, not `created`: an opencode started with --session resumes an older
-    session, and its --prompt is what touches it now.
+    A reload fails once when a folder the server loaded is gone (a removed worktree), so
+    it runs twice, and a failure only warns: the agent check decides.
     """
-    try:
-        sessions = http_json("GET", opencode_url(cfg, "/session")) or []
-    except PairError:
-        return None
-    mine = [x for x in sessions
-            if Path(x.get("directory", "")).resolve() == base.resolve()
-            and x.get("time", {}).get("updated", 0) >= cfg.get("started_ms", 0)]
-    if not mine:
-        return None
-    return max(mine, key=lambda x: x["time"]["updated"])["id"]
+    for _attempt in range(2):
+        try:
+            api.request("POST", "/api/location/reload", directory=location)
+            return
+        except PairError as exc:
+            failure = exc
+    print(f"pair.py: OpenCode did not reload {location}: {failure}", file=sys.stderr)
 
 
-def launch(base: Path, sid: str, reopen: bool, wait_seconds: float) -> dict:
+def location_agents(api: OpenCodeApi, location: Path) -> set[str]:
+    """The agent ids of a folder; a folder the server has not loaded yet has none."""
+    agents = api.request("GET", "/api/agent", directory=location) or []
+    return {a.get("id") for a in agents if isinstance(a, dict)}
+
+
+def bind_reviewer_session(base: Path, cfg: dict, reopen: bool, wait_seconds: float) -> None:
+    """Bind the OpenCode reviewer session before its pane starts.
+
+    The overlay holds the reviewer agent of the stage. A re-open after `fresh --then
+    finish` keeps the recorded session; every other start creates one on the profile.
+    """
+    api = OpenCodeApi()
+    location = Path(os.path.realpath(base))
+    stage = record_stage(cfg)
+    provider = record_provider(cfg, None)
+    write_overlay(base, stage, provider)
+    reload_location(api, location)
+    wait_until(lambda: REVIEWER_AGENT in location_agents(api, location),
+               f"the {REVIEWER_AGENT} agent of {base / OVERLAY_FILE}", wait_seconds * 2)
+    resume = cfg.get("reviewer_resume") if reopen else None
+    if resume and not opencode_session_exists(api, resume):
+        print(f"pair.py: the kept reviewer session {resume} no longer exists; starting a new "
+              "one", file=sys.stderr)
+        resume = None
+    cfg["opencode"]["session"] = resume or create_opencode_session(
+        api, base, profile(stage, "reviewer", provider), {"title": REVIEWER_TITLE})
+    cfg["roles"]["reviewer"]["agent"] = REVIEWER_AGENT
+    drop_thread_sessions(base, cfg["opencode"]["session"])
+
+
+def launch(base: Path, sid: str, reopen: bool, wait_seconds: float,
+           provider: str | None = None) -> dict:
     cfg = load_config(base)
+    before = cfg.get("opencode_provider") or DEFAULT_PROVIDER
+    chosen = record_provider(cfg, provider)
+    if (chosen != before and cfg["roles"]["writer"]["kind"] == "opencode"
+            and cfg.get("opencode_session")):
+        # the record and the running writer session never differ
+        api = OpenCodeApi()
+        apply_writer_profile(api, cfg, cfg["opencode_session"],
+                             profile(record_stage(cfg), "writer", chosen))
     cfg["agterm_session"] = sid
     save_config(base, cfg)
     start_reviewer(base, cfg, sid, reopen, wait_seconds)
@@ -2289,19 +2713,29 @@ def launch(base: Path, sid: str, reopen: bool, wait_seconds: float) -> dict:
 
 
 def cmd_launch(args: argparse.Namespace) -> int:
-    cfg = launch(resolve_base(args.base), args.session, args.reopen, args.wait_seconds)
+    cfg = launch(resolve_base(args.base), args.session, args.reopen, args.wait_seconds,
+                 args.provider)
     print(json.dumps({"session": args.session, "opencode_session": cfg["opencode"]["session"]}))
     return 0
 
 
 def start_reviewer(base: Path, cfg: dict, sid: str, reopen: bool, wait_seconds: float) -> None:
-    """Start the reviewer in the right pane, bind its opencode session, flush backlogs."""
+    """Bind the opencode session, start the reviewer in the right pane, flush backlogs."""
+    kind = cfg["roles"]["reviewer"]["kind"]
+    if kind == "opencode":
+        bind_reviewer_session(base, cfg, reopen, wait_seconds)
+    elif cfg.get("opencode_session"):
+        # the OpenCode writer runs the session that opencode-args created or resumed
+        cfg["opencode"]["session"] = cfg["opencode_session"]
+    else:
+        raise PairError("the OpenCode writer session is not recorded: the launcher runs "
+                        f"python3 {PAIR_PY} opencode-args before launch")
+    save_config(base, cfg)
     ctl("session", "split", "on", "--target", sid)
     wait_until(lambda: find_session(sid).get("splitForegroundShell"), "the split shell",
                wait_seconds)
-    pane =("--stdin", "--target", sid, "--pane", "right")
+    pane = ("--stdin", "--target", sid, "--pane", "right")
     line = reviewer_command(base, cfg, reopen)
-    kind = cfg["roles"]["reviewer"]["kind"]
     for attempt in range(1, LAUNCH_ATTEMPTS + 1):
         ctl("session", "type", *pane, input_text=line)
         # Return as its own event: a TUI can read text+Enter in one burst as a paste
@@ -2316,28 +2750,11 @@ def start_reviewer(base: Path, cfg: dict, sid: str, reopen: bool, wait_seconds: 
             if (attempt == LAUNCH_ATTEMPTS or node.get("splitForeground")
                     or not node.get("splitForegroundShell")):
                 raise
-
-    resume = resumed_reviewer(cfg, reopen)
-    if resume:
-        # a resumed session gets no new activity until its brief arrives: bind it by id
-        wait_until(lambda: opencode_up(cfg), "the opencode server", wait_seconds * 2)
-        cfg["opencode"]["session"] = resume
-    else:
-        cfg["opencode"]["session"] = wait_until(lambda: new_opencode_session(cfg, base),
-                                                "the opencode session", wait_seconds * 2)
-    if cfg["roles"]["writer"]["kind"] == "opencode":
-        # `stage` and a re-open resume the writer in this session
-        cfg["opencode_session"] = cfg["opencode"]["session"]
-    save_config(base, cfg)
     if kind == "opencode":
-        agents = [a.get("name") for a in http_json("GET", opencode_url(cfg, "/agent")) or []]
-        if REVIEWER_AGENT not in agents:
-            raise PairError(f"the opencode reviewer started without the {REVIEWER_AGENT} agent "
-                            "(OPENCODE_CONFIG not applied); it runs the default agent and model")
-    if resume:
-        brief_text = (pair_dir(base) / "reviewer-brief.txt").read_text(encoding="utf-8")
-        prompt_session(cfg, resume, brief_text, REVIEWER_AGENT)
-
+        # the brief before any peer message: the backlog below must never be the
+        # reviewer's first prompt
+        prompt_session(cfg["opencode"]["session"], (pair_dir(base) / "reviewer-brief.txt")
+                       .read_text(encoding="utf-8"))
     for role in ROLES:
         if cfg["roles"][role]["kind"] == "opencode":
             # messages queued while no opencode session existed (a failed send, a re-open)
@@ -2356,35 +2773,34 @@ def process_command(pid: int) -> str:
 def is_reviewer_process(base: Path, cfg: dict, command: str) -> bool:
     """Only the reviewer runs this command line: a recycled pid or a neighbour does not."""
     if cfg["roles"]["reviewer"]["kind"] == "opencode":
-        # either stage agent: `stage` rewrites roles.reviewer.agent before the restart
-        return ("opencode" in command and f"--port {cfg['opencode']['port']}" in command
-                and any(f"--agent {agent}" in command
-                        for agent in (REVIEWER_AGENT, *LEGACY_REVIEWER_AGENTS)))
+        session = cfg["opencode"].get("session")
+        words = command.split()
+        return (bool(session) and any(Path(w).name == "opencode" for w in words)
+                and any(words[i:i + 2] == ["--session", session] for i in range(len(words))))
     return "claude" in command and f"--settings {claude_settings_file(base, 'reviewer')}" in command
 
 
 def reviewer_pids(base: Path, cfg: dict) -> list[int]:
-    """The live reviewer processes; refuses a port held by anything but the reviewer."""
+    """The live reviewer processes: the terminal of the OpenCode reviewer session, or the
+    Claude Code reviewer."""
     if cfg["roles"]["reviewer"]["kind"] == "opencode":
-        out = subprocess.run(["lsof", "-ti", f"tcp:{cfg['opencode']['port']}", "-sTCP:LISTEN"],
-                             capture_output=True, text=True, check=False).stdout
-        pids = sorted({int(x) for x in out.split() if x.isdigit()})
-        for pid in pids:
-            command = process_command(pid)
-            if command and not is_reviewer_process(base, cfg, command):
-                raise PairError(f"port {cfg['opencode']['port']} is held by pid {pid}, which is "
-                                f"not the reviewer ({command[:120]}); not killing it")
-        return pids
-    out = subprocess.run(["pgrep", "-f", str(claude_settings_file(base, "reviewer"))],
-                         capture_output=True, text=True, check=False).stdout
-    # pgrep -f matches any command line with the path: keep only the reviewer itself
+        session = cfg["opencode"].get("session")
+        if not session:
+            return []
+        mark = f"--session {session}"
+    else:
+        mark = str(claude_settings_file(base, "reviewer"))
+    out = subprocess.run(["pgrep", "-f", "--", mark], capture_output=True, text=True,
+                         check=False).stdout
+    # pgrep -f matches any command line with the mark: keep only the reviewer itself
     return [pid for pid in sorted({int(x) for x in out.split() if x.isdigit()})
             if pid != os.getpid() and is_reviewer_process(base, cfg, process_command(pid))]
 
 
 def reviewer_alive(base: Path, cfg: dict) -> bool:
     if cfg["roles"]["reviewer"]["kind"] == "opencode":
-        return opencode_up(cfg)
+        # the shared server outlives the pane: the reviewer is its terminal
+        return opencode_up() and bool(reviewer_pids(base, cfg))
     return bool(reviewer_pids(base, cfg))
 
 
@@ -2406,6 +2822,30 @@ def kill_reviewer(base: Path, cfg: dict) -> list[int]:
             except ProcessLookupError:
                 pass
     return pids
+
+
+def drop_thread_sessions(base: Path, pair_session: str) -> None:
+    """Delete the thread sessions of every other pair session.
+
+    A thread keeps its session while its pair session runs, so `thread resume` reaches the
+    reviewer subagent that knows the topic; after a relaunch it cannot be resumed.
+    """
+    api = OpenCodeApi()
+    with threads_lock(base):
+        for path, meta in all_threads(base):
+            if meta.get("pair_session") == pair_session or meta.get("session_deleted"):
+                continue
+            try:
+                api.request("DELETE", f"/api/session/{meta['reviewer_session']}")
+            except OpenCodeNotFound:
+                pass
+            except PairError as exc:
+                # the next launch tries again; a launch never fails on cleanup
+                print(f"pair.py: could not delete the session of thread {meta['id']}: {exc}",
+                      file=sys.stderr)
+                continue
+            meta["session_deleted"] = True
+            save_meta(path, meta)
 
 
 def close_threads_of(base: Path, session: str | None) -> list[str]:
@@ -2445,16 +2885,22 @@ def restart_reviewer(base: Path, wait_seconds: float) -> dict:
         if not sid:
             raise PairError("no agterm session in .pair/config.json (pair.py launch sets it)")
         kind = cfg["roles"]["reviewer"]["kind"]
+        if kind == "opencode" and not opencode_up():
+            # nothing can start a new session: the old one stays bound for its return
+            raise PairError("the OpenCode server does not answer: start it (any opencode "
+                            "command starts the background server), then run this again")
         killed = kill_reviewer(base, cfg)
         with bus_lock(base) as state:
             state.pop("pending", None)  # the new reviewer answers from the catch-up brief
         closed = []
         if kind == "opencode":
-            closed = close_threads_of(base, cfg["opencode"].get("session"))
-            # a fresh server: new port, and launch binds the session it creates from now on
-            cfg["opencode"] = {"port": int(os.environ.get("PAIR_FREE_PORT") or free_port()),
-                               "session": None}
-            cfg["started_ms"] = int(time.time() * 1000)
+            old = cfg["opencode"].get("session")
+            closed = close_threads_of(base, old)
+            if old:
+                # its turn runs on without its terminal
+                stop_opencode_turns([old])
+            # launch creates and binds a new session
+            cfg["opencode"] = {"session": None}
         else:
             # the OpenCode writer keeps its server and session; only the old waiter goes
             retire_waiter(base, "reviewer")
@@ -2472,6 +2918,10 @@ def restart_reviewer(base: Path, wait_seconds: float) -> dict:
 
 
 THREAD_STATUSES = ("open", "agreed", "disputed", "closed")
+# the rules a thread session adds on top of the reviewer agent's: the last matching rule
+# wins, so everything is allowed but an edit
+THREAD_PERMISSIONS = [{"action": "*", "resource": "*", "effect": "allow"},
+                      {"action": "edit", "resource": "*", "effect": "deny"}]
 THREAD_BRIEF = (
     "PAIR THREAD {id}: you are the REVIEWER of this one decision only, in a subagent "
     "session of the pair reviewer. Topic: {topic}. Files: {files}. Read {thread_md} and "
@@ -2585,8 +3035,7 @@ def flush_thread(base: Path, cfg: dict, path: Path, meta: dict) -> None:
                                    files=", ".join(meta["files"]), base=base,
                                    thread_md=SKILL_DIR / "pair-thread.md",
                                    py=PAIR_PY) + "\n\n" + text
-    prompt_session(cfg, meta["reviewer_session"], text,
-                   cfg["roles"]["reviewer"].get("agent", REVIEWER_AGENT))
+    prompt_session(meta["reviewer_session"], text)
     if key:
         meta.update(briefed=True, key_sha256=key_hash(key))
         save_meta(path, meta)
@@ -2606,12 +3055,19 @@ def cmd_thread_open(args: argparse.Namespace) -> int:
     body = read_body(args)
     path = new_thread_dir(base, files)
     tid = path.name
+    api = OpenCodeApi()
     try:
-        child = http_json("POST", opencode_url(cfg, "/session"), {
-            "parentID": parent, "agent": cfg["roles"]["reviewer"].get("agent", REVIEWER_AGENT),
-            "title": f"pair {tid}: {args.topic}"})
-        session = child["id"]
-    except (PairError, KeyError, TypeError) as exc:
+        # the agent and model the pair reviewer runs now; a top-level session, because a
+        # child session wakes its parent after each turn, which costs the reviewer a turn
+        wanted = profile(record_stage(cfg), "reviewer", record_provider(cfg, None))
+        pair_info = api.request("GET", f"/api/session/{parent}") or {}
+        session = create_opencode_session(
+            api, base, {"agent": pair_info.get("agent") or wanted["agent"],
+                        "model": pair_info.get("model") or wanted["model"]},
+            {"title": f"pair {tid}: {args.topic}", "metadata": {"pair": parent, "thread": tid},
+             # no terminal answers its permission requests: allow what --auto allows
+             "permissions": THREAD_PERMISSIONS})
+    except PairError as exc:
         shutil.rmtree(path, ignore_errors=True)
         raise PairError(f"could not create the reviewer session of the thread: {exc}") from exc
     meta = {"id": tid, "topic": args.topic, "files": files, "status": "open",
@@ -2620,13 +3076,13 @@ def cmd_thread_open(args: argparse.Namespace) -> int:
     save_meta(path, meta)
     bus_send(base, "writer", "reviewer", body, ch=tid)
     try:
+        # off the session list of the terminal, where only the pair sessions belong
+        api.request("PATCH", f"/api/session/{session}", {"archived": True})
         flush_thread(base, cfg, path, meta)
     except PairError as exc:
         # a thread nobody answers only holds its files and its liaison: leave none
-        try:
-            http_json("DELETE", opencode_url(cfg, f"/session/{session}"))
-        except PairError:
-            pass
+        with contextlib.suppress(PairError):
+            api.request("DELETE", f"/api/session/{session}")
         shutil.rmtree(path, ignore_errors=True)
         raise PairError(f"thread not opened: its proposal did not reach the reviewer "
                         f"subagent ({exc})") from exc
@@ -2692,7 +3148,7 @@ def cmd_thread_resume(args: argparse.Namespace) -> int:
 def cmd_thread_wait(args: argparse.Namespace) -> int:
     """Block until the thread's reviewer replies (0), stops without a reply (9), fails (10).
 
-    The reviewer subagent's /event stream decides 9 and 10 at once, so the liaison never
+    The reviewer subagent's event stream decides 9 and 10 at once, so the liaison never
     pings a reviewer that is still working, and never waits out a dead one.
     """
     base = resolve_base(args.base)
@@ -2703,9 +3159,9 @@ def cmd_thread_wait(args: argparse.Namespace) -> int:
     events = None
     idle_at = down_at = None
     if session and cfg["roles"]["reviewer"]["kind"] == "opencode":
-        events = SessionEvents(cfg, {session})
+        events = SessionEvents({session})
         events.start()
-        if opencode_busy(cfg, session) is False:
+        if opencode_busy(session) is False:
             idle_at = time.monotonic()  # it may have stopped before this wait started
     with BusWatch(base) as watch:
         while True:
@@ -2960,7 +3416,7 @@ def cmd_thread(args: argparse.Namespace) -> int:
 
 
 COMMANDS = {"send": cmd_send, "wait": cmd_wait, "status": cmd_status, "log": cmd_log,
-            "init": cmd_init, "brief": cmd_brief, "launch": cmd_launch,
+            "init": cmd_init, "end": cmd_end, "brief": cmd_brief, "launch": cmd_launch,
             "flush": cmd_flush, "inspect": cmd_inspect, "respawn": cmd_respawn,
             "user-prompt": cmd_user_prompt, "session-start": cmd_session_start,
             "guard": cmd_guard, "edit-guard": cmd_edit_guard, "idle": cmd_idle,
@@ -3074,9 +3530,14 @@ def build_parser() -> argparse.ArgumentParser:
     log.add_argument("--ch", help="one channel: main or a thread id (t3)")
     log.add_argument("--last", type=int, default=0, help="only the last N messages")
 
+    end_cmd = sub.add_parser("end", help="end a pair: remove the OpenCode config it wrote")
+    end_cmd.add_argument("--base", required=True)
+
     init = sub.add_parser("init", help="create or refresh .pair/ for a task")
     init.add_argument("--base", required=True)
     init.add_argument("--writer", choices=KINDS, required=True)
+    init.add_argument("--provider", help="the OpenCode provider of the pair: openai "
+                                         "(default) or google; a re-init keeps the stored one")
 
     brief_cmd = sub.add_parser("brief", help="print the start brief for a role")
     brief_cmd.add_argument("--base")
@@ -3090,6 +3551,8 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument("--reopen", action="store_true",
                         help="add the catch-up sentence to the reviewer brief")
     launch.add_argument("--wait-seconds", type=float, default=30)
+    launch.add_argument("--provider", help="the OpenCode provider: openai or google "
+                                           "(default: the stored one)")
 
     restart = sub.add_parser("restart-reviewer",
                              help="kill a dead or stuck reviewer and start it again")
@@ -3155,6 +3618,8 @@ def build_parser() -> argparse.ArgumentParser:
                                    help="the opencode writer flags of the task stage")
     opencode_args.add_argument("--resume", action="store_true",
                                help="no session recorded: take the newest of the base")
+    opencode_args.add_argument("--provider", help="the OpenCode provider: openai or google "
+                                                  "(default: the stored one, else openai)")
 
     for p in (stage, fresh, handoff, claude_args, opencode_args):
         p.add_argument("--base", required=True)

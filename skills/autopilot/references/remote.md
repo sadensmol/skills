@@ -10,7 +10,7 @@ live on an encrypted disk inside the box, opened with a passphrase that only the
 `--harness claude` on Claude Code, from either caller. Without the option, an OpenCode caller
 starts OpenCode, a box that uses OpenCode stays on it, and everything else is Claude Code. The
 owner's words ("start the remote on OpenCode") mean the option. The image includes both
-harnesses; a box without OpenCode installs it. When `auto main` runs the other harness, `remote`
+harnesses; a box without OpenCode 2 installs it (`@opencode/cli`), and a box with OpenCode 1 upgrades it, but only when no run is active; during a run the setup stops with a message. When `auto main` runs the other harness, `remote`
 moves it: a box session `autopilot switch` prepares and checks everything first, then stops the
 old control room and becomes `auto main`. The old one keeps running when a check fails. The new
 service moves every run to the new harness: a working run at once, from its run log; a run that
@@ -22,7 +22,7 @@ commands, agents, config, and standing instructions. It runs `harness/opencode/i
 and rewrites Mac paths. Skill sync uses those same locations and skips Claude plugins.
 In autopilot, OpenCode runs in no permissions mode (`--auto` and `OPENCODE_PERMISSION='{"*":"allow"}'`):
 the control room of the box, and every run session, here and in the box. It overrides the
-permission rules of the owner's OpenCode config. The owner signs in to the provider of the default model inside the box, with a headless (device
+permission rules of the owner's OpenCode config. The box accepts a stored OpenCode 2 sign-in (`opencode auth list --format json`) for the provider of the default model, OpenAI or `google-ai-plan`; without one the owner signs in inside the box, with a headless (device
 code) method: a browser on the Mac cannot reach the box. OpenCode config and provider
 credentials stay on the encrypted disk. The Mac does not copy its provider auth store.
 The remaining references to Claude files and plugins below apply to Claude Code callers.

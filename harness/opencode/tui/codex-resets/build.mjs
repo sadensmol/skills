@@ -1,4 +1,4 @@
-// Compiles codex-resets.tsx into index.js, the file OpenCode loads.
+// Compiles codex-resets.tsx into tui.js, the file OpenCode 2 loads as the plugin entry, and the helper modules next to it.
 //
 // OpenCode's plugin loader transforms JSX with Bun's default, which is not what
 // Solid needs, so the plugin ships compiled. Re-run after editing the source:
@@ -9,7 +9,7 @@ import { readFile, writeFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 
 const here = (name) => fileURLToPath(new URL(name, import.meta.url))
-for (const [input, output] of [["codex-resets.tsx", "index.js"], ["device-stats.ts", "device-stats.js"]]) {
+for (const [input, output] of [["codex-resets.tsx", "tui.js"], ["resets.ts", "resets.js"], ["device-stats.ts", "device-stats.js"]]) {
   const source = here(input)
   const result = await transformAsync(await readFile(source, "utf8"), {
     filename: source,

@@ -1,0 +1,33 @@
+{
+  "data": {
+    "id": "ses_d81bf1970ffe8nGTmOGMIjf6ng",
+    "projectID": "fd489b1b6b14b3bc388e6584b584652084b8d4bb",
+    "agent": "main",
+    "model": {
+      "id": "gemini-4-hydrogen",
+      "providerID": "google-ai-plan",
+      "variant": "low"
+    },
+    "cost": 0,
+    "tokens": {
+      "input": 42431,
+      "output": 238,
+      "reasoning": 384,
+      "cache": {
+        "read": 177752,
+        "write": 0
+      }
+    },
+    "outcome": "succeeded",
+    "time": {
+      "created": 1797414512273,
+      "updated": 1797414819831,
+      "busy": 1797414815952,
+      "idle": 1797414819834
+    },
+    "title": "s1 probe subagent",
+    "location": {
+      "directory": "/work/tmp/probe"
+    }
+  }
+}

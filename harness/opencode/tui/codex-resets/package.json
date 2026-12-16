@@ -2,10 +2,10 @@
   "name": "opencode-codex-resets",
   "private": true,
   "type": "module",
-  "main": "./index.js",
+  "main": "./tui.js",
   "scripts": {
     "build": "node build.mjs",
-    "test": "node --test --test-concurrency=4 device-stats.test.mjs"
+    "test": "node --test --test-concurrency=4 device-stats.test.mjs resets.test.mjs"
   },
   "devDependencies": {
     "@babel/core": "^7.28.0",

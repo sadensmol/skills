@@ -1,0 +1,59 @@
+ ⠏ s1 probe attended             +
+                                                                                                                                                               ┃                            ┃
+     Switched agent from Planning to Build                                                                                                             s1 probe┃  Session failed         x  ┃
+                                                                                                                                                               ┃                            ┃
+     Switched model to GPT-6.1 Sol (high)                                                                                                              ▼ MCP   ┃  Agent not found: "build"  ┃
+                                                                                                                                                       • mcp-c ┃                            ┃
+     Error: Agent not found: "build"                                                                                                                   • mcp-d                     Connected
+                                                                                                                                                       • browser-a                 Connected
+  ┃                                                                                                                                                    • browser-b                 Connected
+  ┃  hello
+  ┃
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ┃
+  ┃
+  ┃
+  ┃  Main auto · GPT-6.1 Sol OpenAI · high
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  /work/probe:master                                                                                              shift+tab agents  ctrl+p commands    /…/work/probe:master                  
+

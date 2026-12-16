@@ -3376,8 +3376,8 @@ func (s *GateTestSuite) TestFixtureCheckpointRefusesPostAcceptanceChanges() {
 			case "criteria": s.writeCriteria(engine.Criteria{Criteria:[]engine.Criterion{{ID:"different", Text:"changed", Manual:"look"}}})
 			case "ownership": s.writeQATests(oldTestFile)
 			case "report": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), d.QAAudit), []byte("altered"), 0o600))
-			case "native completion": _, err = fx.DB.Exec(`update message set data=json_set(data,'$.time.completed',null) where id='final-1'`); s.Require().NoError(err)
-			case "native revision": _, err = fx.DB.Exec(`update message set data=json_set(data,'$.time.completed',29) where id='final-1'`); s.Require().NoError(err)
+			case "native completion": _, err = fx.DB.Exec(`update session_message set data=json_set(data,'$.time.completed',null) where id='final-1'`); s.Require().NoError(err)
+			case "native revision": _, err = fx.DB.Exec(`update session_message set data=json_set(data,'$.time.completed',29) where id='final-1'`); s.Require().NoError(err)
 			case "suite evidence": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "red", gateRepo, "fixture-baseline", "junit.xml"), []byte("<testsuite/>"), 0o600))
 			case "proof identity": proof.CriteriaTests[len(proof.CriteriaTests)-1].Fixture.Cases["acme.core.TestOld3"] = 2; s.Require().NoError(s.runs.SetRedBase(s.Ctx, gateKey, proof, s.Clock.Now()))
 			}
@@ -3590,7 +3590,7 @@ func (s *GateTestSuite) replacementFixtureAudits(d usecase.FixtureAcceptanceData
 }
 
 func (s *GateTestSuite) TestFixtureReplacementCLIArchivesRejectedHistoryAndRequiresFreshGateAndReview() {
-	for _, harness := range []string{"opencode", "opencode-background", "claude", "claude-background"} {
+	for _, harness := range []string{"opencode", "claude", "claude-background"} {
 		s.proofScenario(harness, func(s *GateTestSuite) {
 			d, fx, predecessor := s.rejectedFixture(harness)
 			originalArchive, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "fixture-acceptance", gateRepo, fmt.Sprintf("%s.json", predecessor.Receipt)))
@@ -3709,7 +3709,7 @@ func (s *GateTestSuite) TestFixtureReplacementRefusesInvalidPredecessorsAndRejec
 			case "stale receipt": req.Receipt = strings.Repeat("a", 64)
 			case "equivalence report": req.Review = d.ReviewerAudit
 			case "changed review": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), req.Review), []byte("copied rejection"), 0o600))
-			case "unfinished reviewer": _, err := fx.DB.Exec(`UPDATE part SET data=json_set(data,'$.state.status','running') WHERE id LIKE 'continuation-1-%'`); s.Require().NoError(err)
+			case "unfinished reviewer": _, err := fx.DB.Exec(`UPDATE session_part SET data=json_set(data,'$.state.status','running') WHERE call_id LIKE 'continuation-1-%'`); s.Require().NoError(err)
 			case "wrong coordinator": s.Require().NoError(s.runs.SetAgentSession(s.Ctx, gateKey, "other", s.Clock.Now()))
 			case "missing acceptance archive": s.Require().NoError(os.Remove(filepath.Join(engine.RunFolder(s.base), "fixture-acceptance", gateRepo, fmt.Sprintf("%s.json", checkpoint.Receipt))))
 			case "changed suite": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "red", gateRepo, "fixture-baseline", "junit.xml"), []byte("changed evidence"), 0o600))
@@ -3811,7 +3811,7 @@ func (s *GateTestSuite) TestFixtureReplacementAcceptanceRejectsStaleAuditsAndCha
 			case "wrong generation": d.Generation = strings.Repeat("a", 64)
 			case "missing generation": d.Generation = ""
 			case "wrong baseline": d.Before = d.SHA
-			case "changed reviewer": _, err := fx.DB.Exec(`UPDATE session SET parent_id='other' WHERE id='child-1'`); s.Require().NoError(err)
+			case "changed reviewer": _, err := fx.DB.Exec(`UPDATE session_v2 SET parent_id='other' WHERE id='child-1'`); s.Require().NoError(err)
 			case "changed criteria": body, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "criteria.json")); s.Require().NoError(err); s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"), append(body, '\n'), 0o600))
 			case "changed ownership": s.writeQATests(oldTestFile)
 			case "dirty checkout": s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "dirty.txt"), []byte("unfinished QA"), 0o600))

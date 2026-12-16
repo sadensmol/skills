@@ -51,7 +51,7 @@ new_home() {
   mk "$D/vm_bundles/claudevm.bundle/machineIdentifier"
   mk "$D/claude-code/1.0.0/claude"; mk "$D/claude-code/2.0.0/claude"
   mk "$h/.local/share/opencode/tool-output/tool_old"; mk "$h/.local/share/opencode/tool-output/tool_new"
-  mk "$h/.config/opencode/opencode.jsonc"; mk "$h/.config/opencode/opencode.jsonc.bak"
+  mk "$h/.config/opencode/opencode.jsonc"; mk "$h/.config/opencode/cli.json"; mk "$h/.config/opencode/service.json"; mk "$h/.config/opencode/opencode.jsonc.bak"
   mk "$h/Downloads/old.zip"                                     # outside every root
   mk "$h/.codex/projectless/2020-01-01/old-chat/outputs/report.md"
   mk "$h/.codex/projectless/2020-01-02/new-chat/outputs/report.md"
@@ -69,17 +69,21 @@ new_home() {
   local db="$h/.local/share/opencode/opencode.db" ms now
   now=$(( $(date +%s) * 1000 )); ms=$(( now - 90 * 86400000 ))
   sqlite3 "$db" "
-    CREATE TABLE session (id text PRIMARY KEY, parent_id text, time_updated integer NOT NULL);
-    CREATE TABLE message (id text PRIMARY KEY, session_id text NOT NULL REFERENCES session(id) ON DELETE CASCADE, data text);
-    CREATE TABLE part (id text PRIMARY KEY, message_id text, session_id text NOT NULL REFERENCES session(id) ON DELETE CASCADE, data text);
-    INSERT INTO session VALUES ('ses_A', NULL, $ms), ('ses_A1', 'ses_A', $ms), ('ses_B', NULL, $ms), ('ses_B1', 'ses_B', $now);
-    INSERT INTO message VALUES ('m1', 'ses_A', 'hello'), ('m2', 'ses_A1', 'hi');"
+    CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text, time_updated integer NOT NULL);
+    CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, data text);
+    CREATE TABLE session_part (message_id text NOT NULL, session_id text NOT NULL REFERENCES session_v2(id) ON DELETE CASCADE, ordinal integer NOT NULL, data text);
+    INSERT INTO session_v2 VALUES ('ses_A', NULL, $ms), ('ses_A1', 'ses_A', $ms), ('ses_B', NULL, $ms), ('ses_B1', 'ses_B', $now);
+    INSERT INTO session_message VALUES ('m1', 'ses_A', 'hello'), ('m2', 'ses_A1', 'hi');"
 
   mkdir -p "$h/bin"
   cat > "$h/bin/opencode" <<EOF
 #!/usr/bin/env bash
-[ "\$1 \$2" = "session delete" ] || exit 1
-sqlite3 "$db" "PRAGMA foreign_keys = ON; DELETE FROM session WHERE id = '\$3';"
+case "\$1 \$2" in
+  "session delete") sqlite3 "$db" "PRAGMA foreign_keys = ON; DELETE FROM session_v2 WHERE id = '\$3';" ;;
+  "service stop") echo stopped >> "$h/service.log" ;;
+  "api GET") [ -f "$h/running" ] && echo '{"data":{"ses_open":{}}}' || echo '{"data":{}}' ;;
+  *) exit 1 ;;
+esac
 EOF
   printf '#!/usr/bin/env bash\n[ -f "%s/running" ] && grep -qx -- "${@: -1}" "%s/running"\n' "$h" "$h" > "$h/bin/pgrep"
 
@@ -125,7 +129,7 @@ FAKE
   echo "$h"
 }
 run() { local h="$1"; shift; HOME="$h" PATH="$h/bin:$PATH" bash "$SCRIPT" "$@"; }
-sessions() { sqlite3 "$1/.local/share/opencode/opencode.db" "SELECT group_concat(id, ' ') FROM (SELECT id FROM session ORDER BY id)"; }
+sessions() { sqlite3 "$1/.local/share/opencode/opencode.db" "SELECT group_concat(id, ' ') FROM (SELECT id FROM session_v2 ORDER BY id)"; }
 
 printf '\n%s\n' "cleanup.sh"
 
@@ -181,6 +185,8 @@ exists "$h/.claude/projects/-work-acme/11111111-aaaa-bbbb-cccc-000000000001.json
 printf 'path\tX|outside\t1\t%s\n' "$h/Downloads/old.zip" >> "$M"
 printf 'path\tX|protected\t1\t%s\n' "$h/.claude/projects/-work-acme/memory" >> "$M"
 printf 'path\tX|protected\t1\t%s\n' "$h/.claude/settings.json" >> "$M"
+printf 'path\tX|protected\t1\t%s\n' "$h/.config/opencode/cli.json" >> "$M"
+printf 'path\tX|protected\t1\t%s\n' "$h/.config/opencode/service.json" >> "$M"
 printf 'path\tX|traversal\t1\t%s\n' "$h/.claude/../Downloads/old.zip" >> "$M"
 printf 'opencode-session\tX|bad id\t1\t%s\n' "x' OR 1=1 --" >> "$M"
 printf 'docker-image\tX|used image\t1\t%s\n' "$(img B)" >> "$M"
@@ -205,16 +211,19 @@ exists "$h/.claude/plugins/cache/mkt/tool/2.0.0"       "installed plugin version
 exists "$h/Downloads/old.zip"                          "file outside the roots kept"
 exists "$h/.local/share/opencode/tool-output/tool_old" "item changed since the scan kept"
 exists "$h/.config/opencode/opencode.jsonc"            "opencode.jsonc kept"
+exists "$h/.config/opencode/cli.json"                  "cli.json kept"
+exists "$h/.config/opencode/service.json"              "service.json kept"
 gone   "$h/.codex/projectless/2020-01-01"              "old Codex chat and its emptied date folder deleted"
 exists "$h/.codex/projectless/2020-01-02/new-chat/outputs/report.md" "fresh Codex chat kept"
 exists "$h/.codex/config.toml"                         "Codex config kept"
 [ "$(sessions "$h")" = "ses_B ses_B1" ] && ok "old session tree deleted, live tree kept" || bad "old session tree deleted, live tree kept" "left: $(sessions "$h")"
-[ "$(sqlite3 "$h/.local/share/opencode/opencode.db" 'SELECT count(*) FROM message')" = 0 ] && ok "messages cascaded" || bad "messages cascaded"
+[ "$(sqlite3 "$h/.local/share/opencode/opencode.db" 'SELECT count(*) FROM session_message')" = 0 ] && ok "messages cascaded" || bad "messages cascaded"
 has "$out" "skipped: outside the allowed folders: 2"   "outside and traversal lines refused"
-has "$out" "skipped: protected: 2"                     "protected lines refused"
+has "$out" "skipped: protected: 4"                     "protected lines refused"
 has "$out" "skipped: not a session id: 1"              "injected session id refused"
 has "$out" "skipped: changed since the scan: 2"        "fresh-again file and recently pulled image reported"
-has "$out" "OpenCode database compacted"               "database compacted while OpenCode is closed"
+has "$out" "OpenCode database compacted"               "database compacted while no session is open"
+grep -q stopped "$h/service.log" && ok "background server stopped before VACUUM" || bad "background server stopped before VACUUM"
 grep -q "$(img A)" "$h/docker/images" && bad "old unused image removed with all its tags" || ok "old unused image removed with all its tags"
 grep -q "$(img B)" "$h/docker/images" && ok "image in use kept" || bad "image in use kept"
 grep -q "$(img C)" "$h/docker/images" && ok "recently pulled image kept" || bad "recently pulled image kept"
@@ -233,10 +242,11 @@ run "$h" delete --manifest "$M" > "$h/delete.out" 2>&1
 exists "$(desk_of "$h")/Cache/Cache_Data/f_0001"                    "cache kept when the app starts before delete"
 has   "$h/delete.out" "skipped: Claude Desktop is running" "that skip is reported"
 
-# --- 4. OpenCode running: sessions deleted, VACUUM deferred ---------------------
-h="$(new_home)"; M="$h/manifest.tsv"; echo opencode > "$h/running"
+# --- 4. an OpenCode session is open: sessions deleted, VACUUM deferred ----------
+h="$(new_home)"; M="$h/manifest.tsv"; echo open > "$h/running"
 run "$h" scan --out "$M" > /dev/null 2>&1; run "$h" delete --manifest "$M" > "$h/delete.out" 2>&1
-has "$h/delete.out" "OpenCode is running, so its database was not compacted" "VACUUM deferred with instructions"
+has "$h/delete.out" "An OpenCode session is open, so its database was not compacted" "VACUUM deferred with instructions"
+[ ! -e "$h/service.log" ] && ok "background server left running" || bad "background server left running"
 
 # --- 5. Codex chats outside CODEX_HOME are never a root ------------------------
 h="$(new_home)"; M="$h/manifest.tsv"

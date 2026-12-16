@@ -1,0 +1,59 @@
+ ⠋ s1 probe attended   s1 probe attended   s1 probe google             s1 probe openai   ⠏ New session       ⠏ New session       ⠏ s1 probe unattend   s1 probe unattend   s1 probe unattend +
+
+  ┃                                                                                                                                                    s1 probe google
+  ┃  Reply with the single word ok. Use no tools.
+  ┃                                                                                                                                                    ▼ MCP
+                                                                                                                                                       • mcp-c                      Disabled
+     + 1 thought                                                                                                                                       • mcp-d                     Connected
+                                                                                                                                                       • browser-a                 Connected
+     Planning · Gemini 4 Hydrogen · 7.6s · 235.5 tok/s                                                                                                 • browser-b                 Connected
+
+  ──────────────────────────────────────────────────────── Compaction · 28.8K in · 385 out ────────────────────────────────────────────────────────
+
+     Objective
+
+     - User tested basic responses and asked for one-word ok confirmations without tool calls.
+
+     Requirements
+
+     - Reply with the single word ok.
+     - Use no tools.
+
+     Decisions
+
+     - (none)
+
+     Work State
+
+     Completed
+
+     - Replied to the user's greeting (hello).
+     - Replied ok as requested on both prompts without calling tools.
+
+     Active
+
+     - (none)
+
+     Blocked
+
+     - (none)
+
+     Next Move
+
+     1. Wait for the user's next request.
+
+     Relevant Files
+
+     - (none)
+
+     Important Context
+
+     - (none)
+
+  ┃
+  ┃
+  ┃
+  ┃  Planning auto · Gemini 4 Hydrogen Google AI Ultra plan · high
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  /work/probe:master                                                                                              shift+tab agents  ctrl+p commands    /…/work/probe:master                  
+

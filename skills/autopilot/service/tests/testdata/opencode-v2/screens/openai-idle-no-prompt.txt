@@ -1,0 +1,13 @@
+ ⠸ s1 probe attended               s1 probe attended 2             s1 probe google                 s1 probe openai               +
+                                                                                                                                                       s1 probe openai
+                                                                                                                                                       ▼ MCP
+                                                                                                                                                       • mcp-c                      Disabled
+                                                                                                                                                       • mcp-d                     Connected
+                                                                                                                                                       • browser-a                 Connected
+                                                                                                                                                       • browser-b                 Connected
+  ┃
+  ┃
+  ┃
+  ┃  Planning auto · GPT-6.3 Astra OpenAI · medium
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  /work/probe:master                                                                                              shift+tab agents  ctrl+p commands    /…/work/probe:master                  

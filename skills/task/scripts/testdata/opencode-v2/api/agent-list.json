@@ -1,0 +1,2366 @@
+{
+  "location": {
+    "directory": "/work/tmp/probe"
+  },
+  "data": [
+    {
+      "id": "main",
+      "name": "main",
+      "model": {
+        "id": "gpt-6.1-sol",
+        "providerID": "openai",
+        "variant": "high"
+      },
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {}
+      },
+      "description": "<text>",
+      "mode": "primary",
+      "hidden": false,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "general",
+      "name": "General",
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {}
+      },
+      "description": "<text>",
+      "mode": "subagent",
+      "hidden": false,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "subagent",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "explore",
+      "name": "Explore",
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {}
+      },
+      "system": "<text>",
+      "description": "<text>",
+      "mode": "subagent",
+      "hidden": false,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "grep",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "glob",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "webfetch",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "websearch",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "subagent",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "compaction",
+      "name": "Compaction",
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {}
+      },
+      "mode": "primary",
+      "hidden": true,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "title",
+      "name": "Title",
+      "model": {
+        "id": "gpt-6-luna",
+        "providerID": "openai"
+      },
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {}
+      },
+      "system": "<text>",
+      "mode": "primary",
+      "hidden": true,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "summary",
+      "name": "Summary",
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {}
+      },
+      "system": "<text>",
+      "mode": "primary",
+      "hidden": true,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "plan",
+      "name": "Plan",
+      "model": {
+        "id": "gpt-6.3-astra",
+        "providerID": "openai",
+        "variant": "medium"
+      },
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {}
+      },
+      "instructions": {
+        "selected": "You are in Plan mode. Discuss the plan with the user directly in the conversation. Do not create or update plan files unless the user explicitly asks you to; when they do, write them only in:\n/work/user/.opencode/plan\n\nDo not modify any other files or ask a subagent to do so.\n\nYou remain in Plan mode until the user switches agents. If the user asks you to implement changes, do not do so. Tell them they need to switch agents.",
+        "unselected": "You are no longer the Plan agent, so you are NO LONGER in Plan mode. The previous Plan restrictions no longer apply. Any Plan mode instructions from earlier in this conversation are no longer active."
+      },
+      "description": "<text>",
+      "mode": "primary",
+      "hidden": false,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "edit",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "planning",
+      "name": "planning",
+      "model": {
+        "id": "gpt-6.3-astra",
+        "providerID": "openai",
+        "variant": "medium"
+      },
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {}
+      },
+      "description": "<text>",
+      "mode": "primary",
+      "hidden": false,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "runner",
+      "name": "runner",
+      "model": {
+        "id": "gpt-6-luna",
+        "providerID": "openai",
+        "variant": "high"
+      },
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {}
+      },
+      "description": "<text>",
+      "mode": "subagent",
+      "hidden": false,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "edit",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "task-planner",
+      "name": "task-planner",
+      "model": {
+        "id": "gpt-6.3-astra",
+        "providerID": "openai",
+        "variant": "medium"
+      },
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {
+          "effort": "medium"
+        }
+      },
+      "system": "<text>",
+      "description": "<text>",
+      "mode": "subagent",
+      "hidden": false,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "documentation",
+      "name": "documentation",
+      "model": {
+        "id": "gpt-6.1-sol",
+        "providerID": "openai",
+        "variant": "high"
+      },
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {
+          "effort": "high"
+        }
+      },
+      "system": "<text>",
+      "description": "<text>",
+      "mode": "subagent",
+      "hidden": true,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "implementation",
+      "name": "implementation",
+      "model": {
+        "id": "gpt-6.1-sol",
+        "providerID": "openai",
+        "variant": "high"
+      },
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {
+          "effort": "high"
+        }
+      },
+      "system": "<text>",
+      "description": "<text>",
+      "mode": "subagent",
+      "hidden": true,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "quality",
+      "name": "quality",
+      "model": {
+        "id": "gpt-6.1-sol",
+        "providerID": "openai",
+        "variant": "high"
+      },
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {
+          "effort": "high"
+        }
+      },
+      "system": "<text>",
+      "description": "<text>",
+      "mode": "subagent",
+      "hidden": true,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "security",
+      "name": "security",
+      "model": {
+        "id": "gpt-6.1-sol",
+        "providerID": "openai",
+        "variant": "high"
+      },
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {
+          "effort": "high"
+        }
+      },
+      "system": "<text>",
+      "description": "<text>",
+      "mode": "subagent",
+      "hidden": true,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "simplification",
+      "name": "simplification",
+      "model": {
+        "id": "gpt-6.1-sol",
+        "providerID": "openai",
+        "variant": "high"
+      },
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {
+          "effort": "high"
+        }
+      },
+      "system": "<text>",
+      "description": "<text>",
+      "mode": "subagent",
+      "hidden": true,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "testing",
+      "name": "testing",
+      "model": {
+        "id": "gpt-6.1-sol",
+        "providerID": "openai",
+        "variant": "high"
+      },
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {
+          "effort": "high"
+        }
+      },
+      "system": "<text>",
+      "description": "<text>",
+      "mode": "subagent",
+      "hidden": true,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "autopilot-builder",
+      "name": "autopilot-builder",
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {
+          "effort": "high"
+        }
+      },
+      "system": "<text>",
+      "description": "<text>",
+      "mode": "subagent",
+      "hidden": false,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "autopilot-qa",
+      "name": "autopilot-qa",
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {
+          "effort": "high"
+        }
+      },
+      "system": "<text>",
+      "description": "<text>",
+      "mode": "subagent",
+      "hidden": false,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    },
+    {
+      "id": "autopilot-reviewer",
+      "name": "autopilot-reviewer",
+      "request": {
+        "settings": {},
+        "headers": {},
+        "body": {
+          "effort": "high"
+        }
+      },
+      "system": "<text>",
+      "description": "<text>",
+      "mode": "subagent",
+      "hidden": false,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "read",
+          "resource": "*.env",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.*",
+          "effect": "ask"
+        },
+        {
+          "action": "read",
+          "resource": "*.env.example",
+          "effect": "allow"
+        },
+        {
+          "action": "question",
+          "resource": "*",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "external_directory",
+          "resource": "<path>",
+          "effect": "allow"
+        },
+        {
+          "action": "browser",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "skill",
+          "resource": "browser",
+          "effect": "deny"
+        }
+      ]
+    }
+  ]
+}

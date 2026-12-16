@@ -3,18 +3,15 @@ package transcript
 import (
 	"bufio"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 type Progress struct {
@@ -31,106 +28,112 @@ func (a Activity) Progress(ctx context.Context, dir, agent string) (Progress, er
 	if agent != "" {
 		return a.claudeProgress(ctx, agent)
 	}
-	path := a.OpenCodeDB
-	if path == "" {
-		data := os.Getenv("XDG_DATA_HOME")
-		if data == "" {
-			home, err := os.UserHomeDir()
-			if err != nil {
-				return Progress{}, fmt.Errorf("cannot find the OpenCode data folder: %w", err)
-			}
-			data = filepath.Join(home, ".local", "share")
-		}
-		path = filepath.Join(data, "opencode", "opencode.db")
+	path, err := a.openCodeStorePath()
+	if err != nil {
+		return Progress{}, err
 	}
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return Progress{}, nil
 	}
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=busy_timeout(1000)"}
-	db, err := sql.Open("sqlite", u.String())
+	store, err := openOpenCodeStore(ctx, path)
 	if err != nil {
 		return Progress{}, fmt.Errorf("cannot open OpenCode activity: %w", err)
 	}
-	defer db.Close()
-	// only tool metadata crosses the adapter; message text and tool outputs stay in the native store.
-	rows, err := db.QueryContext(ctx, `with recursive run_dirs(directory) as (values (?), (?)),
-	coordinator(id, created) as (
-		select id, time_created from session
-		where directory in (select directory from run_dirs) and parent_id is null and time_archived is null
-		order by time_created desc, id desc limit 1
-	), continued(id) as (
-		select child.id from coordinator c
-		cross join part resumed on resumed.session_id = c.id
-		cross join session child on child.id = json_extract(resumed.data, '$.state.metadata.sessionId')
-		cross join session original on original.id = child.parent_id
-		where json_extract(resumed.data, '$.type') = 'tool' and json_extract(resumed.data, '$.tool') = 'task'
-			and json_extract(resumed.data, '$.state.status') in ('completed', 'running')
-			and json_extract(resumed.data, '$.state.input.task_id') = child.id
-			and json_extract(resumed.data, '$.state.metadata.parentSessionId') = c.id
-			and json_extract(resumed.data, '$.state.input.subagent_type') in ('autopilot-builder', 'autopilot-qa', 'autopilot-reviewer')
-			and json_extract(resumed.data, '$.state.time.start') >= c.created
-			and json_extract(resumed.data, '$.state.time.start') > 0
-			and (json_extract(resumed.data, '$.state.status') = 'running'
-				or json_extract(resumed.data, '$.state.time.end') >= json_extract(resumed.data, '$.state.time.start'))
-			and child.directory in (select directory from run_dirs)
-			and original.directory in (select directory from run_dirs)
-			and original.parent_id is null and original.time_created < c.created
-			and exists (
-				select 1 from part launched where launched.session_id = original.id
-					and json_extract(launched.data, '$.type') = 'tool' and json_extract(launched.data, '$.tool') = 'task'
-					and json_extract(launched.data, '$.state.metadata.sessionId') = child.id
-					and coalesce(json_extract(launched.data, '$.state.input.task_id'), '') = ''
-				group by launched.session_id having count(*) = 1
-					and min(json_extract(launched.data, '$.state.metadata.parentSessionId')) = original.id
-					and min(json_extract(launched.data, '$.state.input.subagent_type')) = json_extract(resumed.data, '$.state.input.subagent_type')
-					and min(json_extract(launched.data, '$.state.status')) = 'completed'
-					and min(json_extract(launched.data, '$.state.time.start')) > 0
-					and min(json_extract(launched.data, '$.state.time.start')) >= original.time_created
-					and min(json_extract(launched.data, '$.state.time.end')) >= min(json_extract(launched.data, '$.state.time.start'))
-					and max(json_extract(launched.data, '$.state.time.end')) <= json_extract(resumed.data, '$.state.time.start')
-			)
-	), workers(id) as (
-		select id from coordinator
-		union select id from continued
-		union select s.id from workers w cross join session s on s.parent_id = w.id
-			where s.directory in (select directory from run_dirs)
-	)
-	select p.time_updated, json_extract(p.data, '$.tool'),
-		coalesce(json_extract(p.data, '$.state.input.command'), ''),
-		coalesce(json_extract(p.data, '$.state.input.filePath'), json_extract(p.data, '$.state.input.file_path'), ''),
-		coalesce(json_extract(p.data, '$.state.status'), '')
-	from workers w cross join part p on p.session_id = w.id
-	where json_extract(p.data, '$.type') = 'tool'`, dir, realPath(dir))
+	defer store.close()
+	workers, err := openCodeWorkers(ctx, store, dir)
 	if err != nil {
-		return Progress{}, fmt.Errorf("cannot query OpenCode worker activity: %w", err)
+		return Progress{}, fmt.Errorf("cannot find the OpenCode workers: %w", err)
 	}
-	defer rows.Close()
+	calls, err := store.workCalls(ctx, workers)
+	if err != nil {
+		return Progress{}, fmt.Errorf("cannot read OpenCode worker activity: %w", err)
+	}
 	var progress Progress
-	for rows.Next() {
-		var updated int64
-		var tool, command, path, status string
-		if err := rows.Scan(&updated, &tool, &command, &path, &status); err != nil {
-			return Progress{}, fmt.Errorf("cannot read OpenCode tool activity: %w", err)
-		}
-		if !workTool(tool, command, path) {
+	for _, call := range calls {
+		command, _ := call.inputText("command")
+		path, _ := call.inputText("path")
+		if !workTool(call.Name, command, path) {
 			continue
 		}
-		at := time.UnixMilli(updated)
+		at := time.UnixMilli(call.Updated)
 		if at.After(progress.At) {
 			progress.At = at
 		}
-		if status == "running" && shellTool(tool) {
+		if call.Status == "running" && shellTool(call.Name) {
 			progress.Busy = true
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return Progress{}, fmt.Errorf("cannot read OpenCode activity rows: %w", err)
 	}
 	return progress, nil
 }
 
+// openCodeWorkers are the sessions of the run in dir: its newest coordinator, the role children that coordinator
+// continued from an earlier coordinator of the same run, and the descendants of both in the run folder.
+func openCodeWorkers(ctx context.Context, store openCodeStore, dir string) ([]string, error) {
+	sessions, err := store.runSessions(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	byID := map[string]openCodeStoreSession{}
+	var coordinator openCodeStoreSession
+	for _, session := range sessions {
+		byID[session.ID] = session
+		if session.Parent == "" && session.Archived == 0 && (session.Created > coordinator.Created || session.Created == coordinator.Created && session.ID > coordinator.ID) {
+			coordinator = session
+		}
+	}
+	if coordinator.ID == "" {
+		return nil, nil
+	}
+	workers := []string{coordinator.ID}
+	resumes, err := store.workCalls(ctx, workers)
+	if err != nil {
+		return nil, err
+	}
+	for _, resumed := range resumes {
+		role, _ := resumed.inputText("agent")
+		target, _ := resumed.inputText("sessionID")
+		child, found := byID[resumed.Child]
+		if resumed.Name != "subagent" || !found || target != child.ID || !slices.Contains([]string{"autopilot-builder", "autopilot-qa", "autopilot-reviewer"}, role) ||
+			resumed.Created <= 0 || resumed.Created < coordinator.Created ||
+			!(resumed.Status == "running" || resumed.Status == "completed" && resumed.Completed >= resumed.Created) {
+			continue
+		}
+		original, found := byID[child.Parent]
+		if !found || original.Parent != "" || original.Created >= coordinator.Created {
+			continue
+		}
+		calls, err := store.workCalls(ctx, []string{original.ID})
+		if err != nil {
+			return nil, err
+		}
+		var launches []openCodeCall
+		for _, call := range calls {
+			if resume, _ := call.inputText("sessionID"); call.Name == "subagent" && call.Child == child.ID && resume == "" {
+				launches = append(launches, call)
+			}
+		}
+		if len(launches) != 1 {
+			continue
+		}
+		launch := launches[0]
+		if launchRole, _ := launch.inputText("agent"); launchRole != role || launch.Status != "completed" || launch.Created <= 0 ||
+			launch.Created < original.Created || launch.Completed < launch.Created || launch.Completed > resumed.Created {
+			continue
+		}
+		workers = append(workers, child.ID)
+	}
+	for i := 0; i < len(workers); i++ {
+		for _, session := range sessions {
+			if session.Parent == workers[i] && !slices.Contains(workers, session.ID) {
+				workers = append(workers, session.ID)
+			}
+		}
+	}
+	return workers, nil
+}
+
 func shellTool(tool string) bool {
-	return tool == "bash" || tool == "Bash" || tool == "shell" || tool == "background_shell"
+	return tool == "bash" || tool == "Bash" || tool == "shell"
 }
 
 func workTool(tool, command, path string) bool {
@@ -139,7 +142,7 @@ func workTool(tool, command, path string) bool {
 		if path == "" || strings.HasPrefix(filepath.ToSlash(path), "run/") || strings.Contains(filepath.ToSlash(path), "/run/") || filepath.Ext(path) == ".log" {
 			return false
 		}
-	case "bash", "shell", "background_shell":
+	case "bash", "shell":
 	default:
 		return false
 	}

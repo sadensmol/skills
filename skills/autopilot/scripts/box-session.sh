@@ -40,6 +40,42 @@ if [ -n "${ZMX_SESSION:-}" ] && [ -x "$zmx" ]; then
   done
 fi
 
+# --- OpenCode 2 helpers (box-session.test.sh sources this block) ---
+opencode_major() { opencode --version 2>/dev/null | sed -n 's/^[^0-9]*\([0-9][0-9]*\)\..*/\1/p' | head -n 1; }
+# a run is active when the service of any workspace in the box lists one
+runs_active() {
+  local d
+  for d in "$HOME"/workspaces/*/; do
+    [ -f "$d/.workspace/autopilot/config.yaml" ] || continue
+    [ -z "$(cd "$d" && autopilot runs 2>/dev/null)" ] || return 0
+  done
+  return 1
+}
+ensure_opencode() {
+  [ "$(opencode_major || true)" -ge 2 ] 2>/dev/null && return 0
+  if runs_active; then
+    die "OpenCode 2 is not installed and a run is active: wait until no run is active, then run /autopilot remote again"
+  fi
+  echo "== OpenCode 2 is missing or older: installing it"
+  npm uninstall -g --silent --prefix "$HOME/.local" opencode-ai >/dev/null 2>&1 || true
+  npm install -g --silent --prefix "$HOME/.local" @opencode/cli >/dev/null || die "cannot install OpenCode"
+  export PATH="$HOME/.local/bin:$PATH"
+  [ "$(opencode_major || true)" -ge 2 ] 2>/dev/null || die "the installed OpenCode is not version 2"
+}
+# opencode_signed_in [PROVIDER]: the stored logins name the provider (any provider when none is given)
+opencode_signed_in() {
+  opencode auth list --format json 2>/dev/null \
+    | jq -e --arg p "${1:-}" 'any(.[]; ($p == "" or .id == $p) and ((.connections // []) | length > 0))' >/dev/null 2>&1
+}
+# quote_question_ready DIR CONFIG...: a config names the quote-question plugin and the server of DIR lists it
+quote_question_ready() {
+  local dir="$1"; shift
+  jq -e '((.plugins // []) + (.plugin // [])) | any(.[]; type == "string" and endswith("/quote-question"))' "$@" >/dev/null 2>&1 \
+    && (cd "$dir" && opencode api POST /api/location/reload >/dev/null 2>&1 || true
+        opencode api GET /api/plugin 2>/dev/null | jq -e 'any(.data[]?; .id == "quote-question")' >/dev/null 2>&1)
+}
+# --- end of the OpenCode 2 helpers ---
+
 echo "== disk"
 if [ "$(sudo -n /usr/local/sbin/autopilot-disk status 2>/dev/null)" != open ]; then
   sudo -n /usr/local/sbin/autopilot-disk open "$size" || die "the disk did not open"
@@ -63,11 +99,7 @@ mkdir -p /secure/home/.ssh && chmod 700 /secure/home/.ssh
 link_into_disk "$HOME/.ssh" /secure/home/.ssh
 echo "   open"
 
-if [ "$harness" = opencode ] && ! command -v opencode >/dev/null; then
-  echo "== OpenCode is missing: installing it"
-  npm install -g --silent --prefix "$HOME/.local" opencode-ai >/dev/null || die "cannot install OpenCode"
-  export PATH="$HOME/.local/bin:$PATH"
-fi
+if [ "$harness" = opencode ]; then ensure_opencode; fi
 [ "$harness" != opencode ] || opencode --version >/dev/null 2>&1 || die "OpenCode does not run in the box"
 
 echo "== sign-ins"
@@ -278,10 +310,8 @@ while IFS=$'\t' read -r kind a b c; do
 done <<<"$manifest"
 
 if [ "$harness" = opencode ]; then
-  # without it nothing wakes the control room when a line waits for it
-  shell_plugin="$(jq -r '.plugin[]? | strings | select(endswith("/background-shell/index.js"))' "$agent_home"/opencode.jsonc "$agent_home"/opencode.json 2>/dev/null | head -n 1)"
-  [ -n "$shell_plugin" ] && [ -f "${shell_plugin#file://}" ] \
-    || bad "the OpenCode background shell plugin is not in the box: the skill edits of this Mac did not reach it"
+  quote_question_ready "$dest" "$agent_home"/opencode.jsonc "$agent_home"/opencode.json \
+    || bad "the OpenCode quote-question plugin is not loaded in the box: the skill edits of this Mac did not reach it"
 fi
 
 echo "== settings"
@@ -309,12 +339,11 @@ src="$(sed -n 's/^ *source_dir: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' "$cfg" 2>/de
 if [ "$harness" = opencode ]; then
   config="$agent_home/opencode.jsonc"
   [ -f "$config" ] || config="$agent_home/opencode.json"
-  auth="$HOME/.local/share/opencode/auth.json"
   # the provider of the default model; one that the config itself defines brings its own key
   provider="$(jq -r '(.model // "" | split("/")[0]) as $p | if .provider[$p]? then "" else $p // "" end' "$config" 2>/dev/null || true)"
-  if ! jq -e --arg p "$provider" 'if $p == "" then length > 0 else has($p) end' "$auth" >/dev/null 2>&1; then
+  if ! opencode_signed_in "$provider"; then
     echo "   OpenCode: pick a headless (device code) sign-in, a browser on your Mac cannot reach the box"
-    if [ -n "$provider" ]; then opencode auth login -p "$provider"; else opencode auth login; fi \
+    opencode auth login ${provider:+"$provider"} \
       || die "the OpenCode sign-in did not finish"
   fi
   echo "   OpenCode signed in${provider:+ to $provider}"

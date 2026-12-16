@@ -2,9 +2,11 @@
 # Checks for install.sh, the OpenCode config merge.
 #
 # Hermetic: every case runs the installer against a throwaway HOME, so nothing
-# here reads or writes the real configuration. No OpenCode, no network — only
-# jq — which is why this runs on a bare machine as well as inside the container
-# suite, which calls it.
+# here reads or writes the real configuration. A fake `opencode` stands in for
+# the binary (version, and the document list of `debug config --standalone`);
+# no network — only jq — which is why this runs on a bare machine as well as
+# inside the container suite, which calls it. One case at the end runs the real
+# OpenCode 2 when it is installed.
 #
 #   usage: harness/opencode/install.test.sh
 set -uo pipefail
@@ -30,7 +32,26 @@ new_home() {
   echo "router" > "$h/.agents/skills/$NS/router/SKILL.md"
   echo "$h"
 }
-run() { HOME="$1" "$INSTALL" "${@:2}"; }              # exit status is the caller's business
+# The fake opencode: `--version` prints $FAKE_OC_VERSION (default 2.5.1); `debug config
+# --standalone` lists the config file of $OPENCODE_CONFIG_DIR as a document, unless it is
+# unparseable or holds the marker "rejected-by-opencode" (what OpenCode drops silently).
+FAKE_BIN="$(mktemp -d)"
+cat > "$FAKE_BIN/opencode" <<'SH'
+#!/bin/sh
+case "$1" in
+  --version) echo "opencode v${FAKE_OC_VERSION:-2.5.1}" ;;
+  debug)
+    for f in opencode.jsonc opencode.json; do
+      p="$OPENCODE_CONFIG_DIR/$f"
+      if [ -f "$p" ] && jq empty "$p" 2>/dev/null && ! grep -q rejected-by-opencode "$p"; then
+        jq -n --arg p "$p" '[{type:"document", path:$p}]'; exit 0
+      fi
+    done
+    echo '[]' ;;
+esac
+SH
+chmod +x "$FAKE_BIN/opencode"
+run() { HOME="$1" PATH="$FAKE_BIN:$PATH" OPENCODE_CONFIG_DIR="$1/.config/opencode" "$INSTALL" "${@:2}"; }   # exit status is the caller's business
 ROUTER_OF() { echo "$1/.agents/skills/$NS/router/SKILL.md"; }
 
 printf '\n%s\n' "install.sh"
@@ -61,9 +82,9 @@ cat > "$cfg" <<JSON
   "mcp": { "example": { "type": "remote", "url": "https://example.com/mcp" } }
 }
 JSON
-before="$(jq -S 'del(.instructions, .skills, .plugin, .["$schema"])' "$cfg")"
+before="$(jq -S 'del(.instructions, .skills, .plugin, .plugins, .["$schema"])' "$cfg")"
 run "$h" >/dev/null 2>&1
-eq "$(jq -S 'del(.instructions, .skills, .plugin, .["$schema"])' "$cfg")" "$before" "existing config: agent/permission/lsp/mcp untouched"
+eq "$(jq -S 'del(.instructions, .skills, .plugin, .plugins, .["$schema"])' "$cfg")" "$before" "existing config: agent/permission/lsp/mcp untouched"
 eq "$(jq -r '.instructions[0]' "$cfg")" "/elsewhere/other-namespace/router/SKILL.md" "existing config: a foreign instruction survives"
 eq "$(jq -r '.instructions | length' "$cfg")" "3" "existing config: ours are appended, not substituted"
 [ -f "$h/.config/opencode/opencode.json" ] \
@@ -137,45 +158,116 @@ run "$h" >/dev/null 2>&1
 eq "$(jq -r '.instructions | length' "$h/.config/opencode/opencode.jsonc")" "2" "both spellings: the .jsonc gets the entries"
 eq "$(cat "$h/.config/opencode/opencode.json")" '{"lsp": true}' "both spellings: the .json is left alone"
 
-# --- 10. the TUI plugin is registered in tui.json, other plugins kept ---------
+# --- 10. the status plugin is registered in cli.json, other plugins kept -------
 PLUGIN_URL="file://$REPO/harness/opencode/tui/codex-resets"
-h="$(new_home)"; tui="$h/.config/opencode/tui.json"
+h="$(new_home)"; cli="$h/.config/opencode/cli.json"
 jq -n --arg stale "file://$REPO/harness/opencode/tui/old-plugin" \
-  '{theme: "system", plugin: ["file:///elsewhere/plugin", $stale]}' > "$tui"
+  '{theme: {name: "system"}, plugins: ["file:///elsewhere/plugin", $stale]}' > "$cli"
 run "$h" >/dev/null 2>&1
-eq "$(jq -r '.plugin | join(",")' "$tui")" "file:///elsewhere/plugin,$PLUGIN_URL" \
-   "tui.json: foreign plugin kept, stale harness/ entry dropped, ours appended"
-eq "$(jq -r .theme "$tui")" "system" "tui.json: other keys untouched"
-[ -f "$tui.bak" ] && ok "tui.json: leaves a .bak" || bad "tui.json: leaves a .bak"
+eq "$(jq -r '.plugins | join(",")' "$cli")" "file:///elsewhere/plugin,$PLUGIN_URL" \
+   "cli.json: foreign plugin kept, stale harness/ entry dropped, ours appended"
+eq "$(jq -c .theme "$cli")" '{"name":"system"}' "cli.json: other keys untouched"
+[ -f "$cli.bak" ] && ok "cli.json: leaves a .bak" || bad "cli.json: leaves a .bak"
 run "$h" >/dev/null 2>&1
-eq "$(jq -r '.plugin | length' "$tui")" "2" "tui.json: idempotent"
+eq "$(jq -r '.plugins | length' "$cli")" "2" "cli.json: idempotent"
+[ -f "$h/.config/opencode/tui.json" ] && bad "cli.json: tui.json is not written" "tui.json exists" || ok "cli.json: tui.json is not written"
 
-h="$(new_home)"; tui="$h/.config/opencode/tui.json"
+h="$(new_home)"; cli="$h/.config/opencode/cli.json"
 run "$h" >/dev/null 2>&1
-eq "$(jq -r '.plugin | join(",")' "$tui" 2>/dev/null)" "$PLUGIN_URL" "tui.json: created when missing"
+eq "$(jq -r '.plugins | join(",")' "$cli" 2>/dev/null)" "$PLUGIN_URL" "cli.json: created when missing, in the plugins spelling"
 
-h="$(new_home)"; tui="$h/.config/opencode/tui.json"; echo '{"theme": "system"}' > "$tui"
+h="$(new_home)"; cli="$h/.config/opencode/cli.json"
+jq -n '{plugin: ["file:///elsewhere/plugin"]}' > "$cli"
+run "$h" >/dev/null 2>&1
+eq "$(jq -c '{plugin, has: has("plugins")}' "$cli")" "$(jq -cn --arg u "$PLUGIN_URL" '{plugin:["file:///elsewhere/plugin",$u],has:false}')" \
+   "cli.json: the plugin spelling already used is kept"
+
+h="$(new_home)"; cli="$h/.config/opencode/cli.json"; echo '{"theme": "system"}' > "$cli"
 run "$h" --dry-run >/dev/null 2>&1
-eq "$(cat "$tui")" '{"theme": "system"}' "tui.json: --dry-run leaves it unchanged"
+eq "$(cat "$cli")" '{"theme": "system"}' "cli.json: --dry-run leaves it unchanged"
 
-h="$(new_home)"; tui="$h/.config/opencode/tui.json"; cfg="$h/.config/opencode/opencode.json"
-echo '{ broken' > "$tui"; echo '{"lsp": true}' > "$cfg"
+h="$(new_home)"; cli="$h/.config/opencode/cli.json"; cfg="$h/.config/opencode/opencode.json"
+echo '{ broken' > "$cli"; echo '{"lsp": true}' > "$cfg"
 run "$h" >/dev/null 2>&1; rc=$?
-eq "$rc" "1" "unparseable tui.json: exits non-zero"
-eq "$(cat "$cfg")" '{"lsp": true}' "unparseable tui.json: opencode config not half-written"
+eq "$rc" "1" "unparseable cli.json: exits non-zero"
+eq "$(cat "$cfg")" '{"lsp": true}' "unparseable cli.json: opencode config not half-written"
 
-# --- 10b. the background shell plugin is registered, other plugins kept --------
-SHELL_URL="file://$REPO/harness/opencode/plugin/background-shell/index.js"
-DECISIONS_URL="file://$REPO/harness/opencode/plugin/task-decisions/index.js"
-QUOTE_URL="file://$REPO/harness/opencode/plugin/quote-question/index.js"
+# --- 10b. the server plugins are registered as directories, other plugins kept --
+DECISIONS_URL="file://$REPO/harness/opencode/plugin/task-decisions"
+QUOTE_URL="file://$REPO/harness/opencode/plugin/quote-question"
+OURS="$(jq -cn --arg d "$DECISIONS_URL" --arg q "$QUOTE_URL" '[$d, $q]')"
 h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"
-jq -n --arg stale "file://$REPO/harness/opencode/old/index.js" \
-  '{plugin: ["some-npm-plugin", ["tuple-plugin", {"a": 1}], $stale]}' > "$cfg"
+jq -n --arg stale "file://$REPO/harness/opencode/old/index.js" --arg shell "file://$REPO/harness/opencode/plugin/background-shell/index.js" \
+  '{plugin: ["some-npm-plugin", ["tuple-plugin", {"a": 1}], $stale, $shell]}' > "$cfg"
 run "$h" >/dev/null 2>&1; run "$h" >/dev/null 2>&1
-eq "$(jq -c .plugin "$cfg")" "$(jq -cn --arg u "$SHELL_URL" --arg d "$DECISIONS_URL" --arg q "$QUOTE_URL" '["some-npm-plugin", ["tuple-plugin", {"a": 1}], $u, $d, $q]')" \
-   "plugin: foreign plugins kept, stale harness/ entry dropped, ours appended once"
+eq "$(jq -c .plugin "$cfg")" "$(jq -cn --argjson o "$OURS" '["some-npm-plugin", ["tuple-plugin", {"a": 1}]] + $o')" \
+   "plugin: spelling kept; foreign kept; stale and background-shell entries dropped; ours appended once"
+eq "$(jq -r 'has("plugins")' "$cfg")" "false" "plugin: no second spelling is added"
+
+h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"
+echo '{"plugins": ["some-npm-plugin"]}' > "$cfg"
+run "$h" >/dev/null 2>&1
+eq "$(jq -c .plugins "$cfg")" "$(jq -cn --argjson o "$OURS" '["some-npm-plugin"] + $o')" "plugins: spelling kept"
+
+h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"
+echo '{"lsp": true}' > "$cfg"; run "$h" >/dev/null 2>&1
+eq "$(jq -c '[.plugins, has("plugin")]' "$cfg")" "$(jq -cn --argjson o "$OURS" '[$o, false]')" "no plugin list yet: written as plugins, directory URLs"
+
+# --- 10c. the OpenCode version guard and the config check ----------------------
+h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"; echo '{"lsp": true}' > "$cfg"
+out="$(FAKE_OC_VERSION=1.18.31 run "$h" 2>&1)"; rc=$?
+eq "$rc" "1" "OpenCode 1: exits 1"
+eq "$out" "this repository needs OpenCode 2; the last OpenCode 1 state is the tag opencode-v1" "OpenCode 1: one-line version message"
+eq "$(cat "$cfg")" '{"lsp": true}' "OpenCode 1: config untouched"
+
+h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"
+out="$(FAKE_OC_VERSION=garbage run "$h" 2>&1)"; rc=$?
+eq "$rc" "1" "unreadable version: exits 1"
+case "$out" in *"cannot read the OpenCode version"*) ok "unreadable version: says so" ;; *) bad "unreadable version: says so" "$out" ;; esac
+[ -f "$cfg" ] && bad "unreadable version: writes no config" "config created" || ok "unreadable version: writes no config"
+
+h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"; cli="$h/.config/opencode/cli.json"
+echo '{"rejected-by-opencode": 1}' > "$cfg"; echo '{"mouse": true}' > "$cli"
+out="$(run "$h" 2>&1)"; rc=$?
+eq "$rc" "1" "rejected config: exits 1"
+eq "$(cat "$cfg")" '{"rejected-by-opencode": 1}' "rejected config: opencode.json restored"
+eq "$(cat "$cli")" '{"mouse": true}' "rejected config: cli.json restored"
+h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"; cli="$h/.config/opencode/cli.json"
+echo '{"rejected-by-opencode": 1}' > "$cfg"
+run "$h" >/dev/null 2>&1
+[ -f "$cli" ] && bad "rejected config: a new cli.json is removed" "cli.json left behind" || ok "rejected config: a new cli.json is removed"
+
+h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"; echo '{"lsp": true}' > "$cfg"
+NOOC="$(mktemp -d)"; ln -s "$(command -v jq)" "$NOOC/jq"
+out="$(HOME="$h" PATH="$NOOC:/usr/bin:/bin" "$INSTALL" 2>&1)"; rc=$?
+eq "$rc" "0" "no opencode binary: installs, skipping the checks"
+
+# --- 10d. the real OpenCode 2 reads the written config (skipped when absent) ---
+REAL_OC="$(PATH="$(printf %s "$PATH" | tr ':' '\n' | grep -vxF "$FAKE_BIN" | paste -sd: -)" command -v opencode || true)"
+if [ -n "$REAL_OC" ] && [ "$("$REAL_OC" --version 2>/dev/null | sed -n 's/[^0-9]*\([0-9]*\)\..*/\1/p')" -ge 2 ] 2>/dev/null; then
+  h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"
+  cat > "$cfg" <<'JSON'
+{"agent": {"planning": {"model": "openai/gpt-6.3-astra", "variant": "medium"},
+           "main": {"model": "openai/gpt-6.1-sol", "variant": "high"}}}
+JSON
+  before="$(OPENCODE_CONFIG_DIR="$h/.config/opencode" HOME="$h" "$REAL_OC" debug config --standalone 2>/dev/null | jq -cS '[.[] | select(.type=="document") | .info.agents] | add')"
+  out="$(HOME="$h" PATH="$(dirname "$REAL_OC"):$PATH" OPENCODE_CONFIG_DIR="$h/.config/opencode" "$INSTALL" 2>&1)"; rc=$?
+  eq "$rc" "0" "real OpenCode: installer accepted by OpenCode"
+  after="$(OPENCODE_CONFIG_DIR="$h/.config/opencode" HOME="$h" "$REAL_OC" debug config --standalone 2>/dev/null | jq -cS '[.[] | select(.type=="document") | .info.agents] | add')"
+  eq "$after" "$before" "real OpenCode: agent models and variants resolve as before"
+  eq "$(printf '%s' "$after" | jq -r '.planning.model | "\(.providerID)/\(.model)#\(.variant)"')" "openai/gpt-6.3-astra#medium" "real OpenCode: OpenAI model and variant of the planning agent"
+  eq "$(OPENCODE_CONFIG_DIR="$h/.config/opencode" HOME="$h" "$REAL_OC" debug config --standalone 2>/dev/null | jq -r '[.[] | select(.type=="document") | .info.plugins // [] | .[]] | length')" "2" "real OpenCode: both server plugin entries are read"
+  case "$out" in *'no "planning" agent'*|*'no "main" agent'*) bad "real OpenCode: agent check finds the v1 agent key" "$out" ;;
+                 *) ok "real OpenCode: agent check finds the v1 agent key" ;; esac
+fi
 
 # --- 11. missing task agents are reported, never written ----------------------
+h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"
+echo '{"agents": {"planning": {"model": "p/m#high"}, "main": {"model": "p/m"}, "task-planner": {"model": "p/m"}}}' > "$cfg"
+out="$(run "$h" 2>&1)"
+case "$out" in *'no "'*) bad "agents: the v2 agents key counts" "$out" ;; *) ok "agents: the v2 agents key counts" ;; esac
+eq "$(jq -c .agents "$cfg")" '{"planning":{"model":"p/m#high"},"main":{"model":"p/m"},"task-planner":{"model":"p/m"}}' "agents: the v2 agents block is not written"
+
 h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"
 echo '{"agent": {"main": {"model": "someprovider/some-model"}}}' > "$cfg"
 out="$(run "$h" 2>&1)"

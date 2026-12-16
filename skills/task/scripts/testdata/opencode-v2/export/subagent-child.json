@@ -1,0 +1,174 @@
+{
+  "info": {
+    "id": "ses_d81bf040effeVG6bFJHjZumVUD",
+    "parentID": "ses_d81bf1970ffe8nGTmOGMIjf6ng",
+    "projectID": "fd489b1b6b14b3bc388e6584b584652084b8d4bb",
+    "agent": "explore",
+    "model": {
+      "id": "gemini-4-hydrogen",
+      "providerID": "google-ai-plan",
+      "variant": "low"
+    },
+    "cost": 0,
+    "tokens": {
+      "input": 15015,
+      "output": 5,
+      "reasoning": 141,
+      "cache": {
+        "read": 10679,
+        "write": 0
+      }
+    },
+    "outcome": "succeeded",
+    "time": {
+      "created": 1797414517748,
+      "updated": 1797414540160,
+      "busy": 1797414537510,
+      "idle": 1797414540163
+    },
+    "title": "probe pong",
+    "location": {
+      "directory": "/work/tmp/probe"
+    }
+  },
+  "messages": [
+    {
+      "id": "msg_27e40fbf60022QzoFSU1XvBi4a",
+      "time": {
+        "created": 1797414517762
+      },
+      "text": "You are a subagent spawned by another session.\nReply with the single word pong. Use no tools.",
+      "type": "user"
+    },
+    {
+      "id": "msg_27e40fc06001IbHvMv3BVFSOi6",
+      "time": {
+        "created": 1797414517769,
+        "firstToken": 1797414520133,
+        "streamed": 1797414520141,
+        "completed": 1797414520153
+      },
+      "type": "assistant",
+      "agent": "explore",
+      "model": {
+        "id": "gemini-4-hydrogen",
+        "providerID": "google-ai-plan",
+        "variant": "low"
+      },
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "",
+          "native": {
+            "redacted": true
+          },
+          "time": {
+            "created": 1797414520133,
+            "completed": 1797414520134
+          }
+        },
+        {
+          "type": "text",
+          "text": "pong"
+        }
+      ],
+      "snapshot": {
+        "start": "73239d421522c98ca36a5efbc3ba57ffe547842b",
+        "end": "73239d421522c98ca36a5efbc3ba57ffe547842b",
+        "files": []
+      },
+      "finish": "stop",
+      "rawFinish": "completed",
+      "native": {
+        "redacted": true
+      },
+      "cost": 0,
+      "tokens": {
+        "input": 12763,
+        "output": 2,
+        "reasoning": 141,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_27e41055b001zWlkSKE5R7DRsh",
+      "time": {
+        "created": 1797414520155
+      },
+      "type": "idle",
+      "outcome": "succeeded"
+    },
+    {
+      "id": "msg_27e4149220027ivxEbCTjyHiQm",
+      "time": {
+        "created": 1797414537515
+      },
+      "text": "Reply with the single word pong2. Use no tools.",
+      "type": "user"
+    },
+    {
+      "id": "msg_27e41492e001A1fy6IwdORzbML",
+      "time": {
+        "created": 1797414537521,
+        "firstToken": 1797414540146,
+        "streamed": 1797414540149,
+        "completed": 1797414540160
+      },
+      "type": "assistant",
+      "agent": "explore",
+      "model": {
+        "id": "gemini-4-hydrogen",
+        "providerID": "google-ai-plan",
+        "variant": "low"
+      },
+      "content": [
+        {
+          "type": "reasoning",
+          "text": "",
+          "native": {
+            "redacted": true
+          },
+          "time": {
+            "created": 1797414540147,
+            "completed": 1797414540148
+          }
+        },
+        {
+          "type": "text",
+          "text": "pong2"
+        }
+      ],
+      "snapshot": {
+        "start": "73239d421522c98ca36a5efbc3ba57ffe547842b",
+        "end": "73239d421522c98ca36a5efbc3ba57ffe547842b",
+        "files": []
+      },
+      "finish": "stop",
+      "rawFinish": "completed",
+      "native": {
+        "redacted": true
+      },
+      "cost": 0,
+      "tokens": {
+        "input": 2252,
+        "output": 3,
+        "reasoning": 0,
+        "cache": {
+          "read": 10679,
+          "write": 0
+        }
+      }
+    },
+    {
+      "id": "msg_27e41538300186DXZ9Iv2M5TZV",
+      "time": {
+        "created": 1797414540163
+      },
+      "type": "idle",
+      "outcome": "succeeded"
+    }
+  ]
+}

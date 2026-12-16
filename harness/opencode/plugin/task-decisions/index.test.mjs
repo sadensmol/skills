@@ -5,7 +5,7 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { spawnSync } from "node:child_process"
 import test from "node:test"
-import { TaskDecisions } from "./index.js"
+import plugin, { decisionsText } from "./index.js"
 
 const hook = fileURLToPath(new URL("../../../../plugin/hooks/compact-decisions.py", import.meta.url))
 
@@ -34,10 +34,7 @@ for (const harness of ["Claude Code", "OpenCode"]) {
         assert.equal(result.status, 0, result.stderr)
         context = result.stdout.trim() ? JSON.parse(result.stdout).hookSpecificOutput.additionalContext : ""
       } else {
-        const hooks = await TaskDecisions({ directory })
-        const output = { context: [] }
-        await hooks["experimental.session.compacting"]({}, output)
-        context = output.context.join("\n")
+        context = decisionsText(directory)
       }
 
       if (!scenario.expected) assert.equal(context, "")
@@ -48,3 +45,17 @@ for (const harness of ["Claude Code", "OpenCode"]) {
     })
   }
 }
+
+test("OpenCode 2: setup registers a compaction hook that adds a system text", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "task-decisions-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  writeFileSync(join(root, ".task-user-decisions.md"), "PRIMARY_DECISION")
+  const hooks = {}
+  plugin.setup({ location: { directory: root }, session: { hook: (name, fn) => (hooks[name] = fn) } })
+  assert.equal(plugin.id, "task-decisions")
+  const event = { system: [{ type: "text", text: "base" }] }
+  await hooks.compaction(event)
+  assert.equal(event.system.length, 2)
+  assert.equal(event.system[1].type, "text")
+  assert.ok(event.system[1].text.includes("PRIMARY_DECISION"))
+})

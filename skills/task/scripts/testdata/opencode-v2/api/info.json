@@ -1,0 +1,14 @@
+{
+  "version": "2.5.1",
+  "pid": 22349,
+  "hostname": "host.local",
+  "urls": [
+    "http://127.0.0.1:49374"
+  ],
+  "paths": {
+    "tmp": "/work/tmp/opencode"
+  },
+  "capabilities": {
+    "persistentPty": true
+  }
+}

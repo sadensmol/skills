@@ -1,0 +1,18 @@
+{
+  "keys": [
+    "sessionID",
+    "messageID",
+    "prompt",
+    "metadata",
+    "delivery"
+  ],
+  "sessionID": "ses_d81c109cdffecYfq7Znn6Cassq",
+  "messageID": "msg_27e405581001ryFFiKN4X8jM9b",
+  "delivery": "steer",
+  "promptKeys": [
+    "text",
+    "files",
+    "agents",
+    "skills"
+  ]
+}

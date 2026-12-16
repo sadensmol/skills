@@ -87,50 +87,113 @@ func TestOpenCodeSession_NoneIsEmpty(t *testing.T) {
 	require.Empty(t, got)
 }
 
+func TestOpenCodeV2Store_HoldsTheRecordedToolCallsAndSubagentNotices(t *testing.T) {
+	db, err := sql.Open("sqlite", tests.NewOpenCodeV2Store(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	rows, err := db.QueryContext(t.Context(), `select distinct json_extract(data, '$.name') from session_part where type = 'tool' order by 1`)
+	require.NoError(t, err)
+	var tools []string
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		tools = append(tools, name)
+	}
+	require.NoError(t, rows.Err())
+	var notices int
+	require.NoError(t, db.QueryRowContext(t.Context(), `select count(*) from session_message
+		where type = 'synthetic' and json_extract(data, '$.text') like '<background-result kind="subagent"%'`).Scan(&notices))
+
+	require.Equal(t, []string{"read", "shell", "subagent"}, tools)
+	require.Equal(t, 2, notices)
+}
+
+func TestOpenCodeStore_ReadsTheRecordedGoogleSubagentRecordLikeAnyProvider(t *testing.T) {
+	const parent, child = "ses_d81bf1970ffe8nGTmOGMIjf6ng", "ses_d81bf040effeVG6bFJHjZumVUD"
+	path := tests.NewOpenCodeV2Store(t)
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	var provider string
+	require.NoError(t, db.QueryRow(`select json_extract(model, '$.providerID') from session_v2 where id = ?`, parent).Scan(&provider))
+
+	calls, err := transcript.OpenCodeSubagentCalls(t.Context(), path, parent)
+	require.NoError(t, err)
+	notices, err := transcript.OpenCodeNotices(t.Context(), path, parent)
+	require.NoError(t, err)
+
+	require.Equal(t, "google-ai-plan", provider)
+	require.Len(t, calls, 2)
+	for i, want := range []struct{ id, resume string; created, completed int64 }{
+		{id: "call_12191682382711569965", created: 1797414514974, completed: 1797414517752},
+		{id: "call_3353641709319338991", resume: child, created: 1797414534341, completed: 1797414537507},
+	} {
+		agent, _ := calls[i].InputText("agent")
+		resume, _ := calls[i].InputText("sessionID")
+		require.Equal(t, want.id, calls[i].ID)
+		require.Equal(t, "completed", calls[i].Status)
+		require.Equal(t, child, calls[i].Child)
+		require.Equal(t, "explore", agent)
+		require.Equal(t, want.resume, resume)
+		require.Equal(t, want.created, calls[i].Created)
+		require.Equal(t, want.completed, calls[i].Completed)
+	}
+	require.Len(t, notices, 2)
+	for i, reply := range []string{"pong", "pong2"} {
+		require.Equal(t, child, notices[i].Metadata.ChildID)
+		require.Equal(t, "subagent", notices[i].Metadata.Source)
+		require.Equal(t, fmt.Sprintf("<background-result kind=\"subagent\" sessionID=\"%s\" state=\"completed\" description=\"%s\">\n%s\n</background-result>", child, notices[i].Description, reply), notices[i].Text)
+	}
+}
+
 func TestActivity_OpenCodeTracksTheCurrentWorkersWithoutCountingHealthChurn(t *testing.T) {
 	t.Parallel()
 	base := t.TempDir()
-	dbPath := filepath.Join(t.TempDir(), "opencode.db")
-	db, err := sql.Open("sqlite", dbPath)
-	require.NoError(t, err)
-	defer db.Close()
-	_, err = db.Exec(`create table session(id text primary key, directory text, parent_id text, time_archived integer, time_created integer);
-		create table part(id text primary key, session_id text, time_updated integer, data text);`)
-	require.NoError(t, err)
-	_, err = db.Exec(`insert into session values ('old', ?, null, null, 1), ('parent', ?, null, null, 2), ('builder', ?, 'parent', null, 3), ('other', '/elsewhere', null, null, 4)`, base, base, base)
-	require.NoError(t, err)
-	_, err = db.Exec(`insert into part values
-		('old-running', 'old', 9000, '{"type":"tool","tool":"bash","state":{"status":"running","input":{"command":"make test"}}}'),
-		('work', 'builder', 2000, '{"type":"tool","tool":"edit","state":{"status":"completed","input":{"filePath":"repo/source.go"},"output":"not selected"}}'),
-		('wait', 'parent', 8000, '{"type":"tool","tool":"task","state":{"status":"running"}}'),
-		('inbox', 'parent', 9000, '{"type":"tool","tool":"background_shell","state":{"status":"running","input":{"command":"autopilot inbox wait --run ACM-9"}}}'),
-		('status', 'parent', 9000, '{"type":"tool","tool":"read","state":{"status":"completed","input":{"filePath":"run/status.json"}}}'),
-		('skill', 'parent', 9000, '{"type":"tool","tool":"skill","state":{"status":"completed"}}'),
-		('todo', 'parent', 9000, '{"type":"tool","tool":"todowrite","state":{"status":"completed"}}'),
-		('report-read', 'parent', 9000, '{"type":"tool","tool":"read","state":{"status":"completed","input":{"filePath":"run/builder-1.md"}}}'),
-		('log-write', 'parent', 9000, '{"type":"tool","tool":"write","state":{"status":"completed","input":{"filePath":"run/run-log.md"}}}'),
-		('log-shell', 'parent', 9000, '{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"cat run/run-log.md"}}}'),
-		('text', 'parent', 9000, '{"type":"text","text":"I received the health nudge"}'),
-		('unrelated', 'other', 9000, '{"type":"tool","tool":"edit","state":{"status":"completed"}}')`)
-	require.NoError(t, err)
-	a := transcript.Activity{OpenCodeDB: dbPath}
+	db, a := activityStore(t)
+	for _, session := range []tests.OpenCodeV2Session{
+		{ID: "old", Directory: base, Created: 1},
+		{ID: "parent", Directory: base, Created: 2},
+		{ID: "builder", Parent: "parent", Directory: base, Created: 3},
+		{ID: "other", Directory: "/elsewhere", Created: 4},
+	} {
+		tests.AddOpenCodeV2Session(t, db, session)
+	}
+	read := func(path string) tests.OpenCodeV2ToolData {
+		return tests.OpenCodeV2ToolData{Name: "read", Status: "completed", Input: map[string]any{"path": path}}
+	}
+	for _, call := range []activityToolData{
+		{session: "old", id: "old-running", updated: 9000, tool: shellCall("running", "make test")},
+		{session: "builder", id: "work", updated: 2000, tool: tests.OpenCodeV2ToolData{Name: "edit", Status: "completed", Input: map[string]any{"path": "repo/source.go"}}},
+		{session: "parent", id: "wait", updated: 8000, tool: tests.OpenCodeV2ToolData{Name: "subagent", Status: "running"}},
+		{session: "parent", id: "inbox", updated: 9000, tool: shellCall("running", "autopilot inbox wait --run ACM-9")},
+		{session: "parent", id: "status", updated: 9000, tool: read("run/status.json")},
+		{session: "parent", id: "skill", updated: 9000, tool: tests.OpenCodeV2ToolData{Name: "skill", Status: "completed"}},
+		{session: "parent", id: "todo", updated: 9000, tool: tests.OpenCodeV2ToolData{Name: "todo", Status: "completed"}},
+		{session: "parent", id: "report-read", updated: 9000, tool: read("run/builder-1.md")},
+		{session: "parent", id: "log-write", updated: 9000, tool: tests.OpenCodeV2ToolData{Name: "write", Status: "completed", Input: map[string]any{"path": "run/run-log.md"}}},
+		{session: "parent", id: "log-shell", updated: 9000, tool: shellCall("completed", "cat run/run-log.md")},
+		{session: "other", id: "unrelated", updated: 9000, tool: tests.OpenCodeV2ToolData{Name: "edit", Status: "completed"}},
+	} {
+		addActivityTool(t, db, call)
+	}
+	tests.AddOpenCodeV2Part(t, db, tests.OpenCodeV2Part{Message: "message-text", Session: "parent", Created: 9000, Data: map[string]any{"type": "text", "text": "I received the health nudge"}})
 
 	p, err := a.Progress(t.Context(), base, "")
 
 	require.NoError(t, err)
 	require.Equal(t, time.UnixMilli(2000), p.At)
 	require.False(t, p.Busy, "a stale worker wait is not active work")
-	_, err = db.Exec(`update part set time_updated = 10000 where id = 'work'`)
+	_, err = db.Exec(`update session_part set time_updated = 10000 where call_id = 'work'`)
 	require.NoError(t, err)
 	p, err = a.Progress(t.Context(), base, "")
 	require.NoError(t, err)
 	require.Equal(t, time.UnixMilli(10000), p.At)
-	_, err = db.Exec(`insert into part values ('proof', 'builder', 11000, '{"type":"tool","tool":"bash","state":{"status":"running","input":{"command":"make test"}}}')`)
-	require.NoError(t, err)
+	addActivityTool(t, db, activityToolData{session: "builder", id: "proof", updated: 11000, tool: shellCall("running", "make test")})
 	p, err = a.Progress(t.Context(), base, "")
 	require.NoError(t, err)
 	require.True(t, p.Busy)
-	_, err = db.Exec(`update part set time_updated = 12000, data = '{"type":"tool","tool":"bash","state":{"status":"completed","input":{"command":"make test"}}}' where id = 'proof'`)
+	_, err = db.Exec(`update session_part set time_updated = 12000, data = json_set(data, '$.state.status', 'completed') where call_id = 'proof'`)
 	require.NoError(t, err)
 	p, err = a.Progress(t.Context(), base, "")
 	require.NoError(t, err)
@@ -188,15 +251,15 @@ func TestNativeAuditsRequireIndependentCompletedRoleInvocations(t *testing.T) {
 				if harness == "opencode" {
 					query := ""
 					switch change {
-					case "caller role": query = `update part set data=json_set(data,'$.state.input.subagent_type','general') where id='call-1'`
-					case "same child": query = `update part set data=json_set(data,'$.state.metadata.sessionId','child-0') where id='call-1'`
-					case "wrong parent": query = `update session set parent_id='other' where id='child-1'`
-					case "missing completion": query = `update part set data=json_set(data,'$.state.status','running') where id='call-1'`
-					case "failed write": query = `update part set data=json_set(data,'$.state.status','error') where id='write-1'`
-					case "changed content": query = `update part set data=json_set(data,'$.state.input.content','forged') where id='write-1'`
-					case "stale final": query = `update part set data=json_set(data,'$.text','old verdict') where id='text-1'`
-					case "pending child": query = `update message set data=json_set(data,'$.time.completed',null) where id='final-1'`
-					case "mixed final": query = `insert into part values ('extra-text','final-1','child-1',4,'{"type":"text","text":"not equivalent"}')`
+					case "caller role": query = `update session_part set data=json_set(data,'$.state.input.agent','general') where call_id='call-1'`
+					case "same child": query = `update session_part set data=json_set(data,'$.state.metadata.sessionID','child-0') where call_id='call-1'`
+					case "wrong parent": query = `update session_v2 set parent_id='other' where id='child-1'`
+					case "missing completion": query = `update session_part set data=json_set(data,'$.state.status','running') where call_id='call-1'`
+					case "failed write": query = `update session_part set data=json_set(data,'$.state.status','error') where call_id='write-1'`
+					case "changed content": query = `update session_part set data=json_set(data,'$.state.input.content','forged') where call_id='write-1'`
+					case "stale final": query = `update session_part set data=json_set(data,'$.text','old verdict') where message_id='final-1' and type='text'`
+					case "pending child": query = `update session_message set data=json_set(data,'$.time.completed',null) where id='final-1'`
+					case "mixed final": query = `insert into session_part values ('final-1','child-1',1,'text',null,250,250,'{"type":"text","text":"not equivalent"}')`
 					}
 					if query != "" { _, err := fx.DB.Exec(query); require.NoError(t, err) }
 				} else {
@@ -248,7 +311,7 @@ func TestNativeAuditsAllowAQuotedRequestBeforeTheUnquotedVerdict(t *testing.T) {
 				for i, path := range reports { require.NoError(t, os.WriteFile(path, []byte(bodies[i]), 0o600)) }
 				fx := tests.NewNativeAuditFixture(t, tests.NativeAuditFixtureData{Base: base, Reports: reports, Bodies: bodies, Harness: harness})
 				if harness == "opencode" {
-					_, err := fx.DB.Exec(`update part set data=replace(data,'fixture-audit equivalent',?)`, fmt.Sprintf("%sfixture-audit equivalent", tc.prefix))
+					_, err := fx.DB.Exec(`update session_part set data=replace(data,'fixture-audit equivalent',?1); update session_message set data=replace(data,'fixture-audit equivalent',?1)`, fmt.Sprintf("%sfixture-audit equivalent", tc.prefix))
 					require.NoError(t, err)
 				} else {
 					for _, path := range append([]string{fx.Parent}, fx.Children...) {
@@ -278,12 +341,12 @@ func TestNativeOpenCodeAuditsRejectStaleInvocationTimingAndAncestry(t *testing.T
 			fx := tests.NewNativeAuditFixture(t, tests.NativeAuditFixtureData{Base:base, Reports:reports, Bodies:bodies, Harness:"opencode"})
 			query := ""
 			switch change {
-			case "late write": query = `update part set data=json_set(data,'$.state.time.end',35) where id='write-1'`
-			case "old completion": query = `update part set data=json_set(data,'$.state.time.end',28) where id='call-1'`
-			case "different child agent": query = `update session set agent='general' where id='child-1'`
-			case "ambiguous coordinator": _, err := fx.DB.Exec(`insert into session values ('other', ?, null, 'main', null, 5)`, base); require.NoError(t, err)
-			case "missing original launch": query = `update part set data=json_set(data,'$.state.input.task_id','child-1') where id='call-1'`
-			case "completed instant write": query = `update part set data=json_set(data,'$.state.time.start',25) where id='write-1'`
+			case "late write": query = `update session_part set data=json_set(data,'$.time.completed',265) where call_id='write-1'`
+			case "old completion": query = `update session_message set time_created=254, data=json_set(data,'$.time.created',254) where id='notice-1'`
+			case "different child agent": query = `update session_v2 set agent='general' where id='child-1'`
+			case "ambiguous coordinator": tests.AddOpenCodeV2Session(t, fx.DB, tests.OpenCodeV2Session{ID:"other", Directory:base, Agent:"main", Created:5})
+			case "missing original launch": query = `update session_part set data=json_set(data,'$.state.input.sessionID','child-1') where call_id='call-1'`
+			case "completed instant write": query = `update session_part set data=json_set(data,'$.time.created',210) where call_id='write-1'`
 			}
 			if query != "" { _, err := fx.DB.Exec(query); require.NoError(t, err) }
 			_, err := fx.Activity.VerifyAudits(t.Context(), transcript.AuditData{Run:fx.Run, Reports:reports})
@@ -292,22 +355,21 @@ func TestNativeOpenCodeAuditsRejectStaleInvocationTimingAndAncestry(t *testing.T
 	}
 }
 
-func TestNativeOpenCodeAuditsAcceptOnlyASingleReportAddPatch(t *testing.T) {
-	for _, extra := range []bool{false, true} {
-		t.Run(fmt.Sprintf("extra-file-%t", extra), func(t *testing.T) {
+func TestNativeOpenCodeAuditsBindOnlyTheWriteOfTheReport(t *testing.T) {
+	for name, path := range map[string]string{"relative path": "reviewer.json", "other file": "other.json", "edited file": ""} {
+		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			base := t.TempDir()
 			reports := []string{filepath.Join(base, "qa.json"), filepath.Join(base, "reviewer.json")}
 			bodies := []string{"QA audit\n", "Reviewer audit\n"}
-			for i, path := range reports { require.NoError(t, os.WriteFile(path, []byte(bodies[i]), 0o600)) }
+			for i, report := range reports { require.NoError(t, os.WriteFile(report, []byte(bodies[i]), 0o600)) }
 			fx := tests.NewNativeAuditFixture(t, tests.NativeAuditFixtureData{Base:base, Reports:reports, Bodies:bodies, Harness:"opencode"})
-			patch := fmt.Sprintf("*** Begin Patch\n*** Add File: %s\n+Reviewer audit\n", reports[1])
-			if extra { patch = fmt.Sprintf("%s*** Add File: other.json\n+unrelated\n", patch) }
-			patch = fmt.Sprintf("%s*** End Patch", patch)
-			_, err := fx.DB.Exec(`update part set data=json_set(data,'$.tool','apply_patch','$.state.input',json_object('patchText',?)) where id='write-1'`, patch)
+			query := `update session_part set data=json_set(data,'$.state.input.path',?) where call_id='write-1'`
+			if path == "" { query = `update session_part set data=json_set(data,'$.name','edit','$.state.input',json_object('path',?,'oldString','x','newString','Reviewer audit')) where call_id='write-1'`; path = reports[1] }
+			_, err := fx.DB.Exec(query, path)
 			require.NoError(t, err)
 			_, err = fx.Activity.VerifyAudits(t.Context(), transcript.AuditData{Run:fx.Run, Reports:reports})
-			if extra { require.Error(t, err) } else { require.NoError(t, err) }
+			if name == "relative path" { require.NoError(t, err) } else { require.Error(t, err) }
 		})
 	}
 }
@@ -384,13 +446,12 @@ func continuedNativeAudit(t *testing.T, harness string) (tests.NativeAuditFixtur
 	d := transcript.AuditData{Run:fx.Run, Reports:reports}
 	marker := fmt.Sprintf("fixture-audit equivalent %x", sha256.Sum256([]byte(bodies[0])))
 	if harness == "opencode" {
-		_, err := fx.DB.Exec(`update part set data=json_set(data,'$.state.time.start',1,'$.state.time.end',9,'$.state.output','fixture migration complete') where id='call-0'`)
+		// the original mission becomes history: a failed check and a reply that is no verdict; the audit is the continuation
+		_, err := fx.DB.Exec(`update session_part set data=json_set(data,'$.name','shell','$.state.status','error','$.state.input',json_object('command','fixture check')) where call_id='write-0';
+			update session_part set data=json_set(data,'$.text','Fixture migration complete') where message_id='final-0' and type='text';
+			update session_message set data=json_set(data,'$.text',replace(json_extract(data,'$.text'),?,'Fixture migration complete')) where id='notice-0'`, marker)
 		require.NoError(t, err)
-		call := fmt.Sprintf(`{"type":"tool","tool":"task","state":{"status":"completed","input":{"subagent_type":"autopilot-qa","task_id":"child-0"},"metadata":{"parentSessionId":"coordinator","sessionId":"child-0"},"output":%q,"time":{"start":10,"end":40}}}`, fmt.Sprintf("<task id=\"child-0\" state=\"completed\">\n<task_result>%s</task_result></task>", marker))
-		_, err = fx.DB.Exec(`insert into part values ('resume-0','parent-resume','coordinator',10,?);
-			insert into message values ('old-message','child-0',3,'{"role":"assistant","agent":"autopilot-qa","finish":"tool-calls","time":{"completed":4}}');
-			insert into part values ('old-error','old-message','child-0',3,'{"type":"tool","tool":"bash","state":{"status":"error","input":{},"time":{"start":3,"end":4}}}');`, call)
-		require.NoError(t, err)
+		fx.Continue(t, tests.NativeMissionData{Role:0, Report:reports[0], Body:bodies[0], Final:marker, Start:tests.StartTime})
 		return fx, d
 	}
 	parent := nativeAuditRows(t, fx.Parent)
@@ -448,25 +509,26 @@ func continuedNativeAudit(t *testing.T, harness string) (tests.NativeAuditFixtur
 func TestNativeAuditContinuationAuthenticatesOriginalRoleAndCurrentMission(t *testing.T) {
 	for _, harness := range []string{"opencode", "claude", "claude-agent", "claude-task-id", "claude-inherit", "claude-background", "claude-background-message"} {
 		for _, change := range []string{"recovered history", "current failed", "current unfinished", "wrong child", "retyped role", "missing original", "unrelated original", "stale marker", "missing boundary", "ambiguous original", "missing report timing", "overlapping history"} {
+			openCodeContinuation := fmt.Sprintf("continuation-0-%d", tests.StartTime.UnixMilli())
 			t.Run(fmt.Sprintf("%s/%s",harness,change), func(t *testing.T) {
 				t.Parallel()
 				fx, d := continuedNativeAudit(t,harness)
 				if harness == "opencode" {
 					query := ""
 					switch change {
-					case "current failed": query = `update part set data=json_set(data,'$.state.status','error') where id='write-0'`
-					case "current unfinished": query = `update part set data=json_set(data,'$.state.status','running') where id='write-0'`
-					case "wrong child": query = `update part set data=json_set(data,'$.state.input.task_id','child-1') where id='resume-0'`
-					case "retyped role": query = `update part set data=json_set(data,'$.state.input.subagent_type','general') where id='resume-0'`
-					case "missing original": query = `delete from part where id='call-0'`
-					case "unrelated original": query = `update part set session_id='other' where id='call-0'`
-					case "stale marker": query = `update part set data=json_set(data,'$.state.output','obsolete verdict') where id='resume-0'`
-					case "missing boundary": query = `update part set data=json_remove(data,'$.state.time.start') where id='resume-0'`
-					case "ambiguous original": query = `insert into part select 'another-launch',message_id,session_id,time_created,data from part where id='call-0'`
-					case "missing report timing": query = `update part set data=json_remove(data,'$.state.time.start','$.state.time.end') where id='write-0'`
-					case "overlapping history": query = `update part set data=json_set(data,'$.state.time.end',15) where id='old-error'`
+					case "current failed": query = `update session_part set data=json_set(data,'$.state.status','error') where call_id='write-'||?1`
+					case "current unfinished": query = `update session_part set data=json_set(data,'$.state.status','running') where call_id='write-'||?1`
+					case "wrong child": query = `update session_part set data=json_set(data,'$.state.input.sessionID','child-1') where call_id=?1`
+					case "retyped role": query = `update session_part set data=json_set(data,'$.state.input.agent','general') where call_id=?1`
+					case "missing original": query = `delete from session_part where call_id='call-0'`
+					case "unrelated original": query = `update session_part set session_id='other' where call_id='call-0'`
+					case "stale marker": query = `update session_message set data=json_set(data,'$.text',replace(json_extract(data,'$.text'),'fixture-audit equivalent','obsolete verdict')) where id='notice-'||?1`
+					case "missing boundary": query = `update session_part set data=json_remove(data,'$.time.created') where call_id=?1`
+					case "ambiguous original": query = `insert into session_part select 'another-message',session_id,ordinal,type,'another-launch',time_created,time_updated,json_set(data,'$.id','another-launch') from session_part where call_id='call-0'`
+					case "missing report timing": query = `update session_part set data=json_remove(data,'$.time.created','$.time.completed') where call_id='write-'||?1`
+					case "overlapping history": query = `update session_part set data=json_set(data,'$.time.completed',?2) where call_id='write-0'`
 					}
-					if query != "" { _,err := fx.DB.Exec(query);require.NoError(t,err) }
+					if query != "" { _,err := fx.DB.Exec(query,openCodeContinuation,tests.StartTime.UnixMilli()+5);require.NoError(t,err) }
 				} else {
 					parent := nativeAuditRows(t,fx.Parent)
 					var kept []map[string]any
@@ -517,7 +579,8 @@ func TestNativeAuditContinuationAuthenticatesOriginalRoleAndCurrentMission(t *te
 				audits,err:=fx.Activity.VerifyAudits(t.Context(),d)
 				if change!="recovered history" { require.Error(t,err);return }
 				require.NoError(t,err);require.Len(t,audits,2);require.Equal(t,"child-0",audits[0].Child);require.NotEqual(t,audits[0].Child,audits[1].Child)
-				if harness=="opencode" || !strings.HasPrefix(harness,"claude-background") { require.Equal(t,"resume-0",audits[0].Invocation) }
+				if harness=="opencode" { require.Equal(t,openCodeContinuation,audits[0].Invocation) }
+				if harness!="opencode" && !strings.HasPrefix(harness,"claude-background") { require.Equal(t,"resume-0",audits[0].Invocation) }
 			})
 		}
 	}
@@ -564,7 +627,7 @@ func TestNativeFullReviewsAuthenticateExistingMarkdownAndRejectSubstitutions(t *
 
 func TestNativeOpenCodeBackgroundReviewBindsCompletionToCurrentContinuation(t *testing.T) {
 	const sha = "0123456789abcdef0123456789abcdef01234567"
-	for _, change := range []string{"valid FAIL", "valid PASS", "current after earlier mission", "missing notice", "copied notice", "cross parent", "cross message parent", "wrong notice child", "wrong notice description", "wrong notice agent", "wrong notice role", "notice before child completion", "missing notice time", "duplicate notice", "wrong role", "wrong child parent", "wrong directory", "missing original", "wrong original parent", "original message not assistant", "invocation message not assistant", "missing invocation message", "caller background only", "wrong job", "foreground receipt", "foreground completion after return", "wrong SHA", "changed write", "write before mission", "edited report", "pending tool", "failed tool", "missing child completion", "contradictory verdict", "contradictory notice", "later continuation", "later invocation before delivery", "prior mission notice"} {
+	for _, change := range []string{"valid FAIL", "valid PASS", "current after earlier mission", "missing notice", "copied notice", "cross parent", "notice for another child", "wrong notice child", "wrong notice description", "wrong notice state", "wrong notice type", "notice before child completion", "missing notice time", "duplicate notice", "wrong role", "wrong child parent", "wrong directory", "missing original", "wrong original parent", "original message not assistant", "invocation message not assistant", "missing invocation message", "call names another child", "failed call", "failed child turn", "missing idle", "wrong SHA", "changed write", "write before mission", "edited report", "pending tool", "failed tool", "missing child completion", "contradictory verdict", "contradictory notice", "later continuation", "later invocation before delivery", "prior mission notice"} {
 		t.Run(change, func(t *testing.T) {
 			t.Parallel()
 			base := t.TempDir()
@@ -574,7 +637,7 @@ func TestNativeOpenCodeBackgroundReviewBindsCompletionToCurrentContinuation(t *t
 			if change == "valid PASS" { verdict, status, blocking = "PASS", "done", "none" }
 			body := fmt.Sprintf("### Status\n%s\n### Verdict\n%s\nrepo at %s\n### Summary\nIndependent full review.\n### Earlier findings\nfirst review\n### Blocking\n%s\n### Completion\nAC1 checked.\n### Follow-ups\nnone\n", status, verdict, sha, blocking)
 			final := fmt.Sprintf("> Workflow: autopilot. Mission: review …\n\nVerdict: **%s**\nSHA: `%s`\nStatus: %s\nReport: `%s`", verdict, sha, status, path)
-			mission := tests.NativeMissionData{Role:1, Report:path, Body:body, Final:final, Start:tests.StartTime, Background:true}
+			mission := tests.NativeMissionData{Role:1, Report:path, Body:body, Final:final, Start:tests.StartTime}
 			if change == "current after earlier mission" || change == "prior mission notice" {
 				old := mission
 				old.Start = old.Start.Add(-time.Second)
@@ -582,47 +645,47 @@ func TestNativeOpenCodeBackgroundReviewBindsCompletionToCurrentContinuation(t *t
 			}
 			fx.Continue(t, mission)
 			id := fmt.Sprintf("continuation-1-%d", mission.Start.UnixMilli())
-			notice, part := fmt.Sprintf("notice-%s", id), fmt.Sprintf("notice-part-%s", id)
+			notice, start := fmt.Sprintf("notice-%s", id), mission.Start.UnixMilli()
 			query, args := "", []any{}
 			switch change {
-			case "missing notice", "prior mission notice": query, args = `DELETE FROM part WHERE id=?`, []any{part}
-			case "copied notice": query, args = `UPDATE part SET data=json_set(data,'$.synthetic',json('false')) WHERE id=?`, []any{part}
-			case "cross parent": query, args = `UPDATE part SET session_id='other' WHERE id=?`, []any{part}
-			case "cross message parent": query, args = `UPDATE message SET session_id='other' WHERE id=?`, []any{notice}
-			case "wrong notice child": query, args = `UPDATE part SET data=replace(data,'child-1','other-child') WHERE id=?`, []any{part}
-			case "wrong notice description": query, args = `UPDATE part SET data=replace(data,'Independent fixture role mission','Another mission') WHERE id=?`, []any{part}
-			case "wrong notice agent": query, args = `UPDATE message SET data=json_set(data,'$.agent','other') WHERE id=?`, []any{notice}
-			case "wrong notice role": query, args = `UPDATE message SET data=json_set(data,'$.role','assistant') WHERE id=?`, []any{notice}
-			case "notice before child completion": query, args = `UPDATE message SET time_created=?,data=json_set(data,'$.time.created',?) WHERE id=?`, []any{mission.Start.Add(100*time.Millisecond).UnixMilli(),mission.Start.Add(100*time.Millisecond).UnixMilli(),notice}
-			case "missing notice time": query, args = `UPDATE message SET data=json_remove(data,'$.time.created') WHERE id=?`, []any{notice}
-			case "duplicate notice": query, args = `INSERT INTO part SELECT 'duplicate-notice',message_id,session_id,time_created,data FROM part WHERE id=?`, []any{part}
-			case "wrong role": query = `UPDATE session SET agent='general' WHERE id='child-1'`
-			case "wrong child parent": query = `UPDATE session SET parent_id='other' WHERE id='child-1'`
-			case "wrong directory": query = `UPDATE session SET directory='other' WHERE id='child-1'`
-			case "missing original": query = `DELETE FROM part WHERE id='call-1'`
-			case "wrong original parent": query = `UPDATE part SET session_id='other' WHERE id='call-1'`
-			case "original message not assistant": query = `UPDATE message SET data=json_set(data,'$.role','user') WHERE id='parent-message'`
-			case "invocation message not assistant": query, args = `UPDATE message SET data=json_set(data,'$.role','user') WHERE id=?`, []any{fmt.Sprintf("invoke-%s",id)}
-			case "missing invocation message": query, args = `DELETE FROM message WHERE id=?`, []any{fmt.Sprintf("invoke-%s",id)}
-			case "caller background only": query, args = `UPDATE part SET data=json_remove(data,'$.state.metadata.background','$.state.metadata.jobId') WHERE id=?`, []any{id}
-			case "wrong job": query, args = `UPDATE part SET data=json_set(data,'$.state.metadata.jobId','other') WHERE id=?`, []any{id}
-			case "foreground receipt": query, args = `UPDATE part SET data=json_remove(data,'$.state.input.background') WHERE id=?`, []any{id}
-			case "foreground completion after return": query, args = `UPDATE part SET data=json_set(data,'$.state.input.background',json('false'),'$.state.output',?) WHERE id=?`, []any{fmt.Sprintf("<task id=\"child-1\" state=\"completed\"><task_result>%s</task_result></task>",final),id}
+			case "missing notice", "prior mission notice": query, args = `DELETE FROM session_message WHERE id=?`, []any{notice}
+			case "copied notice": query, args = `UPDATE session_message SET data=json_set(data,'$.metadata.source','user') WHERE id=?`, []any{notice}
+			case "cross parent": query, args = `UPDATE session_message SET session_id='other' WHERE id=?`, []any{notice}
+			case "notice for another child": query, args = `UPDATE session_message SET data=json_set(data,'$.metadata.childID','other-child') WHERE id=?`, []any{notice}
+			case "wrong notice child": query, args = `UPDATE session_message SET data=json_set(data,'$.text',replace(json_extract(data,'$.text'),'child-1','other-child')) WHERE id=?`, []any{notice}
+			case "wrong notice description": query, args = `UPDATE session_message SET data=replace(data,'Independent fixture role mission','Another mission') WHERE id=?`, []any{notice}
+			case "wrong notice state": query, args = `UPDATE session_message SET data=json_set(data,'$.metadata.state','error') WHERE id=?`, []any{notice}
+			case "wrong notice type": query, args = `UPDATE session_message SET type='user' WHERE id=?`, []any{notice}
+			case "notice before child completion": query, args = `UPDATE session_message SET time_created=?1,data=json_set(data,'$.time.created',?1) WHERE id=?2`, []any{start+100,notice}
+			case "missing notice time": query, args = `UPDATE session_message SET data=json_remove(data,'$.time.created') WHERE id=?`, []any{notice}
+			case "duplicate notice": query, args = `INSERT INTO session_message SELECT 'duplicate-notice',session_id,type,seq+1,time_created,time_updated,data FROM session_message WHERE id=?`, []any{notice}
+			case "wrong role": query = `UPDATE session_v2 SET agent='general' WHERE id='child-1'`
+			case "wrong child parent": query = `UPDATE session_v2 SET parent_id='other' WHERE id='child-1'`
+			case "wrong directory": query = `UPDATE session_v2 SET directory='other' WHERE id='child-1'`
+			case "missing original": query = `DELETE FROM session_part WHERE call_id='call-1'`
+			case "wrong original parent": query = `UPDATE session_part SET session_id='other' WHERE call_id='call-1'`
+			case "original message not assistant": query = `UPDATE session_message SET type='user' WHERE id='parent-message'`
+			case "invocation message not assistant": query, args = `UPDATE session_message SET type='user' WHERE id=?`, []any{fmt.Sprintf("invoke-%s",id)}
+			case "missing invocation message": query, args = `DELETE FROM session_message WHERE id=?`, []any{fmt.Sprintf("invoke-%s",id)}
+			case "call names another child": query, args = `UPDATE session_part SET data=json_set(data,'$.state.metadata.sessionID','other-child') WHERE call_id=?`, []any{id}
+			case "failed call": query, args = `UPDATE session_part SET data=json_set(data,'$.state.status','error') WHERE call_id=?`, []any{id}
+			case "failed child turn": query, args = `UPDATE session_message SET data=json_set(data,'$.outcome','failed') WHERE id=?`, []any{fmt.Sprintf("idle-%s",id)}
+			case "missing idle": query, args = `DELETE FROM session_message WHERE id=?`, []any{fmt.Sprintf("idle-%s",id)}
 			case "wrong SHA":
-			case "changed write": query, args = `UPDATE part SET data=json_set(data,'$.state.input.content','not the saved report') WHERE id=?`, []any{fmt.Sprintf("write-%s",id)}
-			case "write before mission": query, args = `UPDATE part SET data=json_set(data,'$.state.time.start',?) WHERE id=?`, []any{mission.Start.Add(-time.Millisecond).UnixMilli(),fmt.Sprintf("write-%s",id)}
+			case "changed write": query, args = `UPDATE session_part SET data=json_set(data,'$.state.input.content','not the saved report') WHERE call_id=?`, []any{fmt.Sprintf("write-%s",id)}
+			case "write before mission": query, args = `UPDATE session_part SET data=json_set(data,'$.time.created',?) WHERE call_id=?`, []any{start-1,fmt.Sprintf("write-%s",id)}
 			case "edited report": require.NoError(t, os.WriteFile(path, []byte(fmt.Sprintf("%s\n",body)), 0o600))
 			case "pending tool", "failed tool":
 				state := "running"
 				if change == "failed tool" { state = "error" }
-				query, args = `UPDATE part SET data=json_set(data,'$.state.status',?) WHERE id=?`, []any{state,fmt.Sprintf("write-%s",id)}
-			case "missing child completion": query, args = `UPDATE message SET data=json_remove(data,'$.time.completed') WHERE id=?`, []any{id}
-			case "contradictory verdict": query, args = `UPDATE part SET data=json_set(data,'$.text',?) WHERE id=?`, []any{fmt.Sprintf("%s\nPASS",final),fmt.Sprintf("text-%s",id)}
-			case "contradictory notice": query, args = `UPDATE part SET data=json_set(data,'$.text',replace(json_extract(data,'$.text'),'</task_result>','PASS</task_result>')) WHERE id=?`, []any{part}
+				query, args = `UPDATE session_part SET data=json_set(data,'$.state.status',?) WHERE call_id=?`, []any{state,fmt.Sprintf("write-%s",id)}
+			case "missing child completion": query, args = `UPDATE session_message SET data=json_remove(data,'$.time.completed') WHERE id=?`, []any{id}
+			case "contradictory verdict": query, args = `UPDATE session_part SET data=json_set(data,'$.text',?) WHERE message_id=? AND type='text'`, []any{fmt.Sprintf("%s\nPASS",final),id}
+			case "contradictory notice": query, args = `UPDATE session_message SET data=json_set(data,'$.text',replace(json_extract(data,'$.text'),'</background-result>','PASS</background-result>')) WHERE id=?`, []any{notice}
 			case "later continuation", "later invocation before delivery":
-				start := mission.Start.Add(time.Second).UnixMilli()
-				if change == "later invocation before delivery" { start = mission.Start.Add(255*time.Millisecond).UnixMilli() }
-				query, args = `INSERT INTO part SELECT 'later-invocation',message_id,session_id,?,json_set(data,'$.state.status','running','$.state.time.start',?,'$.state.time.end',0) FROM part WHERE id=?`, []any{start,start,id}
+				later := mission.Start.Add(time.Second).UnixMilli()
+				if change == "later invocation before delivery" { later = mission.Start.Add(255*time.Millisecond).UnixMilli() }
+				query, args = `INSERT INTO session_part SELECT message_id,session_id,ordinal+1,type,'later-invocation',?1,?1,json_set(data,'$.id','later-invocation','$.state.status','running','$.time.created',?1,'$.time.completed',0) FROM session_part WHERE call_id=?2`, []any{later,id}
 			}
 			if query != "" { _, err := fx.DB.Exec(query,args...); require.NoError(t,err) }
 			data := transcript.ReviewData{Run:fx.Run, Report:path, Repo:"repo", SHA:sha, Verdict:verdict}
@@ -633,9 +696,9 @@ func TestNativeOpenCodeBackgroundReviewBindsCompletionToCurrentContinuation(t *t
 			require.Equal(t,"child-1",audit.Child)
 			require.Equal(t,"coordinator",audit.Coordinator)
 			require.Equal(t,id,audit.Invocation)
-			require.Equal(t,part,audit.Completion)
+			require.Equal(t,notice,audit.Completion)
 			require.Equal(t,mission.Start.Add(270*time.Millisecond).UnixMilli(),audit.CompletedAt)
-			require.Contains(t,audit.Evidence,part)
+			require.Contains(t,audit.Evidence,notice)
 			require.Equal(t,fmt.Sprintf("%x",sha256.Sum256([]byte(body))),audit.ReportHash)
 		})
 	}
@@ -644,7 +707,7 @@ func TestNativeOpenCodeBackgroundReviewBindsCompletionToCurrentContinuation(t *t
 func TestNativeReviewPASSBindsAnnotatedReportAndNonblockingExplanation(t *testing.T) {
 	const sha="0123456789abcdef0123456789abcdef01234567"
 	const generation="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	for _,harness:=range []string{"opencode","opencode-background","claude","claude-background"} {
+	for _,harness:=range []string{"opencode","claude","claude-background"} {
 		for _,change:=range []string{"legacy","generation note","blocking explanation","actual full shape","wrong generation","missing expected generation","duplicate generation","unknown metadata","wrong repo","wrong SHA","contradictory verdict","listed blocker","prose blocker","hidden blocker","negated prefix then blocker","blocked status","edited report","copied report","wrong role","wrong parent","pending tool","unfinished child","stale continuation"} {
 			t.Run(fmt.Sprintf("%s/%s",harness,change),func(t *testing.T) {
 				t.Parallel()
@@ -682,10 +745,10 @@ func TestNativeReviewPASSBindsAnnotatedReportAndNonblockingExplanation(t *testin
 					query,args:="",[]any{}
 					id:=fmt.Sprintf("continuation-1-%d",tests.StartTime.UnixMilli())
 					switch change {
-					case "wrong parent": query=`UPDATE session SET parent_id='other' WHERE id='child-1'`
-					case "pending tool": query,args=`UPDATE part SET data=json_set(data,'$.state.status','running') WHERE id=?`,[]any{fmt.Sprintf("write-%s",id)}
-					case "unfinished child": query,args=`UPDATE message SET data=json_remove(data,'$.time.completed') WHERE id=?`,[]any{id}
-					case "stale continuation": query,args=`INSERT INTO part SELECT 'later-call',message_id,session_id,?,json_set(data,'$.state.status','running','$.state.time.start',?,'$.state.time.end',0) FROM part WHERE id=?`,[]any{tests.StartTime.Add(time.Second).UnixMilli(),tests.StartTime.Add(time.Second).UnixMilli(),id}
+					case "wrong parent": query=`UPDATE session_v2 SET parent_id='other' WHERE id='child-1'`
+					case "pending tool": query,args=`UPDATE session_part SET data=json_set(data,'$.state.status','running') WHERE call_id=?`,[]any{fmt.Sprintf("write-%s",id)}
+					case "unfinished child": query,args=`UPDATE session_message SET data=json_remove(data,'$.time.completed') WHERE id=?`,[]any{id}
+					case "stale continuation": query,args=`INSERT INTO session_part SELECT message_id,session_id,ordinal+1,type,'later-call',?1,?1,json_set(data,'$.id','later-call','$.state.status','running','$.time.created',?1,'$.time.completed',0) FROM session_part WHERE call_id=?2`,[]any{tests.StartTime.Add(time.Second).UnixMilli(),id}
 					}
 					if query!="" { _,err:=fx.DB.Exec(query,args...);require.NoError(t,err) }
 				} else {

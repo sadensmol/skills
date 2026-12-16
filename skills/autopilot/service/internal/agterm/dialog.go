@@ -51,7 +51,8 @@ const (
 	openCodeFoot = "╹▀"
 )
 
-var blockedInputMarkers = []string{"esc to interrupt", "esc interrupt", "esc to cancel", "enter to confirm"}
+// a queued OpenCode compaction starts on its own, so its screen is not idle although no turn runs yet.
+var blockedInputMarkers = []string{"esc to interrupt", "esc interrupt", "esc to cancel", "enter to confirm", "compaction queued"}
 
 // openCodeUsage is the context size in the OpenCode footer, such as `45.2K (23%)`.
 var openCodeUsage = regexp.MustCompile(`([\d.,]+)([KM]?) \(\d+%\)`)
@@ -161,7 +162,12 @@ func openCodeBox(screen string) (string, string, bool) {
 	for i := foot - 1; i >= 0 && strings.HasPrefix(strings.TrimSpace(lines[i]), openCodeBar); i-- {
 		line := []rune(lines[i])
 		line = line[:min(len(line), width)]
-		bars = append([]string{strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(line)), openCodeBar))}, bars...)
+		bar := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(line)), openCodeBar))
+		// a row framed on both sides is the command popup over the box, not typed text
+		if strings.HasSuffix(bar, openCodeBar) {
+			continue
+		}
+		bars = append([]string{bar}, bars...)
 	}
 	if len(bars) == 0 {
 		return "", "", false

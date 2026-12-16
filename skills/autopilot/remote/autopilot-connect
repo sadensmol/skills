@@ -13,7 +13,7 @@ for dir in "$HOME"/workspaces/*/; do
     claude)
       if ! claude auth status --json 2>/dev/null | jq -e '.loggedIn == true' >/dev/null; then claude auth login; fi ;;
     opencode)
-      if ! jq -e 'length > 0' "$HOME/.local/share/opencode/auth.json" >/dev/null 2>&1; then opencode auth login; fi ;;
+      if ! opencode auth list --format json 2>/dev/null | jq -e 'any(.[]; (.connections // []) | length > 0)' >/dev/null 2>&1; then opencode auth login; fi ;;
     *) echo "invalid autopilot harness" >&2; exit 1 ;;
   esac
 done

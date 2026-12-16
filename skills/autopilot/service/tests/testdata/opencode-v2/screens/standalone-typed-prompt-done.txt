@@ -1,0 +1,17 @@
+ ⠸ s1 probe attended       s1 probe attended 2     s1 probe google         s1 probe openai       ⠸ New session          ⠸ New session          ⠸ s1 probe unattended    s1 probe unattended  +
+  ┃                                                                                                                                                    s1 probe unattended typed
+  ┃  Run the shell command "sh probe-env.sh" exactly once, then reply with the single word done.
+  ┃                                                                                                                                                    Context
+                                                                                                                                                       26,966 tokens
+     + 1 command                                                                                                                                       3% used
+     done                                                                                                                                              ▼ MCP
+                                                                                                                                                       • mcp-c                      Disabled
+     Main · Gemini 4 Hydrogen · 7.2s · 44.4 tok/s                                                                                                      • mcp-d                     Connected
+                                                                                                                                                       • browser-a                 Connected
+                                                                                                                                                       • browser-b                 Connected
+  ┃
+  ┃
+  ┃
+  ┃  Main auto · Gemini 4 Hydrogen Google AI Ultra plan · low
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  /work/probe:master                                                                                                    27.0K (3%)  ctrl+p commands    /…/work/probe:master                  

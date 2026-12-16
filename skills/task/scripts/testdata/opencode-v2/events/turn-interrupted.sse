@@ -1,0 +1,12 @@
+data: {"id":"evt_27e426123001O1tb77uWEIW8sX","created":1797414609187,"type":"session.inbox.enqueued","location":{"directory":"/work/tmp/probe"},"data":{"inboxID":"msg_27e426122001B5WkKh4LCF4qS3","sessionID":"ses_d81be2c74ffeNiGgHmmOejpUqL","item":{"type":"user","payload":{"text":"Write the numbers from 1 to 300, one per line. Use no tools."},"delivery":"steer"}},"durable":{"aggregateID":"ses_d81be2c74ffeNiGgHmmOejpUqL","seq":38,"version":1}}
+
+data: {"id":"evt_27e426125001lzLG4QIXpfT0fN","created":1797414609189,"type":"session.execution.started","data":{"sessionID":"ses_d81be2c74ffeNiGgHmmOejpUqL"},"durable":{"aggregateID":"ses_d81be2c74ffeNiGgHmmOejpUqL","seq":39,"version":1}}
+
+data: {"id":"evt_27e42612c0014H64jk3uS6CIrf","created":1797414609196,"type":"session.inbox.delivered","location":{"directory":"/work/tmp/probe"},"data":{"sessionID":"ses_d81be2c74ffeNiGgHmmOejpUqL","inboxID":"msg_27e426122001B5WkKh4LCF4qS3"},"durable":{"aggregateID":"ses_d81be2c74ffeNiGgHmmOejpUqL","seq":40,"version":1}}
+
+data: {"id":"evt_27e4261a9001E0vreIC4AP1cNq","created":1797414609321,"type":"session.step.started","location":{"directory":"/work/tmp/probe"},"data":{"sessionID":"ses_d81be2c74ffeNiGgHmmOejpUqL","agent":"task-planner","model":{"id":"gemini-4-hydrogen","providerID":"google-ai-plan","variant":"low"},"assistantMessageID":"msg_27e426130001qiH1kGGK65fAO0","snapshot":"73239d421522c98ca36a5efbc3ba57ffe547842b","started":1797414609203},"durable":{"aggregateID":"ses_d81be2c74ffeNiGgHmmOejpUqL","seq":41,"version":1}}
+
+data: {"id":"evt_27e4261b7001G3f6s6fm7YKnJs","created":1797414609335,"type":"session.step.failed","location":{"directory":"/work/tmp/probe"},"data":{"sessionID":"ses_d81be2c74ffeNiGgHmmOejpUqL","assistantMessageID":"msg_27e426130001qiH1kGGK65fAO0","error":{"type":"aborted","message":"Step interrupted"},"snapshot":"73239d421522c98ca36a5efbc3ba57ffe547842b","files":[]},"durable":{"aggregateID":"ses_d81be2c74ffeNiGgHmmOejpUqL","seq":42,"version":1}}
+
+data: {"id":"evt_27e4261b9001uslShsrVyUUqKw","created":1797414609337,"type":"session.execution.interrupted","data":{"sessionID":"ses_d81be2c74ffeNiGgHmmOejpUqL","reason":"user"},"durable":{"aggregateID":"ses_d81be2c74ffeNiGgHmmOejpUqL","seq":43,"version":1}}
+

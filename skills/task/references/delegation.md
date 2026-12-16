@@ -3,7 +3,7 @@
 Read this before you forward `new` or `plan` to the workspace skill.
 
 **OpenCode mode for `plan`:** When a new OpenCode session starts `task plan`, use the
-write-enabled `task` mode. Do not use OpenCode's read-only `plan` mode. The `plan`
+write-enabled agent of the stage (`planning`). Do not use a read-only plan agent. The `plan`
 subcommand writes `<worktree-base>/PLAN.md` and opens its approval gate; it does not edit
 application code until approval.
 

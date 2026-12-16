@@ -1,0 +1,135 @@
+{
+  "keys": [
+    "sessionID",
+    "model",
+    "system",
+    "messages",
+    "options",
+    "agent",
+    "tools"
+  ],
+  "sessionID": "ses_d81c109cdffecYfq7Znn6Cassq",
+  "agent": "planning",
+  "model": {
+    "id": "gemini-4-hydrogen",
+    "providerID": "google-ai-plan",
+    "variant": "high"
+  },
+  "system": [
+    {
+      "keys": [
+        "type",
+        "text"
+      ],
+      "type": "text",
+      "textLength": 1808
+    },
+    {
+      "keys": [
+        "type",
+        "text"
+      ],
+      "type": "text",
+      "textLength": 98
+    },
+    {
+      "keys": [
+        "type",
+        "text",
+        "metadata"
+      ],
+      "type": "text",
+      "textLength": 89076,
+      "metadataKeys": [
+        "experimental"
+      ],
+      "metadataExperimentalKeys": [
+        "instructions"
+      ]
+    },
+    {
+      "keys": [
+        "type",
+        "text"
+      ],
+      "type": "text",
+      "textLength": 238
+    }
+  ],
+  "messages": [
+    {
+      "keys": [
+        "id",
+        "role",
+        "content"
+      ],
+      "role": "user",
+      "contentTypes": [
+        "text"
+      ]
+    },
+    {
+      "keys": [
+        "id",
+        "role",
+        "content"
+      ],
+      "role": "assistant",
+      "contentTypes": [
+        "reasoning",
+        "tool-call"
+      ]
+    },
+    {
+      "keys": [
+        "role",
+        "content"
+      ],
+      "role": "tool",
+      "contentTypes": [
+        "tool-result"
+      ]
+    },
+    {
+      "keys": [
+        "id",
+        "role",
+        "content"
+      ],
+      "role": "assistant",
+      "contentTypes": [
+        "reasoning",
+        "text"
+      ]
+    },
+    {
+      "keys": [
+        "id",
+        "role",
+        "content"
+      ],
+      "role": "user",
+      "contentTypes": [
+        "text"
+      ]
+    }
+  ],
+  "toolNames": [
+    "edit",
+    "execute",
+    "glob",
+    "grep",
+    "question",
+    "read",
+    "shell",
+    "skill",
+    "subagent",
+    "webfetch",
+    "websearch",
+    "write"
+  ],
+  "optionKeys": [
+    "maxTokens"
+  ],
+  "hasResult": false
+}

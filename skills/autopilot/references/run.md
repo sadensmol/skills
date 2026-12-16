@@ -27,7 +27,7 @@ All work runs in three subagents of this session (`spawn-subagent`, as a `backgr
   session, or the harness reports that it is gone). Its first mission then names the skills again.
 - The three stay separate: the builder never writes QA's tests, and neither of them reviews.
 - One subagent works at a time. All of them share the worktree.
-- Explicit fixture acceptance keeps the same QA and reviewer roles. OpenCode may run their audit continuations in the foreground (`testing.md`).
+- Explicit fixture acceptance keeps the same QA and reviewer roles. OpenCode continues them with the `sessionID` of the role (`testing.md`).
 - Never start another agent session: no `claude` or `opencode` command. The rows under this
   session only show the work (*Rows*).
 - Start a mission, then end the turn. Its notification wakes the session, and the owner's

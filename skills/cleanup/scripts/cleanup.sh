@@ -49,7 +49,14 @@ die() { echo "cleanup: $*" >&2; exit 2; }
 fresh() { [ -n "$(find "$1" -mtime "-$DAYS" -print -quit 2>/dev/null)" ]; }
 
 desktop_running() { pgrep -x Claude >/dev/null 2>&1 || pgrep -f claude-desktop >/dev/null 2>&1; }
-opencode_running() { pgrep -x opencode >/dev/null 2>&1; }
+# The background server always runs, so a process check says nothing. A terminal
+# session that is open shows in the server's active list; an empty list means none.
+opencode_session_open() {
+  local active
+  active="$(opencode api GET /api/session/active 2>/dev/null)" || return 0
+  case "$(tr -d '[:space:]' <<<"$active")" in '{"data":{}}'|'{"data":[]}') return 1 ;; esac
+  return 0
+}
 
 note() { printf '%s\n' "$1" >> "$NOTES"; }
 add()  { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$CAND"; }    # add <kind> <category> <path>
@@ -141,16 +148,16 @@ scan_opencode_sessions() {
   local cutoff=$(( ($(date +%s) - DAYS * 86400) * 1000 ))
   sqlite3 -readonly -separator $'\t' "$OC_DB" "
     WITH RECURSIVE tree(root, id, depth) AS (
-      SELECT id, id, 0 FROM session
-       WHERE parent_id IS NULL OR parent_id NOT IN (SELECT id FROM session)
+      SELECT id, id, 0 FROM session_v2
+       WHERE parent_id IS NULL OR parent_id NOT IN (SELECT id FROM session_v2)
       UNION ALL
-      SELECT tree.root, s.id, tree.depth + 1 FROM session s JOIN tree ON s.parent_id = tree.id),
+      SELECT tree.root, s.id, tree.depth + 1 FROM session_v2 s JOIN tree ON s.parent_id = tree.id),
     stale AS (
-      SELECT tree.root FROM tree JOIN session s ON s.id = tree.id
+      SELECT tree.root FROM tree JOIN session_v2 s ON s.id = tree.id
        GROUP BY tree.root HAVING max(s.time_updated) < $cutoff)
     SELECT 'opencode-session', 'OpenCode|sessions',
-           (coalesce((SELECT sum(length(data)) FROM message WHERE session_id = t.id), 0)
-          + coalesce((SELECT sum(length(data)) FROM part    WHERE session_id = t.id), 0)) / 1024,
+           (coalesce((SELECT sum(length(data)) FROM session_message WHERE session_id = t.id), 0)
+          + coalesce((SELECT sum(length(data)) FROM session_part    WHERE session_id = t.id), 0)) / 1024,
            t.id
       FROM tree t JOIN stale ON stale.root = t.root
      ORDER BY t.depth DESC;" >> "$ROWS" || note "OpenCode sessions skipped: the database could not be read."
@@ -294,7 +301,7 @@ protected() {
   case "/${1#"$2"/}" in
     */memory|*/memory/*|*/skills|*/skills/*|*/agents|*/agents/*|*/commands|*/commands/*|*/command|*/command/*) return 0 ;;
     */settings.json|*/settings.local.json|*/CLAUDE.md|*/AGENTS.md|*/history.jsonl|*/installed_plugins.json) return 0 ;;
-    */opencode.db|*/opencode.db-*|*/auth.json|*/mcp-auth.json|*/opencode.json|*/opencode.jsonc|*/tui.json) return 0 ;;
+    */opencode.db|*/opencode.db-*|*/auth.json|*/mcp-auth.json|*/opencode.json|*/opencode.jsonc|*/tui.json|*/cli.json|*/service.json) return 0 ;;
     /vm_bundles|/vm_bundles/*) return 0 ;;
   esac
   return 1
@@ -328,12 +335,12 @@ cmd_delete() {
         fi ;;
       opencode-session)
         if [[ ! "$target" =~ ^[A-Za-z0-9_]+$ ]]; then res="skipped: not a session id"
-        elif [ -z "$(sqlite3 -readonly "$OC_DB" "SELECT 1 FROM session WHERE id = '$target'")" ]; then res="skipped: already gone"
-        elif [ -z "$(sqlite3 -readonly "$OC_DB" "SELECT 1 FROM session WHERE id = '$target' AND time_updated < $cutoff")" ]; then res="skipped: changed since the scan"
+        elif [ -z "$(sqlite3 -readonly "$OC_DB" "SELECT 1 FROM session_v2 WHERE id = '$target'")" ]; then res="skipped: already gone"
+        elif [ -z "$(sqlite3 -readonly "$OC_DB" "SELECT 1 FROM session_v2 WHERE id = '$target' AND time_updated < $cutoff")" ]; then res="skipped: changed since the scan"
         else
           opencode session delete "$target" </dev/null >/dev/null 2>&1
           ran_oc=1
-          [ -z "$(sqlite3 -readonly "$OC_DB" "SELECT 1 FROM session WHERE id = '$target'")" ] || res=failed
+          [ -z "$(sqlite3 -readonly "$OC_DB" "SELECT 1 FROM session_v2 WHERE id = '$target'")" ] || res=failed
         fi ;;
       docker-image)
         if [[ ! "$target" =~ ^sha256:[0-9a-f]{64}$ ]]; then res="skipped: not an image id"
@@ -371,12 +378,14 @@ cmd_delete() {
     awk -F'\t' '$2 != "deleted" { n[$2]++ } END { for (r in n) printf "  %s: %d\n", r, n[r] }' "$tmp/res"
   fi
 
-  # SQLite keeps freed pages until VACUUM, and VACUUM needs the database to itself.
+  # SQLite keeps freed pages until VACUUM, and VACUUM needs the database to itself: the
+  # background server is stopped for it, and the next OpenCode command starts it again.
   if [ "$ran_oc" = 1 ]; then
-    if opencode_running; then
-      echo; echo "OpenCode is running, so its database was not compacted. Close it, then run: sqlite3 \"$OC_DB\" 'VACUUM;'"
+    if opencode_session_open; then
+      echo; echo "An OpenCode session is open, so its database was not compacted. Close it, then run: opencode service stop; sqlite3 \"$OC_DB\" 'VACUUM;'"
     else
       local before after
+      opencode service stop </dev/null >/dev/null 2>&1
       before="$(du -sk "$OC_DB" | cut -f1)"
       sqlite3 "$OC_DB" 'VACUUM;' && after="$(du -sk "$OC_DB" | cut -f1)" &&
         echo && echo "OpenCode database compacted: $((before / 1024)) MB -> $((after / 1024)) MB."

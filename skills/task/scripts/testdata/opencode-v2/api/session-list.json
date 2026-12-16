@@ -1,0 +1,103 @@
+{
+  "data": [
+    {
+      "id": "ses_d81c109cdffecYfq7Znn6Cassq",
+      "projectID": "fd489b1b6b14b3bc388e6584b584652084b8d4bb",
+      "agent": "planning",
+      "model": {
+        "id": "gemini-4-hydrogen",
+        "providerID": "google-ai-plan",
+        "variant": "high"
+      },
+      "cost": 0,
+      "tokens": {
+        "input": 38866,
+        "output": 684,
+        "reasoning": 2735,
+        "cache": {
+          "read": 128596,
+          "write": 0
+        }
+      },
+      "outcome": "succeeded",
+      "time": {
+        "created": 1797414385204,
+        "updated": 1797414889685,
+        "busy": 1797414889686,
+        "idle": 1797414892975,
+        "viewed": 1797414892975
+      },
+      "title": "s1 probe google",
+      "location": {
+        "directory": "/work/tmp/probe"
+      }
+    },
+    {
+      "id": "ses_d81ba4cbcffeS6Tr3jQoBnHOzE",
+      "projectID": "fd489b1b6b14b3bc388e6584b584652084b8d4bb",
+      "agent": "main",
+      "model": {
+        "id": "gemini-3.5-flash-lite",
+        "providerID": "google-ai-plan",
+        "variant": "minimal"
+      },
+      "cost": 0,
+      "tokens": {
+        "input": 26924,
+        "output": 14,
+        "reasoning": 0,
+        "cache": {
+          "read": 0,
+          "write": 0
+        }
+      },
+      "outcome": "succeeded",
+      "time": {
+        "created": 1797414826820,
+        "updated": 1797414833094,
+        "busy": 1797414831372,
+        "idle": 1797414833097,
+        "viewed": 1797414833097
+      },
+      "title": "s1 probe unattended b",
+      "location": {
+        "directory": "/work/tmp/probe"
+      }
+    },
+    {
+      "id": "ses_d81bf1970ffe8nGTmOGMIjf6ng",
+      "projectID": "fd489b1b6b14b3bc388e6584b584652084b8d4bb",
+      "agent": "main",
+      "model": {
+        "id": "gemini-4-hydrogen",
+        "providerID": "google-ai-plan",
+        "variant": "low"
+      },
+      "cost": 0,
+      "tokens": {
+        "input": 42431,
+        "output": 238,
+        "reasoning": 384,
+        "cache": {
+          "read": 177752,
+          "write": 0
+        }
+      },
+      "outcome": "succeeded",
+      "time": {
+        "created": 1797414512273,
+        "updated": 1797414819831,
+        "busy": 1797414815952,
+        "idle": 1797414819834
+      },
+      "title": "s1 probe subagent",
+      "location": {
+        "directory": "/work/tmp/probe"
+      }
+    }
+  ],
+  "cursor": {
+    "previous": "eyJkaXJlY3RvcnkiOiIvd29yay90bXAvcHJvYmUiLCJhbmNob3IiOnsiaWQiOiJzZXNfZDgxYzEwOWNkZmZlY1lmcTdabm42Q2Fzc3EiLCJ0aW1lIjoxNzk3NDE0ODg5Njg1LCJkaXJlY3Rpb24iOiJwcmV2aW91cyJ9fQ",
+    "next": "eyJkaXJlY3RvcnkiOiIvd29yay90bXAvcHJvYmUiLCJhbmNob3IiOnsiaWQiOiJzZXNfZDgxYmYxOTcwZmZlOG5HVG1PR01JamY2bmciLCJ0aW1lIjoxNzk3NDE0ODE5ODMxLCJkaXJlY3Rpb24iOiJuZXh0In19"
+  }
+}

@@ -1,5 +1,6 @@
 """Tests for pair.py. Run: python3 -m unittest -v skills/task/scripts/test_pair.py"""
 
+import contextlib
 import http.server
 import json
 import os
@@ -14,6 +15,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -46,14 +49,16 @@ def dead_pid():
     return proc.pid
 
 
-def make_base(root, writer="claude", port=1, session="ses_test", agterm="SID", stage="impl"):
+def make_base(root, writer="claude", session="ses_test", agterm="SID", stage="impl"):
     base = Path(root)
     reviewer = "opencode" if writer == "claude" else "claude"
     roles = {"writer": {"kind": writer}, "reviewer": {"kind": reviewer}}
     if reviewer == "opencode":
         roles["reviewer"]["agent"] = "review"
     cfg = {"version": 1, "pair_py": str(PAIR), "roles": roles,
-           "opencode": {"port": port, "session": session}, "agterm_session": agterm}
+           "opencode": {"session": session}, "agterm_session": agterm}
+    if writer == "opencode":
+        cfg["opencode_session"] = session
     if stage:
         cfg["stage"] = stage
     (base / ".pair").mkdir(parents=True, exist_ok=True)
@@ -91,27 +96,39 @@ def queue_record(base, sender, to, body, ch="main"):
     return pair.bus_send(Path(base), sender, to, body, ch)
 
 
-def sse(event_type, session, **props):
-    return {"type": event_type, "properties": {"sessionID": session, **props}}
+def sse(event_type, session, **data):
+    """An OpenCode 2 event: the session id and the payload are in `data`."""
+    return {"type": event_type, "data": {"sessionID": session, **data}}
 
 
 class StubOpencode:
-    """A local stand-in for the OpenCode server that records every request.
+    """A local stand-in for the OpenCode 2 server that records every request.
 
-    `status` is what GET /session/status returns; `push_event` sends one SSE event to
-    every open GET /event stream.
+    `active` is what GET /api/session/active returns; `push_event` sends one event to
+    every open GET /api/event stream; a session in `gone` answers 404.
     """
 
     def __init__(self):
         self.requests = []
-        self.sessions = []
-        self.agents = [{"name": "main"}, {"name": "review"}]
+        # (method, path, x-opencode-directory) of every request that named a location
+        self.locations = []
+        self.sessions = {}
+        self.agents = [{"id": "main", "name": "main"}, {"id": "review", "name": "review"}]
         self.created = 0
         self.fail_prompts = False
-        # answer 204 but store nothing, like a server without the prompt's agent
+        # the request fails after the prompt was queued and delivered
+        self.lost_replies = False
+        # the request returns no inbox item and nothing is ever stored
         self.drop_prompts = False
         self.messages = {}
-        self.status = {}
+        # queued prompts not yet delivered, per session
+        self.inbox = {}
+        # a prompt waits in the inbox (a long tool call runs) instead of becoming a message
+        self.undelivered = False
+        # sessions whose DELETE fails with a server error
+        self.fail_deletes = set()
+        self.active = {}
+        self.gone = set()
         self.streams = []
         self.opened = 0
         self.closed = False
@@ -129,10 +146,22 @@ class StubOpencode:
                 if data:
                     self.wfile.write(data)
 
+            def _record(self, body=None):
+                stub.requests.append((self.command, self.path, body))
+                location = self.headers.get("x-opencode-directory")
+                if location:
+                    stub.locations.append((self.command, self.path, location))
+
+            def _session(self):
+                """The session id of a /api/session/<id>… path, or None."""
+                match = re.match(r"/api/session/(ses_[^/?]+)", self.path)
+                return match.group(1) if match else None
+
             def _stream_events(self):
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.end_headers()
+                self.wfile.write(b'data: {"type":"server.connected","data":{}}\n\n')
                 self.wfile.flush()
                 events = queue.Queue()
                 stub.streams.append(events)
@@ -153,60 +182,138 @@ class StubOpencode:
                     stub.streams.remove(events)
 
             def do_GET(self):
-                stub.requests.append(("GET", self.path, None))
-                if self.path == "/event":
+                self._record()
+                session = self._session()
+                if session in stub.gone:
+                    self._reply(404, {"_tag": "SessionNotFoundError"})
+                    return
+                if self.path == "/api/event":
                     self._stream_events()
                     return
-                match = re.fullmatch(r"/session/([^/]+)/message(\?limit=(\d+))?", self.path)
+                match = re.fullmatch(r"/api/session/([^/]+)/message\?limit=(\d+)&type=user",
+                                     self.path)
                 if match:
                     stored = stub.messages.get(match.group(1), [])
-                    limit = int(match.group(3) or 0)
-                    self._reply(200, stored[-limit:] if limit else stored)
+                    # newest first, like the real list
+                    self._reply(200, {"data": stored[::-1][:int(match.group(2))]})
                     return
-                replies = {"/session": stub.sessions, "/agent": stub.agents,
-                           "/session/status": stub.status}
-                self._reply(200, replies.get(self.path, {}))
+                if session and self.path == f"/api/session/{session}/inbox":
+                    self._reply(200, {"data": stub.inbox.get(session, [])})
+                    return
+                if self.path.startswith("/api/session?"):
+                    # session.list: the root sessions of one directory, newest first
+                    query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+                    found = [info for info in stub.sessions.values()
+                             if (info.get("location") or {}).get("directory") == query["directory"]
+                             and not (query.get("parentID") == "null" and info.get("parentID"))
+                             and not (query.get("archived") == "false"
+                                      and (info.get("archived")
+                                           or (info.get("time") or {}).get("archived")))]
+                    found.sort(key=lambda info: -(info.get("time") or {}).get("updated", 0))
+                    self._reply(200, {"data": found, "cursor": {"previous": None, "next": None}})
+                    return
+                if session and self.path == f"/api/session/{session}":
+                    self._reply(200, {"data": stub.sessions.get(
+                        session, {"id": session, "agent": "review"})})
+                    return
+                replies = {"/api/info": {"version": "2.5.1"},
+                           "/api/session/active": {"data": stub.active},
+                           "/api/agent": {"data": stub.agents}}
+                if self.path in replies:
+                    self._reply(200, replies[self.path])
+                else:
+                    self._reply(404, {"_tag": "NotFound"})
 
             def do_DELETE(self):
-                stub.requests.append(("DELETE", self.path, None))
-                self._reply(200, True)
+                self._record()
+                session = self._session()
+                if session in stub.gone:
+                    self._reply(404, {"_tag": "SessionNotFoundError"})
+                    return
+                if session in stub.fail_deletes:
+                    self._reply(500, {"_tag": "UnknownError"})
+                    return
+                stub.gone.add(session)
+                self._reply(204, None)
+
+            def do_PATCH(self):
+                size = int(self.headers.get("content-length") or 0)
+                body = json.loads(self.rfile.read(size)) if size else None
+                self._record(body)
+                session = self._session()
+                if session in stub.gone:
+                    self._reply(404, {"_tag": "SessionNotFoundError"})
+                    return
+                stub.sessions.setdefault(session, {"id": session}).update(body or {})
+                self._reply(204, None)
 
             def do_POST(self):
                 size = int(self.headers.get("content-length") or 0)
                 body = json.loads(self.rfile.read(size)) if size else None
-                stub.requests.append(("POST", self.path, body))
-                if self.path == "/session":
+                self._record(body)
+                session = self._session()
+                if session in stub.gone:
+                    self._reply(404, {"_tag": "SessionNotFoundError"})
+                elif self.path == "/api/session":
+                    # session.create: the stored session, wrapped in data
                     stub.created += 1
-                    self._reply(200, {"id": "ses_new" if stub.created == 1
-                                      else f"ses_new{stub.created}"})
-                elif self.path.endswith("/prompt_async"):
-                    if not (stub.fail_prompts or stub.drop_prompts):
-                        session = self.path.split("/")[2]
-                        stub.messages.setdefault(session, []).append(
-                            {"info": {"role": "user"}, "parts": body["parts"]})
-                    self._reply(500 if stub.fail_prompts else 204, None)
+                    info = {"id": f"ses_created{stub.created}", **body}
+                    stub.sessions[info["id"]] = info
+                    self._reply(200, {"data": info})
+                elif re.fullmatch(r"/api/session/[^/]+/(agent|model)", self.path):
+                    self._reply(204, None)
+                elif self.path.endswith("/prompt"):
+                    if stub.drop_prompts:
+                        self._reply(200, {"data": None})
+                        return
+                    if stub.undelivered:
+                        stub.inbox.setdefault(session, []).append(
+                            {"id": "inb_1", "sessionID": session, "type": "user",
+                             "payload": {"text": body["text"]}})
+                        stored = [{"id": "inb_1"}]
+                    elif not stub.fail_prompts:
+                        stored = stub.messages.setdefault(session, [])
+                        stored.append({"id": f"msg_{len(stored) + 1}", "type": "user",
+                                       "text": body["text"]})
+                    if stub.fail_prompts or stub.lost_replies:
+                        self._reply(500, {"_tag": "UnknownError"})
+                        return
+                    self._reply(200, {"data": {
+                        "id": stored[-1]["id"], "sessionID": session, "type": "user",
+                        "payload": {"text": body["text"]}, "delivery": "steer"}})
+                elif self.path.endswith("/interrupt"):
+                    self._reply(200, {"interrupted": session in stub.active})
+                elif self.path == "/api/location/reload":
+                    self._reply(204, None)
                 else:
-                    self._reply(200, True)
+                    self._reply(404, {"_tag": "NotFound"})
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.server.server_address[1]
+        self.url = f"http://127.0.0.1:{self.port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def prompts(self):
-        return [body for method, path, body in self.requests if path.endswith("/prompt_async")]
+        return [body for method, path, body in self.requests
+                if method == "POST" and path.endswith("/prompt")]
+
+    def prompt_texts(self):
+        return [body["text"] for body in self.prompts()]
+
+    def api_calls(self):
+        """The OpenCode 2 requests (`/api/…`), in order."""
+        return [r for r in self.requests if r[1].startswith("/api/")]
 
     def calls(self):
-        """The requests without the reads that confirm a prompt was stored, the status
-        checks and the event streams."""
-        return [r for r in self.requests if not (r[0] == "GET" and (
-            "/message" in r[1] or r[1] in ("/session/status", "/event")))]
+        """The requests that change something: no reads, no event streams."""
+        return [r for r in self.requests if r[0] != "GET"]
 
     def wait_for_stream(self, count=1):
-        """Block until `count` /event streams were opened since the start."""
+        """Block until `count` event streams were opened since the start."""
         deadline = time.monotonic() + 10
         while self.opened < count:
             if time.monotonic() > deadline:
-                raise AssertionError("no client opened the /event stream")
+                raise AssertionError("no client opened the event stream")
             time.sleep(0.02)
 
     def push_event(self, event):
@@ -235,6 +342,8 @@ class PairTestCase(unittest.TestCase):
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
         self.env = {"AGTERMCTL": str(fake), "FAKE_AGTERM_LOG": str(self.log),
                     "FAKE_AGTERM_TREE": str(self.tree),
+                    # no test reaches the user's OpenCode: a stub, or nothing that answers
+                    "PAIR_OPENCODE_URL": f"http://127.0.0.1:{free_port()}",
                     # claude transcripts (--resume or --session-id) live here, not in ~/.claude
                     "CLAUDE_CONFIG_DIR": str(self.root / "claude"),
                     "PAIR_STAGE_SETTLE_SECONDS": "0"}
@@ -243,6 +352,29 @@ class PairTestCase(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def serve_opencode(self):
+        """A stub OpenCode 2 server that pair.py reaches from now on."""
+        stub = StubOpencode()
+        self.addCleanup(stub.close)
+        self.env["PAIR_OPENCODE_URL"] = stub.url
+        return stub
+
+    def opencode_down(self):
+        """From now on pair.py reaches an address where nothing answers."""
+        self.env["PAIR_OPENCODE_URL"] = f"http://127.0.0.1:{free_port()}"
+
+    def signed_in(self, *providers):
+        """An `opencode` whose `auth list` has a sign-in for these providers only."""
+        bin_dir = self.root / "auth-bin"
+        bin_dir.mkdir(exist_ok=True)
+        entries = json.dumps([{"id": p, "name": p, "connections": [{"id": "c1"}]}
+                              for p in providers])
+        tool = bin_dir / "opencode"
+        tool.write_text(f"#!/bin/sh\necho \"$*\" >> {self.root / 'auth.log'}\n"
+                        f"[ \"$1 $2\" = 'auth list' ] && echo '{entries}' && exit 0\nexit 1\n")
+        tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+        self.env["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
 
     def run_pair(self, *args, stdin=None, cwd=None):
         env = dict(os.environ)
@@ -307,21 +439,18 @@ class MailboxTests(PairTestCase):
         r = self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin="hi")
         self.assertEqual(r.returncode, 3)
 
-    def test_opencode_target_gets_prompt_async_with_reviewer_agent(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port)
+    def test_opencode_target_gets_one_prompt_its_session_queues(self):
+        stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
         r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin", stdin="step 1 ready")
         self.assertEqual(r.returncode, 0, r.stderr)
+        # the agent belongs to the session: the prompt carries only the text
         self.assertEqual(stub.calls(), [
-            ("POST", "/tui/select-session", {"sessionID": "ses_test"}),
-            ("POST", "/session/ses_test/prompt_async", {
-                "parts": [{"type": "text", "text": "[pair#1 writer] step 1 ready"}],
-                "agent": "review"})])
+            ("POST", "/api/session/ses_test/prompt", {"text": "[pair#1 writer] step 1 ready"})])
         self.assertEqual(unread(base, "reviewer"), [])
 
     def test_opencode_down_keeps_message_then_next_send_flushes_in_order(self):
-        base = make_base(self.base_dir, writer="claude", port=free_port())
+        base = make_base(self.base_dir, writer="claude")
         r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin", stdin="first")
         self.assertEqual(r.returncode, 1)
         self.assertIn("REVIEWER DOWN", r.stderr)
@@ -329,24 +458,19 @@ class MailboxTests(PairTestCase):
         calls = [c["argv"] for c in self.agterm_calls()]
         self.assertIn(["session", "status", "blocked", "--target", "SID", "--pane", "right"], calls)
         self.assertTrue(any(argv[0] == "notify" for argv in calls))
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        cfg = json.loads((base / ".pair/config.json").read_text())
-        cfg["opencode"] = {"port": stub.port, "session": "ses_test"}
-        (base / ".pair/config.json").write_text(json.dumps(cfg))
+        stub = self.serve_opencode()
         r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin", stdin="second")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([p["parts"][0]["text"] for p in stub.prompts()],
+        self.assertEqual([p["text"] for p in stub.prompts()],
                          ["[pair#1 writer] first\n[pair#2 writer] second"])
 
     def test_body_is_delivered_verbatim(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port)
+        stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
         body = 'He said "don\'t" — ok\nline 2 ✓ $(rm -rf /)'
         r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin", stdin=body)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(stub.prompts()[0]["parts"][0]["text"], "[pair#1 writer] " + body)
+        self.assertEqual(stub.prompts()[0]["text"], "[pair#1 writer] " + body)
 
     def test_user_request_label_only_from_reviewer(self):
         base = make_base(self.base_dir, writer="claude")
@@ -401,7 +525,7 @@ class MailboxTests(PairTestCase):
         self.assertEqual(json.loads(r.stdout)["base"], str(base.resolve()))
 
     def test_status_reports_kinds_reachability_and_unread(self):
-        base = make_base(self.base_dir, writer="claude", port=free_port())
+        base = make_base(self.base_dir, writer="claude")
         self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin="hi")
         out = json.loads(self.run_pair("status", "--base", str(base)).stdout)
         self.assertEqual(out["roles"]["writer"],
@@ -409,28 +533,51 @@ class MailboxTests(PairTestCase):
         self.assertEqual(out["roles"]["reviewer"]["reachable"], False)
 
 
-    def test_a_prompt_opencode_did_not_store_fails_the_send_and_stays_queued(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port)
+    def test_a_prompt_opencode_did_not_take_fails_the_send_and_stays_queued(self):
+        stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
         self.env["PAIR_CONFIRM_SECONDS"] = "0.5"
-        stub.drop_prompts = True
-        r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin",
-                          stdin="ANSWER: step 1 ready")
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("did not take the prompt", r.stderr)
-        self.assertEqual(len(unread(base, "reviewer")), 1)
-        stub.drop_prompts = False
+        for queued, failure in enumerate(("fail_prompts", "drop_prompts"), start=1):
+            setattr(stub, failure, True)
+            r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin",
+                              stdin="ANSWER: step 1 ready")
+            setattr(stub, failure, False)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("did not take the prompt", r.stderr)
+            self.assertEqual(len(unread(base, "reviewer")), queued)
         r = self.run_pair("flush", "--base", str(base), "--to", "reviewer")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([m["parts"][0]["text"] for m in stub.messages["ses_test"]],
-                         ["[pair#1 writer] ANSWER: step 1 ready"])
+        self.assertEqual([m["text"] for m in stub.messages["ses_test"]],
+                         ["[pair#1 writer] ANSWER: step 1 ready\n[pair#2 writer] ANSWER: step 1 ready"])
         self.assertEqual(unread(base, "reviewer"), [])
 
+    def test_a_prompt_whose_reply_was_lost_counts_while_it_waits_in_the_inbox(self):
+        stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
+        self.env["PAIR_CONFIRM_SECONDS"] = "0.5"
+        stub.lost_replies = stub.undelivered = True
+        r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin",
+                          stdin="QUESTION: 3 or 5?")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(unread(base, "reviewer"), [])
+        self.assertIn(("GET", "/api/session/ses_test/inbox", None), stub.requests)
+        self.assertEqual(stub.prompt_texts(), ["[pair#1 writer] QUESTION: 3 or 5?"])
+
+    def test_a_prompt_whose_reply_was_lost_counts_once_the_session_stored_it(self):
+        stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
+        stub.lost_replies = True
+        r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin",
+                          stdin="QUESTION: 3 or 5?")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(unread(base, "reviewer"), [])
+        self.assertIn(("GET", "/api/session/ses_test/message?limit=20&type=user", None),
+                      stub.requests)
+        self.assertEqual(stub.prompt_texts(), ["[pair#1 writer] QUESTION: 3 or 5?"])
+
     def test_a_writer_decision_on_the_main_channel_is_refused_with_an_opencode_reviewer(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port)
+        stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
         for body in ("DECISION: retry policy", "VIEW: .pair/files/v.md", "MERGE: take both"):
             with self.subTest(body=body):
                 r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin",
@@ -489,10 +636,9 @@ class ClearRecoveryTests(PairTestCase):
         self.run_pair("wait", "--base", str(base), "--role", "writer", "--timeout", "0.2")
         self.assertIsNone(other.poll())
 
-    def test_session_start_retires_the_waiter_refocuses_the_pane_and_rearms(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port)
+    def test_session_start_retires_the_waiter_and_rearms(self):
+        stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
         old = self.start_waiter(base)
         r = self.run_pair("session-start", "--base", str(base), "--role", "writer",
                           stdin=json.dumps({"hook_event_name": "SessionStart", "source": "clear"}))
@@ -503,7 +649,8 @@ class ClearRecoveryTests(PairTestCase):
         self.assertIn("put the reviewer pane back on the pair session", r.stdout)
         old.communicate(timeout=10)
         self.assertEqual(old.returncode, 0)
-        self.assertIn(("POST", "/tui/select-session", {"sessionID": "ses_test"}), stub.requests)
+        # the pane plugin keeps the pane on the pair session: the server gets no request
+        self.assertEqual(stub.calls(), [])
 
     def test_session_start_outside_pair_mode_is_silent(self):
         r = self.run_pair("session-start", "--role", "writer", cwd=str(self.base_dir))
@@ -581,9 +728,8 @@ class UserPromptHookTests(PairTestCase):
                              stdin=json.dumps({"prompt": prompt, "hook_event_name": "UserPromptSubmit"}))
 
     def test_writer_prompt_is_not_forwarded_to_the_reviewer_and_reminds_the_writer(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port)
+        stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
         (base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
         r = self.hook(base, "writer", "why not subscribe in the constructor? you think otherwise?")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -594,9 +740,8 @@ class UserPromptHookTests(PairTestCase):
         self.assertLess(len(r.stdout), 700)
 
     def test_reminder_without_threads_keeps_the_view_rule_and_is_short(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="opencode", port=stub.port)
+        self.serve_opencode()
+        base = make_base(self.base_dir, writer="opencode")
         (base / ".pair" / "waiter-reviewer.pid").write_text(f"{os.getpid()}\n")
         r = self.hook(base, "reviewer", "is this right?")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -664,7 +809,7 @@ class UserPromptHookTests(PairTestCase):
         self.assertIn("could NOT forward", r.stdout)
 
     def test_writer_prompt_queues_nothing_for_an_unreachable_reviewer(self):
-        base = make_base(self.base_dir, writer="claude", port=free_port())
+        base = make_base(self.base_dir, writer="claude")
         r = self.hook(base, "writer", "hello")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("does not forward user messages to the reviewer", r.stdout)
@@ -685,9 +830,8 @@ class UserPromptHookTests(PairTestCase):
 
 
     def test_writer_prompt_lists_the_threads_it_may_continue_newest_first(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port)
+        self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
         (base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
         for topic, files in (("retry policy", "svc/a.go"), ("plan outline", "PLAN.md")):
             r = self.run_pair("thread", "open", "--base", str(base), "--topic", topic,
@@ -912,7 +1056,7 @@ class WaiterGuardTests(PairTestCase):
         self.assertFalse((base / ".pair" / "idle-writer").exists())
 
     def test_a_user_message_ends_idle_and_says_to_rearm(self):
-        base = make_base(self.base_dir, writer="claude", port=free_port())
+        base = make_base(self.base_dir, writer="claude")
         self.idle(base)
         r = self.run_pair("user-prompt", "--base", str(base), "--role", "writer",
                           stdin=json.dumps({"prompt": "next task"}))
@@ -921,7 +1065,7 @@ class WaiterGuardTests(PairTestCase):
         self.assertFalse((base / ".pair" / "idle-writer").exists())
 
     def test_a_task_notification_does_not_end_idle(self):
-        base = make_base(self.base_dir, writer="claude", port=free_port())
+        base = make_base(self.base_dir, writer="claude")
         self.idle(base)
         r = self.run_pair("user-prompt", "--base", str(base), "--role", "writer",
                           stdin=json.dumps({"prompt": "<task-notification>done</task-notification>"}))
@@ -931,9 +1075,8 @@ class WaiterGuardTests(PairTestCase):
     def test_the_first_prompt_of_a_fresh_restart_stays_with_the_agent(self):
         sys.path.insert(0, str(HERE))
         import pair
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port)
+        stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
         (base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
         prompt = pair.FRESH_PROMPTS["impl"].format(decisions=".pair/decisions.md", stage="IMPL")
         r = self.run_pair("user-prompt", "--base", str(base), "--role", "writer",
@@ -954,7 +1097,7 @@ class WaiterGuardTests(PairTestCase):
         self.assertFalse((base / ".pair" / "idle-writer").exists())
 
     def test_session_start_while_idle_does_not_rearm(self):
-        base = make_base(self.base_dir, writer="claude", port=free_port())
+        base = make_base(self.base_dir, writer="claude")
         self.idle(base)
         r = self.run_pair("session-start", "--base", str(base), "--role", "writer",
                           stdin=json.dumps({"hook_event_name": "SessionStart", "source": "clear"}))
@@ -965,7 +1108,7 @@ class WaiterGuardTests(PairTestCase):
         self.assertTrue((base / ".pair" / "idle-writer").exists())
 
     def test_user_prompt_with_a_dead_waiter_hands_over_the_backlog(self):
-        base = make_base(self.base_dir, writer="claude", port=free_port())
+        base = make_base(self.base_dir, writer="claude")
         self.queue(base, "first")
         r = self.run_pair("user-prompt", "--base", str(base), "--role", "writer",
                           stdin=json.dumps({"prompt": "status?"}))
@@ -981,11 +1124,12 @@ class InitBriefTests(PairTestCase):
     def cfg(self):
         return json.loads((self.base_dir / ".pair/config.json").read_text())
 
-    def test_init_creates_layout_and_prints_the_port(self):
+    def test_init_creates_layout_and_prints_nothing(self):
         r = self.init("claude")
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "")
         cfg = self.cfg()
-        self.assertEqual(int(r.stdout.strip()), cfg["opencode"]["port"])
+        self.assertEqual(cfg["opencode"], {"session": None})
         self.assertEqual(cfg["roles"], {"writer": {"kind": "claude"},
                                         "reviewer": {"kind": "opencode",
                                                      "agent": "review"}})
@@ -1010,29 +1154,33 @@ class InitBriefTests(PairTestCase):
         [edit] = hook["hooks"]["PreToolUse"]
         self.assertEqual(edit["matcher"], "Edit|Write|MultiEdit|NotebookEdit")
         self.assertIn(" edit-guard --base ", edit["hooks"][0]["command"])
-        oc = json.loads((self.base_dir / ".pair/opencode-reviewer.json").read_text())
-        self.assertEqual(oc["agent"]["review"]["permission"], {"edit": "deny", "bash": "allow"})
-        [plugin] = oc["plugin"]
-        self.assertTrue(plugin.startswith("file://") and plugin.endswith("/pair-opencode-plugin.js"))
-        self.assertTrue(Path(plugin[len("file://"):]).is_file())
+        self.assertFalse((self.base_dir / ".pair/opencode-reviewer.json").exists())
+        # the reviewer agent of the plan stage, on the OpenAI model and variant of MODELS
+        overlay = json.loads((self.base_dir / ".opencode/opencode.json").read_text())
+        self.assertEqual(overlay["agents"], {"review": {
+            "description": "Read-only reviewer in task pair mode, plan stage", "mode": "all",
+            "model": "openai/gpt-6.3-astra#medium",
+            "permission": {"edit": "deny", "bash": "allow"}}})
+        self.assertEqual(overlay["plugins"], [(HERE / "pair-opencode-plugin").as_uri()])
 
     def test_opencode_writer_gets_a_claude_reviewer(self):
         self.init("opencode")
         self.assertEqual(self.cfg()["roles"], {"writer": {"kind": "opencode"},
                                                "reviewer": {"kind": "claude"}})
 
-    def test_reinit_keeps_roles_clears_stale_waiter_and_refreshes_port(self):
+    def test_reinit_keeps_roles_clears_stale_waiter_and_drops_the_old_port(self):
         self.init("claude")
         cfg = self.cfg()
-        cfg["opencode"]["port"] = 1
-        cfg["opencode"]["session"] = "ses_old"
+        # a config of OpenCode 1 recorded the port of its own server
+        cfg["opencode"] = {"port": 4100, "session": "ses_old"}
+        cfg["started_ms"] = 1
         (self.base_dir / ".pair/config.json").write_text(json.dumps(cfg))
         (self.base_dir / ".pair/waiter-writer.pid").write_text(f"{os.getpid()}\n")
         r = self.init("claude")
         self.assertEqual(r.returncode, 0, r.stderr)
         cfg = self.cfg()
-        self.assertNotEqual(cfg["opencode"]["port"], 1)
-        self.assertIsNone(cfg["opencode"]["session"])
+        self.assertEqual(cfg["opencode"], {"session": None})
+        self.assertNotIn("started_ms", cfg)
         self.assertFalse((self.base_dir / ".pair/waiter-writer.pid").exists())
 
     def test_reinit_with_the_other_writer_kind_is_refused(self):
@@ -1047,6 +1195,19 @@ class InitBriefTests(PairTestCase):
         self.init("claude")
         exclude = (self.base_dir / ".git/info/exclude").read_text()
         self.assertEqual(exclude.count("/.pair/"), 1)
+        self.assertEqual(exclude.count("/.opencode/opencode.json"), 1)
+
+    def test_init_refuses_to_overwrite_an_opencode_config_of_the_repository(self):
+        subprocess.run(["git", "init", "-q", str(self.base_dir)], check=True)
+        config = self.base_dir / ".opencode/opencode.json"
+        config.parent.mkdir()
+        config.write_text("{}\n")
+        subprocess.run(["git", "-C", str(self.base_dir), "add", ".opencode/opencode.json"],
+                       check=True)
+        r = self.init("claude")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("is a file of the repository", r.stderr)
+        self.assertEqual(config.read_text(), "{}\n")
 
     def test_briefs_have_no_apostrophe_and_name_protocol_and_commands(self):
         self.init("claude")
@@ -1089,28 +1250,30 @@ class InitBriefTests(PairTestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("shell-special", r.stderr)
 
+# the reviewer profile of the plan stage: the OpenAI model and variant of MODELS
+PLAN_REVIEWER = {"agent": "review",
+                 "model": {"providerID": "openai", "id": "gpt-6.3-astra", "variant": "medium"}}
+
+
 class LaunchTests(PairTestCase):
     def setup_pair(self, writer):
-        self.stub = StubOpencode()
-        self.addCleanup(self.stub.close)
+        self.stub = self.serve_opencode()
         self.run_pair("init", "--base", str(self.base_dir), "--writer", writer)
-        path = self.base_dir / ".pair/config.json"
-        cfg = json.loads(path.read_text())
-        cfg["opencode"]["port"] = self.stub.port
-        path.write_text(json.dumps(cfg))
-        # the session opencode itself creates from --prompt, plus an older one to ignore
-        self.stub.sessions = [
-            {"id": "ses_old", "directory": str(self.base_dir.resolve()),
-             "time": {"created": cfg["started_ms"] - 60000, "updated": cfg["started_ms"] - 50000}},
-            {"id": "ses_other_dir", "directory": "/elsewhere",
-             "time": {"created": cfg["started_ms"] + 5, "updated": cfg["started_ms"] + 5}},
-            {"id": "ses_mine", "directory": str(self.base_dir.resolve()),
-             "time": {"created": cfg["started_ms"] + 10, "updated": cfg["started_ms"] + 10}},
-        ]
+        if writer == "opencode":
+            # the launcher ran opencode-args, which recorded the writer session
+            cfg = self.cfg()
+            cfg["opencode_session"] = "ses_writer"
+            self.write_cfg(cfg)
         reviewer = "opencode" if writer == "claude" else "claude"
         self.tree.write_text(json.dumps({"result": {"tree": {"workspaces": [{"sessions": [{
             "id": "SID-1", "hasSplit": True, "splitForegroundShell": "zsh",
             "splitForeground": [reviewer, "--flag"]}]}]}}}))
+
+    def cfg(self):
+        return json.loads((self.base_dir / ".pair/config.json").read_text())
+
+    def write_cfg(self, cfg):
+        (self.base_dir / ".pair/config.json").write_text(json.dumps(cfg))
 
     def launch(self, *extra):
         return self.run_pair("launch", "--base", str(self.base_dir), "--session", "SID-1", *extra)
@@ -1118,7 +1281,7 @@ class LaunchTests(PairTestCase):
     def typed(self):
         return [c["stdin"] for c in self.agterm_calls() if c["argv"][:2] == ["session", "type"]]
 
-    def test_opencode_reviewer_starts_with_its_brief_as_first_prompt(self):
+    def test_opencode_reviewer_starts_on_a_session_created_first(self):
         self.setup_pair("claude")
         r = self.launch()
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1128,20 +1291,29 @@ class LaunchTests(PairTestCase):
         script = self.base_dir.resolve() / ".pair/reviewer-start.sh"
         self.assertEqual(line, f"sh {script}")
         self.assertEqual(enter, "\n")
-        start = script.read_text()
-        self.assertIn("export OPENCODE_CONFIG=", start)
-        self.assertIn(f"exec opencode --auto --agent review --port {self.stub.port} "
-                      "--prompt ", start)
-        self.assertIn("reviewer-brief.txt", start)
+        brief_file = self.base_dir.resolve() / ".pair/reviewer-brief.txt"
+        # the brief goes in by the prompt route, before any peer message
+        self.assertEqual(script.read_text(),
+                         "#!/bin/sh\nexec opencode --auto --session ses_created1\n")
         for c in calls:
             if c["argv"][:2] == ["session", "type"]:
                 self.assertEqual(c["argv"][2:], ["--stdin", "--target", "SID-1", "--pane", "right"])
-        self.assertIn("you are the REVIEWER", (self.base_dir / ".pair/reviewer-brief.txt").read_text())
-        self.assertFalse(any(m == "POST" for m, _, _ in self.stub.requests))
-        cfg = json.loads((self.base_dir / ".pair/config.json").read_text())
-        self.assertEqual((cfg["agterm_session"], cfg["opencode"]["session"]), ("SID-1", "ses_mine"))
+        self.assertIn("you are the REVIEWER", brief_file.read_text())
+        location = os.path.realpath(self.base_dir)
+        # the overlay loads, the session starts on the stage profile, then the pane, then
+        # the brief
+        self.assertEqual(self.stub.calls(), [
+            ("POST", "/api/location/reload", None),
+            ("POST", "/api/session", {**PLAN_REVIEWER, "title": "pair reviewer",
+                                      "location": {"directory": location}}),
+            ("POST", "/api/session/ses_created1/prompt", {"text": brief_file.read_text()})])
+        self.assertIn(("GET", "/api/agent", location), self.stub.locations)
+        cfg = self.cfg()
+        self.assertEqual((cfg["agterm_session"], cfg["opencode"]), ("SID-1", {"session": "ses_created1"}))
+        self.assertEqual(json.loads(r.stdout)["opencode_session"], "ses_created1")
+        self.assertNotIn("port", (script.read_text() + json.dumps(cfg)))
 
-    def test_claude_reviewer_and_the_opencode_writer_session_is_found(self):
+    def test_claude_reviewer_binds_the_recorded_opencode_writer_session(self):
         self.setup_pair("opencode")
         r = self.launch()
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1153,14 +1325,61 @@ class LaunchTests(PairTestCase):
         self.assertIn("claude-reviewer-settings.json", start)
         self.assertIn("reviewer-brief.txt", start)
         self.assertIn("READ-ONLY", (self.base_dir / ".pair/reviewer-brief.txt").read_text())
-        self.assertEqual(self.stub.prompts(), [])
-        cfg = json.loads((self.base_dir / ".pair/config.json").read_text())
-        self.assertEqual(cfg["opencode"]["session"], "ses_mine")
+        self.assertEqual(self.stub.calls(), [])
+        self.assertEqual(self.cfg()["opencode"]["session"], "ses_writer")
+
+    def test_launch_with_a_new_provider_moves_the_opencode_writer_session(self):
+        self.signed_in("google-ai-plan")
+        self.setup_pair("opencode")
+        r = self.launch("--provider", "google")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.stub.calls()[-1], ("POST", "/api/session/ses_writer/model",
+                                                 {"model": GOOGLE_CARBON}))
+        cfg = self.cfg()
+        self.assertEqual((cfg["opencode_provider"], cfg["opencode_profile"]["model"]),
+                         ("google", GOOGLE_CARBON))
+
+    def test_claude_reviewer_without_a_recorded_writer_session_is_refused(self):
+        self.setup_pair("opencode")
+        cfg = self.cfg()
+        del cfg["opencode_session"]
+        self.write_cfg(cfg)
+        r = self.launch()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the OpenCode writer session is not recorded", r.stderr)
+        self.assertEqual(self.typed(), [])
 
     def test_reopen_puts_catch_up_into_the_reviewer_brief(self):
         self.setup_pair("claude")
         self.assertEqual(self.launch("--reopen").returncode, 0)
         self.assertIn("This task was re-opened", (self.base_dir / ".pair/reviewer-brief.txt").read_text())
+
+    def test_reopen_resumes_the_kept_reviewer_session_and_prompts_its_brief(self):
+        self.setup_pair("claude")
+        cfg = self.cfg()
+        cfg["reviewer_resume"] = "ses_kept"
+        self.write_cfg(cfg)
+        r = self.launch("--reopen")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.base_dir / ".pair/reviewer-start.sh").read_text(),
+                         "#!/bin/sh\nexec opencode --auto --session ses_kept\n")
+        self.assertEqual(self.stub.created, 0)
+        brief = (self.base_dir / ".pair/reviewer-brief.txt").read_text()
+        self.assertEqual(self.stub.calls()[-1],
+                         ("POST", "/api/session/ses_kept/prompt", {"text": brief}))
+
+    def test_reopen_with_a_deleted_kept_session_starts_a_new_one(self):
+        self.setup_pair("claude")
+        cfg = self.cfg()
+        cfg["reviewer_resume"] = "ses_kept"
+        self.write_cfg(cfg)
+        self.stub.gone.add("ses_kept")
+        r = self.launch("--reopen")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("the kept reviewer session ses_kept no longer exists", r.stderr)
+        self.assertEqual(self.cfg()["opencode"]["session"], "ses_created1")
+        self.assertEqual((self.base_dir / ".pair/reviewer-start.sh").read_text(),
+                         "#!/bin/sh\nexec opencode --auto --session ses_created1\n")
 
     def test_missing_reviewer_in_split_fails_with_timeout(self):
         self.setup_pair("claude")
@@ -1180,19 +1399,268 @@ class LaunchTests(PairTestCase):
         self.assertEqual(len(lines), 3)
         self.assertEqual(len(set(lines)), 1)
 
-    def test_opencode_reviewer_without_its_agent_fails(self):
-        self.setup_pair("claude")
-        self.stub.agents = [{"name": "main"}]
+    def test_a_google_pair_starts_its_reviewer_on_gemini_neon(self):
+        self.signed_in("google-ai-plan", "openai")
+        self.stub = self.serve_opencode()
+        r = self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude",
+                          "--provider", "google")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.tree.write_text(json.dumps({"result": {"tree": {"workspaces": [{"sessions": [{
+            "id": "SID-1", "hasSplit": True, "splitForegroundShell": "zsh",
+            "splitForeground": ["opencode", "--flag"]}]}]}}}))
+        overlay = json.loads((self.base_dir / ".opencode/opencode.json").read_text())
+        self.assertEqual(overlay["agents"]["review"]["model"], "google-ai-plan/gemini-4-neon#high")
         r = self.launch()
-        self.assertEqual(r.returncode, 1)
-        self.assertIn("without the review agent", r.stderr)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.stub.calls()[-2], ("POST", "/api/session", {
+            "agent": "review",
+            "model": {"providerID": "google-ai-plan", "id": "gemini-4-neon", "variant": "high"},
+            "title": "pair reviewer", "location": {"directory": os.path.realpath(self.base_dir)}}))
+        self.assertEqual(self.stub.calls()[-1][1], "/api/session/ses_created1/prompt")
+        self.assertEqual((self.base_dir / ".pair/reviewer-start.sh").read_text(),
+                         "#!/bin/sh\nexec opencode --auto --session ses_created1\n")
+        self.assertEqual(self.cfg()["opencode_provider"], "google")
 
-    def test_no_new_opencode_session_fails_with_timeout(self):
+    def test_a_google_pair_without_its_sign_in_stops_before_any_session(self):
+        self.signed_in("openai")
         self.setup_pair("claude")
-        self.stub.sessions = self.stub.sessions[:2]
-        r = self.launch("--wait-seconds", "1")
+        r = self.launch("--provider", "google")
         self.assertEqual(r.returncode, 1)
-        self.assertIn("timed out waiting for the opencode session", r.stderr)
+        self.assertEqual(r.stderr.strip(), "pair.py: OpenCode is not signed in to google-ai-plan: "
+                         "run opencode auth login google-ai-plan, then start the task again")
+        self.assertEqual(self.stub.created, 0)
+        self.assertEqual(self.typed(), [])
+
+    def test_a_google_init_without_its_sign_in_writes_nothing(self):
+        self.signed_in("openai")
+        r = self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude",
+                          "--provider", "google")
+        self.assertEqual(r.returncode, 1)
+        # one line, and no pair for the launcher to open a writer on
+        self.assertEqual(r.stderr, "pair.py: OpenCode is not signed in to google-ai-plan: "
+                         "run opencode auth login google-ai-plan, then start the task again\n")
+        self.assertFalse((self.base_dir / ".pair").exists())
+        self.assertFalse((self.base_dir / ".opencode").exists())
+
+    def test_an_openai_pair_never_checks_a_sign_in(self):
+        self.signed_in()
+        self.setup_pair("claude")
+        self.assertEqual(self.launch().returncode, 0)
+        self.assertFalse((self.root / "auth.log").exists())
+        self.assertEqual(self.cfg()["opencode_provider"], "openai")
+
+    def test_a_failed_thread_session_delete_never_fails_the_launch(self):
+        self.setup_pair("claude")
+        tdir = self.base_dir / ".pair/threads/t1"
+        tdir.mkdir(parents=True)
+        (tdir / "meta.json").write_text(json.dumps({
+            "id": "t1", "topic": "retry", "files": ["a.go"], "status": "closed",
+            "reviewer_session": "ses_t1", "pair_session": "ses_old", "created_ms": 1}))
+        self.stub.fail_deletes.add("ses_t1")
+        r = self.launch()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("could not delete the session of thread t1", r.stderr)
+        self.assertEqual(self.cfg()["opencode"]["session"], "ses_created1")
+        self.assertNotIn("session_deleted", json.loads((tdir / "meta.json").read_text()))
+
+    def test_opencode_reviewer_without_its_agent_fails_before_any_session(self):
+        self.setup_pair("claude")
+        self.stub.agents = [{"id": "main", "name": "main"}, {"id": "explore", "name": "review"}]
+        r = self.launch("--wait-seconds", "0.5")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("timed out waiting for the review agent of ", r.stderr)
+        self.assertEqual(self.stub.created, 0)
+        self.assertEqual(self.typed(), [])
+
+
+GOOGLE_NEON = {"providerID": "google-ai-plan", "id": "gemini-4-neon", "variant": "high"}
+GOOGLE_CARBON = {"providerID": "google-ai-plan", "id": "gemini-4-carbon", "variant": "high"}
+
+
+class OverlayTests(PairTestCase):
+    """The task's OpenCode config: written and removed only as a plain file of the base."""
+
+    def init(self):
+        return self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude")
+
+    def test_a_symlinked_opencode_folder_is_refused(self):
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (self.base_dir / ".opencode").symlink_to(elsewhere)
+        r = self.init()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn(".opencode is a symbolic link", r.stderr)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+
+    def test_a_symlinked_config_is_refused_and_its_target_kept(self):
+        target = self.root / "user-config.json"
+        target.write_text("{}\n")
+        (self.base_dir / ".opencode").mkdir()
+        (self.base_dir / ".opencode/opencode.json").symlink_to(target)
+        r = self.init()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("opencode.json is a symbolic link", r.stderr)
+        self.assertEqual(target.read_text(), "{}\n")
+        r = self.run_pair("end", "--base", str(self.base_dir))
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(target.exists())
+
+    def test_a_config_pair_mode_did_not_write_is_never_overwritten(self):
+        config = self.base_dir / ".opencode/opencode.json"
+        config.parent.mkdir()
+        config.write_text('{"agents": {"mine": {}}}\n')
+        r = self.init()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pair mode did not write", r.stderr)
+        self.assertEqual(config.read_text(), '{"agents": {"mine": {}}}\n')
+        self.assertEqual(json.loads(self.run_pair("end", "--base", str(self.base_dir)).stdout),
+                         {"overlay_removed": False})
+        self.assertTrue(config.exists())
+
+    def test_end_removes_the_overlay_and_its_empty_folder(self):
+        self.assertEqual(self.init().returncode, 0)
+        # a second write replaces the file pair mode wrote
+        self.assertEqual(self.init().returncode, 0)
+        self.assertEqual(sorted(p.name for p in (self.base_dir / ".opencode").iterdir()),
+                         ["opencode.json"])
+        r = self.run_pair("end", "--base", str(self.base_dir))
+        self.assertEqual(json.loads(r.stdout), {"overlay_removed": True})
+        self.assertFalse((self.base_dir / ".opencode").exists())
+
+    def test_end_keeps_the_folder_when_it_holds_other_files(self):
+        self.init()
+        (self.base_dir / ".opencode/notes.md").write_text("x\n")
+        self.run_pair("end", "--base", str(self.base_dir))
+        self.assertEqual([p.name for p in (self.base_dir / ".opencode").iterdir()], ["notes.md"])
+
+
+class ProviderTests(PairTestCase):
+    """Pair with OpenAI or pair with Google: one provider per task."""
+
+    def single(self):
+        return json.loads((self.base_dir / ".task-stage").read_text())
+
+    def opencode_args(self, *extra):
+        return self.run_pair("opencode-args", "--base", str(self.base_dir), *extra)
+
+    def test_the_profile_of_each_provider_stage_and_role(self):
+        sys.path.insert(0, str(HERE))
+        import pair
+        openai_plan = {"providerID": "openai", "id": "gpt-6.3-astra", "variant": "medium"}
+        openai_impl = {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"}
+        cases = (("openai", "plan", "writer", "planning", openai_plan),
+                 ("openai", "plan", "reviewer", "review", openai_plan),
+                 ("openai", "impl", "writer", "main", openai_impl),
+                 ("openai", "impl", "reviewer", "review", openai_impl),
+                 ("google", "plan", "writer", "planning", GOOGLE_CARBON),
+                 ("google", "plan", "reviewer", "review", GOOGLE_NEON),
+                 ("google", "impl", "writer", "main", GOOGLE_NEON),
+                 ("google", "impl", "reviewer", "review", GOOGLE_NEON))
+        for provider, stage, role, agent, model in cases:
+            with self.subTest(provider=provider, stage=stage, role=role):
+                got = pair.profile(stage, role, provider)
+                self.assertEqual((got["agent"], got["model"]), (agent, model))
+        self.assertEqual(pair.profile("plan", "writer"), pair.profile("plan", "writer", "openai"))
+        overlay = pair.profile("plan", "reviewer", "google")["overlay"]["agents"]["review"]
+        self.assertEqual(overlay["model"], "google-ai-plan/gemini-4-neon#high")
+
+    def test_an_unknown_provider_fails_with_one_line(self):
+        for argv in (("init", "--base", str(self.base_dir), "--writer", "claude"),
+                     ("opencode-args", "--base", str(self.base_dir))):
+            with self.subTest(command=argv[0]):
+                r = self.run_pair(*argv, "--provider", "anthropic")
+                self.assertEqual(r.returncode, 1)
+                self.assertEqual(r.stderr.strip(),
+                                 "pair.py: unknown provider anthropic: use openai or google")
+        self.assertFalse((self.base_dir / ".pair").exists())
+        self.assertFalse((self.base_dir / ".task-stage").exists())
+
+    def test_a_google_session_keeps_its_provider_through_resume_and_stage_switch(self):
+        self.signed_in("google-ai-plan")
+        stub = self.serve_opencode()
+        location = {"directory": os.path.realpath(self.base_dir)}
+        r = self.opencode_args("--provider", "google")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "--session ses_created1"), r.stderr)
+        self.assertEqual(stub.api_calls(), [("POST", "/api/session", {
+            "agent": "planning", "model": GOOGLE_CARBON, "location": location})])
+        self.assertEqual(self.single()["opencode_provider"], "google")
+        # no flag: the stored provider, never a silent switch to OpenAI
+        self.assertEqual(self.opencode_args().stdout.strip(), "--session ses_created1")
+        self.assertEqual(stub.calls(), [stub.calls()[0]])
+        rec = self.single()
+        rec["stage"] = "impl"
+        (self.base_dir / ".task-stage").write_text(json.dumps(rec))
+        self.assertEqual(self.opencode_args().stdout.strip(), "--session ses_created1")
+        self.assertEqual(stub.calls()[1:], [
+            ("POST", "/api/session/ses_created1/agent", {"agent": "main"}),
+            ("POST", "/api/session/ses_created1/model", {"model": GOOGLE_NEON})])
+        self.assertEqual(self.single()["opencode_provider"], "google")
+
+    def test_an_explicit_provider_switches_the_recorded_session(self):
+        self.signed_in("google-ai-plan")
+        stub = self.serve_opencode()
+        self.assertEqual(self.opencode_args().returncode, 0)
+        self.assertNotIn("opencode_provider", self.single())
+        self.assertEqual(self.opencode_args("--provider", "google").stdout.strip(),
+                         "--session ses_created1")
+        self.assertEqual(stub.calls()[-1],
+                         ("POST", "/api/session/ses_created1/model", {"model": GOOGLE_CARBON}))
+
+    def test_reinit_and_a_stage_change_keep_the_google_pair(self):
+        self.signed_in("google-ai-plan")
+        self.serve_opencode()
+        self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude",
+                      "--provider", "google")
+        r = self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cfg = json.loads((self.base_dir / ".pair/config.json").read_text())
+        self.assertEqual(cfg["opencode_provider"], "google")
+        cfg["stage"] = "impl"
+        (self.base_dir / ".pair/config.json").write_text(json.dumps(cfg))
+        self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude")
+        overlay = json.loads((self.base_dir / ".opencode/opencode.json").read_text())
+        self.assertEqual(overlay["agents"]["review"]["model"], "google-ai-plan/gemini-4-neon#high")
+
+    def test_a_single_google_session_turned_into_a_pair_keeps_google(self):
+        self.signed_in("google-ai-plan")
+        (self.base_dir / ".task-stage").write_text(json.dumps({"opencode_provider": "google"}))
+        self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude")
+        cfg = json.loads((self.base_dir / ".pair/config.json").read_text())
+        self.assertEqual(cfg["opencode_provider"], "google")
+
+    def test_a_single_session_beside_a_google_pair_runs_on_google(self):
+        self.signed_in("google-ai-plan")
+        stub = self.serve_opencode()
+        self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude",
+                      "--provider", "google")
+        r = self.opencode_args("--single")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(stub.api_calls(), [("POST", "/api/session", {
+            "agent": "planning", "model": GOOGLE_CARBON,
+            "location": {"directory": os.path.realpath(self.base_dir)}})])
+        self.assertEqual(self.single()["opencode_provider"], "google")
+
+    def test_a_google_impl_writer_session_starts_on_gemini_neon(self):
+        self.signed_in("google-ai-plan")
+        stub = self.serve_opencode()
+        (self.base_dir / ".task-stage").write_text(json.dumps({"stage": "impl"}))
+        r = self.opencode_args("--provider", "google")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "--session ses_created1"), r.stderr)
+        self.assertEqual(stub.api_calls(), [("POST", "/api/session", {
+            "agent": "main", "model": GOOGLE_NEON,
+            "location": {"directory": os.path.realpath(self.base_dir)}})])
+
+    def test_a_google_thread_runs_the_google_reviewer_profile(self):
+        self.signed_in("google-ai-plan")
+        stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
+        cfg = json.loads((base / ".pair/config.json").read_text())
+        cfg["opencode_provider"] = "google"
+        (base / ".pair/config.json").write_text(json.dumps(cfg))
+        r = self.run_pair("thread", "open", "--base", str(base), "--topic", "retry",
+                          "--files", "a.go", "--stdin", stdin="PROPOSAL: add a retry")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(stub.calls()[0][2]["model"], GOOGLE_NEON)
 
 
 class ReviewFixTests(PairTestCase):
@@ -1208,36 +1676,29 @@ class ReviewFixTests(PairTestCase):
         self.assertFalse(any(c["argv"][:2] == ["session", "status"] for c in self.agterm_calls()))
 
     def test_flush_delivers_a_stranded_opencode_backlog(self):
-        base = make_base(self.base_dir, writer="claude", port=free_port())
+        base = make_base(self.base_dir, writer="claude")
         self.assertEqual(self.run_pair("send", "--base", str(base), "--to", "reviewer",
                                        "--stdin", stdin="stranded").returncode, 1)
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        cfg = json.loads((base / ".pair/config.json").read_text())
-        cfg["opencode"] = {"port": stub.port, "session": "ses_test"}
-        (base / ".pair/config.json").write_text(json.dumps(cfg))
+        stub = self.serve_opencode()
         r = self.run_pair("flush", "--base", str(base), "--to", "reviewer")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([p["parts"][0]["text"] for p in stub.prompts()], ["[pair#1 writer] stranded"])
+        self.assertEqual([p["text"] for p in stub.prompts()], ["[pair#1 writer] stranded"])
 
     def test_launch_delivers_the_opencode_backlog(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
+        stub = self.serve_opencode()
         self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude")
-        path = self.base_dir / ".pair/config.json"
-        cfg = json.loads(path.read_text())
-        cfg["opencode"]["port"] = stub.port
-        path.write_text(json.dumps(cfg))
         self.run_pair("send", "--base", str(self.base_dir), "--to", "reviewer", "--stdin", stdin="queued before launch")
         self.tree.write_text(json.dumps({"result": {"tree": {"workspaces": [{"sessions": [{
             "id": "SID-1", "hasSplit": True, "splitForegroundShell": "zsh",
             "splitForeground": ["opencode"]}]}]}}}))
-        stub.sessions = [{"id": "ses_mine", "directory": str(self.base_dir.resolve()),
-                          "time": {"created": cfg["started_ms"] + 10, "updated": cfg["started_ms"] + 10}}]
         r = self.run_pair("launch", "--base", str(self.base_dir), "--session", "SID-1", "--reopen")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([p["parts"][0]["text"] for p in stub.prompts()],
-                         ["[pair#1 writer] queued before launch"])
+        # the brief is the reviewer's first prompt; the backlog comes after it
+        brief = (self.base_dir / ".pair/reviewer-brief.txt").read_text()
+        self.assertEqual(stub.prompts(), [{"text": brief},
+                                          {"text": "[pair#1 writer] queued before launch"}])
+        self.assertEqual([path for _m, path, _b in stub.calls()][-2:],
+                         ["/api/session/ses_created1/prompt"] * 2)
 
 class ExistingSessionTests(PairTestCase):
     def tree_with(self, **node):
@@ -1322,40 +1783,37 @@ class ExistingSessionTests(PairTestCase):
         else:
             self.fail("the delayed close never ran")
 
-    def test_launch_accepts_a_continued_opencode_session(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
+    def test_launch_binds_the_continued_opencode_writer_session(self):
+        stub = self.serve_opencode()
         self.run_pair("init", "--base", str(self.base_dir), "--writer", "opencode")
         path = self.base_dir / ".pair/config.json"
         cfg = json.loads(path.read_text())
-        cfg["opencode"]["port"] = stub.port
+        # opencode-args resumed this session for the writer and recorded it
+        cfg["opencode_session"] = "ses_continued"
         path.write_text(json.dumps(cfg))
-        stub.sessions = [{"id": "ses_continued", "directory": str(self.base_dir.resolve()),
-                          "time": {"created": cfg["started_ms"] - 3600000,
-                                   "updated": cfg["started_ms"] + 20}}]
         self.tree_with(id="SID-1", hasSplit=True, splitForegroundShell="zsh", splitForeground=["claude"])
         r = self.run_pair("launch", "--base", str(self.base_dir), "--session", "SID-1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(path.read_text())["opencode"]["session"], "ses_continued")
+        self.assertEqual(stub.created, 0)
 
 class ThreadTests(PairTestCase):
-    """One decision per thread: a reviewer child session and a writer fork."""
+    """One decision per thread: a reviewer thread session and a writer fork."""
 
     def setUp(self):
         super().setUp()
-        self.stub = StubOpencode()
-        self.addCleanup(self.stub.close)
-        self.base = make_base(self.base_dir, writer="claude", port=self.stub.port)
+        self.stub = self.serve_opencode()
+        self.base = make_base(self.base_dir, writer="claude")
 
     def open_thread(self, files="svc/a.go", body="PROPOSAL: add a retry", topic="retry"):
         return self.run_pair("thread", "open", "--base", str(self.base), "--topic", topic,
                              "--files", files, "--stdin", stdin=body)
 
     def reply(self, tid, body, key=None):
-        """Send as the thread's reviewer child, with the key from its first prompt."""
+        """Send as the thread's reviewer thread session, with the key from its first prompt."""
         if key is None:
-            first = next(p["parts"][0]["text"] for p in self.stub.prompts()
-                         if p["parts"][0]["text"].startswith(f"PAIR THREAD {tid}:"))
+            first = next(p["text"] for p in self.stub.prompts()
+                         if p["text"].startswith(f"PAIR THREAD {tid}:"))
             key = re.search(r"--key (\S+)", first).group(1)
         return self.run_pair("thread", "send", "--base", str(self.base), "--id", tid,
                              "--key", key, "--to", "writer", "--stdin", stdin=body)
@@ -1363,30 +1821,40 @@ class ThreadTests(PairTestCase):
     def meta(self, tid):
         return json.loads((self.base / ".pair/threads" / tid / "meta.json").read_text())
 
-    def test_open_creates_a_reviewer_child_session_and_sends_brief_then_proposal(self):
+    def test_open_creates_an_archived_thread_session_and_sends_brief_then_proposal(self):
         r = self.open_thread()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(json.loads(r.stdout), {"id": "t1", "reviewer_session": "ses_new"})
-        self.assertIn(("POST", "/session", {"parentID": "ses_test", "agent": "review",
-                                            "title": "pair t1: retry"}), self.stub.requests)
+        self.assertEqual(json.loads(r.stdout), {"id": "t1", "reviewer_session": "ses_created1"})
+        # a top-level session on the profile of the pair reviewer, which no turn wakes
+        create, archive, prompt_call = self.stub.calls()
+        self.assertEqual(create, ("POST", "/api/session", {
+            "agent": "review",
+            "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"},
+            "title": "pair t1: retry", "metadata": {"pair": "ses_test", "thread": "t1"},
+            "permissions": [{"action": "*", "resource": "*", "effect": "allow"},
+                            {"action": "edit", "resource": "*", "effect": "deny"}],
+            "location": {"directory": os.path.realpath(self.base)}}))
+        self.assertNotIn("parentID", create[2])
+        self.assertEqual(archive, ("PATCH", "/api/session/ses_created1", {"archived": True}))
         [prompt] = self.stub.prompts()
-        self.assertEqual(prompt["agent"], "review")
-        text = prompt["parts"][0]["text"]
+        self.assertEqual(prompt_call, ("POST", "/api/session/ses_created1/prompt", prompt))
+        self.assertEqual(list(prompt), ["text"])
+        text = prompt["text"]
         self.assertTrue(text.startswith("PAIR THREAD t1: you are the REVIEWER"))
         self.assertIn(str(PAIR.parent.parent / "pair-thread.md"), text)
         self.assertNotIn("pair.md", text.replace("pair-thread.md", ""))
         self.assertIn("thread send --base", text)
         self.assertRegex(text, r"--id t1 --key \S+ --to writer --stdin")
         self.assertTrue(text.endswith("\n\n[pair#1 writer t1] PROPOSAL: add a retry"))
-        self.assertIn(("POST", "/session/ses_new/prompt_async", prompt), self.stub.requests)
+        self.assertNotIn("ses_test", self.stub.messages)
         meta = self.meta("t1")
         self.assertEqual((meta["status"], meta["topic"], meta["files"], meta["reviewer_session"]),
-                         ("open", "retry", ["svc/a.go"], "ses_new"))
+                         ("open", "retry", ["svc/a.go"], "ses_created1"))
 
-    def test_two_opens_get_distinct_ids_and_child_sessions(self):
+    def test_two_opens_get_distinct_ids_and_thread_sessions(self):
         self.open_thread(files="a.go")
         r = self.open_thread(files="b.go")
-        self.assertEqual(json.loads(r.stdout), {"id": "t2", "reviewer_session": "ses_new2"})
+        self.assertEqual(json.loads(r.stdout), {"id": "t2", "reviewer_session": "ses_created2"})
 
     def test_overlapping_files_of_an_unclosed_thread_are_refused_with_exit_5(self):
         self.assertEqual(self.open_thread(files="svc/,docs/x.md").returncode, 0)
@@ -1424,15 +1892,15 @@ class ThreadTests(PairTestCase):
         r = self.run_pair("thread", "wait", "--base", str(self.base), "--id", "t2", "--timeout", "1")
         self.assertEqual(r.returncode, 4)
 
-    def test_writer_follow_up_goes_to_the_same_child_session(self):
+    def test_writer_follow_up_goes_to_the_same_thread_session(self):
         self.open_thread()
         r = self.run_pair("thread", "send", "--base", str(self.base), "--id", "t1", "--to",
                           "reviewer", "--stdin", stdin="ANSWER: the caller retries already")
         self.assertEqual(r.returncode, 0, r.stderr)
         last = self.stub.prompts()[-1]
-        self.assertEqual(last["parts"][0]["text"],
+        self.assertEqual(last["text"],
                          "[pair#2 writer t1] ANSWER: the caller retries already")
-        self.assertEqual(self.stub.calls()[-1][1], "/session/ses_new/prompt_async")
+        self.assertEqual(self.stub.calls()[-1][1], "/api/session/ses_created1/prompt")
 
     def test_send_is_refused_for_an_unknown_thread_an_oversized_body_or_a_settled_thread(self):
         self.open_thread()
@@ -1451,23 +1919,18 @@ class ThreadTests(PairTestCase):
 
     def test_opencode_down_keeps_the_writer_message_and_the_next_send_flushes_it(self):
         self.open_thread()
-        cfg = json.loads((self.base / ".pair/config.json").read_text())
-        cfg["opencode"]["port"] = free_port()
-        (self.base / ".pair/config.json").write_text(json.dumps(cfg))
+        self.opencode_down()
         r = self.run_pair("thread", "send", "--base", str(self.base), "--id", "t1", "--to",
                           "reviewer", "--stdin", stdin="first")
         self.assertEqual(r.returncode, 1)
-        cfg["opencode"]["port"] = self.stub.port
-        (self.base / ".pair/config.json").write_text(json.dumps(cfg))
+        self.env["PAIR_OPENCODE_URL"] = self.stub.url
         self.run_pair("thread", "send", "--base", str(self.base), "--id", "t1", "--to",
                       "reviewer", "--stdin", stdin="second")
-        self.assertEqual([p["parts"][0]["text"] for p in self.stub.prompts()[1:]],
+        self.assertEqual([p["text"] for p in self.stub.prompts()[1:]],
                          ["[pair#2 writer t1] first\n[pair#3 writer t1] second"])
 
     def test_opencode_down_at_open_leaves_no_thread(self):
-        cfg = json.loads((self.base / ".pair/config.json").read_text())
-        cfg["opencode"]["port"] = free_port()
-        (self.base / ".pair/config.json").write_text(json.dumps(cfg))
+        self.opencode_down()
         r = self.open_thread()
         self.assertEqual(r.returncode, 1)
         self.assertEqual(list((self.base / ".pair").glob("threads/t*")), [])
@@ -1528,14 +1991,14 @@ class ThreadTests(PairTestCase):
 
     def test_neither_the_thread_brief_nor_its_key_is_on_disk(self):
         self.open_thread()
-        key = re.search(r"--key (\S+)", self.stub.prompts()[0]["parts"][0]["text"]).group(1)
+        key = re.search(r"--key (\S+)", self.stub.prompts()[0]["text"]).group(1)
         for path in (self.base / ".pair").rglob("*"):
             if path.is_file():
                 text = path.read_text(errors="ignore")
                 self.assertNotIn("PAIR THREAD", text, path)
                 self.assertNotIn(key, text, path)
 
-    def test_a_proposal_the_child_did_not_take_leaves_no_thread(self):
+    def test_a_proposal_the_thread_session_did_not_take_leaves_no_thread_and_no_session(self):
         self.env["PAIR_CONFIRM_SECONDS"] = "0.5"
         for failure in ("fail_prompts", "drop_prompts"):
             with self.subTest(failure=failure):
@@ -1547,15 +2010,15 @@ class ThreadTests(PairTestCase):
                 self.assertFalse((self.base / ".pair/threads/t1").exists())
                 deleted = [path for method, path, _ in self.stub.requests if method == "DELETE"]
                 self.assertEqual(len(deleted), 1)
-                self.assertRegex(deleted[0], r"^/session/ses_new\d*$")
+                self.assertRegex(deleted[0], r"^/api/session/ses_created\d+$")
                 setattr(self.stub, failure, False)
-        # the files are free again and the next open briefs its own child
+        # the files are free again and the next open briefs its own thread session
         r = self.open_thread()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["id"], "t1")
-        self.assertTrue(self.stub.prompts()[-1]["parts"][0]["text"].startswith("PAIR THREAD t1:"))
+        self.assertTrue(self.stub.prompts()[-1]["text"].startswith("PAIR THREAD t1:"))
 
-    def test_a_follow_up_the_child_did_not_take_stays_queued_for_the_next_send(self):
+    def test_a_follow_up_the_thread_session_did_not_take_stays_queued_for_the_next_send(self):
         self.open_thread()
         self.env["PAIR_CONFIRM_SECONDS"] = "0.5"
         self.stub.drop_prompts = True
@@ -1567,7 +2030,7 @@ class ThreadTests(PairTestCase):
         r = self.run_pair("thread", "send", "--base", str(self.base), "--id", "t1", "--to",
                           "reviewer", "--stdin", stdin="second")
         self.assertEqual(r.returncode, 0, r.stderr)
-        stored = [m["parts"][0]["text"] for m in self.stub.messages["ses_new"]]
+        stored = [m["text"] for m in self.stub.messages["ses_created1"]]
         self.assertEqual(stored[-1], "[pair#2 writer t1] first\n[pair#3 writer t1] second")
 
     def close(self, tid, status="closed", body=None):
@@ -1586,11 +2049,11 @@ class ThreadTests(PairTestCase):
         r = self.resume("t1", "PROPOSAL: the retry also needs a jitter")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout),
-                         {"id": "t1", "reviewer_session": "ses_new", "status": "open"})
+                         {"id": "t1", "reviewer_session": "ses_created1", "status": "open"})
         self.assertEqual(self.meta("t1")["status"], "open")
         method, path, body = self.stub.calls()[-1]
-        self.assertEqual(path, "/session/ses_new/prompt_async")
-        self.assertEqual(body["parts"][0]["text"],
+        self.assertEqual(path, "/api/session/ses_created1/prompt")
+        self.assertEqual(body["text"],
                          "[pair#3 writer t1] PROPOSAL: the retry also needs a jitter")
         self.assertEqual(self.reply("t1", "AGREE: jitter is fine").returncode, 0)
 
@@ -1632,7 +2095,7 @@ class ThreadTests(PairTestCase):
         self.assertIn("thread resume --base", r.stderr)
 
     def thread_wait(self, tid="t1", timeout="10"):
-        """A thread wait that already watches the reviewer child's events."""
+        """A thread wait that already watches the reviewer thread session's events."""
         opened = self.stub.opened
         proc = self.popen_pair("thread", "wait", "--base", str(self.base), "--id", tid,
                                "--timeout", timeout)
@@ -1642,9 +2105,9 @@ class ThreadTests(PairTestCase):
     def test_thread_wait_exits_9_when_the_reviewer_child_ends_its_turn_without_a_reply(self):
         self.env["PAIR_IDLE_GRACE_SECONDS"] = "0.2"
         self.open_thread()
-        self.stub.status = {"ses_new": {"type": "busy"}}
+        self.stub.active = {"ses_created1": {"type": "running"}}
         proc = self.thread_wait()
-        self.stub.push_event(sse("session.idle", "ses_new"))
+        self.stub.push_event(sse("session.execution.succeeded", "ses_created1"))
         out, _ = proc.communicate(timeout=15)
         self.assertEqual(proc.returncode, 9, out)
         self.assertIn("THREAD t1 IDLE:", out)
@@ -1659,22 +2122,22 @@ class ThreadTests(PairTestCase):
 
     def test_thread_wait_exits_10_when_the_reviewer_child_fails(self):
         self.open_thread()
-        self.stub.status = {"ses_new": {"type": "busy"}}
+        self.stub.active = {"ses_created1": {"type": "running"}}
         proc = self.thread_wait()
-        self.stub.push_event(sse("session.error", "ses_new",
-                                 error={"name": "ProviderAuthError", "data": {"message": "bad key"}}))
+        self.stub.push_event(sse("session.execution.failed", "ses_created1",
+                                 error={"type": "provider.auth", "message": "bad key"}))
         out, _ = proc.communicate(timeout=15)
         self.assertEqual(proc.returncode, 10, out)
-        self.assertIn("THREAD t1 ERROR: the reviewer subagent failed: ProviderAuthError: bad key",
+        self.assertIn("THREAD t1 ERROR: the reviewer subagent failed: provider.auth: bad key",
                       out)
 
     def test_thread_wait_ignores_the_events_of_other_sessions(self):
         self.env["PAIR_IDLE_GRACE_SECONDS"] = "0.2"
         self.open_thread()
-        self.stub.status = {"ses_new": {"type": "busy"}}
+        self.stub.active = {"ses_created1": {"type": "running"}}
         proc = self.thread_wait(timeout="2")
-        self.stub.push_event(sse("session.idle", "ses_test"))
-        self.stub.push_event(sse("session.error", "ses_other", error={"name": "X"}))
+        self.stub.push_event(sse("session.execution.succeeded", "ses_test"))
+        self.stub.push_event(sse("session.execution.failed", "ses_other", error={"type": "x"}))
         proc.communicate(timeout=15)
         self.assertEqual(proc.returncode, 4)
 
@@ -1682,7 +2145,7 @@ class ThreadTests(PairTestCase):
         self.env["PAIR_IDLE_GRACE_SECONDS"] = "0.2"
         self.open_thread()
         proc = self.thread_wait()
-        self.stub.push_event(sse("session.status", "ses_new", status={"type": "busy"}))
+        self.stub.push_event(sse("session.execution.started", "ses_created1"))
         time.sleep(1.5)  # past the grace and a watch tick: it must still wait
         self.assertIsNone(proc.poll())
         self.assertEqual(self.reply("t1", "AGREE: retry in the caller").returncode, 0)
@@ -1694,16 +2157,14 @@ class ThreadTests(PairTestCase):
     def test_thread_wait_exits_10_when_the_server_stays_down_past_the_grace(self):
         self.env["PAIR_DOWN_GRACE_SECONDS"] = "0.5"
         self.open_thread()
-        cfg = json.loads((self.base / ".pair/config.json").read_text())
-        cfg["opencode"]["port"] = free_port()
-        (self.base / ".pair/config.json").write_text(json.dumps(cfg))
+        self.opencode_down()
         r = self.run_pair("thread", "wait", "--base", str(self.base), "--id", "t1",
                           "--timeout", "10")
         self.assertEqual(r.returncode, 10, r.stdout)
         self.assertIn("THREAD t1 ERROR: the reviewer's OpenCode server does not answer", r.stdout)
 
     def test_an_agreed_thread_traces_its_messages_in_decisions_md_and_leaves_plan_md(self):
-        make_base(self.base_dir, writer="claude", port=self.stub.port, stage="plan")
+        make_base(self.base_dir, writer="claude", stage="plan")
         (self.base / "PLAN.md").write_text("# Plan\n\n## Decisions\n\n## Steps\n\nx\n")
         self.open_thread(files="a.go")
         self.open_thread(files="b.go", topic="cache")
@@ -1722,19 +2183,6 @@ class ThreadTests(PairTestCase):
         self.assertIn(".pair/threads", r.stdout)
         self.assertIn("never run thread send", r.stdout)
 
-    def test_init_makes_the_reviewer_agent_usable_as_a_subagent(self):
-        (self.root / "wt2").mkdir()
-        self.run_pair("init", "--base", str(self.root / "wt2"), "--writer", "claude")
-        oc =json.loads((self.root / "wt2/.pair/opencode-reviewer.json").read_text())
-        self.assertEqual(oc["agent"]["review"]["mode"], "all")
-
-    def test_init_runs_the_reviewer_on_the_plan_stage_model(self):
-        (self.root / "wt2").mkdir()
-        self.run_pair("init", "--base", str(self.root / "wt2"), "--writer", "claude")
-        oc = json.loads((self.root / "wt2/.pair/opencode-reviewer.json").read_text())
-        self.assertEqual(oc["agent"]["review"]["model"], "openai/gpt-6.3-astra")
-        self.assertEqual(oc["agent"]["review"]["variant"], "medium")
-
     def test_writer_brief_names_the_liaison_only_with_an_opencode_reviewer(self):
         r = self.run_pair("brief", "--base", str(self.base), "--role", "writer")
         self.assertIn("liaison", r.stdout)
@@ -1751,43 +2199,17 @@ if __name__ == "__main__":
     unittest.main()
 
 
-FAKE_REVIEWER_SERVER = """
-import http.server, sys
-class H(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def do_GET(self):
-        self.send_response(200); self.send_header("content-length", "2"); self.end_headers()
-        self.wfile.write(b"{}")
-http.server.HTTPServer(("127.0.0.1", int(sys.argv[-1])), H).serve_forever()
-"""
-
-
 class RestartReviewerTests(PairTestCase):
-    def fake_process(self, *argv, port=None):
-        """A stand-in reviewer whose command line carries the reviewer's marks."""
-        code = FAKE_REVIEWER_SERVER if port else "import time; time.sleep(60)"
-        proc = subprocess.Popen([sys.executable, "-c", code, *argv])
+    def fake_process(self, *argv):
+        """A stand-in process whose command line carries `argv`."""
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", *argv])
         self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait()))
-        if port:
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                with socket.socket() as s:
-                    if s.connect_ex(("127.0.0.1", port)) == 0:
-                        break
-                time.sleep(0.05)
         return proc
 
     def setup_opencode_reviewer(self):
-        """Claude writer; the dead reviewer listened on old_port, the new one on the stub."""
-        self.stub = StubOpencode()
-        self.addCleanup(self.stub.close)
-        self.old_port = free_port()
-        base = make_base(self.base_dir, writer="claude", port=self.old_port, session="ses_old",
-                         agterm="SID-1")
-        self.env["PAIR_FREE_PORT"] = str(self.stub.port)
-        future = int(time.time() * 1000) + 10 ** 9
-        self.stub.sessions = [{"id": "ses_restarted", "directory": str(base.resolve()),
-                               "time": {"created": future, "updated": future}}]
+        """Claude writer; the reviewer ran the OpenCode session ses_old."""
+        self.stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude", session="ses_old", agterm="SID-1")
         self.tree.write_text(json.dumps({"result": {"tree": {"workspaces": [{"sessions": [{
             "id": "SID-1", "splitForegroundShell": "zsh",
             "splitForeground": ["opencode", "--flag"]}]}]}}}))
@@ -1800,20 +2222,21 @@ class RestartReviewerTests(PairTestCase):
     def cfg(self, base):
         return json.loads((base / ".pair/config.json").read_text())
 
-    def opencode_argv(self, port):
-        return ["opencode", "--auto", "--agent", "review", "--port", str(port)]
-
-    def test_send_to_a_dead_reviewer_restarts_it_and_delivers(self):
+    def test_send_to_an_unbound_reviewer_restarts_it_and_delivers(self):
         base = self.setup_opencode_reviewer()
+        # a restart that failed after it dropped the old session
+        cfg = self.cfg(base)
+        cfg["opencode"] = {"session": None}
+        (base / ".pair/config.json").write_text(json.dumps(cfg))
         r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin",
                           stdin="QUESTION: ready?")
         self.assertEqual(r.returncode, 0, r.stderr)
         out = json.loads(r.stdout)
         self.assertTrue(out["restarted_reviewer"])
-        self.assertEqual(self.cfg(base)["opencode"],
-                         {"port": self.stub.port, "session": "ses_restarted"})
-        self.assertEqual([p["parts"][0]["text"] for p in self.stub.prompts()],
-                         ["[pair#1 writer] QUESTION: ready?"])
+        self.assertEqual(self.cfg(base)["opencode"], {"session": "ses_created1"})
+        brief = (base / ".pair/reviewer-brief.txt").read_text()
+        self.assertEqual([p["text"] for p in self.stub.prompts()],
+                         [brief, "[pair#1 writer] QUESTION: ready?"])
         self.assertEqual(bus_state(base)["pending"]["id"], 1)
 
     def test_restart_resumes_the_kept_session_and_sends_it_the_brief(self):
@@ -1823,14 +2246,24 @@ class RestartReviewerTests(PairTestCase):
         (base / ".pair/config.json").write_text(json.dumps(cfg))
         r = self.restart(base)
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(self.cfg(base)["opencode"], {"port": self.stub.port, "session": "ses_old"})
+        self.assertEqual(self.cfg(base)["opencode"], {"session": "ses_old"})
         start = (base / ".pair/reviewer-start.sh").read_text()
         self.assertIn("--session ses_old", start)
         self.assertNotIn("--prompt", start)
         brief = (base / ".pair/reviewer-brief.txt").read_text()
-        self.assertIn(("POST", "/session/ses_old/prompt_async",
-                       {"parts": [{"type": "text", "text": brief}], "agent": "review"}),
-                      self.stub.requests)
+        # the stuck turn stops before the brief goes in
+        calls = self.stub.calls()
+        self.assertLess(calls.index(("POST", "/api/session/ses_old/interrupt", None)),
+                        calls.index(("POST", "/api/session/ses_old/prompt", {"text": brief})))
+        self.assertEqual(self.stub.created, 0)
+
+    def test_a_restart_while_the_server_is_down_keeps_the_bound_session(self):
+        base = self.setup_opencode_reviewer()
+        self.opencode_down()
+        r = self.restart(base)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the OpenCode server does not answer", r.stderr)
+        self.assertEqual(self.cfg(base)["opencode"], {"session": "ses_old"})
 
     def test_check_reports_a_dead_opencode_reviewer(self):
         base = self.setup_opencode_reviewer()
@@ -1838,11 +2271,16 @@ class RestartReviewerTests(PairTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout), {"alive": False})
 
-    def test_stuck_opencode_reviewer_is_killed_and_started_with_the_catch_up_brief(self):
+    def test_a_reviewer_terminal_without_the_server_is_dead(self):
         base = self.setup_opencode_reviewer()
-        # reachable but stuck: it answers HTTP, so only a restart helps
+        self.fake_process("opencode", "--auto", "--session", "ses_old")
+        self.opencode_down()
+        self.assertEqual(json.loads(self.restart(base, "--check").stdout), {"alive": False})
+
+    def test_stuck_opencode_reviewer_is_killed_and_started_on_a_new_session(self):
+        base = self.setup_opencode_reviewer()
         queue_record(base, "writer", "reviewer", "queued")
-        proc = self.fake_process(*self.opencode_argv(self.old_port), port=self.old_port)
+        proc = self.fake_process("opencode", "--auto", "--session", "ses_old")
         self.assertEqual(json.loads(self.restart(base, "--check").stdout), {"alive": True})
         r = self.restart(base)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -1851,15 +2289,18 @@ class RestartReviewerTests(PairTestCase):
         self.assertEqual(out["killed"], [proc.pid])
         self.assertIsNotNone(proc.wait(timeout=10))
         cfg = self.cfg(base)
-        self.assertEqual(cfg["opencode"], {"port": self.stub.port, "session": "ses_restarted"})
+        self.assertEqual(cfg["opencode"], {"session": "ses_created1"})
         self.assertEqual(cfg["reviewer_generation"], 1)
         typed = [c["stdin"] for c in self.agterm_calls() if c["argv"][:2] == ["session", "type"]]
         self.assertEqual(typed[0], f"sh {base.resolve() / '.pair/reviewer-start.sh'}")
-        self.assertIn(f"--port {self.stub.port}", (base / ".pair/reviewer-start.sh").read_text())
-        self.assertIn("catch up", (base / ".pair/reviewer-brief.txt").read_text().lower())
-        # the backlog reached the new session
-        self.assertEqual([p["parts"][0]["text"] for p in self.stub.prompts()],
-                         ["[pair#1 writer] queued"])
+        self.assertEqual((base / ".pair/reviewer-start.sh").read_text(),
+                         "#!/bin/sh\nexec opencode --auto --session ses_created1\n")
+        brief = (base / ".pair/reviewer-brief.txt").read_text()
+        self.assertIn("catch up", brief.lower())
+        # the old turn stops; the new session gets its brief, then the backlog
+        self.assertIn(("POST", "/api/session/ses_old/interrupt", None), self.stub.calls())
+        self.assertEqual(self.stub.prompts()[-2:],
+                         [{"text": brief}, {"text": "[pair#1 writer] queued"}])
 
     def test_threads_of_the_dead_reviewer_are_closed_and_refuse_late_replies(self):
         base = self.setup_opencode_reviewer()
@@ -1881,24 +2322,25 @@ class RestartReviewerTests(PairTestCase):
                           "--key", key, "--stdin", stdin="AGREE: late")
         self.assertNotEqual(r.returncode, 0)
         self.assertEqual(journal(base), [])
+        # the new reviewer session cannot resume it: its session is deleted
+        self.assertIn(("DELETE", "/api/session/ses_child", None), self.stub.calls())
+        self.assertTrue(json.loads((tdir / "meta.json").read_text())["session_deleted"])
 
     def test_failed_launch_keeps_the_generation(self):
         base = self.setup_opencode_reviewer()
-        self.stub.agents = [{"name": "main"}]
+        self.stub.agents = [{"id": "main", "name": "main"}]
         r = self.restart(base)
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("review", r.stderr)
         self.assertNotIn("reviewer_generation", self.cfg(base))
 
-    def test_a_port_held_by_another_process_is_not_killed(self):
+    def test_a_process_that_only_names_the_session_is_not_killed(self):
         base = self.setup_opencode_reviewer()
-        proc = self.fake_process("some-other-server", "--port", str(self.old_port),
-                                 port=self.old_port)
+        bystander = self.fake_process("tail", "--session", "ses_old")
         r = self.restart(base)
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("not the reviewer", r.stderr)
-        self.assertIsNone(proc.poll())
-        self.assertEqual(self.cfg(base)["opencode"]["port"], self.old_port)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads(r.stdout)["killed"], [])
+        self.assertIsNone(bystander.poll())
 
     def test_two_restarts_at_once_restart_once(self):
         base = self.setup_opencode_reviewer()
@@ -1917,12 +2359,9 @@ class RestartReviewerTests(PairTestCase):
         self.assertEqual(self.cfg(base)["reviewer_generation"], 1)
 
     def test_claude_reviewer_restart_keeps_the_opencode_writer(self):
-        self.stub = StubOpencode()
-        self.addCleanup(self.stub.close)
-        base = make_base(self.base_dir, writer="opencode", port=self.stub.port,
+        self.stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="opencode",
                          session="ses_writer", agterm="SID-1")
-        self.stub.sessions = [{"id": "ses_writer", "directory": str(base.resolve()),
-                               "time": {"created": 5, "updated": 5}}]
         self.tree.write_text(json.dumps({"result": {"tree": {"workspaces": [{"sessions": [{
             "id": "SID-1", "splitForegroundShell": "zsh",
             "splitForeground": ["claude", "--flag"]}]}]}}}))
@@ -1936,103 +2375,127 @@ class RestartReviewerTests(PairTestCase):
         self.assertIsNotNone(proc.wait(timeout=10))
         self.assertIsNone(bystander.poll())
         cfg = self.cfg(base)
-        self.assertEqual(cfg["opencode"], {"port": self.stub.port, "session": "ses_writer"})
+        self.assertEqual(cfg["opencode"], {"session": "ses_writer"})
         self.assertIn("--append-system-prompt", (base / ".pair/reviewer-start.sh").read_text())
+        # the writer's turn goes on
+        self.assertEqual(self.stub.calls(), [])
 
 
 @unittest.skipUnless(os.environ.get("PAIR_REAL_OPENCODE") == "1" and shutil.which("opencode"),
-                     "set PAIR_REAL_OPENCODE=1 to run against a real opencode serve")
+                     "set PAIR_REAL_OPENCODE=1 to run against the shared OpenCode 2 server")
 class RealOpencodeTests(PairTestCase):
-    """Delivery against a real OpenCode server. The accepted prompts start real model
-    turns; each one is aborted right after pair.py confirms it."""
+    """pair.py against the user's shared OpenCode 2 server, through `opencode api`.
 
-    def serve(self, config: Path | None) -> int:
-        port = free_port()
-        env = dict(os.environ)
-        env.pop("OPENCODE_CONFIG", None)
-        if config:
-            env["OPENCODE_CONFIG"] = str(config)
-        proc = subprocess.Popen(["opencode", "serve", "--port", str(port)], cwd=self.base_dir,
-                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self.addCleanup(proc.wait, 10)
-        self.addCleanup(proc.terminate)
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            try:
-                self.api(port, "GET", "/session/status")
-                return port
-            except OSError:
-                time.sleep(0.3)
-        self.fail("opencode serve did not come up")
+    Every session lives in a temporary folder and is deleted afterwards. Only the thread
+    test starts model turns: one thread turn and one main turn, on the small model of
+    PAIR_REAL_MODEL, each interrupted as soon as pair.py has delivered it.
+    """
 
-    def api(self, port, method, path, payload=None):
-        import urllib.request
-        data = None if payload is None else json.dumps(payload).encode()
-        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method,
-                                     headers={"content-type": "application/json"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            body = resp.read()
-        return json.loads(body) if body else None
+    MODEL = os.environ.get("PAIR_REAL_MODEL", "google-ai-plan/gemini-3.5-flash-lite")
 
-    def paired_base(self, port):
-        parent = self.api(port, "POST", "/session", {"title": "pair test main"})["id"]
-        self.addCleanup(self.api, port, "DELETE", f"/session/{parent}")
-        base = make_base(self.base_dir, writer="claude", port=port, session=parent)
-        (base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
-        return base, parent
-
-    def stop_turns(self, port, base, parent):
-        """Abort the model turns the accepted prompts started, and drop their sessions."""
-        metas = [json.loads(m.read_text()) for m in base.glob(".pair/threads/*/meta.json")]
-        for session in [m["reviewer_session"] for m in metas]:
-            self.api(port, "POST", f"/session/{session}/abort")
-            self.api(port, "DELETE", f"/session/{session}")
-        self.api(port, "POST", f"/session/{parent}/abort")
-
-    def test_a_server_without_the_reviewer_agent_fails_loudly_and_opens_no_thread(self):
-        port = self.serve(None)
-        base, parent = self.paired_base(port)
-        r = self.run_pair("thread", "open", "--base", str(base), "--topic", "retry", "--files",
-                          "a.go", "--stdin", stdin="DECISION: retry policy")
-        self.assertEqual(r.returncode, 1, r.stdout)
-        self.assertIn("thread not opened", r.stderr)
-        self.assertIn("did not take the prompt", r.stderr)
-        self.assertFalse((base / ".pair/threads/t1").exists())
-        children = self.api(port, "GET", f"/session/{parent}/children")
-        self.assertEqual(children, [])
-        r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin",
-                          stdin="ANSWER: ping")
-        self.assertEqual(r.returncode, 1)
-        self.assertEqual(len(unread(base, "reviewer")), 1)
-
-    def test_a_server_with_the_reviewer_agent_takes_thread_and_main_prompts(self):
-        config = self.root / "opencode-reviewer.json"
+    def setUp(self):
+        super().setUp()
+        # the shared server: the CLI finds it, no address
+        del self.env["PAIR_OPENCODE_URL"]
         sys.path.insert(0, str(HERE))
         import pair
-        config.write_text(json.dumps(pair.reviewer_opencode_config("impl")))
-        port = self.serve(config)
-        base, parent = self.paired_base(port)
-        try:
-            self.check_thread_and_main_prompts(port, base, parent)
-        finally:
-            self.stop_turns(port, base, parent)
+        self.pair = pair
+        self.api = pair.OpenCodeApi("")
+        self.location = Path(os.path.realpath(self.base_dir))
 
-    def check_thread_and_main_prompts(self, port, base, parent):
-        for topic, files in (("retry", "a.go"), ("timeouts", "b.go")):
-            r = self.run_pair("thread", "open", "--base", str(base), "--topic", topic,
-                              "--files", files, "--stdin", stdin=f"DECISION: {topic}")
-            self.assertEqual(r.returncode, 0, r.stderr)
-        metas = [json.loads((base / f".pair/threads/t{n}/meta.json").read_text()) for n in (1, 2)]
-        children = {c["id"] for c in self.api(port, "GET", f"/session/{parent}/children")}
-        self.assertEqual(children, {m["reviewer_session"] for m in metas})
-        for meta in metas:
-            stored = self.api(port, "GET", f"/session/{meta['reviewer_session']}/message")
-            user = [m for m in stored if m["info"]["role"] == "user"]
-            self.assertEqual(user[0]["info"]["agent"], "review")
-            self.assertTrue(user[0]["parts"][0]["text"].startswith(f"PAIR THREAD {meta['id']}:"))
-        r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin",
-                          stdin="FYI: running the tests")
+    def session(self, session_id):
+        return self.api.request("GET", f"/api/session/{session_id}")
+
+    def drop(self, session_id):
+        """Stop a turn of a session this test made, and delete the session."""
+        for method, path in (("POST", f"/api/session/{session_id}/interrupt"),
+                             ("DELETE", f"/api/session/{session_id}")):
+            with contextlib.suppress(self.pair.PairError):
+                self.api.request(method, path)
+
+    def test_the_overlay_gives_the_task_folder_its_openai_reviewer_agent(self):
+        self.pair.write_overlay(self.base_dir, "impl", "openai")
+        self.pair.reload_location(self.api, self.location)
+        deadline = time.monotonic() + 30
+        agents = []
+        while time.monotonic() < deadline:
+            agents = self.api.request("GET", "/api/agent", directory=self.location) or []
+            if any(a.get("id") == "review" for a in agents):
+                break
+            time.sleep(0.5)
+        [review] = [a for a in agents if a.get("id") == "review"]
+        self.assertEqual(review["model"]["providerID"], "openai", review)
+        self.assertEqual(review["model"]["id"], "gpt-6.1-sol", review)
+
+    def test_opencode_args_create_an_openai_session_and_resume_it_without_a_turn(self):
+        (self.base_dir / ".task-stage").write_text(json.dumps({"stage": "impl"}))
+        r = self.run_pair("opencode-args", "--base", str(self.base_dir), "--single")
         self.assertEqual(r.returncode, 0, r.stderr)
+        session_id = r.stdout.split("--session ")[1].split()[0]
+        self.addCleanup(self.drop, session_id)
+        info = self.session(session_id)
+        self.assertEqual(info["agent"], "main")
+        self.assertEqual((info["model"]["providerID"], info["model"]["id"],
+                          info["model"].get("variant")), ("openai", "gpt-6.1-sol", "high"))
+        self.assertEqual(info["location"]["directory"], str(self.location))
+        # creating and switching start no turn
+        self.assertNotIn(session_id, self.api.request("GET", "/api/session/active") or {})
+
+    def test_a_thread_is_an_archived_top_level_session_beside_the_pair_session(self):
+        provider, _, model_id = self.MODEL.partition("/")
+        parent = self.api.request("POST", "/api/session", {
+            "agent": "main", "model": {"providerID": provider, "id": model_id},
+            "title": "pair test reviewer", "location": {"directory": str(self.location)}})["id"]
+        self.addCleanup(self.drop, parent)
+        base = make_base(self.base_dir, writer="claude", session=parent)
+        (base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
+        r = self.run_pair("thread", "open", "--base", str(base), "--topic", "retry",
+                          "--files", "a.go", "--stdin", stdin="DECISION: reply AGREE only")
+        meta_file = base / ".pair/threads/t1/meta.json"
+        if meta_file.exists():
+            self.addCleanup(self.drop, json.loads(meta_file.read_text())["reviewer_session"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        thread = json.loads(r.stdout)["reviewer_session"]
+        self.drop_turn(thread)
+        info = self.session(thread)
+        self.assertFalse(info.get("parentID"))
+        self.assertTrue(info["time"].get("archived"))
+        self.assertEqual(info["metadata"], {"pair": parent, "thread": "t1"})
+        self.assertEqual((info["agent"], info["model"]["id"]), ("main", model_id))
+        stored = self.api.request("GET", f"/api/session/{thread}/message?limit=5&type=user")
+        self.assertTrue(stored[-1]["text"].startswith("PAIR THREAD t1:"), stored)
+        # no turn of the pair session ran for the thread
+        self.assertEqual(self.api.request("GET", f"/api/session/{parent}/message?limit=5&type=user"), [])
+        r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin",
+                          stdin="QUESTION: reply OK only")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.drop_turn(parent)
+        [main] = self.api.request("GET", f"/api/session/{parent}/message?limit=5&type=user")
+        self.assertEqual(main["text"], "[pair#2 writer] QUESTION: reply OK only")
+
+    def test_a_google_session_on_gemini_carbon_answers_a_tiny_prompt(self):
+        r = self.run_pair("opencode-args", "--base", str(self.base_dir), "--single",
+                          "--provider", "google")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        session_id = r.stdout.split("--session ")[1].split()[0]
+        self.addCleanup(self.drop, session_id)
+        info = self.session(session_id)
+        self.assertEqual((info["agent"], info["model"]["providerID"], info["model"]["id"],
+                          info["model"].get("variant")),
+                         ("planning", "google-ai-plan", "gemini-4-carbon", "high"))
+        self.pair.prompt_session(session_id, "Reply with the single word OK. Use no tools.")
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            time.sleep(1)
+            if session_id not in (self.api.request("GET", "/api/session/active") or {}):
+                break
+        stored = self.api.request("GET", f"/api/session/{session_id}/message?limit=10") or []
+        self.assertTrue(any(m.get("type") == "assistant" for m in stored),
+                        [m.get("type") for m in stored])
+
+    def drop_turn(self, session_id):
+        """Interrupt the turn a delivered prompt started."""
+        self.api.request("POST", f"/api/session/{session_id}/interrupt")
 
 
 FAKE_LAUNCHER = """#!/bin/sh
@@ -2093,9 +2556,8 @@ class StageTests(PairTestCase):
                 if c["argv"][:2] == ["session", "new"]]
 
     def pair_base(self, stage="plan", writer="claude"):
-        self.stub = StubOpencode()
-        self.addCleanup(self.stub.close)
-        base = make_base(self.base_dir, writer=writer, port=self.stub.port, agterm="OLD-1",
+        self.stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer=writer, agterm="OLD-1",
                          stage=stage)
         cfg = self.cfg()
         cfg["roles"]["reviewer"].setdefault("agent", None)
@@ -2105,16 +2567,11 @@ class StageTests(PairTestCase):
             self.transcript(WRITER_ID)
         else:
             del cfg["roles"]["reviewer"]["agent"]
-            cfg["opencode"]["session"] = "ses_writer"
+            cfg["opencode"]["session"] = cfg["opencode_session"] = "ses_writer"
             cfg["claude_session"] = {"reviewer": REVIEWER_ID}
             self.transcript(REVIEWER_ID)
         cfg["launcher"] = {"script": str(self.launcher), "branch": "abc-1-thing"}
         self.write_cfg(cfg)
-        self.env["PAIR_FREE_PORT"] = str(self.stub.port)
-        future = int(time.time() * 1000) + 10 ** 9
-        self.stub.sessions = [{"id": "ses_writer" if writer == "opencode" else "ses_reviewer",
-                               "directory": str(base.resolve()),
-                               "time": {"created": future, "updated": future}}]
         reviewer = "opencode" if writer == "claude" else "claude"
         self.sessions({"id": "OLD-1", "name": "ABC-1 thing", "foreground": [writer]},
                   {"id": NEW_SID, "name": "ABC-1 thing", "foreground": [writer],
@@ -2138,16 +2595,6 @@ class StageTests(PairTestCase):
                          {"model": "openai/gpt-6.1-sol", "variant": "high"})
         self.assertEqual((pair.MODELS["plan"]["writer_agent"], pair.MODELS["impl"]["writer_agent"]),
                          ("planning", "main"))
-        plan = pair.reviewer_opencode_config("plan")["agent"]
-        impl = pair.reviewer_opencode_config("impl")["agent"]
-        self.assertEqual(list(plan), ["review"])
-        self.assertEqual((plan["review"]["model"], plan["review"]["variant"]),
-                         ("openai/gpt-6.3-astra", "medium"))
-        self.assertEqual((impl["review"]["model"], impl["review"]["variant"]),
-                         ("openai/gpt-6.1-sol", "high"))
-        for agent in (plan["review"], impl["review"]):
-            self.assertEqual((agent["mode"], agent["permission"]),
-                             ("all", {"edit": "deny", "bash": "allow"}))
 
     def test_init_writes_plan_and_a_reopen_keeps_a_recorded_impl(self):
         self.assertEqual(self.run_pair("init", "--base", str(self.base_dir), "--writer",
@@ -2169,9 +2616,8 @@ class StageTests(PairTestCase):
         self.assertEqual(self.cfg()["roles"]["reviewer"]["agent"], "review")
 
     def test_unknown_stage_becomes_plan_with_the_approval_notice(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port, stage=None)
+        self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude", stage=None)
         (base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
         hook = json.dumps({"prompt": "go on", "session_id": WRITER_ID})
         r = self.run_pair("user-prompt", "--base", str(base), "--role", "writer", stdin=hook)
@@ -2197,7 +2643,7 @@ class StageTests(PairTestCase):
         self.assertNotIn("stage_note", out)
 
     def test_session_start_after_clear_records_the_new_conversation(self):
-        base = make_base(self.base_dir, writer="opencode", port=free_port(), stage="impl")
+        base = make_base(self.base_dir, writer="opencode", stage="impl")
         r = self.run_pair("session-start", "--base", str(base), "--role", "reviewer",
                           stdin=json.dumps({"source": "clear", "session_id": REVIEWER_ID}))
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -2234,14 +2680,153 @@ class StageTests(PairTestCase):
         self.assertIn("--model claude-opus-5-5 --effort high", r.stdout)
         self.assertNotEqual(self.single()["claude_session"], sid)
 
-    def test_opencode_args_name_the_stage_agent_and_the_recorded_session(self):
+    def opencode_stub(self):
+        """An OpenCode 2 server stand-in that opencode-args reaches by PAIR_OPENCODE_URL."""
+        self.stub = self.serve_opencode()
+        return self.stub
+
+    def test_the_opencode_profile_of_each_stage_and_role(self):
+        sys.path.insert(0, str(HERE))
+        import pair
+        plan = {"providerID": "openai", "id": "gpt-6.3-astra", "variant": "medium"}
+        impl = {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"}
+        self.assertEqual(pair.profile("plan", "writer"),
+                         {"agent": "planning", "model": plan, "overlay": None})
+        self.assertEqual(pair.profile("impl", "writer"),
+                         {"agent": "main", "model": impl, "overlay": None})
+        for stage, model, spelled in (("plan", plan, "openai/gpt-6.3-astra#medium"),
+                                      ("impl", impl, "openai/gpt-6.1-sol#high")):
+            with self.subTest(stage=stage):
+                reviewer = pair.profile(stage, "reviewer")
+                self.assertEqual((reviewer["agent"], reviewer["model"]), ("review", model))
+                self.assertEqual(reviewer["overlay"], {"agents": {"review": {
+                    "description": f"Read-only reviewer in task pair mode, {stage} stage",
+                    "mode": "all", "model": spelled,
+                    "permission": {"edit": "deny", "bash": "allow"}}},
+                    "plugins": [(HERE / "pair-opencode-plugin").as_uri()]})
+
+    def test_opencode_args_create_the_session_on_the_stage_profile_then_resume_it(self):
+        stub = self.opencode_stub()
         base = str(self.base_dir)
+        r = self.run_pair("opencode-args", "--base", base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "--session ses_created1")
+        self.assertEqual(stub.api_calls(), [("POST", "/api/session", {
+            "agent": "planning",
+            "model": {"providerID": "openai", "id": "gpt-6.3-astra", "variant": "medium"},
+            "location": {"directory": os.path.realpath(self.base_dir)}})])
+        self.assertEqual(self.single()["opencode_session"], "ses_created1")
+        # the same stage resumes the recorded session as it is, once it is known to exist
         self.assertEqual(self.run_pair("opencode-args", "--base", base).stdout.strip(),
-                         "--agent planning")
+                         "--session ses_created1")
+        self.assertEqual(stub.api_calls()[1:], [("GET", "/api/session/ses_created1", None)])
+
+    def test_opencode_args_switch_a_recorded_session_to_the_new_stage(self):
+        stub = self.opencode_stub()
+        base = str(self.base_dir)
+        self.assertEqual(self.run_pair("opencode-args", "--base", base).returncode, 0)
+        rec = self.single()
+        rec["stage"] = "impl"
+        (self.base_dir / ".task-stage").write_text(json.dumps(rec))
+        r = self.run_pair("opencode-args", "--base", base)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), "--session ses_created1")
+        # a running turn would stop before the switch: this one is idle
+        self.assertEqual(stub.api_calls()[1:], [
+            ("GET", "/api/session/ses_created1", None),
+            ("GET", "/api/session/active", None),
+            ("POST", "/api/session/ses_created1/agent", {"agent": "main"}),
+            ("POST", "/api/session/ses_created1/model", {"model": {
+                "providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"}})])
+        self.assertEqual(self.run_pair("opencode-args", "--base", base).stdout.strip(),
+                         "--session ses_created1")
+        self.assertEqual(stub.calls()[3:], [])
+
+    def test_opencode_args_put_a_session_of_unknown_profile_on_the_stage(self):
+        stub = self.opencode_stub()
         (self.base_dir / ".task-stage").write_text(json.dumps(
             {"stage": "impl", "opencode_session": "ses_x"}))
-        self.assertEqual(self.run_pair("opencode-args", "--base", base).stdout.strip(),
-                         "--agent main --session ses_x")
+        r = self.run_pair("opencode-args", "--base", str(self.base_dir))
+        self.assertEqual(r.stdout.strip(), "--session ses_x", r.stderr)
+        self.assertEqual([path for _method, path, _body in stub.api_calls()],
+                         ["/api/session/ses_x", "/api/session/active",
+                          "/api/session/ses_x/agent", "/api/session/ses_x/model"])
+
+    def test_opencode_args_stop_a_running_turn_before_they_switch_its_session(self):
+        stub = self.opencode_stub()
+        (self.base_dir / ".task-stage").write_text(json.dumps(
+            {"stage": "impl", "opencode_session": "ses_x"}))
+        stub.active = {"ses_x": {"type": "running"}}
+        r = self.run_pair("opencode-args", "--base", str(self.base_dir))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual([path for _m, path, _b in stub.calls()],
+                         ["/api/session/ses_x/interrupt", "/api/session/ses_x/agent",
+                          "/api/session/ses_x/model"])
+
+    def test_opencode_args_replace_a_deleted_session_on_the_stage_profile(self):
+        stub = self.opencode_stub()
+        stub.gone.add("ses_gone")
+        (self.base_dir / ".task-stage").write_text(json.dumps(
+            {"stage": "impl", "opencode_session": "ses_gone", "opencode_profile": {
+                "agent": "main", "model": {"providerID": "openai", "id": "gpt-6.1-sol",
+                                           "variant": "high"}}}))
+        r = self.run_pair("opencode-args", "--base", str(self.base_dir))
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "--session ses_created1"), r.stderr)
+        self.assertEqual(r.stderr.strip(), "pair.py: OpenCode session ses_gone no longer exists; "
+                         "started ses_created1 on the impl main profile")
+        self.assertEqual(stub.api_calls(), [
+            ("GET", "/api/session/ses_gone", None),
+            ("POST", "/api/session", {
+                "agent": "main",
+                "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"},
+                "location": {"directory": os.path.realpath(self.base_dir)}})])
+        self.assertEqual(self.single()["opencode_session"], "ses_created1")
+
+    def test_opencode_args_create_the_session_at_the_physical_path(self):
+        stub = self.opencode_stub()
+        link = self.root / "link"
+        link.symlink_to(self.base_dir)
+        r = self.run_pair("opencode-args", "--base", str(link))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        body = stub.api_calls()[0][2]
+        self.assertEqual(body["location"], {"directory": os.path.realpath(self.base_dir)})
+        self.assertNotEqual(body["location"]["directory"], str(link))
+
+    def test_opencode_args_go_through_opencode_api_and_refuse_opencode_1(self):
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        calls = self.root / "opencode.log"
+        tool = bin_dir / "opencode"
+        tool.write_text(
+            "#!/bin/sh\n"
+            f"echo \"$*\" >> {calls}\n"
+            "case \"$1\" in\n"
+            "  --version) echo \"${FAKE_OPENCODE_VERSION:-2.5.1}\" ;;\n"
+            "  api) [ -n \"$FAKE_API_FAIL\" ] && { echo 'HTTP 401 Unauthorized' >&2; exit 1; }\n"
+            "       echo '{\"data\":{\"id\":\"ses_cli\",\"agent\":\"planning\"}}' ;;\n"
+            "esac\n")
+        tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+        self.env["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+        del self.env["PAIR_OPENCODE_URL"]
+        base = str(self.base_dir)
+        r = self.run_pair("opencode-args", "--base", base)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "--session ses_cli"), r.stderr)
+        body = json.dumps({"agent": "planning", "model": {
+            "providerID": "openai", "id": "gpt-6.3-astra", "variant": "medium"},
+            "location": {"directory": os.path.realpath(self.base_dir)}})
+        self.assertEqual(calls.read_text().splitlines(),
+                         ["--version", f"api POST /api/session -d {body}"])
+        (self.base_dir / ".task-stage").unlink()
+        self.env["FAKE_API_FAIL"] = "1"
+        r = self.run_pair("opencode-args", "--base", base)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("opencode api POST /api/session: HTTP 401 Unauthorized", r.stderr)
+        self.env["FAKE_OPENCODE_VERSION"] = "opencode 1.19.3"
+        r = self.run_pair("opencode-args", "--base", base)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("this repository needs OpenCode 2; the last OpenCode 1 state is the tag "
+                      "opencode-v1", r.stderr)
+        self.assertFalse((self.base_dir / ".task-stage").exists())
 
     def test_stage_to_the_same_stage_changes_nothing(self):
         base = self.pair_base("plan")
@@ -2293,6 +2878,23 @@ class StageTests(PairTestCase):
         self.assertIn("--launcher", r.stderr)
         self.assertEqual(self.cfg()["stage"], "plan")
 
+    def test_a_google_pair_stage_starts_the_impl_reviewer_on_gemini_neon(self):
+        self.signed_in("google-ai-plan")
+        base = self.pair_base("plan")
+        cfg = self.cfg()
+        cfg["opencode_provider"] = "google"
+        self.write_cfg(cfg)
+        r = self.stage(base, "impl")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.cfg()["opencode_provider"], "google")
+        self.assertEqual(self.stub.calls()[-2], ("POST", "/api/session", {
+            "agent": "review", "model": GOOGLE_NEON, "title": "pair reviewer",
+            "location": {"directory": os.path.realpath(base)}}))
+        self.assertEqual((base / ".pair/reviewer-start.sh").read_text(),
+                         "#!/bin/sh\nexec opencode --auto --session ses_created1\n")
+        overlay = json.loads((base / ".opencode/opencode.json").read_text())
+        self.assertEqual(overlay["agents"]["review"]["model"], "google-ai-plan/gemini-4-neon#high")
+
     def test_pair_stage_respawns_the_writer_then_launch_starts_the_reviewer(self):
         base = self.pair_base("plan")
         r = self.stage(base, "impl")
@@ -2313,12 +2915,22 @@ class StageTests(PairTestCase):
         split = argvs.index(["session", "split", "on", "--target", NEW_SID])
         self.assertLess(close, split)
         start = (base / ".pair/reviewer-start.sh").read_text()
-        self.assertIn(f"--agent review --port {self.stub.port} ", start)
+        self.assertEqual(start, "#!/bin/sh\nexec opencode --auto --session ses_created1\n")
         self.assertIn("This task was re-opened", (base / ".pair/reviewer-brief.txt").read_text())
         self.assertEqual((cfg["agterm_session"], cfg["opencode"]["session"]),
-                         (NEW_SID, "ses_reviewer"))
+                         (NEW_SID, "ses_created1"))
+        # the old reviewer turn stops first: OpenCode 2 runs the next step of a turn on a
+        # switched agent; the new session starts on the IMPL reviewer profile
+        calls = self.stub.calls()
+        self.assertEqual(calls[0], ("POST", "/api/session/ses_test/interrupt", None))
+        self.assertEqual(calls[-2], ("POST", "/api/session", {
+            "agent": "review",
+            "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"},
+            "title": "pair reviewer", "location": {"directory": os.path.realpath(base)}}))
+        overlay = json.loads((base / ".opencode/opencode.json").read_text())
+        self.assertEqual(overlay["agents"]["review"]["model"], "openai/gpt-6.1-sol#high")
 
-    def test_the_stage_agent_reaches_main_prompts_thread_children_and_flushes(self):
+    def test_the_stage_session_takes_main_prompts_and_its_threads_run_its_profile(self):
         base = self.pair_base("plan")
         self.assertEqual(self.stage(base, "impl").returncode, 0)
         self.assertEqual(self.cfg()["roles"]["reviewer"]["agent"], "review")
@@ -2330,17 +2942,31 @@ class StageTests(PairTestCase):
                           "--files", "a.go", "--stdin", stdin="DECISION: retry policy")
         self.assertEqual(r.returncode, 0, r.stderr)
         created = [body for method, path, body in self.stub.requests
-                   if (method, path) == ("POST", "/session")]
-        self.assertEqual(created[-1]["agent"], "review")
-        self.assertEqual({p.get("agent") for p in self.stub.prompts()}, {"review"})
-        self.assertEqual(len(self.stub.prompts()), 2)
+                   if (method, path) == ("POST", "/api/session")]
+        impl = {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"}
+        self.assertEqual([(c["agent"], c["model"]) for c in created],
+                         [("review", impl), ("review", impl)])
+        self.assertEqual(created[-1]["metadata"], {"pair": "ses_created1", "thread": "t1"})
+        # the brief, the main question, the thread proposal
+        self.assertEqual([path for method, path, _ in self.stub.calls() if path.endswith("/prompt")],
+                         ["/api/session/ses_created1/prompt"] * 2
+                         + ["/api/session/ses_created2/prompt"])
 
     def test_pair_stage_with_an_opencode_writer_resumes_both_on_the_stage(self):
         base = self.pair_base("plan", writer="opencode")
         r = self.stage(base, "impl")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.new_commands(), [
-            "zsh -lc 'opencode --auto --agent main --session ses_writer'"])
+            "zsh -lc 'opencode --auto --session ses_writer'"])
+        # its turn stops before the launcher switches the session, which has no recorded
+        # profile: it is put on the IMPL one
+        self.assertEqual(self.stub.api_calls(), [
+            ("POST", "/api/session/ses_writer/interrupt", None),
+            ("GET", "/api/session/ses_writer", None),
+            ("GET", "/api/session/active", None),
+            ("POST", "/api/session/ses_writer/agent", {"agent": "main"}),
+            ("POST", "/api/session/ses_writer/model", {"model": {
+                "providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"}})])
         start = (base / ".pair/reviewer-start.sh").read_text()
         self.assertIn(f"--resume {REVIEWER_ID} --model claude-opus-5-5 --effort high ", start)
         self.assertNotIn("agent", self.cfg()["roles"]["reviewer"])
@@ -2418,15 +3044,38 @@ class StageTests(PairTestCase):
         self.assertFalse((self.base_dir / ".scratch/plan-log-pending.json").exists())
         self.assertFalse((self.base_dir / "PLAN.md").exists())
 
-    def fake_opencode(self):
-        """An `opencode session list` that knows a newer session of the base."""
-        bin_dir = self.root / "bin"
-        bin_dir.mkdir(exist_ok=True)
-        tool = bin_dir / "opencode"
-        tool.write_text("#!/bin/sh\necho '[{\"id\": \"ses_latest\", \"directory\": \"'"
-                        "\"$FAKE_BASE\"'\", \"updated\": 1}]'\n")
-        tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
-        self.env["PATH"] = f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+    def latest_session(self, base):
+        """A newer session of the base on the stub server, which --resume would take."""
+        self.stub.sessions["ses_latest"] = {
+            "id": "ses_latest", "location": {"directory": os.path.realpath(base)},
+            "time": {"created": 1, "updated": 1}}
+
+    def test_resume_without_a_recorded_session_never_takes_a_pair_session(self):
+        self.opencode_stub()
+        base = make_base(self.base_dir, writer="claude", session="ses_bound")
+        here = {"directory": os.path.realpath(base)}
+        (base / ".pair/threads/t1").mkdir(parents=True)
+        (base / ".pair/threads/t1/meta.json").write_text(json.dumps({
+            "id": "t1", "topic": "retry", "files": ["a.go"], "status": "closed",
+            "reviewer_session": "ses_thread_closed", "pair_session": "ses_bound",
+            "created_ms": 1}))
+        for n, (sid, extra) in enumerate((
+                ("ses_writer", {}),
+                ("ses_bound", {}),
+                ("ses_thread_closed", {}),
+                ("ses_reviewer", {"title": "pair reviewer"}),
+                ("ses_thread", {"title": "pair t2: x", "metadata": {"pair": "ses_old", "thread": "t2"}}),
+                ("ses_archived", {"time": {"updated": 70, "archived": 71}}),
+                ("ses_child", {"parentID": "ses_writer"}),
+                ("ses_elsewhere", {"location": {"directory": "/elsewhere"}})), start=1):
+            self.stub.sessions[sid] = {"id": sid, "location": here,
+                                       "time": {"updated": n * 10}, **extra}
+        (base / ".task-stage").write_text("{}")
+        r = self.run_pair("opencode-args", "--base", str(base), "--single", "--resume")
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "--session ses_writer"), r.stderr)
+        query = next(path for method, path, _ in self.stub.requests if path.startswith("/api/session?"))
+        self.assertIn("archived=false", query)
+        self.assertIn("parentID=null", query)
 
     def test_stage_no_longer_takes_fresh(self):
         base = self.pair_base("plan")
@@ -2469,13 +3118,16 @@ class StageTests(PairTestCase):
                 self.assertIn(pair.FRESH_CATCH_UPS[purpose], brief)
                 self.assertNotIn("This task was re-opened", brief)
                 # finish restarts the writer only: the reviewer resumes its conversation,
-                # and gets its brief over HTTP because opencode drops --prompt on --session
+                # and gets its brief as a prompt through the server
                 resumed = then == "finish"
                 self.assertEqual((cfg["agterm_session"], cfg["opencode"]["session"]),
-                                 (NEW_SID, "ses_test" if resumed else "ses_reviewer"))
+                                 (NEW_SID, "ses_test" if resumed else "ses_created1"))
+                self.assertEqual(self.stub.created, 0 if resumed else 1)
+                session = "ses_test" if resumed else "ses_created1"
+                self.assertEqual(self.stub.prompts(), [{"text": brief}])
+                self.assertEqual(self.stub.calls()[-1][1], f"/api/session/{session}/prompt")
                 start = (base / ".pair/reviewer-start.sh").read_text()
-                self.assertEqual("--session ses_test" in start, resumed)
-                self.assertEqual("--prompt" in start, not resumed)
+                self.assertEqual(start, f"#!/bin/sh\nexec opencode --auto --session {session}\n")
                 self.assertNotIn("reviewer_resume", cfg)
 
     def test_fresh_prompts_name_the_purpose_and_the_decisions_log_of_the_mode(self):
@@ -2532,18 +3184,21 @@ class StageTests(PairTestCase):
         cfg = self.cfg()
         cfg["opencode_session"] = "ses_writer"
         self.write_cfg(cfg)
-        self.fake_opencode()
-        # the fake is live: without a recorded session --resume takes the newest one
+        self.latest_session(base)
+        # the server is live: without a recorded session --resume takes the newest one
         (base / ".task-stage").write_text("{}")
         self.assertEqual(self.run_pair("opencode-args", "--base", str(base), "--single",
                                        "--resume").stdout.strip(),
-                         "--agent planning --session ses_latest")
-        self.stub.sessions[0]["id"] = "ses_fresh"
+                         "--session ses_latest")
         r = self.fresh(base, "--then", "impl")
         self.assertEqual(r.returncode, 0, r.stderr)
         prompt = pair.FRESH_PROMPTS["impl"].format(decisions=".pair/decisions.md", stage="IMPL")
         self.assertEqual(self.new_commands(), [
-            f"zsh -lc 'opencode --auto --agent main \"{prompt}\"'"])
+            f"zsh -lc 'opencode --auto --session ses_created1 \"{prompt}\"'"])
+        self.assertEqual(self.stub.api_calls()[-1], ("POST", "/api/session", {
+            "agent": "main",
+            "model": {"providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"},
+            "location": {"directory": os.path.realpath(base)}}))
         cfg = self.cfg()
         sid = cfg["claude_session"]["reviewer"]
         self.assertNotEqual(sid, REVIEWER_ID)
@@ -2553,12 +3208,13 @@ class StageTests(PairTestCase):
         # the router hooks skip it, and the reviewer pair hook never forwards it
         self.assertTrue(pair.FRESH_PROMPT_RE.match(first), first)
         self.assertIn(pair.FRESH_CATCH_UPS["impl"], (base / ".pair/reviewer-brief.txt").read_text())
-        self.assertEqual((cfg["stage"], cfg["opencode_session"]), ("impl", "ses_fresh"))
+        # the pair binds the session the pane runs, the one opencode-args created
+        self.assertEqual((cfg["stage"], cfg["opencode_session"], cfg["opencode"]["session"]),
+                         ("impl", "ses_created1", "ses_created1"))
         self.assertNotIn("fresh", cfg)
 
     def test_a_later_stage_resumes_the_new_conversations_of_an_opencode_writer(self):
         base = self.pair_base("plan", writer="opencode")
-        self.stub.sessions[0]["id"] = "ses_fresh"
         self.assertEqual(self.fresh(base).returncode, 0)
         sid = self.cfg()["claude_session"]["reviewer"]
         self.transcript(sid)
@@ -2567,7 +3223,7 @@ class StageTests(PairTestCase):
                        "splitForeground": ["claude"]})
         self.assertEqual(self.stage(base, "impl").returncode, 0)
         self.assertEqual(self.new_commands()[-1],
-                         "zsh -lc 'opencode --auto --agent main --session ses_fresh'")
+                         "zsh -lc 'opencode --auto --session ses_created1'")
         self.assertIn(f"--resume {sid} --model claude-opus-5-5 --effort high ",
                       (base / ".pair/reviewer-start.sh").read_text())
 
@@ -2660,24 +3316,34 @@ class StageTests(PairTestCase):
         self.assertNotIn("--settings", self.new_commands()[0])
         self.assertFalse((self.base_dir / ".task-fresh").exists())
 
-    def test_fresh_of_a_single_opencode_session_keeps_the_stage_and_takes_no_session(self):
+    def test_fresh_of_a_single_opencode_session_keeps_the_stage_and_starts_a_new_session(self):
         sys.path.insert(0, str(HERE))
         import pair
         (self.base_dir / ".task-stage").write_text(json.dumps({
             "stage": "plan", "opencode_session": "ses_old",
             "launcher": {"script": str(self.launcher), "branch": "abc-1-thing"}}))
         self.env["AGTERM_SESSION_ID"] = "OLD-1"
-        self.fake_opencode()
+        self.opencode_stub()
+        self.latest_session(self.base_dir)
         self.sessions({"id": "OLD-1", "name": "ABC-1 thing", "foreground": ["opencode"]})
         r = self.fresh(self.base_dir)
         self.assertEqual(r.returncode, 0, r.stderr)
         prompt = pair.FRESH_PROMPTS["continue"].format(decisions=".task-decisions.md", stage="PLAN")
         self.assertEqual(self.new_commands(), [
-            f"zsh -lc 'opencode --auto --agent planning \"{prompt}\"'"])
+            f"zsh -lc 'opencode --auto --session ses_created1 \"{prompt}\"'"])
+        # the old turn runs on the shared server without its pane: it stops first
+        self.assertEqual(self.stub.api_calls(), [
+            ("POST", "/api/session/ses_old/interrupt", None),
+            ("POST", "/api/session", {
+                "agent": "planning",
+                "model": {"providerID": "openai", "id": "gpt-6.3-astra", "variant": "medium"},
+                "location": {"directory": os.path.realpath(self.base_dir)}})])
         rec = self.single()
         self.assertEqual(rec["stage"], "plan")
-        self.assertNotIn("opencode_session", rec)
+        # never ses_old, never the newest session of the base (ses_latest)
+        self.assertEqual(rec["opencode_session"], "ses_created1")
         self.assertNotIn("fresh", rec)
+        self.assertNotIn("fresh_from", rec)
 
     def test_fresh_of_a_single_session_beside_a_pair_leaves_the_pair_alone(self):
         sys.path.insert(0, str(HERE))
@@ -2953,23 +3619,27 @@ class StageTests(PairTestCase):
         self.assertIn("pending", bus_state(base))
         r = self.fresh(base, "--then", "impl")
         self.assertEqual(r.returncode, 0, r.stderr)
-        # launch flushes an unread OpenCode backlog: nothing was left to flush
-        self.assertEqual(self.stub.prompts(), [])
+        # launch flushes an unread OpenCode backlog after the brief: nothing was left
+        self.assertEqual(self.stub.prompts(),
+                         [{"text": (base / ".pair/reviewer-brief.txt").read_text()}])
         for role in ("writer", "reviewer"):
             self.assertEqual(unread(base, role), [])
         self.assertEqual(held(base, "reviewer"), [])
         self.assertNotIn("pending", bus_state(base))
         self.assertEqual([m["b"] for m in journal(base)], ["old", "QUESTION: old"])
 
-    def test_reviewer_process_is_recognised_with_either_stage_agent(self):
+    def test_the_reviewer_process_is_the_terminal_of_its_session(self):
         sys.path.insert(0, str(HERE))
         import pair
-        cfg = {"roles": {"reviewer": {"kind": "opencode"}}, "opencode": {"port": 4100}}
-        for agent in ("review", "review"):
-            self.assertTrue(pair.is_reviewer_process(
-                self.base_dir, cfg, f"opencode --auto --agent {agent} --port 4100 --prompt x"))
-        self.assertFalse(pair.is_reviewer_process(
-            self.base_dir, cfg, "opencode --auto --agent task --port 4100"))
+        cfg = {"roles": {"reviewer": {"kind": "opencode"}}, "opencode": {"session": "ses_r"}}
+        self.assertTrue(pair.is_reviewer_process(
+            self.base_dir, cfg, "opencode --auto --session ses_r --prompt x"))
+        self.assertTrue(pair.is_reviewer_process(self.base_dir, cfg, "opencode --auto --session ses_r"))
+        for command in ("opencode --auto --session ses_other", "tail --session ses_r",
+                        "opencode --auto --session ses_r2"):
+            self.assertFalse(pair.is_reviewer_process(self.base_dir, cfg, command), command)
+        cfg["opencode"]["session"] = None
+        self.assertFalse(pair.is_reviewer_process(self.base_dir, cfg, "opencode --auto"))
 
     def test_claude_reviewer_launch_and_restart_use_the_stage_flags(self):
         base = self.pair_base("plan", writer="opencode")
@@ -3031,21 +3701,19 @@ class HeldFyiTests(PairTestCase):
         self.assertEqual(held(base, "reviewer"), [])
 
     def test_a_full_batch_goes_to_opencode_as_one_prompt(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port)
+        stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
         self.env["PAIR_FYI_BATCH"] = "2"
         self.assertEqual(self.send(base, "reviewer", "FYI: a").returncode, 0)
         self.assertEqual(stub.prompts(), [])
         r = self.send(base, "reviewer", "FYI: b")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([p["parts"][0]["text"] for p in stub.prompts()],
+        self.assertEqual([p["text"] for p in stub.prompts()],
                          ["[pair#1 writer] FYI: a\nFYI: b"])
 
     def test_idle_releases_the_held_fyis_and_a_user_message_does_not(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port)
+        stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
         self.send(base, "reviewer", "FYI: before the user")
         r = self.run_pair("user-prompt", "--base", str(base), "--role", "writer",
                           stdin=json.dumps({"prompt": "go on"}))
@@ -3054,18 +3722,17 @@ class HeldFyiTests(PairTestCase):
         self.send(base, "reviewer", "FYI: last one")
         r = self.run_pair("idle", "--base", str(base), "--role", "writer")
         self.assertEqual(r.returncode, 0, r.stderr)
-        text = stub.prompts()[-1]["parts"][0]["text"]
+        text = stub.prompts()[-1]["text"]
         self.assertIn("FYI: before the user", text)
         self.assertIn("FYI: last one", text)
 
     def test_flush_releases_the_held_fyis(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port)
+        stub = self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
         self.send(base, "reviewer", "FYI: pending")
         r = self.run_pair("flush", "--base", str(base), "--to", "reviewer")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual([p["parts"][0]["text"] for p in stub.prompts()],
+        self.assertEqual([p["text"] for p in stub.prompts()],
                          ["[pair#1 writer] FYI: pending"])
 
 
@@ -3129,9 +3796,8 @@ class EditGuardTests(PairTestCase):
 
 class DecisionLogTests(PairTestCase):
     def test_settled_threads_and_main_channel_decisions_go_to_one_log(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port)
+        self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude")
         r = self.run_pair("thread", "open", "--base", str(base), "--topic", "retry",
                           "--files", "a.go", "--stdin", stdin="DECISION: retry policy")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -3265,9 +3931,8 @@ class PlanLogTests(PairTestCase):
         self.assertEqual((self.base_dir / "PLAN.md").read_text(), text)
 
     def test_a_pair_decision_on_plan_stays_out_of_plan_md(self):
-        stub = StubOpencode()
-        self.addCleanup(stub.close)
-        base = make_base(self.base_dir, writer="claude", port=stub.port, stage="plan")
+        self.serve_opencode()
+        base = make_base(self.base_dir, writer="claude", stage="plan")
         self.plan()
         r = self.run_pair("decided", "--base", str(base), "--topic", "cache key", "--stdin",
                           stdin="- decided: key on tenant and id\n- done: not done yet")
@@ -3321,9 +3986,8 @@ class LandedTests(PairTestCase):
 
     def setUp(self):
         super().setUp()
-        self.stub = StubOpencode()
-        self.addCleanup(self.stub.close)
-        self.base = make_base(self.base_dir, writer="claude", port=self.stub.port)
+        self.stub = self.serve_opencode()
+        self.base = make_base(self.base_dir, writer="claude")
         (self.base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
 
     def edit(self, path, tool="Edit", **extra):
@@ -3371,7 +4035,7 @@ class LandedTests(PairTestCase):
         self.assertTrue(json.loads(r.stdout)["held"])
         self.edit(self.base / "svc/a.go")
         self.edit(self.base / "svc/b.go")
-        self.assertEqual([p["parts"][0]["text"] for p in self.stub.prompts()],
+        self.assertEqual([p["text"] for p in self.stub.prompts()],
                          ["[pair#1 writer] FYI: tests pass\nLANDED: svc/a.go, svc/b.go"])
 
     def test_the_hook_that_delivers_a_full_batch_keeps_its_stdout_empty(self):
@@ -3386,9 +4050,8 @@ class PendingTests(PairTestCase):
 
     def setUp(self):
         super().setUp()
-        self.stub = StubOpencode()
-        self.addCleanup(self.stub.close)
-        self.base = make_base(self.base_dir, writer="claude", port=self.stub.port)
+        self.stub = self.serve_opencode()
+        self.base = make_base(self.base_dir, writer="claude")
         (self.base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
 
     def send(self, to, body):
@@ -3433,9 +4096,8 @@ class ReviewerHealthTests(PairTestCase):
 
     def setUp(self):
         super().setUp()
-        self.stub = StubOpencode()
-        self.addCleanup(self.stub.close)
-        self.base = make_base(self.base_dir, writer="claude", port=self.stub.port)
+        self.stub = self.serve_opencode()
+        self.base = make_base(self.base_dir, writer="claude")
         self.env["PAIR_IDLE_GRACE_SECONDS"] = "0.2"
 
     def ask(self, body="QUESTION: retry 3 or 5 times?"):
@@ -3452,7 +4114,7 @@ class ReviewerHealthTests(PairTestCase):
 
     def idle_note(self):
         proc = self.writer_wait()
-        self.stub.push_event(sse("session.idle", "ses_test"))
+        self.stub.push_event(sse("session.execution.succeeded", "ses_test"))
         out, _ = proc.communicate(timeout=15)
         self.assertEqual(proc.returncode, 0, out)
         return out
@@ -3474,16 +4136,16 @@ class ReviewerHealthTests(PairTestCase):
 
     def test_an_idle_reviewer_with_nothing_pending_writes_no_note(self):
         proc = self.writer_wait(timeout="2")
-        self.stub.push_event(sse("session.idle", "ses_test"))
+        self.stub.push_event(sse("session.execution.succeeded", "ses_test"))
         proc.communicate(timeout=15)
         self.assertEqual(proc.returncode, 4)
         self.assertEqual(journal(self.base), [])
 
     def test_a_busy_reviewer_gets_no_idle_note(self):
         self.ask()
-        self.stub.status = {"ses_test": {"type": "busy"}}
+        self.stub.active = {"ses_test": {"type": "running"}}
         proc = self.writer_wait(timeout="2")
-        self.stub.push_event(sse("session.idle", "ses_test"))
+        self.stub.push_event(sse("session.execution.succeeded", "ses_test"))
         proc.communicate(timeout=15)
         self.assertEqual(proc.returncode, 4)
         self.assertEqual([r["from"] for r in journal(self.base)], ["writer"])
@@ -3491,13 +4153,61 @@ class ReviewerHealthTests(PairTestCase):
     def test_a_failed_reviewer_session_wakes_the_writer_with_an_error_note(self):
         self.ask()
         proc = self.writer_wait()
-        self.stub.push_event(sse("session.error", "ses_test",
-                                 error={"name": "ProviderAuthError", "data": {"message": "bad key"}}))
+        self.stub.push_event(sse("session.execution.failed", "ses_test",
+                                 error={"type": "provider.auth", "message": "bad key"}))
         out, _ = proc.communicate(timeout=15)
         self.assertEqual(proc.returncode, 0, out)
-        self.assertIn("[pair#2 pair] ERROR: the reviewer session failed (ProviderAuthError: "
+        self.assertIn("[pair#2 pair] ERROR: the reviewer session failed (provider.auth: "
                       "bad key). Run python3 ", out)
         self.assertIn("restart-reviewer", out)
+
+
+FAKE_OPENCODE_EVENTS = """#!/bin/sh
+case "$1 $2 $3" in
+  "--version  ") echo 2.5.1 ;;
+  "api POST /api/session/ses_test/prompt") echo '{"data":{"id":"msg_1","type":"user"}}' ;;
+  "api GET /api/event")
+    echo $$ > "$FAKE_EVENT_PID"
+    printf 'data: {"type":"server.connected","data":{}}\\n\\n'
+    printf ': heartbeat\\n\\n'
+    printf 'data: {"type":"session.execution.failed","data":{"sessionID":"ses_test","error":{"type":"provider.auth","message":"bad key"}}}\\n\\n'
+    exec sleep 60 ;;
+  *) echo '{"data":{}}' ;;
+esac
+"""
+
+
+class EventChildTests(PairTestCase):
+    """The event stream of the shared server comes from an `opencode api` child."""
+
+    def test_the_waiter_reads_the_cli_stream_and_kills_its_child_on_exit(self):
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        tool = bin_dir / "opencode"
+        tool.write_text(FAKE_OPENCODE_EVENTS)
+        tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+        pid_file = self.root / "event.pid"
+        self.env.update(PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                        FAKE_EVENT_PID=str(pid_file))
+        del self.env["PAIR_OPENCODE_URL"]
+        base = make_base(self.base_dir, writer="claude")
+        r = self.run_pair("send", "--base", str(base), "--to", "reviewer", "--stdin",
+                          stdin="QUESTION: 3 or 5?")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.run_pair("wait", "--base", str(base), "--role", "writer", "--timeout", "10")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("ERROR: the reviewer session failed (provider.auth: bad key)", r.stdout)
+        child = int(pid_file.read_text())
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(child, 9)
+            self.fail("the event stream child outlived the waiter")
 
 
 class MigrationTests(PairTestCase):
@@ -3510,7 +4220,7 @@ class MigrationTests(PairTestCase):
         return path
 
     def test_old_inbox_held_and_thread_files_move_into_the_journal_without_labels(self):
-        make_base(self.base_dir, writer="claude", port=free_port())
+        make_base(self.base_dir, writer="claude")
         (self.base_dir / ".pair/threads/t1").mkdir(parents=True)
         (self.base_dir / ".pair/threads/t1/meta.json").write_text(json.dumps({
             "id": "t1", "topic": "retry", "files": ["a.go"], "status": "open",
@@ -3565,3 +4275,142 @@ class LogTests(PairTestCase):
         self.assertEqual(self.printed("--ch", "main", "--last", "1"), "[pair#3 reviewer] COUNTER: 5 times\n")
         self.assertEqual(self.printed("--last", "2"), "[pair#2 writer t1] DECISION: cache key\n"
                                                   "[pair#3 reviewer] COUNTER: 5 times\n")
+
+
+OPENCODE_V2 = HERE / "testdata" / "opencode-v2"
+TURN_END_EVENTS = {
+    "turn-succeeded-subagent.sse": "session.execution.succeeded",
+    "turn-failed-quota.sse": "session.execution.failed",
+    "turn-interrupted.sse": "session.execution.interrupted",
+}
+
+
+def sse_events(path):
+    events = []
+    for block in path.read_text(encoding="utf-8").split("\n\n"):
+        if block.startswith("data: "):
+            events.append(json.loads(block[len("data: "):]))
+    return events
+
+
+class OpenCodeV2Fixtures(unittest.TestCase):
+    def test_every_json_fixture_parses(self):
+        files = sorted(OPENCODE_V2.glob("*/*.json"))
+        self.assertGreater(len(files), 0)
+        for path in files:
+            with self.subTest(path.name):
+                self.assertTrue(json.loads(path.read_text(encoding="utf-8")))
+
+    def test_every_stream_block_is_a_typed_event_or_a_comment(self):
+        for path in sorted(OPENCODE_V2.glob("events/*.sse")):
+            with self.subTest(path.name):
+                blocks = [b for b in path.read_text(encoding="utf-8").split("\n\n") if b]
+                self.assertTrue(all(b.startswith(("data: ", ": ")) for b in blocks))
+                self.assertTrue(all(e["id"] and e["type"] for e in sse_events(path)))
+
+    def test_each_recorded_turn_ends_with_its_execution_event(self):
+        for name, end in TURN_END_EVENTS.items():
+            with self.subTest(name):
+                types = [e["type"] for e in sse_events(OPENCODE_V2 / "events" / name)]
+                execution = [t for t in types if t.startswith("session.execution.")]
+                self.assertEqual(execution[0], "session.execution.started")
+                self.assertEqual(execution[-1], end)
+                self.assertNotIn("session.idle", types)
+
+    def test_the_contract_names_only_tools_the_recorded_registry_has(self):
+        contract = (HERE.parents[2] / "harness" / "opencode" / "opencode.md").read_text(encoding="utf-8")
+        flagged = {"cancel", "todowrite"}
+        # The registry sentence: from "Its tool registry" to the first blank line.
+        registry = re.search(r"Its tool registry.*?\n\n", contract, re.S).group(0)
+        listed = set(re.findall(r"`([a-z_]+)`", registry.split("`cancel` and")[0].split("is:", 1)[1]))
+        # Tool calls written as `name({ ... })` anywhere in the contract.
+        called = set(re.findall(r"`([a-z_]+)\(\{", contract))
+        readme = (OPENCODE_V2 / "README.md").read_text(encoding="utf-8")
+        seen = re.search(r"Tools the model saw.*?\n\n", readme, re.S).group(0)
+        recorded = set(re.findall(r"\b([a-z]+)\b", seen.split("`task-planner`:", 1)[1].split(". `explore`", 1)[0]))
+        self.assertIn("subagent", recorded)
+        export = json.loads((OPENCODE_V2 / "export" / "subagent-parent.json").read_text(encoding="utf-8"))
+        exported = {i["name"] for m in export["messages"] for i in m.get("content", []) if i.get("type") == "tool"}
+        self.assertTrue(exported <= recorded, exported - recorded)
+        self.assertEqual(sorted(listed - recorded), [])
+        self.assertEqual(sorted(called - recorded - flagged), [])
+        for name in flagged:
+            with self.subTest(name):
+                self.assertNotIn(name, recorded)
+                paragraphs = [p for p in contract.split("\n\n") if f"`{name}`" in p]
+                self.assertTrue(paragraphs)
+                self.assertTrue(all("flag" in p for p in paragraphs), paragraphs)
+
+    def test_every_backticked_word_in_the_contract_is_a_recorded_tool_or_a_known_non_tool(self):
+        contract = (HERE.parents[2] / "harness" / "opencode" / "opencode.md").read_text(encoding="utf-8")
+        readme = (OPENCODE_V2 / "README.md").read_text(encoding="utf-8")
+        seen = re.search(r"Tools the model saw.*?\n\n", readme, re.S).group(0)
+        recorded = set(re.findall(r"\b([a-z]+)\b", seen.split("`task-planner`:", 1)[1].split(". `explore`", 1)[0]))
+        flagged = {"cancel", "todowrite"}
+        # Backticked words that name an agent, a parameter, a flag, an event state or a value, not a tool.
+        non_tools = {
+            "sessionID", "planning", "main", "runner", "general", "medium", "high", "full_codemode", "todo",
+            "timeout", "model", "agent", "instructions", "permission", "interrupted", "failed",
+            "quality", "security", "testing", "documentation", "implementation", "simplification",
+            "browser_tabs", "browser_navigate", "sleep",
+        }
+        v1_tools = {"bash", "task", "task_id", "list", "todoread", "background_shell",
+                    "background_shell_stop"}
+        patch_model_families = {"patch"}
+        non_patch_model_families = {"edit", "write"}
+        words = set(re.findall(r"`([a-z_]+)`", contract))
+        self.assertEqual(sorted(words & v1_tools), [])
+        self.assertTrue(patch_model_families | non_patch_model_families >= {"patch", "edit", "write"})
+        self.assertEqual(sorted(words - recorded - flagged - patch_model_families - non_tools), [])
+
+    def test_the_subagent_export_holds_the_call_the_follow_up_and_the_notices(self):
+        export = json.loads((OPENCODE_V2 / "export" / "subagent-parent.json").read_text(encoding="utf-8"))
+        calls = [item for m in export["messages"] for item in m.get("content", [])
+                 if item.get("type") == "tool" and item["name"] == "subagent"]
+        notices = [m["text"] for m in export["messages"] if m["type"] == "synthetic"]
+        self.assertEqual(len(calls), 2)
+        self.assertNotIn("sessionID", calls[0]["state"]["input"])
+        self.assertEqual(calls[1]["state"]["input"]["sessionID"], calls[0]["state"]["metadata"]["sessionID"])
+        self.assertEqual(len(notices), 2)
+        self.assertTrue(all(n.startswith('<background-result kind="subagent"') for n in notices))
+
+
+class DiscussOpenCodeTests(unittest.TestCase):
+    """`task discuss` reads the main OpenCode 2 conversation from `opencode session export`."""
+
+    def setUp(self):
+        sys.path.insert(0, str(HERE))
+        import discuss
+        self.discuss = discuss
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def fake_opencode(self, script):
+        tool = self.root / "opencode"
+        tool.write_text("#!/bin/sh\n" + script)
+        tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+        path = f"{self.root}{os.pathsep}{os.environ['PATH']}"
+        patcher = unittest.mock.patch.dict(os.environ, {"PATH": path})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_an_export_turns_into_the_user_and_assistant_texts(self):
+        export = OPENCODE_V2 / "export" / "subagent-parent.json"
+        self.fake_opencode(f'echo "$*" > {self.root}/argv\ncat {export}\n')
+        chat = self.discuss.opencode_messages("ses_parent")
+        self.assertEqual((self.root / "argv").read_text().strip(), "session export ses_parent")
+        self.assertEqual([role for role, _text in chat],
+                         ["user", "assistant", "assistant", "user", "assistant", "assistant"])
+        self.assertTrue(chat[0][1].startswith("Call the subagent tool once: agent explore"))
+        self.assertTrue(chat[1][1].endswith("Launched the `explore` subagent in the background."))
+        self.assertEqual((chat[2][1], chat[5][1]), ("done", "done"))
+        # subagent notices, idle markers, reasoning and tool calls are not chat
+        self.assertFalse(any("background-result" in text for _role, text in chat))
+
+    def test_a_failed_export_names_the_command_and_its_error(self):
+        self.fake_opencode("echo 'Session not found: ses_gone' >&2\nexit 1\n")
+        with self.assertRaises(self.discuss.DiscussError) as caught:
+            self.discuss.opencode_messages("ses_gone")
+        self.assertEqual(str(caught.exception),
+                         "opencode session export ses_gone: Session not found: ses_gone")

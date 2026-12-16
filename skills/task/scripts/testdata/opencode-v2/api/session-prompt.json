@@ -1,0 +1,14 @@
+{
+  "data": {
+    "id": "msg_27e3e40610016m6bn8lPbq2Yzo",
+    "sessionID": "ses_d81c1bfe1ffethUcgKsxzrr0Ne",
+    "time": {
+      "created": 1797414338658
+    },
+    "type": "user",
+    "payload": {
+      "text": "hello"
+    },
+    "delivery": "steer"
+  }
+}

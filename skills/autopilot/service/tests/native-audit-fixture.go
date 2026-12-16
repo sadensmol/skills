@@ -18,7 +18,6 @@ import (
 )
 
 type NativeAuditFixture struct {
-	Background bool
 	Activity transcript.Activity
 	Run domain.Run
 	DB *sql.DB
@@ -36,39 +35,20 @@ type NativeAuditFixtureData struct {
 func NewNativeAuditFixture(t *testing.T, d NativeAuditFixtureData) NativeAuditFixture {
 	t.Helper()
 	root := t.TempDir()
-	f := NativeAuditFixture{Run: domain.Run{WorktreeBase: d.Base}, Background:d.Harness=="opencode-background"}
+	f := NativeAuditFixture{Run: domain.Run{WorktreeBase: d.Base}}
 	roles := []string{"autopilot-qa", "autopilot-reviewer"}
-	if d.Harness == "opencode" || d.Harness == "opencode-background" {
-		f.Activity.OpenCodeDB = filepath.Join(root, "native.db")
+	if d.Harness == "opencode" {
+		f.Activity.OpenCodeDB = NewOpenCodeV2Store(t)
 		db, err := sql.Open("sqlite", f.Activity.OpenCodeDB)
 		require.NoError(t, err)
 		f.DB = db
 		t.Cleanup(func() { require.NoError(t, db.Close()) })
-		_, err = db.Exec(`create table session(id text primary key, directory text, parent_id text, agent text, time_archived integer, time_created integer);
-			create table message(id text primary key, session_id text, time_created integer, data text);
-			create table part(id text primary key, message_id text, session_id text, time_created integer, data text);`)
-		require.NoError(t, err)
-		_, err = db.Exec(`insert into session values ('coordinator', ?, null, 'main', null, 1)`, d.Base)
-		require.NoError(t, err)
-		_, err = db.Exec(`insert into message values ('parent-message','coordinator',1,'{"role":"assistant","agent":"main","finish":"tool-calls","time":{"created":1,"completed":41}}')`)
-		require.NoError(t, err)
+		AddOpenCodeV2Session(t, db, OpenCodeV2Session{ID:"coordinator", Directory:d.Base, Agent:"main", Created:1})
+		AddOpenCodeV2Message(t, db, OpenCodeV2Message{ID:"parent-message", Session:"coordinator", Type:"assistant", Created:9, Data:map[string]any{"agent":"main", "finish":"tool-calls", "time":map[string]any{"created":9, "completed":51}}})
 		for i, role := range roles {
-			hash := fmt.Sprintf("%x", sha256.Sum256([]byte(d.Bodies[i])))
-			marker := fmt.Sprintf("fixture-audit equivalent %s", hash)
 			child := fmt.Sprintf("child-%d", i)
-			_, err = db.Exec(`insert into session values (?, ?, 'coordinator', ?, null, 2)`, child, d.Base, role)
-			require.NoError(t, err)
-			call := fmt.Sprintf(`{"type":"tool","tool":"task","state":{"status":"completed","input":{"subagent_type":%q},"metadata":{"parentSessionId":"coordinator","sessionId":%q},"output":%q,"time":{"start":10,"end":40}}}`, role, child, fmt.Sprintf("<task id=\"%s\" state=\"completed\">\n<task_result>%s</task_result>\n</task>", child, marker))
-			_, err = db.Exec(`insert into part values (?, 'parent-message', 'coordinator', 2, ?)`, fmt.Sprintf("call-%d", i), call)
-			require.NoError(t, err)
-			message := fmt.Sprintf(`{"role":"assistant","agent":%q,"finish":"stop","time":{"completed":30}}`, role)
-			_, err = db.Exec(`insert into message values (?, ?, 30, ?)`, fmt.Sprintf("final-%d", i), child, message)
-			require.NoError(t, err)
-			write := fmt.Sprintf(`{"type":"tool","tool":"write","state":{"status":"completed","input":{"filePath":%q,"content":%q},"time":{"start":20,"end":25}}}`, d.Reports[i], d.Bodies[i])
-			_, err = db.Exec(`insert into part values (?, 'write-message', ?, 20, ?)`, fmt.Sprintf("write-%d", i), child, write)
-			require.NoError(t, err)
-			_, err = db.Exec(`insert into part values (?, ?, ?, 30, ?)`, fmt.Sprintf("text-%d", i), fmt.Sprintf("final-%d", i), child, fmt.Sprintf(`{"type":"text","text":%q}`, marker))
-			require.NoError(t, err)
+			AddOpenCodeV2Session(t, db, OpenCodeV2Session{ID:child, Parent:"coordinator", Directory:d.Base, Agent:role, Created:11})
+			addOpenCodeMission(t, db, openCodeMissionData{Key:fmt.Sprintf("%d", i), Call:fmt.Sprintf("call-%d", i), Final:fmt.Sprintf("final-%d", i), Launch:"parent-message", Ordinal:i, Role:role, Child:child, Report:d.Reports[i], Body:d.Bodies[i], Verdict:fmt.Sprintf("fixture-audit equivalent %x", sha256.Sum256([]byte(d.Bodies[i]))), Start:10})
 		}
 		return f
 	}
@@ -131,53 +111,15 @@ type NativeMissionData struct {
 
 func (f NativeAuditFixture) Continue(t *testing.T, d NativeMissionData) {
 	t.Helper()
-	d.Background = d.Background || f.Background
 	require.NoError(t, os.WriteFile(d.Report, []byte(d.Body), 0o600))
 	role := []string{"autopilot-qa", "autopilot-reviewer"}[d.Role]
 	child := fmt.Sprintf("child-%d", d.Role)
 	id := fmt.Sprintf("continuation-%d-%d", d.Role, d.Start.UnixMilli())
 	if f.DB != nil {
-		description := "Independent fixture role mission"
-		input := map[string]any{"subagent_type":role, "task_id":child, "description":description}
-		metadata := map[string]any{"parentSessionId":"coordinator", "sessionId":child}
-		output := fmt.Sprintf("<task id=\"%s\" state=\"completed\">\n<task_result>%s</task_result>\n</task>", child, d.Final)
-		writeStart, writeEnd, completed := 20*time.Millisecond, 25*time.Millisecond, 30*time.Millisecond
-		if d.Background {
-			input["background"], metadata["background"], metadata["jobId"] = true, true, child
-			output = fmt.Sprintf("<task id=\"%s\" state=\"running\">\n<summary>Background task started: %s</summary>\n<task_result>Continue other work; completion will arrive later.</task_result>\n</task>", child, description)
-			writeStart, writeEnd, completed = 200*time.Millisecond, 210*time.Millisecond, 250*time.Millisecond
-		}
-		call := map[string]any{"type":"tool", "tool":"task", "state":map[string]any{"status":"completed", "input":input, "metadata":metadata, "output":output, "time":map[string]any{"start":d.Start.UnixMilli(), "end":d.Start.Add(40*time.Millisecond).UnixMilli()}}}
-		body, err := json.Marshal(call)
-		require.NoError(t, err)
-		_, err = f.DB.Exec(`INSERT INTO part VALUES (?, ?, 'coordinator', ?, ?)`, id, fmt.Sprintf("invoke-%s", id), d.Start.UnixMilli(), string(body))
-		require.NoError(t, err)
-		body, err = json.Marshal(map[string]any{"role":"assistant", "agent":"main", "finish":"tool-calls", "time":map[string]any{"created":d.Start.Add(-time.Millisecond).UnixMilli(), "completed":d.Start.Add(41*time.Millisecond).UnixMilli()}})
-		require.NoError(t, err)
-		_, err = f.DB.Exec(`INSERT INTO message VALUES (?, 'coordinator', ?, ?)`, fmt.Sprintf("invoke-%s", id), d.Start.Add(-time.Millisecond).UnixMilli(), string(body))
-		require.NoError(t, err)
-		body, err = json.Marshal(map[string]any{"role":"assistant", "agent":role, "finish":"stop", "time":map[string]any{"completed":d.Start.Add(completed).UnixMilli()}})
-		require.NoError(t, err)
-		_, err = f.DB.Exec(`INSERT INTO message VALUES (?, ?, ?, ?)`, id, child, d.Start.Add(completed).UnixMilli(), string(body))
-		require.NoError(t, err)
-		body, err = json.Marshal(map[string]any{"type":"tool", "tool":"write", "state":map[string]any{"status":"completed", "input":map[string]any{"filePath":d.Report, "content":d.Body}, "time":map[string]any{"start":d.Start.Add(writeStart).UnixMilli(), "end":d.Start.Add(writeEnd).UnixMilli()}}})
-		require.NoError(t, err)
-		_, err = f.DB.Exec(`INSERT INTO part VALUES (?, ?, ?, ?, ?)`, fmt.Sprintf("write-%s", id), id, child, d.Start.Add(writeStart).UnixMilli(), string(body))
-		require.NoError(t, err)
-		body, err = json.Marshal(map[string]any{"type":"text", "text":d.Final})
-		require.NoError(t, err)
-		_, err = f.DB.Exec(`INSERT INTO part VALUES (?, ?, ?, ?, ?)`, fmt.Sprintf("text-%s", id), id, child, d.Start.Add(completed).UnixMilli(), string(body))
-		require.NoError(t, err)
-		if d.Background {
-			body, err = json.Marshal(map[string]any{"role":"user", "agent":"main", "time":map[string]any{"created":d.Start.Add(260*time.Millisecond).UnixMilli()}})
-			require.NoError(t, err)
-			_, err = f.DB.Exec(`INSERT INTO message VALUES (?, 'coordinator', ?, ?)`, fmt.Sprintf("notice-%s", id), d.Start.Add(260*time.Millisecond).UnixMilli(), string(body))
-			require.NoError(t, err)
-			body, err = json.Marshal(map[string]any{"type":"text", "synthetic":true, "text":fmt.Sprintf("<task id=\"%s\" state=\"completed\">\n<summary>Background task completed: %s</summary>\n<task_result>\n%s\n</task_result>\n</task>", child, description, d.Final)})
-			require.NoError(t, err)
-			_, err = f.DB.Exec(`INSERT INTO part VALUES (?, ?, 'coordinator', ?, ?)`, fmt.Sprintf("notice-part-%s", id), fmt.Sprintf("notice-%s", id), d.Start.Add(270*time.Millisecond).UnixMilli(), string(body))
-			require.NoError(t, err)
-		}
+		start := d.Start.UnixMilli()
+		launch := fmt.Sprintf("invoke-%s", id)
+		AddOpenCodeV2Message(t, f.DB, OpenCodeV2Message{ID:launch, Session:"coordinator", Type:"assistant", Created:start-1, Data:map[string]any{"agent":"main", "finish":"tool-calls", "time":map[string]any{"created":start-1, "completed":start+41}}})
+		addOpenCodeMission(t, f.DB, openCodeMissionData{Key:id, Call:id, Final:id, Launch:launch, Role:role, Child:child, Resume:true, Report:d.Report, Body:d.Body, Verdict:d.Final, Start:start})
 		return
 	}
 	parent, err := os.ReadFile(f.Parent)
@@ -215,4 +157,41 @@ func (f NativeAuditFixture) Continue(t *testing.T, d NativeMissionData) {
 		body = append(body, append(encoded, '\n')...)
 	}
 	require.NoError(t, os.WriteFile(childPath, body, 0o600))
+}
+
+type openCodeMissionData struct {
+	Key string
+	Call string
+	Final string
+	Launch string
+	Ordinal int
+	Role string
+	Child string
+	Resume bool
+	Report string
+	Body string
+	Verdict string
+	Start int64
+}
+
+// addOpenCodeMission stores one role mission as OpenCode 2 records it: the coordinator's subagent call in its launch
+// message, the child's turn that writes the report and ends with the verdict, the child's idle record and the
+// coordinator's subagent notice. A resumed mission continues the child by its session id.
+func addOpenCodeMission(t *testing.T, db *sql.DB, d openCodeMissionData) {
+	t.Helper()
+	const description = "Independent fixture role mission"
+	input := map[string]any{"agent":d.Role, "description":description, "prompt":"Complete the independent role mission."}
+	if d.Resume {
+		input["sessionID"] = d.Child
+	}
+	AddOpenCodeV2Part(t, db, OpenCodeV2Part{Message:d.Launch, Session:"coordinator", Ordinal:d.Ordinal, Created:d.Start, Updated:d.Start+40, Data:OpenCodeV2Tool(OpenCodeV2ToolData{ID:d.Call, Name:"subagent", Status:"completed", Input:input, Metadata:map[string]any{"sessionID":d.Child, "status":"running", "truncated":false}, Created:d.Start, Completed:d.Start+40})})
+	AddOpenCodeV2Message(t, db, OpenCodeV2Message{ID:fmt.Sprintf("prompt-%s", d.Key), Session:d.Child, Type:"user", Created:d.Start+100, Data:map[string]any{"text":"Complete the independent role mission."}})
+	writer := fmt.Sprintf("write-message-%s", d.Key)
+	AddOpenCodeV2Message(t, db, OpenCodeV2Message{ID:writer, Session:d.Child, Type:"assistant", Created:d.Start+150, Data:map[string]any{"agent":d.Role, "finish":"tool-calls", "time":map[string]any{"created":d.Start+150, "completed":d.Start+215}}})
+	AddOpenCodeV2Part(t, db, OpenCodeV2Part{Message:writer, Session:d.Child, Created:d.Start+200, Updated:d.Start+210, Data:OpenCodeV2Tool(OpenCodeV2ToolData{ID:fmt.Sprintf("write-%s", d.Key), Name:"write", Status:"completed", Input:map[string]any{"path":d.Report, "content":d.Body}, Created:d.Start+200, Completed:d.Start+210})})
+	AddOpenCodeV2Message(t, db, OpenCodeV2Message{ID:d.Final, Session:d.Child, Type:"assistant", Created:d.Start+220, Data:map[string]any{"agent":d.Role, "finish":"stop", "time":map[string]any{"created":d.Start+220, "completed":d.Start+250}}})
+	AddOpenCodeV2Part(t, db, OpenCodeV2Part{Message:d.Final, Session:d.Child, Created:d.Start+250, Data:map[string]any{"type":"text", "text":d.Verdict}})
+	AddOpenCodeV2Message(t, db, OpenCodeV2Message{ID:fmt.Sprintf("idle-%s", d.Key), Session:d.Child, Type:"idle", Created:d.Start+255, Data:map[string]any{"outcome":"succeeded"}})
+	notice := fmt.Sprintf("<background-result kind=\"subagent\" sessionID=\"%s\" state=\"completed\" description=\"%s\">\n%s\n</background-result>", d.Child, description, d.Verdict)
+	AddOpenCodeV2Message(t, db, OpenCodeV2Message{ID:fmt.Sprintf("notice-%s", d.Key), Session:"coordinator", Type:"synthetic", Created:d.Start+270, Data:map[string]any{"metadata":map[string]any{"source":"subagent", "childID":d.Child, "agent":"Autopilot role", "state":"completed"}, "text":notice, "description":description}})
 }

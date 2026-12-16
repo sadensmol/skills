@@ -45,7 +45,7 @@ runs in Claude Code, or the other way round.
 
 | Where | Claude Code | OpenCode |
 |---|---|---|
-| This machine | the transcripts in `~/.claude/projects/*/*.jsonl` whose records have a `cwd` inside the base directory | `opencode db "<query>" --format json` on the `session` table: root sessions (`parent_id` null) whose `directory` is the base directory or inside it, updated in the window; read each with `opencode export <id>` |
+| This machine | the transcripts in `~/.claude/projects/*/*.jsonl` whose records have a `cwd` inside the base directory | `sqlite3 -readonly "$(opencode debug paths db)" "<query>"` on the `session_v2` table: root sessions (`parent_id` null) whose `directory` is the base directory or inside it and whose `time_updated` (milliseconds) is in the window; read each with `opencode session export <id>` |
 | The autopilot box | the same, over `ssh <box_alias>`, inside `box_folder` | the same, over `ssh <box_alias>`, inside `box_folder` |
 
 - The box row applies when `<base>/.workspace/autopilot/remote.yaml` exists (`box_alias`, `box_folder`). Match

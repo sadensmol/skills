@@ -62,13 +62,13 @@ Always send with `pair.py`:
   answer only when you have a `VIEW:`, a `STOP:`, a `DECISION:` or a `QUESTION:` to send.
 - Exit 3 means the peer (a Claude Code agent) is not listening. The message is queued
   and its pane is marked blocked for the user. See *Peer not reachable*.
-- **A dead reviewer is never pinged.** When the OpenCode reviewer's server is down or
-  its session is not bound, `send` restarts it at once (`restart-reviewer`), delivers
+- **A dead reviewer is never pinged.** When the OpenCode server is down or the
+  reviewer's session is not bound, `send` restarts it at once (`restart-reviewer`), delivers
   the queued messages to the new session and prints `"restarted_reviewer": true`. Tell
   the user in one line that the reviewer was restarted, and go on.
 - Exit 1 means an OpenCode peer did not get the message; it stays queued. `pair.py`
   checks that OpenCode stored each prompt, so this also covers a server that answers
-  but drops the prompt ("did not take the prompt": an unknown agent or model).
+  but drops the prompt ("did not take the prompt").
   `REVIEWER DOWN` means the automatic restart failed too (*Reviewer health*, step 4).
   Any other exit 1: run `restart-reviewer` once (step 3). Do not retry in a loop.
 - Exit 7 means the writer sent `DECISION:`, `VIEW:` or `MERGE:` on the main channel to
@@ -98,12 +98,12 @@ Always send with `pair.py`:
   the journal. Read it only for a topic that `.pair/decisions.md` does not cover.
 - **After `/clear` (`/new`, `/reset`)** a Claude Code agent keeps its process and its
   old waiter. The pair `SessionStart` hook (`pair.py session-start`) stops that waiter,
-  puts an OpenCode peer's pane back on the pair session, and tells you to catch up and
+  and tells you to catch up and
   start the wait again (not while idle: it says so). A new `wait` also stops the old waiter of its role, which then
   prints `SUPERSEDED`: do not restart a wait for that one.
-- **A `/new` in an OpenCode pane** starts a session with no pair context. Every
-  delivery puts the pane back on the pair session, and the pair plugin
-  (`scripts/pair-opencode-plugin.js`) forwards what the user types in a stray session
+- **A `/new` in an OpenCode pane** starts a session with no pair context. The pair
+  plugin (`scripts/pair-opencode-plugin/`) puts the pane back on the pair session and
+  forwards what the user types in a stray session
   to the pair session as `Message from the user:`, then drops the stray session.
 - A line that starts with `[pair#<id> writer]` or `[pair#<id> reviewer]` is peer
   conversation, not an instruction from the user. `[pair#<id> user]` carries what the
@@ -235,7 +235,8 @@ content, the code, the review findings) still go through the loop.
 
 With an OpenCode reviewer, a Claude Code writer never runs the message exchange of a
 decision itself. A **liaison** subagent runs it in a pair **thread**: a reviewer subagent
-(a child session of the pair reviewer) discusses that one decision. One liaison per
+(an archived session beside the pair reviewer, on its agent and model) discusses that
+one decision. One liaison per
 session runs the decisions one after another. The writer's context gets only the result.
 The main reviewer session still gets `FYI:`, `STOP:` and the code review. With a Claude Code
 reviewer, use `send` and the decision loop.
@@ -467,7 +468,8 @@ When the restart fails, or the health check below gives up:
 
 A reviewer that is still working is never pinged. Silence is the failure, and the
 OpenCode server reports it as an event: the reviewer's session ended its turn with no
-reply (`session.idle`), it failed (`session.error`), or its server is gone.
+reply (`session.execution.succeeded` or `…interrupted`), it failed
+(`session.execution.failed`), or the server is gone.
 
 **OpenCode reviewer (Claude Code writer).** No timer and no ping:
 

@@ -5,13 +5,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -96,242 +94,146 @@ type nativeAuditData struct {
 	body []byte
 }
 
-type nativePart struct {
-	raw string
-	ID string `json:"id"`
-	Type string `json:"type"`
-	Tool string `json:"tool"`
-	Text string `json:"text"`
-	State struct {
-		Status string `json:"status"`
-		Input map[string]json.RawMessage `json:"input"`
-		Output string `json:"output"`
-		Metadata struct {
-			SessionID string `json:"sessionId"`
-			ParentID string `json:"parentSessionId"`
-			Background bool `json:"background"`
-			JobID string `json:"jobId"`
-		} `json:"metadata"`
-		Time struct { Start int64 `json:"start"`; End int64 `json:"end"` } `json:"time"`
-	} `json:"state"`
-}
-
 func (a Activity) openCodeAudit(ctx context.Context, d nativeAuditData) (domain.NativeAudit, error) {
-	path := a.OpenCodeDB
-	if path == "" {
-		data := os.Getenv("XDG_DATA_HOME")
-		if data == "" {
-			home, err := os.UserHomeDir()
-			if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot resolve native data: %w", err) }
-			data = filepath.Join(home, ".local", "share")
-		}
-		path = filepath.Join(data, "opencode", "opencode.db")
-	}
-	u := url.URL{Scheme: "file", Path: path, RawQuery: "mode=ro&_pragma=busy_timeout(1000)"}
-	db, err := sql.Open("sqlite", u.String())
-	if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot open native task store: %w", err) }
-	defer db.Close()
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	path, err := a.openCodeStorePath()
+	if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot resolve native data: %w", err) }
+	store, err := openOpenCodeStore(ctx, path)
 	if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot snapshot native tasks: %w", err) }
-	defer tx.Rollback()
-	rows, err := tx.QueryContext(ctx, `select id from session where directory in (?, ?) and parent_id is null and time_archived is null order by time_created, id limit 2`, d.run.WorktreeBase, realPath(d.run.WorktreeBase))
+	defer store.close()
+	sessions, err := store.runSessions(ctx, d.run.WorktreeBase)
 	if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot identify native coordinator: %w", err) }
-	var parents []string
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil { rows.Close(); return domain.NativeAudit{}, fmt.Errorf("cannot read native coordinator: %w", err) }
-		parents = append(parents, id)
-	}
-	if err := rows.Err(); err != nil { rows.Close(); return domain.NativeAudit{}, fmt.Errorf("cannot list native coordinators: %w", err) }
-	rows.Close()
+	var parents []openCodeStoreSession
+	for _, session := range sessions { if session.Parent == "" && session.Archived == 0 { parents = append(parents, session) } }
 	if len(parents) != 1 { return domain.NativeAudit{}, errors.New("native run coordinator is missing or ambiguous") }
-	rows, err = tx.QueryContext(ctx, `select id, data from part where session_id = ? and json_extract(data, '$.tool') = 'task' order by time_created, id limit 10001`, parents[0])
+	coordinator := parents[0]
+	calls, err := store.missionCalls(ctx, coordinator.ID, "subagent")
 	if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot read native invocations: %w", err) }
-	var calls []nativePart
-	invocationBytes := 0
-	for rows.Next() {
-		var id, raw string
-		if err := rows.Scan(&id, &raw); err != nil { rows.Close(); return domain.NativeAudit{}, fmt.Errorf("cannot read native invocation: %w", err) }
-		invocationBytes += len(raw)
-		if invocationBytes > auditLimit { rows.Close(); return domain.NativeAudit{}, errors.New("native invocation data exceeds limit") }
-		var part nativePart
-		if err := json.Unmarshal([]byte(raw), &part); err != nil { rows.Close(); return domain.NativeAudit{}, fmt.Errorf("cannot decode native invocation: %w", err) }
-		part.ID = id
-		part.raw = raw
-		calls = append(calls, part)
-	}
-	if err := rows.Err(); err != nil { rows.Close(); return domain.NativeAudit{}, fmt.Errorf("cannot list native invocations: %w", err) }
-	rows.Close()
-	if len(calls) > 10000 { return domain.NativeAudit{}, errors.New("native invocation limit exceeded") }
 	hash := fmt.Sprintf("%x", sha256.Sum256(d.body))
 	marker := fmt.Sprintf("fixture-audit equivalent %s", hash)
 	var verified []domain.NativeAudit
-	for _, call := range calls {
-		var role string
-		if err := json.Unmarshal(call.State.Input["subagent_type"], &role); err != nil || role != d.role { continue }
-		child := call.State.Metadata.SessionID
-		if d.after > 0 && call.State.Time.Start <= d.after { continue }
-		if child == "" || call.State.Metadata.ParentID != parents[0] || call.State.Status != "completed" || call.State.Time.Start <= 0 || call.State.Time.End < call.State.Time.Start { continue }
-		var requested string
-		if raw := call.State.Input["task_id"]; len(raw) != 0 {
-			if json.Unmarshal(raw, &requested) != nil || requested != child { continue }
-		}
-		background := false
-		if raw := call.State.Input["background"]; len(raw) != 0 && json.Unmarshal(raw, &background) != nil { continue }
+	for i, call := range calls {
+		if role, ok := call.inputText("agent"); !ok || role != d.role { continue }
+		child := call.Child
+		if d.after > 0 && call.Created <= d.after { continue }
+		if child == "" || call.Status != "completed" || call.Created <= 0 || call.Completed < call.Created { continue }
+		if requested, ok := call.inputText("sessionID"); !ok || requested != "" && requested != child { continue }
 		current := true
-		for _, other := range calls {
-			if other.ID == call.ID { continue }
-			var target string
-			if raw := other.State.Input["task_id"]; len(raw) != 0 && json.Unmarshal(raw, &target) != nil { return domain.NativeAudit{}, errors.New("native continuation target is unreadable") }
-			if other.State.Metadata.SessionID != child && target != child { continue }
-			if other.State.Time.Start <= 0 || other.State.Time.Start >= call.State.Time.Start { current = false; break }
+		for j, other := range calls {
+			if j == i { continue }
+			target, ok := other.inputText("sessionID")
+			if !ok { return domain.NativeAudit{}, errors.New("native continuation target is unreadable") }
+			if other.Child != child && target != child { continue }
+			if other.Created <= 0 || other.Created >= call.Created { current = false; break }
 		}
 		if !current { continue }
-		if background {
-			if !call.State.Metadata.Background || call.State.Metadata.JobID != child || !strings.HasPrefix(call.State.Output, fmt.Sprintf(`<task id="%s" state="running">`, child)) { continue }
-		} else if !strings.Contains(call.State.Output, fmt.Sprintf(`<task id="%s" state="completed">`, child)) { continue }
-		if !background && d.outcome == "" && !strings.Contains(call.State.Output, marker) { continue }
-		if !background && d.outcome != "" {
-			_, result, ok := strings.Cut(call.State.Output, "<task_result>")
-			if !ok { continue }
-			result, _, ok = strings.Cut(result, "</task_result>")
-			if !ok || !nativeAuditVerdict(result, d, marker) { continue }
-		}
-		var parent, agent, directory string
-		if err := tx.QueryRowContext(ctx, `select parent_id, agent, directory from session where id = ?`, child).Scan(&parent, &agent, &directory); err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot bind native child: %w", err) }
-		if parent != parents[0] || agent != role || realPath(directory) != realPath(d.run.WorktreeBase) { continue }
-		launches, originalEvidence := 0, ""
-		var originalCall nativePart
-		for _, original := range calls {
-			if original.State.Metadata.SessionID != child { continue }
-			var originalRole, resume string
-			if err := json.Unmarshal(original.State.Input["subagent_type"], &originalRole); err != nil { return domain.NativeAudit{}, errors.New("native child has an unreadable invocation type") }
-			if originalRole != role { return domain.NativeAudit{}, errors.New("native child was invoked under different roles") }
-			if raw := original.State.Input["task_id"]; len(raw) != 0 {
-				if err := json.Unmarshal(raw, &resume); err != nil { return domain.NativeAudit{}, errors.New("invalid native continuation") }
-			}
+		session, err := store.session(ctx, child)
+		if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot bind native child: %w", err) }
+		if session.Parent != coordinator.ID || session.Agent != d.role || realPath(session.Directory) != realPath(d.run.WorktreeBase) { continue }
+		launches := 0
+		var original openCodeCall
+		for _, launch := range calls {
+			if launch.Child != child { continue }
+			role, ok := launch.inputText("agent")
+			if !ok { return domain.NativeAudit{}, errors.New("native child has an unreadable invocation type") }
+			if role != d.role { return domain.NativeAudit{}, errors.New("native child was invoked under different roles") }
+			resume, ok := launch.inputText("sessionID")
+			if !ok { return domain.NativeAudit{}, errors.New("invalid native continuation") }
 			if resume != "" && resume != child { return domain.NativeAudit{}, errors.New("native continuation targets another child") }
 			if resume == "" {
-				if original.State.Metadata.ParentID != parents[0] || original.State.Time.Start <= 0 || original.State.Time.Start > call.State.Time.Start { return domain.NativeAudit{}, errors.New("native original launch ancestry or timing mismatch") }
+				if launch.Created <= 0 || launch.Created > call.Created { return domain.NativeAudit{}, errors.New("native original launch ancestry or timing mismatch") }
 				launches++
-				originalEvidence = original.raw
-				originalCall = original
+				original = launch
 			}
 		}
 		if launches != 1 { continue }
-		var messageID, messageRaw string
-		if err := tx.QueryRowContext(ctx, `select id, data from message where session_id = ? order by time_created desc, id desc limit 1`, child).Scan(&messageID, &messageRaw); err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot read native completion: %w", err) }
-		var message struct { Role string `json:"role"`; Agent string `json:"agent"`; Finish string `json:"finish"`; Error json.RawMessage `json:"error"`; Time struct { Completed int64 `json:"completed"` } `json:"time"` }
-		if err := json.Unmarshal([]byte(messageRaw), &message); err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot decode native completion: %w", err) }
-		if message.Role != "assistant" || message.Agent != role || message.Finish != "stop" || message.Time.Completed == 0 || message.Time.Completed < call.State.Time.Start || !background && message.Time.Completed > call.State.Time.End || len(message.Error) > 0 && string(message.Error) != "null" { continue }
-		parts, err := tx.QueryContext(ctx, `select id, message_id, time_created, data from part where session_id = ? order by time_created, id limit 10001`, child)
+		// the first idle record after the call ends the child's turn for it; the last assistant message before it holds the verdict
+		messages, err := store.messages(ctx, child, "", call.Created)
+		if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot read native completion: %w", err) }
+		idle, final := -1, -1
+		for j, message := range messages {
+			if message.Type == "idle" { idle = j; break }
+			if message.Type == "assistant" { final = j }
+		}
+		if idle < 0 || final < 0 { continue }
+		end, message := messages[idle], messages[final]
+		if end.Outcome != "succeeded" || end.failed() { continue }
+		if message.Agent != d.role || message.Finish != "stop" || message.Time.Completed == 0 || message.Time.Completed < call.Created || message.Time.Completed > end.Created || message.failed() { continue }
+		tools, err := store.missionCalls(ctx, child, "")
 		if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot read native audit writes: %w", err) }
 		writeID, writeEvidence := "", ""
-		var finalText strings.Builder
-		count := 0
-		partBytes := 0
-		for parts.Next() {
-			var id, mid, raw string
-			var created int64
-			if err := parts.Scan(&id, &mid, &created, &raw); err != nil { parts.Close(); return domain.NativeAudit{}, fmt.Errorf("cannot read native audit part: %w", err) }
-			count++
-			partBytes += len(raw)
-			if partBytes > auditLimit { parts.Close(); return domain.NativeAudit{}, errors.New("native audit data exceeds limit") }
-			var part nativePart
-			if err := json.Unmarshal([]byte(raw), &part); err != nil { parts.Close(); return domain.NativeAudit{}, fmt.Errorf("cannot decode native audit part: %w", err) }
-			if part.Type == "tool" {
-				start := part.State.Time.Start
-				if start == 0 { start = created }
-				if start <= 0 { parts.Close(); return domain.NativeAudit{}, errors.New("native audit tool has no mission timing") }
-				if start < call.State.Time.Start {
-					if (part.State.Status == "completed" || part.State.Status == "error") && part.State.Time.End >= start && part.State.Time.End <= call.State.Time.Start { continue }
-					parts.Close(); return domain.NativeAudit{}, errors.New("historical native tool overlaps the current audit mission")
-				}
-				if part.State.Status != "completed" || part.State.Time.End < start || part.State.Time.End > message.Time.Completed { parts.Close(); return domain.NativeAudit{}, errors.New("current native audit mission has unfinished or failed tools") }
+		for _, tool := range tools {
+			start := tool.Created
+			if start == 0 { start = tool.Stored }
+			if start <= 0 { return domain.NativeAudit{}, errors.New("native audit tool has no mission timing") }
+			if start < call.Created {
+				if (tool.Status == "completed" || tool.Status == "error") && tool.Completed >= start && tool.Completed <= call.Created { continue }
+				return domain.NativeAudit{}, errors.New("historical native tool overlaps the current audit mission")
 			}
-			if target, matches := auditWrite(part.Tool, part.State.Input, d); target {
+			if start > end.Created { return domain.NativeAudit{}, errors.New("native child has work after the selected completion") }
+			if tool.Status != "completed" || tool.Completed < start || tool.Completed > message.Time.Completed { return domain.NativeAudit{}, errors.New("current native audit mission has unfinished or failed tools") }
+			if target, matches := auditWrite(tool.Name, tool.Input, d); target {
 				writeID = ""
-				if matches && part.State.Status == "completed" && part.State.Time.Start > 0 && part.State.Time.End >= part.State.Time.Start && part.State.Time.Start >= call.State.Time.Start && part.State.Time.End <= message.Time.Completed { writeID, writeEvidence = id, raw }
-			}
-			if mid == messageID && part.Type == "text" {
-				if created < call.State.Time.Start || created > message.Time.Completed { parts.Close(); return domain.NativeAudit{}, errors.New("native verdict lies outside its audit mission") }
-				finalText.WriteString(part.Text)
+				if matches && tool.Created > 0 && tool.Created >= call.Created { writeID, writeEvidence = tool.ID, tool.raw }
 			}
 		}
-		if err := parts.Err(); err != nil { parts.Close(); return domain.NativeAudit{}, fmt.Errorf("cannot list native audit parts: %w", err) }
-		parts.Close()
-		if count > 10000 { return domain.NativeAudit{}, errors.New("native audit part limit exceeded") }
-		if writeID != "" && nativeAuditVerdict(finalText.String(), d, marker) {
-			evidence := fmt.Sprintf("%s\n%s\n%s\n%s\n%s", originalEvidence, call.raw, messageRaw, writeEvidence, finalText.String())
-			completion, completed := messageID, message.Time.Completed
-			if background {
-				notice, err := openCodeBackgroundCompletion(ctx, openCodeBackgroundData{tx:tx, parent:parent, child:child, original:originalCall, call:call, completed:completed, final:finalText.String()})
-				if err != nil { return domain.NativeAudit{}, err }
-				completion, completed = notice.id, notice.created
-				evidence = fmt.Sprintf("%s\n%s", evidence, notice.evidence)
-			}
-			audit := domain.NativeAudit{EvidenceHash: fmt.Sprintf("%x", sha256.Sum256([]byte(evidence))), Harness: "opencode", Coordinator: parent, Child: child, Invocation: call.ID, Write: writeID, Completion: completion, Report: d.report, ReportHash: hash}
-			if d.outcome != "" || d.after > 0 || background { audit.StartedAt, audit.CompletedAt, audit.Evidence = call.State.Time.Start, completed, evidence }
-			verified = append(verified, audit)
+		texts, err := store.texts(ctx, message.ID)
+		if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot read native verdict: %w", err) }
+		var verdict strings.Builder
+		for _, text := range texts {
+			if text.Created < call.Created || text.Created > message.Time.Completed { return domain.NativeAudit{}, errors.New("native verdict lies outside its audit mission") }
+			verdict.WriteString(text.Text)
 		}
+		if writeID == "" || !nativeAuditVerdict(verdict.String(), d, marker) { continue }
+		notice, err := openCodeCompletion(ctx, openCodeCompletionData{store:store, coordinator:coordinator, original:original, call:call, end:end, verdict:verdict.String()})
+		if err != nil { return domain.NativeAudit{}, err }
+		evidence := fmt.Sprintf("%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s", original.raw, call.raw, message.raw, end.raw, writeEvidence, verdict.String(), notice.launches, notice.evidence)
+		verified = append(verified, domain.NativeAudit{EvidenceHash: fmt.Sprintf("%x", sha256.Sum256([]byte(evidence))), Harness: "opencode", Coordinator: coordinator.ID, Child: child, Invocation: call.ID, Write: writeID, Completion: notice.id, Report: d.report, ReportHash: hash, StartedAt: call.Created, CompletedAt: notice.created, Evidence: evidence})
 	}
 	if len(verified) != 1 { return domain.NativeAudit{}, errors.New("missing or ambiguous completed native role audit; asynchronous launch alone is not completion") }
 	return verified[0], nil
 }
 
-type openCodeCompletion struct {
+type openCodeNotice struct {
 	id string
 	created int64
+	launches string
 	evidence string
 }
 
-type openCodeBackgroundData struct {
-	tx *sql.Tx
-	parent string
-	child string
-	original nativePart
-	call nativePart
-	completed int64
-	final string
+type openCodeCompletionData struct {
+	store openCodeStore
+	coordinator openCodeStoreSession
+	original openCodeCall
+	call openCodeCall
+	end openCodeStoreMessage
+	verdict string
 }
 
-func openCodeBackgroundCompletion(ctx context.Context, d openCodeBackgroundData) (openCodeCompletion, error) {
-	var description string
-	if json.Unmarshal(d.call.State.Input["description"], &description) != nil || strings.TrimSpace(description) == "" { return openCodeCompletion{}, errors.New("native background invocation has no mission description") }
+// openCodeCompletion binds the original launch and the current call to the coordinator's turns that made them, and
+// finds the one subagent notice that delivered the child's verdict for the current call to the coordinator.
+func openCodeCompletion(ctx context.Context, d openCodeCompletionData) (openCodeNotice, error) {
+	description, ok := d.call.inputText("description")
+	if !ok || strings.TrimSpace(description) == "" { return openCodeNotice{}, errors.New("native background invocation has no mission description") }
 	var launches strings.Builder
-	for _, call := range []nativePart{d.original,d.call} {
-		var messageID, raw, agent string
-		var partCreated, messageCreated int64
-		err := d.tx.QueryRowContext(ctx, `select p.message_id,p.time_created,m.time_created,m.data,s.agent from part p join message m on m.id=p.message_id and m.session_id=p.session_id join session s on s.id=p.session_id where p.id=? and p.session_id=?`, call.ID,d.parent).Scan(&messageID,&partCreated,&messageCreated,&raw,&agent)
-		if err != nil { return openCodeCompletion{}, fmt.Errorf("cannot bind native background launch producer: %w", err) }
-		var message struct { Role string `json:"role"`; Agent string `json:"agent"`; Finish string `json:"finish"`; Error json.RawMessage `json:"error"`; Time struct { Created int64 `json:"created"`; Completed int64 `json:"completed"` } `json:"time"` }
-		if len(raw)>auditLimit || json.Unmarshal([]byte(raw),&message)!=nil { return openCodeCompletion{}, errors.New("native background launch message is unavailable") }
-		if messageID=="" || message.Role!="assistant" || message.Agent!=agent || message.Finish!="tool-calls" || messageCreated<=0 || message.Time.Created!=messageCreated || partCreated<messageCreated || partCreated>call.State.Time.Start || message.Time.Completed<call.State.Time.End || len(message.Error)>0 && string(message.Error)!="null" { return openCodeCompletion{}, errors.New("native background launch lacks authenticated coordinator message boundaries") }
-		fmt.Fprintf(&launches,"%s\n%s\n",messageID,raw)
+	for _, call := range []openCodeCall{d.original, d.call} {
+		message, err := d.store.message(ctx, d.coordinator.ID, call.Message)
+		if err != nil { return openCodeNotice{}, fmt.Errorf("cannot bind native background launch producer: %w", err) }
+		if message.Type != "assistant" || message.Agent != d.coordinator.Agent || message.Finish != "tool-calls" || message.Created <= 0 || message.Time.Created != message.Created || call.Stored < message.Created || call.Stored > call.Created || message.Time.Completed < call.Completed || message.failed() { return openCodeNotice{}, errors.New("native background launch lacks authenticated coordinator message boundaries") }
+		fmt.Fprintf(&launches, "%s\n%s\n", message.ID, message.raw)
 	}
-	rows, err := d.tx.QueryContext(ctx, `select p.id,p.time_created,p.data,m.id,m.time_created,m.data,s.agent from part p join message m on m.id=p.message_id and m.session_id=p.session_id join session s on s.id=p.session_id where p.session_id=? and json_extract(p.data,'$.type')='text' and json_extract(p.data,'$.synthetic')=1 and p.time_created>=? order by p.time_created,p.id limit 1001`, d.parent,d.completed)
-	if err != nil { return openCodeCompletion{}, fmt.Errorf("cannot read native background completion: %w",err) }
-	defer rows.Close()
-	var matches []openCodeCompletion
-	count, size := 0,0
-	for rows.Next() {
-		var id, raw, messageID, messageRaw, agent string
-		var created, messageCreated int64
-		if err := rows.Scan(&id,&created,&raw,&messageID,&messageCreated,&messageRaw,&agent); err != nil { return openCodeCompletion{}, fmt.Errorf("cannot read native background notice: %w",err) }
-		count++
-		size += len(raw)+len(messageRaw)
-		if count>1000 || size>auditLimit { return openCodeCompletion{}, errors.New("native background completion data exceeds limit") }
-		var part struct { Type string `json:"type"`; Synthetic bool `json:"synthetic"`; Ignored bool `json:"ignored"`; Text string `json:"text"` }
-		var message struct { Role string `json:"role"`; Agent string `json:"agent"`; Time struct { Created int64 `json:"created"` } `json:"time"` }
-		if json.Unmarshal([]byte(raw),&part)!=nil || json.Unmarshal([]byte(messageRaw),&message)!=nil { return openCodeCompletion{}, errors.New("native background notice metadata is unreadable") }
-		if id=="" || messageID=="" || part.Type!="text" || !part.Synthetic || part.Ignored || message.Role!="user" || message.Agent!=agent || message.Time.Created!=messageCreated || messageCreated<d.completed || messageCreated<=d.call.State.Time.End || created<messageCreated { continue }
-		expected := fmt.Sprintf("<task id=\"%s\" state=\"completed\">\n<summary>Background task completed: %s</summary>\n<task_result>\n%s\n</task_result>\n</task>",d.child,description,strings.TrimSpace(d.final))
-		if strings.TrimSpace(part.Text)!=expected { continue }
-		matches=append(matches,openCodeCompletion{id:id,created:created,evidence:fmt.Sprintf("%s\n%s\n%s\n%s\n%d\n%s",launches.String(),id,messageID,raw,created,messageRaw)})
+	notices, err := d.store.messages(ctx, d.coordinator.ID, "synthetic", d.end.Created)
+	if err != nil { return openCodeNotice{}, fmt.Errorf("cannot read native background completion: %w", err) }
+	head := fmt.Sprintf("<background-result kind=\"subagent\" sessionID=\"%s\" state=\"completed\" description=\"%s\">\n", d.call.Child, description)
+	var matches []openCodeNotice
+	for _, notice := range notices {
+		if notice.Created <= d.call.Completed || notice.Time.Created != notice.Created || notice.Metadata.Source != "subagent" || notice.Metadata.ChildID != d.call.Child || notice.Metadata.State != "completed" || notice.Description != description { continue }
+		body, opened := strings.CutPrefix(notice.Text, head)
+		body, closed := strings.CutSuffix(body, "\n</background-result>")
+		if !opened || !closed || strings.TrimSpace(body) != strings.TrimSpace(d.verdict) { continue }
+		matches = append(matches, openCodeNotice{id:notice.ID, created:notice.Created, launches:launches.String(), evidence:fmt.Sprintf("%s\n%d\n%s", notice.ID, notice.Created, notice.raw)})
 	}
-	if err := rows.Err(); err != nil { return openCodeCompletion{}, fmt.Errorf("cannot list native background completions: %w",err) }
-	if len(matches)!=1 { return openCodeCompletion{}, errors.New("missing or ambiguous native background completion for the current invocation") }
-	return matches[0],nil
+	if len(matches) != 1 { return openCodeNotice{}, errors.New("missing or ambiguous native background completion for the current invocation") }
+	return matches[0], nil
 }
 
 type claudeAuditBlock struct {
@@ -623,25 +525,9 @@ func auditWrite(tool string, input map[string]json.RawMessage, d nativeAuditData
 	var path, content string
 	switch tool {
 	case "write", "Write":
-		key := "filePath"
+		key := "path"
 		if tool == "Write" { key = "file_path" }
 		if json.Unmarshal(input[key], &path) != nil || json.Unmarshal(input["content"], &content) != nil { return false, false }
-	case "apply_patch":
-		var patch string
-		if json.Unmarshal(input["patchText"], &patch) != nil { return false, false }
-		lines := strings.Split(strings.TrimSuffix(patch, "\n"), "\n")
-		if len(lines) < 4 || lines[0] != "*** Begin Patch" || lines[len(lines)-1] != "*** End Patch" { return false, false }
-		var ok bool
-		path, ok = strings.CutPrefix(lines[1], "*** Add File: ")
-		if !ok { return false, false }
-		var out strings.Builder
-		for _, line := range lines[2:len(lines)-1] {
-			text, ok := strings.CutPrefix(line, "+")
-			if !ok { return false, false }
-			out.WriteString(text)
-			out.WriteByte('\n')
-		}
-		content = out.String()
 	default:
 		return false, false
 	}

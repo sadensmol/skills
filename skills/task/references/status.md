@@ -256,7 +256,7 @@ stash, refresh dependencies or inspect task status.
    worktree recorded:
 
    ```bash
-   bash <workspace-skill-dir>/scripts/new-task.sh <branch> --open [--pair | --single]
+   bash <workspace-skill-dir>/scripts/new-task.sh <branch> --open [--pair [--provider openai|google] | --single]
    ```
 
    Then read `agtermctl tree --json` again for the session id.

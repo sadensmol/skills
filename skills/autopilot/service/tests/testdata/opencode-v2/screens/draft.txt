@@ -1,0 +1,59 @@
+ ⠏ s1 probe attended   s1 probe attended   s1 probe google             s1 probe openai   ⠇ New session       ⠇ New session       ⠇ s1 probe unattend   s1 probe unattend   s1 probe unattend +
+     Planning · Gemini 4 Hydrogen · 3.5s · 527.3 tok/s
+                                                                                                                                                       s1 probe google
+  ──────────────────────────────────────────────────────── Compaction · 29.1K in · 410 out ────────────────────────────────────────────────────────
+                                                                                                                                                       Context
+     Objective                                                                                                                                         28,132 tokens
+                                                                                                                                                       3% used
+     - User greeted the assistant and asked for a one-word confirmation reply (ok).
+                                                                                                                                                       ▼ MCP
+     Requirements                                                                                                                                      • mcp-c                      Disabled
+                                                                                                                                                       • mcp-d                     Connected
+     - Reply with one word: ok.                                                                                                                        • browser-a                 Connected
+                                                                                                                                                       • browser-b                 Connected
+     Decisions
+
+     - (none)
+
+     Work State
+
+     Completed
+
+     - Replied to the user's greeting (hello).
+     - Replied ok as requested.
+
+     Active
+
+     - (none)
+
+     Blocked
+
+     - (none)
+
+     Next Move
+
+     1. Wait for the user's next request.
+
+     Relevant Files
+
+     - (none)
+
+     Important Context
+
+     - (none)
+
+  ┃
+  ┃  Reply with the single word ok. Use no tools.
+  ┃
+
+     + 1 thought
+
+     Planning · Gemini 4 Hydrogen · 7.6s · 235.5 tok/s
+
+  ┃
+  ┃  draft line not sent
+  ┃
+  ┃  Planning auto · Gemini 4 Hydrogen Google AI Ultra plan · high
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  /work/probe:master                                                                                                    28.1K (3%)  ctrl+p commands    /…/work/probe:master                  
+

@@ -53,11 +53,11 @@ Never delete with `rm`, `find -delete`, SQL or the OpenCode CLI by hand, even fo
 | Claude Desktop | agent-mode and code sessions, scratch workspaces, older bundled Claude Code versions, browser caches (only while the app is closed) |
 | Codex | projectless chat folders (`<root>/<date>/<chat>`), only when `desktop.projectlessWorkspaceRoot` in its `config.toml` points inside `CODEX_HOME`; the default `~/Documents/Codex` is never touched |
 | Docker | images in the current context that no container (running or stopped) uses and that were neither built nor tagged/pulled within N days; removed by tag without force, sizes are unique sizes. Never start Docker or switch its context for a scan |
-| OpenCode | whole session trees (root and every child old), snapshots, tool output, logs, config backups, stale locks; the database is compacted afterwards when OpenCode is closed |
+| OpenCode | whole session trees (root and every child old), snapshots, tool output, logs, config backups, stale locks; the database is compacted afterwards when no OpenCode terminal session is open (the background server is stopped for it and starts again with the next command) |
 
 It never lists memory folders, settings, `CLAUDE.md`/`AGENTS.md`, prompt history, skills,
 agents, commands, installed or newest plugin versions, credentials, the OpenCode database
-file or the Desktop VM bundle. `delete` refuses any manifest line outside those folders, on a
+file, its `cli.json`, `service.json` or the Desktop VM bundle. `delete` refuses any manifest line outside those folders, on a
 protected path, or changed since the scan.
 
 ## When the user asks for more
@@ -68,7 +68,7 @@ protected path, or changed since the scan.
 - **Desktop caches skipped:** the app was running. Ask the user to quit it, then scan again.
 - **Docker images skipped:** the daemon was not reachable. Ask the user to start Docker, then
   scan again.
-- **"Database not compacted":** OpenCode was running. Pass on the printed `VACUUM` command.
+- **"Database not compacted":** an OpenCode terminal session was open. Pass on the printed `opencode service stop` and `VACUUM` command.
 
 ## Testing
 

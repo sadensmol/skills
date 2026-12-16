@@ -1,0 +1,22 @@
+data: {"id":"evt_27e4090fc001d7v4ocZIxf9Sf5","created":1797414490364,"type":"session.execution.started","data":{"sessionID":"ses_d81c109cdffecYfq7Znn6Cassq"},"durable":{"aggregateID":"ses_d81c109cdffecYfq7Znn6Cassq","seq":39,"version":1}}
+
+data: {"id":"evt_27e40910d001EfhmpdnxdvNfY4","created":1797414490381,"type":"session.inbox.delivered","location":{"directory":"/work/tmp/probe"},"data":{"sessionID":"ses_d81c109cdffecYfq7Znn6Cassq","inboxID":"msg_27e4090f1001Dl0HGt2tpjQioT"},"durable":{"aggregateID":"ses_d81c109cdffecYfq7Znn6Cassq","seq":40,"version":1}}
+
+data: {"id":"evt_27e40910d002VH8T8r4uVzCefr","created":1797414490381,"type":"session.compaction.started","location":{"directory":"/work/tmp/probe"},"data":{"sessionID":"ses_d81c109cdffecYfq7Znn6Cassq","reason":"manual","inputID":"msg_27e4090f1001Dl0HGt2tpjQioT"},"durable":{"aggregateID":"ses_d81c109cdffecYfq7Znn6Cassq","seq":41,"version":1}}
+
+data: {"id":"evt_27e40ac70001BGWzR1H4ixNRqq","created":1797414497392,"type":"session.compaction.delta","location":{"directory":"/work/tmp/probe"},"data":{"sessionID":"ses_d81c109cdffecYfq7Znn6Cassq","text":"## Objective\n- User greeted the assistant and asked for a one-word confirmation reply (`ok`).\n\n## Requirements\n"}}
+
+data: {"id":"evt_27e40ac70002JRg3FZxpjQysmn","created":1797414497392,"type":"session.compaction.delta","location":{"directory":"/work/tmp/probe"},"data":{"sessionID":"ses_d81c109cdffecYfq7Znn6Cassq","text":"- Reply with one word: `ok`.\n\n## Decisions\n- (none)\n\n## Work State\n### Completed"}}
+
+data: {"id":"evt_27e40ac70003OIDPl8ikM2nhB9","created":1797414497392,"type":"session.compaction.delta","location":{"directory":"/work/tmp/probe"},"data":{"sessionID":"ses_d81c109cdffecYfq7Znn6Cassq","text":"\n- Replied to the user's greeting (`hello`).\n- Replied `ok` as requested.\n\n### Active\n- (none)"}}
+
+data: {"id":"evt_27e40ac700044mtIqyZCrZyDQL","created":1797414497392,"type":"session.compaction.delta","location":{"directory":"/work/tmp/probe"},"data":{"sessionID":"ses_d81c109cdffecYfq7Znn6Cassq","text":"\n\n### Blocked\n- (none)\n\n## Next Move\n1. Wait for the user's next request.\n\n## Relevant Files\n- ("}}
+
+data: {"id":"evt_27e40ac70005wrdqGKA2K3AFh6","created":1797414497392,"type":"session.compaction.delta","location":{"directory":"/work/tmp/probe"},"data":{"sessionID":"ses_d81c109cdffecYfq7Znn6Cassq","text":"none)\n\n## Important Context\n- (none)"}}
+
+data: {"id":"evt_27e40ac7e001bOAX0DUf8NAyFG","created":1797414497406,"type":"session.usage.updated","data":{"sessionID":"ses_d81c109cdffecYfq7Znn6Cassq","cost":0,"tokens":{"input":34532,"output":536,"reasoning":1354,"cache":{"read":77134,"write":0}}}}
+
+data: {"id":"evt_27e40ac80001OS0e8j6Fcyhxgx","created":1797414497408,"metadata":{"keepID":"msg_27e405581001ryFFiKN4X8jM9b"},"type":"session.compaction.ended","location":{"directory":"/work/tmp/probe"},"data":{"sessionID":"ses_d81c109cdffecYfq7Znn6Cassq","reason":"manual","model":{"id":"gemini-4-hydrogen","providerID":"google-ai-plan","variant":"high"},"text":"## Objective\n- User greeted the assistant and asked for a one-word confirmation reply (`ok`).\n\n## Requirements\n- Reply with one word: `ok`.\n\n## Decisions\n- (none)\n\n## Work State\n### Completed\n- Replied to the user's greeting (`hello`).\n- Replied `ok` as requested.\n\n### Active\n- (none)\n\n### Blocked\n- (none)\n\n## Next Move\n1. Wait for the user's next request.\n\n## Relevant Files\n- (none)\n\n## Important Context\n- (none)","tokens":{"input":2307,"output":122,"reasoning":288,"cache":{"read":26756,"write":0}},"cost":0},"durable":{"aggregateID":"ses_d81c109cdffecYfq7Znn6Cassq","seq":43,"version":1}}
+
+data: {"id":"evt_27e40ac83001BqB5ncyGymQjkO","created":1797414497411,"type":"session.execution.succeeded","data":{"sessionID":"ses_d81c109cdffecYfq7Znn6Cassq"},"durable":{"aggregateID":"ses_d81c109cdffecYfq7Znn6Cassq","seq":44,"version":1}}
+

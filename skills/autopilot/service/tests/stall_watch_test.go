@@ -664,18 +664,13 @@ func TestStallWatch_UnchangedNativeShellRecordsRequireBoundedLivenessAudit(t *te
 					record := fmt.Sprintf(`{"type":"assistant","timestamp":%q,"message":{"content":[{"type":"tool_use","id":"long-test","name":"Bash","input":{"command":%q}}]}}`, at.Format(time.RFC3339Nano), testFile)
 					require.NoError(t, os.WriteFile(path, []byte(record), 0o644))
 				} else {
-					dbPath := filepath.Join(t.TempDir(), "native.db")
+					dbPath := NewOpenCodeV2Store(t)
 					db, err := sql.Open("sqlite", dbPath)
 					require.NoError(t, err)
 					defer db.Close()
-					_, err = db.Exec(`create table session(id text primary key, directory text, parent_id text, time_archived integer, time_created integer);
-						create table part(id text primary key, session_id text, time_updated integer, data text);`)
-					require.NoError(t, err)
-					_, err = db.Exec(`insert into session values ('parent', ?, null, null, 1), ('child', ?, 'parent', null, 2)`, f.base, f.base)
-					require.NoError(t, err)
-					record := fmt.Sprintf(`{"type":"tool","tool":"bash","state":{"status":"running","input":{"command":%q}}}`, testFile)
-					_, err = db.Exec(`insert into part values ('long-test', 'child', ?, ?)`, at.UnixMilli(), record)
-					require.NoError(t, err)
+					AddOpenCodeV2Session(t, db, OpenCodeV2Session{ID: "parent", Directory: f.base, Created: 1})
+					AddOpenCodeV2Session(t, db, OpenCodeV2Session{ID: "child", Parent: "parent", Directory: f.base, Created: 2})
+					AddOpenCodeV2Part(t, db, OpenCodeV2Part{Message: "long-test-message", Session: "child", Created: at.UnixMilli(), Data: OpenCodeV2Tool(OpenCodeV2ToolData{ID: "long-test", Name: "shell", Status: "running", Input: map[string]any{"command": testFile}, Created: at.UnixMilli()})})
 					f.fakes.runs[0].AgentSession = ""
 					f.data.Progress = (transcript.Activity{OpenCodeDB: dbPath}).Progress
 				}

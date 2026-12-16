@@ -106,9 +106,20 @@ assert_link "$HOME/.agents/skills/$NS" "$REPO/skills" "skills/ is linked as the 
 [ -n "$AGENTS_REPO" ] && assert_link "$HOME/.config/opencode/agents" "$AGENTS_REPO/agents" "agents/ is linked"
 
 # opencode's JSON is large and gets truncated when piped, so land it in a file first.
-oc_skills() { opencode debug skill > /tmp/oc-skills.json 2>/dev/null; }
+# The first call can meet a server that is still starting, and the skill list follows a file
+# edit with a short delay (the server reloads in the background), so retry for a few seconds
+# until the reply lists this repository's router skill (a cold server first lists only the built-ins) and, when a mark is given, carries it.
+oc_skills() {
+  local mark="${1:-}" i
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    opencode api GET /api/skill > /tmp/oc-skills.json 2>/dev/null
+    if jq -e --arg n "$NS-router" '.data | any(.name == $n)' /tmp/oc-skills.json >/dev/null 2>&1 \
+       && { [ -z "$mark" ] || grep -qF "$mark" /tmp/oc-skills.json; }; then return 0; fi
+    sleep 1
+  done
+}
 oc_skills
-jq -r '.[] | [.name, (.location // "<none>")] | @tsv' /tmp/oc-skills.json > /tmp/oc-skills.tsv
+jq -r '.data[] | [.name, (.path // "<none>")] | @tsv' /tmp/oc-skills.json > /tmp/oc-skills.tsv
 missing=0; outside=0
 for d in "${SKILL_DIRS[@]}"; do
   n="$(skill_name "$d")"
@@ -121,18 +132,23 @@ done
 [ "$missing" -eq 0 ] && ok "opencode resolves every skill (${#SKILL_DIRS[@]})" || bad "opencode resolves every skill" "$missing missing — see /tmp/oc-skills.tsv"
 [ "$outside" -eq 0 ] && ok "opencode reads them from this repository" || bad "opencode reads them from this repository" "$outside from elsewhere"
 
-dupes="$(cut -f1 /tmp/oc-skills.tsv | sort | uniq -d | tr '\n' ' ')"
+# OpenCode 2 lists a skill once per install path (~/.claude/skills and ~/.agents/skills both
+# link the same file), so a clash is one name that resolves to two different files.
+while IFS=$'\t' read -r n p; do printf '%s\t%s\n' "$n" "$(realpath "$p" 2>/dev/null || echo "$p")"; done < /tmp/oc-skills.tsv \
+  | sort -u > /tmp/oc-skills-real.tsv
+dupes="$(cut -f1 /tmp/oc-skills-real.tsv | sort | uniq -d | tr '\n' ' ')"
 [ -z "$dupes" ] && ok "no skill name is registered twice" || bad "no skill name is registered twice" "$dupes"
 
+# `debug config` lists the config sources; the instructions are in the document entries.
 opencode debug config > /tmp/oc-config.json 2>/dev/null
-jq -r '.instructions[]?' /tmp/oc-config.json > /tmp/oc-instructions.txt
+jq -r '.[] | select(.type == "document") | .info.instructions[]?' /tmp/oc-config.json > /tmp/oc-instructions.txt
 assert_has /tmp/oc-instructions.txt "/router/SKILL.md" "router is in opencode instructions"
-assert_has /tmp/oc-instructions.txt "harness/opencode.md" "harness/opencode.md is in opencode instructions"
+assert_has /tmp/oc-instructions.txt "harness/opencode/opencode.md" "harness/opencode/opencode.md is in opencode instructions"
 
 if [ -f "$AGENTS_REPO/agents/task/task-planner.md" ]; then
   for name in task-planner autopilot-builder autopilot-qa autopilot-reviewer; do
-    opencode debug agent "$name" > /tmp/oc-agent.json 2>/dev/null
-    if jq -e --arg name "$name" '.name == $name and .mode == "subagent"' /tmp/oc-agent.json >/dev/null; then
+    opencode api GET "/api/agent/$name" > /tmp/oc-agent.json 2>/dev/null
+    if jq -e --arg name "$name" '.data.name == $name and .data.mode == "subagent"' /tmp/oc-agent.json >/dev/null; then
       ok "OpenCode resolves the distinct $name role"
     else
       bad "OpenCode resolves the distinct $name role"
@@ -246,8 +262,8 @@ printf '\n<!-- %s -->\n' "$MARK" >> "$ROUTER_OC"
 assert_has "$ROUTER_REPO" "$MARK" "edit through ~/.agents/skills lands in the repository"
 
 # a harness must see a repository edit with no re-install
-oc_skills
-jq -r --arg n "$NS-router" '.[] | select(.name==$n) | .content' /tmp/oc-skills.json > /tmp/oc-router.txt
+oc_skills "$MARK"
+jq -r --arg n "$NS-router" '.data[] | select(.name==$n) | .content' /tmp/oc-skills.json > /tmp/oc-router.txt
 assert_has /tmp/oc-router.txt "$MARK" "opencode reads the edited file live (no re-install)"
 hook_in | CLAUDE_PLUGIN_ROOT="$REPO/plugin" "$REPO/plugin/hooks/skill-activation.sh" > /tmp/hook2.txt 2>&1
 assert_has /tmp/hook2.txt "$MARK" "the Claude Code hook injects the edited file live"
@@ -275,7 +291,7 @@ mkdir -p "$probe"
 
 if [ -L "$HOME/.claude/skills/$NS-zz-container-probe" ]; then ok "re-running the install links a new skill"; else bad "re-running the install links a new skill"; fi
 oc_skills
-jq -r '.[].name' /tmp/oc-skills.json | grep -qx "$NS-zz-container-probe" \
+jq -r '.data[].name' /tmp/oc-skills.json | grep -qx "$NS-zz-container-probe" \
   && ok "opencode picks the new skill up" || bad "opencode picks the new skill up"
 
 rm -rf "$probe" "$HOME/.claude/skills/$NS-zz-container-probe"

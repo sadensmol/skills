@@ -45,9 +45,9 @@ body. All three harnesses read that format, so the same folder serves all of the
 │   └── opencode/
 │       ├── opencode.md               injected through the config's `instructions`
 │       ├── install.sh                writes that entry into the config, and the
-│       │                             TUI plugin into tui.json
-│       ├── install.test.sh           its checks; hermetic, no OpenCode needed
-│       ├── plugin/background-shell/  plugin: background commands that report their exit
+│       │                             status plugin into cli.json (OpenCode 2 only)
+│       ├── install.test.sh           its checks; hermetic, a fake OpenCode stands in
+│       ├── plugin/                   server plugins: task-decisions, quote-question
 │       └── tui/codex-resets/         TUI plugin: Codex limit reset countdown, context and remote device use
 │                                     on the prompt's model line, its bottom row hidden;
 │                                     index.js is built from the .tsx (npm run build)
@@ -152,7 +152,7 @@ an installer for its own side:
 
 ```bash
 harness/codex/install.sh       # hook, AGENTS.md, commands, agents
-harness/opencode/install.sh    # instructions, skills.paths, the background shell plugin, the TUI plugin in tui.json
+harness/opencode/install.sh    # instructions, skills.paths, the server plugins, the status plugin in cli.json
 harness/claude-code/install.sh # statusLine, subagentStatusLine, awaySummaryEnabled
 ln -s "$PWD/agents" ~/.config/opencode/agents            # OpenCode reads the markdown ones
 rm -f ~/.config/opencode/AGENTS.md
@@ -251,15 +251,20 @@ harness/claude-code/install.test.sh    # the status line merge and both status l
 ```
 
 It owns two keys of the config — `instructions` and `skills.paths` — the same ground the
-plugin's hook covers on the Claude Code side, and one entry of `plugin`: the background shell
-(`plugin/background-shell`), which tells a session when a background command exits. Your `agent`, `permission`, `model` and `mcp`
+plugin's hook covers on the Claude Code side, and the server plugin entries (`plugin/task-decisions`, `plugin/quote-question`, written as
+plugin directories into the list the file already uses, `plugin` or `plugins`, else `plugins`).
+It needs OpenCode 2 and exits with a one-line message on OpenCode 1. Your `agent`, `agents`, `permission`, `model` and `mcp`
 blocks are left alone, other namespaces' routers already in `instructions` are kept, and an
 entry from an earlier location of the runtime file is replaced rather than duplicated. It
 edits whichever of `opencode.jsonc` / `opencode.json` already exists, keeps a `.bak`, and
 refuses to touch a `.jsonc` that has real comments in it, since `jq` cannot parse one. It
 only warns when the `planning` or `main` agent the task skill starts on is missing. It also
-appends the repository's TUI plugin (`tui/codex-resets`) to the `plugin` list of `tui.json`,
-keeping every other plugin there.
+appends the repository's status plugin (`tui/codex-resets`) to the plugin list of `cli.json`,
+keeping every other plugin there. OpenCode 2 no longer reads `tui.json`, so an old entry the
+installer wrote there stays unused; remove it by hand. After writing, it asks
+`opencode debug config --standalone` to read the config; when OpenCode rejects the file, it
+restores the backups and exits 1. Only the config file is checked this way: OpenCode does not
+list `cli.json` there.
 
 Both harnesses show remote device statistics on Linux and in SSH sessions: host, CPU, GPU, memory,
 and working-folder disk use. They refresh every 15 seconds and omit unavailable metrics.

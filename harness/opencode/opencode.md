@@ -2,10 +2,17 @@
 
 You are in OpenCode. This file answers the capability contract in `harness/README.md`.
 
-Its tool registry is: `bash`, `read`, `write`, `edit`, `patch`, `glob`, `grep`, `list`,
-`webfetch`, `skill`, `task`, `question`, `todowrite`, and this repository's plugin tools
-`background_shell` and `background_shell_stop`. Anything a skill asks for that is not
-on that list does not exist here — do not simulate it, say so and take the stated fallback.
+Its tool registry (OpenCode 2) is: `read`, `write`, `edit`, `glob`, `grep`, `shell`, `webfetch`,
+`websearch`, `skill`, `question`, `subagent`, and `execute` (code mode: a script that calls tools).
+`cancel` and `todowrite` exist only behind a flag (see *run-background-shell* and *track-todos*).
+Anything a skill asks for that is not on that list or in the file-edit note below does not exist here — do not simulate it,
+say so and take the stated fallback. A turn ends with `session.execution.succeeded`, `failed` or
+`interrupted`; there is no `session.idle` event.
+
+File edits depend on the model: a GPT-5 or newer model (id contains `gpt-`, not oss, not `gpt-4`)
+has `write` and `edit` hidden and edits only with `patch` (input `patchText`, with `*** Add File:` and
+`*** Update File:` sections); every other model, such as Gemini, has `patch` hidden and uses `edit`
+and `write`. Use the file-edit tools your own registry shows.
 
 ## Global config locations
 
@@ -42,23 +49,26 @@ when the chat fallback can perform the same gate.
 
 Inside agterm (`AGTERM_ENABLED=1`), a question longer than 3 lines is an HTML question page,
 not `question` or `agtermctl ask` (MUST FOLLOW). Read `harness/README.md` → *ask-user inside
-agterm* first. Run the blocking open call in the foreground `bash` with a timeout long enough
+agterm* first. Run the blocking open call in the foreground `shell` with a timeout long enough
 for the answer.
 
 ## track-todos
 
-`todowrite`, and it is expected: keep the visible list synchronized with the real state of
-a multi-step flow. A single read-only action does not need a list. Note that `todowrite`
-can be denied by config, in which case keep the plan in your reply.
+`todowrite` exists only when the `todo` flag is on (`experimental.todo: true` in the config, or
+`OPENCODE_FLAGS=todo`). When the tool is in the registry, keep the visible list synchronized
+with the real state of a multi-step flow. When it is not, keep the list in your reply. A single
+read-only action does not need a list.
 
 ## Device statistics
 
-The installed TUI plugin shows CPU, GPU, memory, and working-folder disk use.
+The installed TUI plugin appends CPU, GPU, memory, and working-folder disk use to the prompt footer (`prompt.footer.status`).
 It refreshes every 15 seconds, as Claude Code's status line does. CPU means one-minute load divided by cores.
 It reads Jetson GPU load from sysfs, or NVIDIA GPU use through `nvidia-smi`.
 Unavailable metrics stay hidden. Linux and SSH sessions enable the display by default.
 Set `OPENCODE_STATUSLINE_DEVICE=1` or `0` to force it on or off.
-Rebuild `harness/opencode/tui/codex-resets` after source changes; restart OpenCode to load the rebuilt plugin.
+The same line shows the weekly ChatGPT limit and the Codex reset countdown, only while the prompt's model is an OpenAI one.
+On any other provider those two parts stay empty and make no request.
+OpenCode 2 loads the plugin from `tui.js`; rebuild it in `harness/opencode/tui/codex-resets` after source changes and restart OpenCode.
 
 ## browser
 
@@ -73,46 +83,59 @@ profile for an authenticated page.
 
 ## run-background-shell
 
-The `background_shell` tool: `background_shell({ command, description })`. It has no timeout and
-returns at once. When the command exits, its exit code and the end of its output arrive as a
-message in this session, also while you are idle, so never poll it and never use `sleep`.
-`background_shell_stop({ id })` ends one; OpenCode ends them all when it exits. Use it only in a
-main session, not in a subagent: the message would not reach the main session. Never start a
-command with `bash` and a trailing `&`: nothing notifies you when that exits.
+`shell({ command, description, background: true })` returns at once with a shell ID and a PID.
+When the command exits, its exit code and the end of its output arrive as a message in this
+session, also while you are idle, so never poll it and never use `sleep`. A command that
+outlives its `timeout` also moves to the background. Never start a command with a trailing `&`:
+nothing notifies you when that exits. Use it only in a main session, not in a subagent: the
+message would not reach the main session.
+
+To stop one: call `cancel({ ids: ["<shell id>"] })` when the tool is in the registry (it is
+only there with the `full_codemode` flag). Without it, run `kill <PID>` with `shell`, using the
+PID from the start result.
 
 ## spawn-subagent
 
-The `task` tool — "launch a new agent to handle complex, multistep tasks autonomously".
-**Foreground is the default**, and the harness itself says to use it when you need the
-result before continuing. The agent id is the filename of its definition, so the reviewers
-in `agents/code-reviewer/` are `quality`, `security`, `testing`, `documentation`,
-`implementation`, `simplification`.
+The `subagent` tool: `subagent({ agent, description, prompt, model?, sessionID? })`. **It always
+runs in the background.** The call returns at once with the child `sessionID`. When the child
+goes idle, a `<background-result kind="subagent">` message arrives in this session, and again
+after each later round of work. There is no foreground mode and no result in the call.
+
+A flow that needs the result ends its turn after launching and continues on the notice. Do not
+sleep, poll or ask the child for status, and do not do its work meanwhile. The agent id is the
+filename of its definition, so the reviewers in `agents/code-reviewer/` are `quality`,
+`security`, `testing`, `documentation`, `implementation`, `simplification`. Pass `model` only
+when the user asks for one (`provider/model#variant`).
+
+To continue a child, call `subagent` again with its `sessionID`: a follow-up to a running child
+joins its run, and to a finished one starts a new round. Continuing with another `agent` switches
+the child to it.
 
 ## cheap-subagent
 
-The `task` tool with `subagent_type: "runner"`. The global config defines that agent on a
-small model at the `high` variant, with edits denied. If no `runner` agent exists, stop
-and report the missing agent.
+The `subagent` tool with `agent: "runner"`. The global config defines that agent on a small
+model at the `high` variant, with edits denied. If no `runner` agent exists, stop and report
+the missing agent.
 
 ## planner-subagent
 
-The `task` tool with `subagent_type: "task-planner"`. The global config defines that agent on
-the planning model at the `medium` variant, with edits allowed. Pass its `task_id` to
+The `subagent` tool with `agent: "task-planner"`. The global config defines that agent on
+the planning model at the `medium` variant, with edits allowed. Pass its `sessionID` to
 continue the same planner for a revision. The definition in `agents/task/task-planner.md`
 serves the task flow and standalone plans. If it is missing, report the installation
 fault; never substitute an Autopilot agent or ask permission to use `general` instead.
 
 Autopilot roles use distinct `autopilot-*` agent ids from `agents/autopilot/`.
 Their mission protocol never applies to a task-flow planner.
-An autopilot run is one `opencode --auto --prompt ...` session. Its roles run as `task`
-subagents of that session; pass the `task_id` of a role to continue it. The rows under the
-session show the state of each item only: there is no Claude Code transcript to follow.
+An autopilot run is one `opencode --auto` session. Its roles run as `subagent` children of that
+session; pass the `sessionID` of a role to continue it. The rows under the session show the
+state of each item only: there is no Claude Code transcript to follow.
 The remote box installs OpenCode, uses its own provider login, and keeps the caller's harness.
 
 ## main-subagent
 
-The `task` tool with `subagent_type: "general"`. It has no model of its own, so it runs on
-the model of the session that starts it: the model of the task stage. The global config
+The `subagent` tool with `agent: "general"`. It has no model of its own, so it runs on the
+model of the session that starts it: the model of the task stage. The global config
 must also define the primary agent `planning` beside `main`, `runner` and `task-planner`: the
 planning model at the `medium` variant, with the permissions of `main`. A task session
 starts on `planning` in the PLAN stage and on `main` in IMPL (task skill → *Stages*). If
@@ -120,38 +143,36 @@ starts on `planning` in the PLAN stage and on `main` in IMPL (task skill → *St
 
 ## fan-out
 
-Several `task` calls. There is no deterministic orchestration script here — no equivalent of
-a workflow with phases, typed schemas or pipelines. A skill that describes one must instead
-issue one `task` per unit of work and assemble the results itself, keeping each brief
-self-contained so a failed branch does not poison the rest.
+Several `subagent` calls in one turn, then end the turn. The notices arrive one per child as
+each goes idle; assemble the results when all have arrived. There is no deterministic
+orchestration script here — no equivalent of a workflow with phases, typed schemas or pipelines.
+Issue one `subagent` per unit of work and keep each brief self-contained so a failed branch does
+not poison the rest.
 
 ## background-subagent
 
-`task` with `background: true` launches asynchronously and returns immediately, and **you
-are notified automatically when it finishes**. The harness is explicit about the rest: do
-not sleep, do not poll for progress, do not ask the task for status, and do not duplicate
-its work while it runs.
-
-A skill that asks for a `background-subagent` gets this mode, never a foreground `task`.
-
-This mode requires `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true` in the environment. If
-it is not set, treat `background-subagent` as absent and run the work in the foreground.
+Every `subagent` call is a background subagent: the same mode as *spawn-subagent*. No flag or
+environment variable is needed. Do not sleep, poll for progress, ask the child for status, or
+duplicate its work while it runs.
 
 ## stop-subagent
 
-No tool for it in the registry. A running task is interrupted by the user from the TUI, so a
-skill must not promise to cancel one — it should avoid launching work it cannot finish.
+`cancel({ ids: ["<child sessionID>"] })` stops a child and the work under it, and its report
+never arrives. The tool is in the registry only with the `full_codemode` flag. Without it,
+interrupt the child with `shell`: `opencode api POST /api/session/<child sessionID>/interrupt`
+(add `-H "x-opencode-directory:<dir>"` outside the server's folder). Do not promise a stop when
+neither is available.
 
 ## isolate-work
 
-No worktree tool in the registry. Create one with `bash` and plain git, and keep every path
-under it for the rest of the session. There is no session fork either; `opencode session`
-offers only `list` and `delete`.
+No worktree tool in the registry. Create one with `shell` and plain git, and keep every path
+under it for the rest of the session. `opencode session {list,delete,export,import}` exist; there is no session fork.
 
 ## session-transcript
 
-Full transcript export is not implemented by this capability. Use a labelled partial
-snapshot from your context, and say that it is not the transcript.
+`opencode session export <session id>` prints the whole session as JSON (`{info, messages}`, oldest
+first). The id of the current session is in the `OPENCODE_SESSION_ID` environment variable of
+`shell`. Read the file it prints; do not paste it into the reply.
 
 ## Not here at all
 

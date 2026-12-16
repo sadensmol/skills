@@ -19,16 +19,15 @@ The shared `agents/code-reviewer/*.md` files (the same directory Claude Code rea
    from `REVIEWERS`: its area, its focus, its
    P0/P1/P2 definitions, the skills it must load, and the **diff command** — never the diff
    text.
-2. Issue one `task` call per reviewer, agent ids `documentation`, `implementation`,
+2. Issue one `subagent` call per reviewer, agent ids `documentation`, `implementation`,
    `quality`, `simplification`, `testing`, plus two `security` calls built by
-   `securityBrief()` (one per `SECURITY_HUNTERS` entry). Foreground is the default
-   and is the right choice here: you need every result before you can write the report.
+   `securityBrief()` (one per `SECURITY_HUNTERS` entry), all in one turn. Every `subagent`
+   call runs in the background and returns at once; end the turn after the last call and
+   continue on the `<background-result kind="subagent">` notices. You need every result
+   before you can write the report. Do not sleep or poll.
    With `"docs": "skip"` (`task finish` §4) leave out the `documentation` call.
    With `"security": "audit"` skip the two hunters and run the audit yourself
    (`references/security.md` → *Full security audit*).
-   - With `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true` set you may pass
-     `background: true` per reviewer and be notified as each finishes. Without it, run them
-     in the foreground; do not sleep or poll either way.
 3. Ask each reviewer to end with a findings block in the `FINDINGS_SCHEMA` shape of
    `dispatch-claude-code.md` —
    priority, title, file, line, issue, fix — one block per finding, and an explicit "no
@@ -36,7 +35,8 @@ The shared `agents/code-reviewer/*.md` files (the same directory Claude Code rea
    Structured output is not enforced by a schema here, so state the shape in the brief and
    reject a reply that ignores it.
 4. **Verify the security candidates.** When both hunters are back, deduplicate their
-   findings by `fingerprint` and issue one more `security` call with `verifierBrief()`.
+   findings by `fingerprint` and issue one more `security` call with `verifierBrief()`. End the turn and continue on its
+   notice.
    Apply `securityReport()` by hand: drop the rejected candidates, keep the rest with the
    verifier's corrections, and set each priority as `references/security.md` → *Priority*
    says.

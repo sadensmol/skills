@@ -8,7 +8,7 @@
 FROM node:22-slim
 
 ARG CLAUDE_CODE_VERSION=2.1.276
-ARG OPENCODE_VERSION=1.18.31
+ARG OPENCODE_VERSION=2.5.1
 ARG CODEX_VERSION=0.155.1
 ARG SKILLS_CLI_VERSION=1.7.0
 
@@ -19,7 +19,7 @@ RUN apt-get update \
 
 RUN npm install -g \
         "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
-        "opencode-ai@${OPENCODE_VERSION}" \
+        "@opencode/cli@${OPENCODE_VERSION}" \
         "@openai/codex@${CODEX_VERSION}" \
         "skills@${SKILLS_CLI_VERSION}"
 

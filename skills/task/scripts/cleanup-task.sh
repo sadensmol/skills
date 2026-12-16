@@ -326,6 +326,10 @@ done
 # --- Remove the worktree base directory ---
 
 if [ -d "${WORKTREE_BASE}" ]; then
+  # the end of a pair: its OpenCode config goes first, even if the removal below fails
+  if [ -d "${WORKTREE_BASE}/.pair" ]; then
+    python3 "$(cd "$(dirname "$0")" && pwd -P)/pair.py" end --base "${WORKTREE_BASE}" >/dev/null 2>&1 || true
+  fi
   rm -rf "${WORKTREE_BASE}"
   echo "Removed directory: ${WORKTREE_BASE}"
 fi

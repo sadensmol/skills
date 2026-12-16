@@ -4,15 +4,20 @@
 # OpenCode has no hook, so the router and this harness's runtime file arrive
 # through the `instructions` list in the global config. This script owns exactly
 # those two keys — `instructions` and `skills.paths` — the same ground the Claude
-# Code plugin covers with its UserPromptSubmit hook — and its own entry in `plugin`
-# (plugin/background-shell: the run-background-shell capability). Everything else in the
-# config (models, agents, permissions, mcp) is yours and is left untouched unless
-# --workspace-mcp explicitly registers a workspace-selected server; it
-# only migrates the known legacy task planner id and warns about missing task agents.
+# Code plugin covers with its UserPromptSubmit hook — and its own entries in the
+# server plugin list (plugin/task-decisions, plugin/quote-question, as plugin
+# directories). The list keeps the spelling the file already uses (`plugin` or
+# `plugins`), else `plugins`. Everything else in the config (models, agents,
+# permissions, mcp) is yours and is left untouched unless --workspace-mcp
+# explicitly registers a workspace-selected server; it only migrates the known
+# legacy task planner id and warns about missing task agents.
 #
-# It also registers this repository's TUI plugin (tui/codex-resets: the Codex
-# limit reset countdown beside the prompt) in the `plugin` list of tui.json,
-# keeping every other plugin there.
+# It also registers this repository's status plugin (tui/codex-resets: the Codex
+# limit reset countdown beside the prompt) in the plugin list of cli.json (the
+# OpenCode 2 terminal config), keeping every other plugin there.
+#
+# OpenCode 2 is required. After writing, the installer asks OpenCode to read the
+# config; when OpenCode rejects the file, the backups are restored and it exits 1.
 #
 #   usage: harness/opencode/install.sh [--dry-run] [--workspace-mcp <name>]...
 #
@@ -24,6 +29,24 @@ set -eu
 DRY_RUN=0
 
 command -v jq >/dev/null 2>&1 || { echo "jq is required" >&2; exit 1; }
+
+# OpenCode 2 only. Without a binary the version and the config check are skipped.
+if command -v opencode >/dev/null 2>&1; then
+  OC_VERSION="$(opencode --version 2>/dev/null | head -1)"
+  OC_MAJOR="$(printf '%s' "$OC_VERSION" | sed -n 's/[^0-9]*\([0-9][0-9]*\)\..*/\1/p')"
+  if [ -z "$OC_MAJOR" ]; then
+    echo "cannot read the OpenCode version from: $OC_VERSION" >&2
+    exit 1
+  fi
+  if [ "$OC_MAJOR" -lt 2 ]; then
+    echo "this repository needs OpenCode 2; the last OpenCode 1 state is the tag opencode-v1" >&2
+    exit 1
+  fi
+  HAVE_OPENCODE=1
+else
+  echo "note: opencode is not installed — the version check and the config check are skipped" >&2
+  HAVE_OPENCODE=0
+fi
 
 WORKSPACE_MCPS='[]'
 while [ "$#" -gt 0 ]; do
@@ -62,21 +85,22 @@ for candidate in "$CONFIG_DIR/opencode.jsonc" "$CONFIG_DIR/opencode.json"; do
   fi
 done
 CONFIG="${CONFIG:-$CONFIG_DIR/opencode.json}"
-TUI="$CONFIG_DIR/tui.json"
+CLI="$CONFIG_DIR/cli.json"
 PLUGIN="$REPO/harness/opencode/tui/codex-resets"
-SHELL_PLUGIN="$REPO/harness/opencode/plugin/background-shell/index.js"
-[ -f "$SHELL_PLUGIN" ] || SHELL_PLUGIN=""
-DECISIONS_PLUGIN="$REPO/harness/opencode/plugin/task-decisions/index.js"
-[ -f "$DECISIONS_PLUGIN" ] || DECISIONS_PLUGIN=""
-QUOTE_PLUGIN="$REPO/harness/opencode/plugin/quote-question/index.js"
-[ -f "$QUOTE_PLUGIN" ] || QUOTE_PLUGIN=""
+# OpenCode 2 loads a plugin from a directory that holds server.js or index.js.
+DECISIONS_PLUGIN="$REPO/harness/opencode/plugin/task-decisions"
+[ -f "$DECISIONS_PLUGIN/index.js" ] || DECISIONS_PLUGIN=""
+QUOTE_PLUGIN="$REPO/harness/opencode/plugin/quote-question"
+[ -f "$QUOTE_PLUGIN/index.js" ] || QUOTE_PLUGIN=""
 
+CONFIG_NEW=0
 if [ -f "$CONFIG" ]; then
   jq empty "$CONFIG" >/dev/null 2>&1 || {
     echo "$CONFIG is not parseable as JSON (comments in a .jsonc file?) — merge by hand" >&2
     exit 1
   }
 else
+  CONFIG_NEW=1
   mkdir -p "$CONFIG_DIR"
   echo '{}' > "$CONFIG"
 fi
@@ -91,7 +115,6 @@ MERGED="$(jq \
   --arg router "$ROUTER" \
   --arg runtime "$RUNTIME" \
   --arg repo "$REPO" \
-  --arg shell "$SHELL_PLUGIN" \
   --arg decisions "$DECISIONS_PLUGIN" \
   --arg quote "$QUOTE_PLUGIN" \
   --argjson servers "$WORKSPACE_MCPS" \
@@ -107,58 +130,80 @@ MERGED="$(jq \
          | map(select(startswith($harness) | not))
          | map(select(. != $router)))
         + [$router, $runtime])
-   | if $shell == "" then . else .plugin = (
-       ((.plugin // [])
-         | map(select((type == "string" and startswith("file://" + $harness)) | not)))
-        + ["file://" + $shell]
-        + (if $decisions == "" then [] else ["file://" + $decisions] end)
-        + (if $quote == "" then [] else ["file://" + $quote] end)) end
+   | (if has("plugins") then "plugins" elif has("plugin") then "plugin" else "plugins" end) as $key
+   | ((if $decisions == "" then [] else ["file://" + $decisions] end)
+      + (if $quote == "" then [] else ["file://" + $quote] end)) as $ours
+   | def foreign: map(select((type == "string" and startswith("file://" + $harness)) | not));
+     if ($ours | length) == 0 then .
+     else .[$key] = (((.[$key] // []) | foreign) + $ours)
+          | if $key == "plugins" and has("plugin") then .plugin |= foreign
+            elif $key == "plugin" and has("plugins") then .plugins |= foreign
+            else . end
+     end
    | reduce $servers[] as $name (.; .mcp[$name] = {
        type: "local", command: ["python3", ($repo + "/harness/opencode/workspace-mcp.py"), $name], enabled: true
      })' \
   "$CONFIG")"
 
-# The TUI plugin: drop entries pointing into this repository's harness/ (an
+# The status plugin: drop entries pointing into this repository's harness/ (an
 # earlier location), keep every other plugin, then append ours. A clone without
 # the plugin directory skips this part.
-TUI_MERGED=""
-if [ -f "$PLUGIN/index.js" ]; then
-  if [ -f "$TUI" ]; then
-    jq empty "$TUI" >/dev/null 2>&1 || { echo "$TUI is not parseable as JSON — merge by hand" >&2; exit 1; }
-    TUI_IN="$(cat "$TUI")"
+CLI_MERGED=""
+if [ -f "$PLUGIN/tui.js" ]; then
+  if [ -f "$CLI" ]; then
+    jq empty "$CLI" >/dev/null 2>&1 || { echo "$CLI is not parseable as JSON — merge by hand" >&2; exit 1; }
+    CLI_IN="$(cat "$CLI")"
   else
-    TUI_IN='{}'
+    CLI_IN='{}'
   fi
-  TUI_MERGED="$(printf '%s' "$TUI_IN" | jq \
-    --arg schema "https://opencode.ai/tui.json" \
+  CLI_MERGED="$(printf '%s' "$CLI_IN" | jq \
+    --arg schema "https://opencode.ai/v2/cli.json" \
     --arg harness "file://$REPO/harness/" \
     --arg plugin "file://$PLUGIN" \
     '(.["$schema"] //= $schema)
-     | .plugin = (((.plugin // []) | map(select((type == "string" and startswith($harness)) | not)))
+     | (if has("plugins") then "plugins" elif has("plugin") then "plugin" else "plugins" end) as $key
+     | .[$key] = (((.[$key] // []) | map(select((type == "string" and startswith($harness)) | not)))
                   + [$plugin])')"
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
   printf '%s\n' "$MERGED"
-  [ -n "$TUI_MERGED" ] && echo "would register file://$PLUGIN in $TUI" >&2
+  [ -n "$CLI_MERGED" ] && echo "would register file://$PLUGIN in $CLI" >&2
   exit 0
 fi
 
+# Write both files, keeping a backup of each. CLI_HAD says whether cli.json existed,
+# so a restore either puts the backup back or removes the new file.
+CLI_HAD=0
 cp -p "$CONFIG" "$CONFIG.bak"
 printf '%s\n' "$MERGED" > "$CONFIG.tmp"
 mv "$CONFIG.tmp" "$CONFIG"
 
-if [ -n "$TUI_MERGED" ]; then
-  [ -f "$TUI" ] && cp -p "$TUI" "$TUI.bak"
-  printf '%s\n' "$TUI_MERGED" > "$TUI.tmp"
-  mv "$TUI.tmp" "$TUI"
-  echo "registered the TUI plugin in $TUI: file://$PLUGIN"
+if [ -n "$CLI_MERGED" ]; then
+  if [ -f "$CLI" ]; then CLI_HAD=1; cp -p "$CLI" "$CLI.bak"; fi
+  printf '%s\n' "$CLI_MERGED" > "$CLI.tmp"
+  mv "$CLI.tmp" "$CLI"
 fi
+
+# Ask OpenCode to read the config directory. A document it rejects is missing from
+# the list, so restore the backups and fail.
+if [ "$HAVE_OPENCODE" -eq 1 ]; then
+  if ! OPENCODE_CONFIG_DIR="$CONFIG_DIR" opencode debug config --standalone 2>/dev/null \
+       | jq -e --arg f "/$(basename "$CONFIG")" '[.[]? | select(.type == "document") | .path | endswith($f)] | any' >/dev/null 2>&1; then
+    if [ "$CONFIG_NEW" -eq 1 ]; then rm -f "$CONFIG" "$CONFIG.bak"; else cp -p "$CONFIG.bak" "$CONFIG"; fi
+    if [ -n "$CLI_MERGED" ]; then
+      if [ "$CLI_HAD" -eq 1 ]; then cp -p "$CLI.bak" "$CLI"; else rm -f "$CLI"; fi
+    fi
+    echo "OpenCode rejected the new config; restored $CONFIG${CLI_MERGED:+ and $CLI}" >&2
+    exit 1
+  fi
+fi
+[ -n "$CLI_MERGED" ] && echo "registered the status plugin in $CLI: file://$PLUGIN"
 
 # The task skill starts its sessions on these agents (opencode.md); their models
 # are yours to choose, so a missing one is reported, never written.
 for agent in planning main task-planner; do
-  jq -e --arg a "$agent" '.agent[$a]' "$CONFIG" >/dev/null 2>&1 \
+  jq -e --arg a "$agent" '.agents[$a] // .agent[$a]' "$CONFIG" >/dev/null 2>&1 \
     || echo "note: no \"$agent\" agent in $CONFIG — the task skill needs it (harness/opencode/opencode.md)" >&2
 done
 

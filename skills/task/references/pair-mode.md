@@ -8,7 +8,7 @@ brief). A liaison subagent reads only `../pair-liaison.md`; a thread reviewer re
 **writer** (driver, the only agent that edits) in the left pane, a read-only **reviewer**
 of the other agent kind (navigator) in the right pane — Claude Code ↔ OpenCode. The
 reviewer runs on the model of the task stage, as the writer does (`../SKILL.md` →
-*Stages*; the ids are in `MODELS` in `scripts/pair.py`). Without `--pair` nothing changes. Apart from the decision loop it is
+*Stages*; the ids are in `MODELS` and `OPENCODE_MODELS` in `scripts/pair.py`). Without `--pair` nothing changes. Apart from the decision loop it is
 the same task flow with two agents: the writer is seeded with `task plan` by the same
 rule as a solo session, every user gate is unchanged, and the plan gate opens only after
 the reviewer has answered on `PLAN.md`.
@@ -44,23 +44,47 @@ work (`pair.md` → *Idle*).
 
 ## Mechanics — `scripts/pair.py`
 
-- `init`: create `.pair/` at the worktree base (cleanup removes it with the base).
+- `--provider openai|google` (`init`, `launch`, `opencode-args`): the OpenCode provider
+  of the task, stored as `opencode_provider` (`../SKILL.md` → *Stages*). Left out, the
+  stored provider stays (a single session turned into a pair keeps its own), else
+  `openai`. An unknown provider fails with one line before anything is written.
+- `init`: create `.pair/` at the worktree base (cleanup removes it with the base), and
+  the task's OpenCode config `.opencode/opencode.json` there: the `review` agent of the
+  stage (`provider/model#variant`, read-only) and the pair plugin folder. It refuses when
+  the repository tracks that file, when the file is a config that pair mode did not write,
+  or when `.opencode` or the file is a symbolic link; it writes a temporary file in the
+  checked folder and renames it into place, and excludes the file from git. It prints
+  nothing.
+- `end`: the end of a pair. It removes the overlay that pair mode wrote (never another
+  file, never through a link) and the `.opencode` folder when nothing else is in it.
+  `cleanup-task.sh` runs it before it removes the base.
 - `brief`: the start text for a role.
-- `launch`: split, reviewer start, and lookup of the session OpenCode created from its
-  `--prompt` (OpenCode always starts with a first prompt, never on its start screen).
+- `launch`: with an OpenCode reviewer it rewrites the config, reloads the location, waits
+  until the server lists the `review` agent there, and creates the reviewer session on
+  the stage profile first (`POST /api/session`); the pane then runs `opencode --auto
+  --session <id>`, and `pair.py` sends the brief as the session's first prompt before it
+  flushes any queued peer message. With a Claude Code reviewer it binds the OpenCode
+  writer session that `opencode-args` recorded, by id. OpenCode 2 runs one shared server:
+  `pair.py` reaches it through `opencode api` (`PAIR_OPENCODE_URL` points tests at a
+  stub), with no port of its own.
 - `restart-reviewer [--check]`: kill a dead or stuck reviewer (identity-checked by its
   command line) and start it again in the right pane with the catch-up brief. An
-  OpenCode reviewer gets a fresh port and session, and its old threads are closed; a
-  lock and `reviewer_generation` in `config.json` make a second caller a no-op.
-  `PAIR_FREE_PORT` is a test seam for the new port. A resumed OpenCode reviewer
-  (`reviewer_resume`, kept by `fresh --then finish`) starts with `--session` and no
-  `--prompt` (OpenCode drops `--prompt` there): `pair.py` binds that session by id and
-  sends the brief over HTTP. `send` to a dead or unbound OpenCode reviewer runs the
+  OpenCode reviewer's running turn is interrupted, it gets a new session, and its old
+  threads are closed; a lock and `reviewer_generation` in `config.json` make a second
+  caller a no-op. The OpenCode reviewer process is the terminal whose command line has
+  `opencode` and `--session <id>`. A resumed OpenCode reviewer (`reviewer_resume`, kept
+  by `fresh --then finish`) gets its brief the same way; a kept session that no longer
+  exists is replaced. While the OpenCode server does not answer, the restart refuses and
+  keeps the bound session. `send` to a dead or unbound OpenCode reviewer runs the
   same restart itself; a failed restart exits 1 with `REVIEWER DOWN`, marks the pane
   blocked and sends an agterm notification.
 - `stage plan|impl`: the stage change (`../SKILL.md` → *Stages*). It respawns the writer
   with the command the workspace launcher prints (`new-task.sh <branch> --print-command`),
-  then runs `launch --reopen`. On IMPL `stage plan` refuses (`stages.md`). `claude-args` /
+  then runs `launch --reopen`. Before the launcher switches a recorded OpenCode session,
+  `stage` and `fresh` interrupt its running turn (`fresh` of a single session also the
+  turn of the session it drops), and `opencode-args` interrupts a turn that runs at the
+  switch itself: OpenCode 2 runs the next step of a running turn on the switched agent
+  and model. An interrupt is best effort: a server that does not answer runs no turn. On IMPL `stage plan` refuses (`stages.md`). `claude-args` /
   `opencode-args` print the stage flags of a launch and record the session id and the
   launcher.
 - `fresh [--then impl|finish|reviews]`: the same restart, in new conversations
@@ -82,10 +106,13 @@ work (`pair.md` → *Idle*).
   `thread close` exits 8 while the thread has an unread reviewer reply. `log` prints the
   journal (`--ch`, `--last`). An old task's per-file inboxes move into the journal once,
   on the first bus access.
-- Events, not timers: the writer's waiter and `thread wait` read the OpenCode server's
-  `/event` stream for the reviewer's session. `session.idle` with no reply after
+- Events, not timers: the writer's waiter and `thread wait` read the server's event
+  stream (`opencode api GET /api/event`, a child process killed on exit) for the
+  reviewer's session. A turn that ends (`session.execution.succeeded` or `…interrupted`)
+  with no reply after
   `PAIR_IDLE_GRACE_SECONDS` (default 3) becomes an `IDLE:` note to the writer (main
-  channel, only while a request is `pending`) or `thread wait` exit 9; `session.error`,
+  channel, only while a request is `pending`) or `thread wait` exit 9;
+  `session.execution.failed`,
   or a stream refused for `PAIR_DOWN_GRACE_SECONDS` (default 15), becomes `ERROR:` /
   `DOWN:` or exit 10 (`pair.md` → *Reviewer health*).
 - `guard` (PostToolUse) also holds `LANDED: <file>` for the reviewer after each edit of
@@ -100,28 +127,39 @@ work (`pair.md` → *Idle*).
   messages that led to it; the planner's `PLAN.md` copy leaves that line out. `pair.py`
   never writes the decision to `PLAN.md`.
 - `thread open|send|resume|wait|close` / `threads`: one decision per thread, discussed
-  with a reviewer subagent (an OpenCode child session), in parallel with other threads.
+  with a reviewer subagent, in parallel with other threads. Its OpenCode session is a
+  top-level, archived session on the agent and model of the pair reviewer session, with
+  metadata `{"pair": <reviewer session>, "thread": <id>}` and permissions that allow all
+  but edits (no terminal answers its permission requests); a child session would wake
+  the pair reviewer after each of its turns. `thread close` keeps the session for
+  `thread resume`; when the pair reviewer gets a new session, the thread sessions of the
+  old one are deleted.
   A Claude Code writer runs each thread in a background liaison subagent, so the
   exchange stays out of its context (`pair.md` → *Liaison*). With an OpenCode
   reviewer, `send` refuses a writer `DECISION:`/`VIEW:`/`MERGE:` (exit 7): decisions
   never fall back to the one main reviewer session.
-- Every prompt to OpenCode (main session or thread child) is confirmed: `prompt_async`
-  answers before it runs, so `pair.py` reads the session's newest messages until the
-  prompt is stored (`PAIR_CONFIRM_SECONDS`, default 5). A dropped prompt fails the call;
-  a failed `thread open` deletes its child session and leaves no thread.
+- Every prompt to OpenCode (main session or thread session) is `POST
+  /api/session/<id>/prompt` with `{"text": …}`; the session carries the agent and the
+  model. The reply is the queued inbox item; after a failed or empty reply `pair.py`
+  reads the session's newest user messages and its inbox (a prompt waits there while a
+  long tool call runs) until the prompt is stored
+  (`PAIR_CONFIRM_SECONDS`, default 5). A dropped prompt fails the call; a failed `thread
+  open` deletes its thread session and leaves no thread.
 - Routing: the writer's `user-prompt` hook lists the threads of the current reviewer
   (`PAIR THREADS, newest first:`) with the rule that sends a follow-up to its thread
   (`pair.md` → *Liaison*, step 0).
-- `PAIR_REAL_OPENCODE=1 python3 -m unittest test_pair` also runs the tests against a
-  real `opencode serve` (they start short model turns and abort them).
+- `PAIR_REAL_OPENCODE=1 python3 -m unittest test_pair` also runs the tests against the
+  shared OpenCode server, in a temporary folder: the overlay and an OpenAI session need
+  no model turn; the thread test starts two short turns on `PAIR_REAL_MODEL` (default a
+  small Google model), interrupts them and deletes its sessions.
 - `user-prompt`: the `UserPromptSubmit` hook of a Claude Code agent; it forwards each
   user message to the peer. `init` writes its settings to
   `.pair/claude-<role>-settings.json`, and a workspace's `new-task.sh` MUST start a Claude
   writer with `--settings` pointing at that file.
 - `session-start`: the `SessionStart` hook (matcher `clear`) in the same settings file.
-  After `/clear` it stops the stale waiter, refocuses an OpenCode peer's pane and
-  re-arms the agent. `wait` also retires the stale waiter of its role.
-- `pair-opencode-plugin.js`: loaded by the reviewer's OpenCode config; keeps the pane on
+  After `/clear` it stops the stale waiter and re-arms the agent (the pair plugin keeps
+  an OpenCode peer's pane on its pair session). `wait` also retires the stale waiter of its role.
+- `pair-opencode-plugin/`: loaded by the task's OpenCode config; keeps the pane on
   the pair session after a `/new` there and forwards the user's text to it.
 - A workspace's `new-task.sh` calls `pair.py init` and `brief` before `agtermctl session
   new`, and `pair.py launch` after it — only when it creates the session, never for an
@@ -131,7 +169,10 @@ work (`pair.md` → *Idle*).
 
 `task switch --pair` / `task switch --single` apply to the selected worktree and run
 `new-task.sh <branch> --open --pair` or `--open --single` (`references/status.md` →
-*`switch`*). `task pair` enables pair mode for the current worktree: it runs `task switch
+*`switch`*). When `--pair` turns a worktree without `.pair/config.json` into a pair, ask the
+user once through `ask-user`: **pair with OpenAI** or **pair with Google**, unless the user
+already named one, and add `--provider openai|google` (`references/new.md` → *Pair
+provider*). An existing pair keeps its recorded provider. `task pair` enables pair mode for the current worktree: it runs `task switch
 --pair` on it. Never `new <branch> --pair` on an existing worktree: the `new` path
 stashes and rebases every repo. All of them behave like this:
 

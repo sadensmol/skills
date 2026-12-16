@@ -1,6 +1,7 @@
 // OpenCode twin of plugin/hooks/compact-decisions.py (Claude Code SessionStart "compact"):
 // when a session is compacted, the task's user decisions log goes into the compaction
-// context, so the summary keeps them. No import outside node.
+// system prompt, so the summary keeps them. OpenCode 2 server plugin: default export
+// `{ id, setup }`. No import outside node.
 import { existsSync, readFileSync, realpathSync } from "node:fs"
 import { basename, dirname, join } from "node:path"
 
@@ -29,17 +30,29 @@ const find = (start) => {
   }
 }
 
-export const TaskDecisions = async ({ directory }) => ({
-  "experimental.session.compacting": async (_input, output) => {
-    try {
-      const f = find(directory || process.cwd())
-      if (!f) return
-      let text = readFileSync(f, "utf8")
-      if (text.length > LIMIT) text = "…(older entries cut)\n" + text.slice(-LIMIT)
-      output.context.push(
-        `The user's logged decisions for this task (${f}). Keep every one in the summary; ` +
-          `they win over PLAN.md and are never re-opened:\n\n${text}`,
-      )
-    } catch {}
+// Pure helper: the decisions text for a directory, or "" when the task has no log.
+export const decisionsText = (directory) => {
+  try {
+    const f = find(directory || process.cwd())
+    if (!f) return ""
+    let text = readFileSync(f, "utf8")
+    if (text.length > LIMIT) text = "…(older entries cut)\n" + text.slice(-LIMIT)
+    return (
+      `The user's logged decisions for this task (${f}). Keep every one in the summary; ` +
+      `they win over PLAN.md and are never re-opened:\n\n${text}`
+    )
+  } catch {
+    return ""
+  }
+}
+
+export default {
+  id: "task-decisions",
+  setup: (ctx) => {
+    const directory = ctx.location?.directory
+    ctx.session.hook("compaction", (event) => {
+      const text = decisionsText(directory)
+      if (text && Array.isArray(event?.system)) event.system.push({ type: "text", text })
+    })
   },
-})
+}
