@@ -65,8 +65,8 @@ LEGACY_REVIEWER_AGENTS = ("pair-reviewer", "pair-reviewer-plan")
 # model, so `stage` restarts the writer and the reviewer with these.
 STAGES = ("plan", "impl")
 MODELS = {
-    "plan": {"claude": {"model": "claude-opus-5-5", "effort": "xhigh"},
-             "opencode": {"model": "openai/gpt-6-astra", "variant": "high"},
+    "plan": {"claude": {"model": "claude-fable-5-2", "effort": "medium"},
+             "opencode": {"model": "openai/gpt-6.3-astra", "variant": "medium"},
              "writer_agent": "planning"},
     "impl": {"claude": {"model": "claude-opus-5-5", "effort": "high"},
              "opencode": {"model": "openai/gpt-6.1-sol", "variant": "high"},

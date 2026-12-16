@@ -49,6 +49,7 @@ const ManualQADiffCoverageMin = 50
 // IProfile runs a repo's tests and measurements; profile.Profile is the real one.
 type IProfile interface {
 	Probe(ctx context.Context, d profile.Dirs) error
+	Validate(ctx context.Context, d profile.Dirs) error
 	Tests(ctx context.Context, d profile.Dirs) (profile.TestRun, error)
 	CountTests(ctx context.Context, d profile.Dirs) (profile.TestRun, error)
 	DiffCoverage(ctx context.Context, d profile.Dirs, coverage, compareRef string) (profile.DiffCoverage, error)

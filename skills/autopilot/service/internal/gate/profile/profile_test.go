@@ -85,6 +85,69 @@ func TestDetect_NoMarker(t *testing.T) {
 	require.ErrorIs(t, err, profile.ErrNoProfile)
 }
 
+func TestValidateGoProject(t *testing.T) {
+	for _, broken := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unimported package invalid=%t", broken), func(t *testing.T) {
+			t.Parallel()
+			repo := t.TempDir()
+			writeFile(t, filepath.Join(repo, "go.mod"), "module example.test/model\n\ngo 1.27\n")
+			writeFile(t, filepath.Join(repo, "model.go"), "package model\n\nvar Value int = 12\n")
+			if broken {
+				writeFile(t, filepath.Join(repo, "other/model.go"), "package other\n\nvar Value int = \"invalid\"\n")
+			}
+			p, err := profile.Detect(repo, nil)
+			require.NoError(t, err)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+
+			err = p.Validate(ctx, dirs(t, repo))
+
+			if broken {
+				require.ErrorIs(t, err, profile.ErrCouldNotRun)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestValidateTypeScriptProjectUsesNativeCompiler(t *testing.T) {
+	for _, failure := range []string{"", "missing configuration", "compiler fails"} {
+		t.Run(failure, func(t *testing.T) {
+			repo := repoWith(t, "package.json")
+			if failure != "missing configuration" {
+				writeFile(t, filepath.Join(repo, "tsconfig.json"), `{"include":["src"]}`)
+			}
+			p, err := profile.Detect(repo, map[string]string{"test": "false"})
+			require.NoError(t, err)
+			exit := 0
+			if failure == "compiler fails" {
+				exit = 2
+			}
+			fakePathWithSystem(t, map[string]string{
+				"npm": `printf '%s\n' "$*"`,
+				"npx": fmt.Sprintf("printf '%%s\\n' \"$*\"; exit %d", exit),
+			})
+			d := dirs(t, repo)
+
+			err = p.Validate(context.Background(), d)
+
+			if failure != "" {
+				require.ErrorIs(t, err, profile.ErrCouldNotRun)
+			} else {
+				require.NoError(t, err)
+			}
+			if failure == "missing configuration" {
+				assert.NoFileExists(t, filepath.Join(d.Out, "compile.log"))
+				return
+			}
+			body, readErr := os.ReadFile(filepath.Join(d.Out, "compile.log"))
+			require.NoError(t, readErr)
+			assert.Equal(t, "--no-install tsc --noEmit --incremental false\n", string(body))
+		})
+	}
+}
+
 func TestUsable(t *testing.T) {
 	tests := map[string]struct {
 		marker  string

@@ -84,7 +84,7 @@ starting a larger-model agent; return its exit code and relevant log lines first
 
 ## planner-subagent
 
-`Agent` with `subagent_type: "general-purpose"`, `model: "opus"` and `effort: "xhigh"`.
+`Agent` with `subagent_type: "general-purpose"`, `model: "fable"` and `effort: "medium"`.
 `SendMessage` continues the same planner for a revision.
 
 ## main-subagent

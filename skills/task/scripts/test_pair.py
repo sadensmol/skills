@@ -1732,8 +1732,8 @@ class ThreadTests(PairTestCase):
         (self.root / "wt2").mkdir()
         self.run_pair("init", "--base", str(self.root / "wt2"), "--writer", "claude")
         oc = json.loads((self.root / "wt2/.pair/opencode-reviewer.json").read_text())
-        self.assertEqual(oc["agent"]["review"]["model"], "openai/gpt-6-astra")
-        self.assertEqual(oc["agent"]["review"]["variant"], "high")
+        self.assertEqual(oc["agent"]["review"]["model"], "openai/gpt-6.3-astra")
+        self.assertEqual(oc["agent"]["review"]["variant"], "medium")
 
     def test_writer_brief_names_the_liaison_only_with_an_opencode_reviewer(self):
         r = self.run_pair("brief", "--base", str(self.base), "--role", "writer")
@@ -2129,11 +2129,11 @@ class StageTests(PairTestCase):
     def test_models_of_each_stage(self):
         sys.path.insert(0, str(HERE))
         import pair
-        self.assertEqual(pair.MODELS["plan"]["claude"], {"model": "claude-opus-5-5", "effort": "xhigh"})
+        self.assertEqual(pair.MODELS["plan"]["claude"], {"model": "claude-fable-5-2", "effort": "medium"})
         self.assertEqual(pair.MODELS["impl"]["claude"],
                          {"model": "claude-opus-5-5", "effort": "high"})
         self.assertEqual(pair.MODELS["plan"]["opencode"],
-                         {"model": "openai/gpt-6-astra", "variant": "high"})
+                         {"model": "openai/gpt-6.3-astra", "variant": "medium"})
         self.assertEqual(pair.MODELS["impl"]["opencode"],
                          {"model": "openai/gpt-6.1-sol", "variant": "high"})
         self.assertEqual((pair.MODELS["plan"]["writer_agent"], pair.MODELS["impl"]["writer_agent"]),
@@ -2142,7 +2142,7 @@ class StageTests(PairTestCase):
         impl = pair.reviewer_opencode_config("impl")["agent"]
         self.assertEqual(list(plan), ["review"])
         self.assertEqual((plan["review"]["model"], plan["review"]["variant"]),
-                         ("openai/gpt-6-astra", "high"))
+                         ("openai/gpt-6.3-astra", "medium"))
         self.assertEqual((impl["review"]["model"], impl["review"]["variant"]),
                          ("openai/gpt-6.1-sol", "high"))
         for agent in (plan["review"], impl["review"]):
@@ -2211,13 +2211,13 @@ class StageTests(PairTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         rec = self.single()
         sid = rec["claude_session"]
-        self.assertEqual(r.stdout.strip(), f"--session-id {sid} --model claude-opus-5-5 --effort xhigh")
+        self.assertEqual(r.stdout.strip(), f"--session-id {sid} --model claude-fable-5-2 --effort medium")
         self.assertEqual(rec["stage"], "plan")
         self.assertEqual(rec["launcher"], {"script": str(self.launcher.resolve()),
                                            "branch": "abc-1-thing"})
         # recorded but never started: the id is still free
         self.assertEqual(self.run_pair("claude-args", "--base", base).stdout.strip(),
-                         f"--session-id {sid} --model claude-opus-5-5 --effort xhigh")
+                         f"--session-id {sid} --model claude-fable-5-2 --effort medium")
         self.transcript(sid)
         rec = self.single()
         rec["stage"] = "impl"
@@ -2436,14 +2436,16 @@ class StageTests(PairTestCase):
     def test_fresh_restarts_both_agents_in_new_conversations_for_each_purpose(self):
         sys.path.insert(0, str(HERE))
         import pair
-        # (recorded stage, --then, stage after, effort): the same stage resets too, and
+        # (recorded stage, --then, stage after, model flags): the same stage resets too, and
         # no --then keeps the recorded stage
-        cases = (("impl", "impl", "impl", "high"),
-                 ("plan", "impl", "impl", "high"), ("plan", "finish", "impl", "high"),
-                 ("impl", "finish", "impl", "high"), ("impl", None, "impl", "high"),
-                 ("impl", "reviews", "plan", "xhigh"), ("plan", "reviews", "plan", "xhigh"),
-                 ("plan", None, "plan", "xhigh"))
-        for recorded, then, stage, effort in cases:
+        impl = "claude-opus-5-5 --effort high"
+        plan = "claude-fable-5-2 --effort medium"
+        cases = (("impl", "impl", "impl", impl),
+                 ("plan", "impl", "impl", impl), ("plan", "finish", "impl", impl),
+                 ("impl", "finish", "impl", impl), ("impl", None, "impl", impl),
+                 ("impl", "reviews", "plan", plan), ("plan", "reviews", "plan", plan),
+                 ("plan", None, "plan", plan))
+        for recorded, then, stage, flags in cases:
             with self.subTest(recorded=recorded, then=then):
                 self.log.unlink(missing_ok=True)
                 base = self.pair_base(recorded)
@@ -2461,7 +2463,7 @@ class StageTests(PairTestCase):
                                                              stage=stage.upper())
                 self.assertEqual(self.new_commands(), [
                     "zsh -lc 'claude --dangerously-skip-permissions "
-                    f"--session-id {sid} --model claude-opus-5-5 --effort {effort} "
+                    f"--session-id {sid} --model {flags} "
                     f"\"{prompt}\"'"])
                 brief = (base / ".pair/reviewer-brief.txt").read_text()
                 self.assertIn(pair.FRESH_CATCH_UPS[purpose], brief)
@@ -2813,7 +2815,7 @@ class StageTests(PairTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.single()["stage"], "plan")
         self.assertEqual(self.cfg()["stage"], "plan")
-        self.assertIn("--effort xhigh", self.new_commands()[-1])
+        self.assertIn("--model claude-fable-5-2 --effort medium", self.new_commands()[-1])
 
     def test_reviews_is_refused_before_any_change_while_a_companion_is_open(self):
         base = self.pair_base("impl")
@@ -2979,18 +2981,18 @@ class StageTests(PairTestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         sid = self.cfg()["claude_session"]["reviewer"]
         start = (base / ".pair/reviewer-start.sh").read_text()
-        self.assertIn(f"--session-id {sid} --model claude-opus-5-5 --effort xhigh ", start)
+        self.assertIn(f"--session-id {sid} --model claude-fable-5-2 --effort medium ", start)
         self.transcript(sid)
         r = self.run_pair("restart-reviewer", "--base", str(base), "--wait-seconds", "0.5")
         self.assertEqual(r.returncode, 0, r.stderr)
         start = (base / ".pair/reviewer-start.sh").read_text()
-        self.assertIn(f"--resume {sid} --model claude-opus-5-5 --effort xhigh ", start)
+        self.assertIn(f"--resume {sid} --model claude-fable-5-2 --effort medium ", start)
 
     def test_claude_args_resume_id_records_the_running_conversation(self):
         make_base(self.base_dir, writer="claude", stage="plan")
         self.transcript(WRITER_ID)
         r = self.run_pair("claude-args", "--base", str(self.base_dir), "--resume-id", WRITER_ID)
-        self.assertEqual(r.stdout.strip(), f"--resume {WRITER_ID} --model claude-opus-5-5 --effort xhigh")
+        self.assertEqual(r.stdout.strip(), f"--resume {WRITER_ID} --model claude-fable-5-2 --effort medium")
         self.assertEqual(self.cfg()["claude_session"]["writer"], WRITER_ID)
         r = self.run_pair("claude-args", "--base", str(self.base_dir), "--resume-id", "nope")
         self.assertEqual(r.returncode, 1)

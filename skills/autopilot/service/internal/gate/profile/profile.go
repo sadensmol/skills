@@ -379,6 +379,28 @@ func (p Profile) Probe(ctx context.Context, d Dirs) error {
 	return nil
 }
 
+func (p Profile) Validate(ctx context.Context, d Dirs) error {
+	command := ""
+	switch p.Language {
+	case LanguageGo:
+		command = "go test -run='^$' ./..."
+	case LanguageNode:
+		if !exists(filepath.Join(d.Repo, "tsconfig.json")) {
+			return fmt.Errorf("%w: baseline composition requires a native project type-check configuration", ErrCouldNotRun)
+		}
+		if err := p.runStep(ctx, d, "baseline dependency install", "setup", p.setup); err != nil {
+			return fmt.Errorf("cannot prepare baseline compiler: %w", err)
+		}
+		command = "npx --no-install tsc --noEmit --incremental false"
+	default:
+		return fmt.Errorf("%w: no complete native baseline compiler for %s", ErrCouldNotRun, p.Language)
+	}
+	if err := p.runStep(ctx, d, "baseline compile/type-check", "compile", command); err != nil {
+		return fmt.Errorf("cannot compile the complete baseline project: %w", err)
+	}
+	return nil
+}
+
 // Tests installs the dependencies the profile needs, then runs the test command.
 // A failing test is a non-zero ExitCode, not an error; a missing JUnit report is ErrCouldNotRun.
 func (p Profile) Tests(ctx context.Context, d Dirs) (TestRun, error) {

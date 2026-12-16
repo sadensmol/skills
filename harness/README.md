@@ -74,6 +74,17 @@ The answer needs no JavaScript. Two forms, because one form must not send `value
 </form>
 ```
 
+A page with several items, each with its own answer, needs `--js`: one `type="button"` send
+button whose handler joins every item's answer into one string, refuses to send while an item
+has no answer, and sends it with `agterm.request('session.overlay.submit', {args: {value}})`.
+Never fill a hidden `value` field from a `submit` listener: the bridge reads the form first,
+and the page sends an empty answer.
+
+**Test the page before the user sees it (MUST FOLLOW).** Open a copy with a script that, on
+load, fills the answers and clicks send, with the same open command and `--block`. The printed
+`value` must carry every answer. For a page with several items, also check that one unanswered
+item blocks the send. Delete the copies, then open the tested page itself.
+
 Open it from a background shell when the harness has one:
 
 ```bash

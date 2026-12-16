@@ -160,7 +160,9 @@ until the user approves the plan.
    check, the plan baseline (`plan-delta`), the link check, the launch, the visible-result
    check and the explicit-approval rule. Keep ownership until the result arrives, then
    act on it without another user message.
-7. **Approved → switch to IMPL, then implement at once.** The approval event resumes
+7. **Approved → switch to IMPL, then implement at once.** A story is the exception: it
+   is split, never implemented (`SKILL.md` → *A story is split into tasks, never
+   implemented*). The approval event resumes
    the task automatically. Do not acknowledge it and stop, wait for "continue", or ask
    whether to implement. After resolving any remaining critical questions, run
    `python3 <sadensmol-task-skill-dir>/scripts/pair.py fresh --base

@@ -182,7 +182,7 @@ writer and the pair reviewer, or the single session) run on the stage model:
 
 | Stage | Claude Code | OpenCode |
 |---|---|---|
-| PLAN | `claude-opus-5-5`, effort `xhigh` | `openai/gpt-6-astra`, variant `high` (agent `planning`; reviewer `review`) |
+| PLAN | `claude-fable-5-2`, effort `medium` | `openai/gpt-6.3-astra`, variant `medium` (agent `planning`; reviewer `review`) |
 | IMPL | `claude-opus-5-5`, effort `high` | `openai/gpt-6.1-sol`, variant `high` (agent `main`; reviewer `review`) |
 
 After the approval (MUST FOLLOW):
@@ -521,6 +521,20 @@ run's log file, never in an open terminal.
 - Never hide a close error. Verify that the id left `agtermctl tree`.
 - Close only test sessions that this task opened.
 - Infra teardown and lock release happen on pass or fail.
+
+## A story is split into tasks, never implemented (MUST FOLLOW)
+
+When the branch's issue is a story (the tracker marks it as one, its title says so, or it
+has child issues), the task delivers only the split: the child tasks in the tracker, each
+with its title, description, estimate and assignee from the workspace tracker skill. The
+user's rule (2026-12-15): "story should be never implemented, but just tasks should be
+created".
+
+- The plan of a story holds the problem, the decisions and the child tasks. It has no code
+  steps, no PRs and no release order.
+- After the plan approval, create or update the child tasks, then do the story's own
+  tracker step at `finish`. Write no code, open no PR, run no test.
+- Each child task is implemented later in its own task, on its own branch.
 
 ## Autonomy — the user is needed at three points only (MUST FOLLOW)
 

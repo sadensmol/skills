@@ -112,6 +112,17 @@ func (p *StubProfile) Probe(_ context.Context, d profile.Dirs) error {
 	return nil
 }
 
+func (p *StubProfile) Validate(_ context.Context, d profile.Dirs) error {
+	broken, err := stubRedeclares(d.Repo)
+	if err != nil {
+		return fmt.Errorf("cannot inspect candidate declarations: %w", err)
+	}
+	if broken {
+		return errors.New("candidate declarations do not compile")
+	}
+	return nil
+}
+
 type stubJUnitCase struct {
 	Classname string    `xml:"classname,attr"`
 	Name      string    `xml:"name,attr"`

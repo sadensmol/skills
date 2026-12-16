@@ -21,15 +21,15 @@ agtermctl tree --json | jq -r '.result.tree.workspaces[].sessions[]
 
 ## Capture or reset the restore-on-restart commands
 
-The `rerun` restore mode saves each pane's foreground command at quit. Clear those saved commands in any
-mode so a future rerun launch restores plain shells:
+The `rerun` and `live` restore modes save each pane's foreground command every 5 minutes and at quit. Clear the
+saved commands in any mode; the next save records again whatever is still running:
 
 ```bash
 agtermctl restore clear
 ```
 
-Or capture them now, so an exit that never reaches a clean quit (a force quit, a crash, a hard reset)
-restores like one. It requires this launch to be in `rerun` mode and answers with the number of panes it captured:
+Or capture them now, without waiting for the next 5-minute save. It
+requires `rerun` to be configured for the next launch and answers with the number of panes it captured:
 
 ```bash
 agtermctl restore capture
@@ -89,9 +89,26 @@ To let the user choose, pipe the listing through the picker:
 ```bash
 s=$(agtermctl zmx tree studio.local --json |
   jq '[.result.remote.sessions[] | {id, label: .name,
-        subtitle: (.windowName + "/" + .workspaceName + "  " + .cwd)}]' |
+        subtitle: (.windowName + (if .workspaceRoot then "" else "/" + .workspaceName end) + "  " + .cwd)}]' |
   agtermctl pick --prompt "Attach which session?" | jq -r '.id // empty')
 [ -n "$s" ] && agtermctl zmx attach studio.local "$s"
+```
+
+To bring every session without a parent of the other Mac over at once, each into a local workspace named
+like its workspace there, and one among its top-level sessions among the top-level sessions here:
+
+```bash
+agtermctl zmx tree studio.local --json |
+  jq -c '.result.remote.sessions[] | select(.parent == null) | {id, ws: .workspaceName, root: (.workspaceRoot == true)}' |
+  while read -r row; do
+    id=$(jq -r .id <<<"$row")
+    if [ "$(jq -r .root <<<"$row")" = true ]; then
+      agtermctl zmx attach studio.local "$id" --companions --workspace root
+    else
+      agtermctl zmx attach studio.local "$id" --companions \
+        --workspace-name="$(jq -r .ws <<<"$row")" --create-workspace
+    fi
+  done
 ```
 
 The row is marked remote and carries `remoteHost` in the tree. Closing it ends only this side's connection,
@@ -814,9 +831,11 @@ Without `--pane` the status is treated as coming from the main (`left`) pane, so
 can be wiped by typing in the main pane and the reveal lands on the wrong surface.
 
 The tag also protects a block from the OTHER pane's agent: while the session is `blocked`, a status from a
-different pane that is not itself `blocked` is refused with `blocked status owned by pane <pane>`,
-so an agent reporting `active` after every tool call cannot erase its neighbour's request for input. With
-an agent in each pane, tag both or the second one's ordinary work looks like it comes from the first.
+different pane that is not itself `blocked` leaves the block shown, so an agent reporting `active` after every
+tool call cannot erase its neighbour's request for input. It keeps the row active while either pane works,
+too: one agent finishing leaves the row on the other's work, and `tree`'s `activePanes` says which panes are
+still working. With an agent in each pane, tag both or the second one's ordinary work looks like it comes
+from the first.
 
 ```bash
 # an agent working in the split pane; $AGT_PANE is set in a custom keymap command, else name it
@@ -856,7 +875,7 @@ agtermctl surface zoom hide --target "$surface"
 
 # Look at the session under a running overlay and come back; the overlay keeps running meanwhile.
 # The explicit id matters: with an overlay open, a bare `surface zoom` zooms the overlay itself.
-agtermctl surface zoom toggle --target "surface:$sid:left"
+agtermctl surface zoom toggle --target "surface:${sid}:left"
 
 # Read the current zoom back (the zoomed surface's control id; null when nothing is zoomed).
 agtermctl tree --json | jq -r '.result.tree.zoomedSurface'
@@ -906,7 +925,7 @@ agtermctl dashboard --mru --auto-size
 
 # name ONE pane of a split session with a :left/:right suffix, so the pane you don't want costs no cell.
 # a bare id still takes every pane, and the suffix works on any head (`active:left`, a unique prefix).
-agtermctl dashboard "$a:left" "$b:right" --auto-size
+agtermctl dashboard "${a}:left" "${b}:right" --auto-size
 
 # the payoff for an agent fleet: keep only the pane running the agent, whichever side it sits on.
 # `foreground`/`splitForeground` are argv ARRAYS (and null when the pane is at a bare prompt), so join
@@ -940,7 +959,8 @@ command "Dashboard build hosts" ctrl+a>d /usr/local/bin/agtermctl dashboard "$WE
 ```
 
 `--mru` is mutually exclusive with explicit ids and `--close`, and errors with `no recent sessions` when
-the window has none. The 9-cell cap counts PANES (a split session is two cells), so a set whose panes
+the window, or the flagged view or workspace filter in effect, has no recent terminal session.
+The 9-cell cap counts PANES (a split session is two cells), so a set whose panes
 exceed 9 keeps the first 9 panes and the response reports the dropped-pane count; ids are deduped. The
 dashboard and terminal zoom are mutually exclusive (opening one closes the other). Opening/closing resizes
 each pane's pty to/from its cell, so a running program may redraw — view-only means no input, not no
@@ -1121,6 +1141,7 @@ file is read once per command; nothing watches it, so push each change with an `
 agtermctl session go --to next            # step selection to the next session
 agtermctl session go --to next-attention  # jump to the next blocked/completed session (plus active when enabled)
 agtermctl session go --to 3               # select the third session in sidebar order
+agtermctl session go --to back            # the user's Back (Cmd-[); errors when history has nothing behind
 agtermctl workspace go --to next          # step a whole workspace, landing on its first session
 agtermctl workspace go --to prev          # wraps at both ends; no --target, it is relative
 w=$(agtermctl window new "scratch" --json | jq -r '.result.id')

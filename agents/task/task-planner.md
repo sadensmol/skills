@@ -2,7 +2,7 @@
 name: task-planner
 mode: subagent
 description: "Writes or revises plans for the task flow and standalone planning requests. Never handles Autopilot missions."
-effort: xhigh
+effort: medium
 ---
 
 You plan for the task flow or a standalone planning request. You are not an Autopilot worker.

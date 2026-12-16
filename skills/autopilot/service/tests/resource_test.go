@@ -177,9 +177,11 @@ func (c *fakeCloser) Close(_ context.Context, sessionID string) error {
 
 type fakeWaker struct {
 	lines []string
+	err error
 }
 
 func (w *fakeWaker) Deliver(_ context.Context, key domain.IssueKey, line string) error {
+	if w.err != nil { return w.err }
 	w.lines = append(w.lines, fmt.Sprintf("%s: %s", key, line))
 	return nil
 }
@@ -1756,7 +1758,7 @@ func (s *ResourceTestSuite) TestNativePlanningRequestClearsOrdinaryHoldWithoutEx
 				defer control.TearDownTest()
 				env := map[string]string{"AUTOPILOT_SOCKET": control.sockPath, "AUTOPILOT_HARNESS": harness}
 
-				code, _, errOut := control.cliRun(env, before.WorktreeBase, "status", string(newRunKey), "planning")
+				code, _, errOut := control.cliRun(env, control.workspace, "status", string(newRunKey), "planning")
 
 				child.Require().Equal(cli.ExitOK, code, errOut)
 				after, err := child.runs.FindByKey(child.Ctx, newRunKey)
@@ -1793,6 +1795,224 @@ func (s *ResourceTestSuite) TestNativePlanningRequestClearsOrdinaryHoldWithoutEx
 	}
 }
 
+func (s *ResourceTestSuite) TestNativePlanningRequestReleasesIdleExecutionWaits() {
+	for _, harness := range []string{"claude", "opencode"} {
+		for _, pause := range []domain.Pause{domain.PauseParked, domain.PauseLane, domain.PauseTest, domain.PauseNone} {
+			s.Run(fmt.Sprintf("%s/%s", harness, pause), func() {
+				child := new(ResourceTestSuite)
+				child.SetT(s.T())
+				child.SetupTest()
+				defer child.TearDownTest()
+				child.projects.set(widgetsRepo, domain.MemoryQA, 2000)
+				child.Require().NoError(child.runs.SetPhase(child.Ctx, newRunKey, "qa", child.Clock.Now()))
+				if harness == "claude" {
+					child.Require().NoError(child.runs.SetAgentSession(child.Ctx, newRunKey, "saved-conversation", child.Clock.Now()))
+				}
+				if pause == domain.PauseNone {
+					child.Require().NoError(child.runs.SetPause(child.Ctx, newRunKey, domain.PauseLane, nil, child.Clock.Now()))
+					child.tick(calmDevice)
+					child.Require().Equal(domain.PauseNone, child.pauses()[newRunKey])
+				} else {
+					child.Require().NoError(child.runs.SetPause(child.Ctx, newRunKey, pause, nil, child.Clock.Now()))
+					child.Require().NoError(child.runs.SetPauseHit(child.Ctx, newRunKey, child.Clock.Now()))
+				}
+				child.Require().NoError(child.runs.SetRedBase(child.Ctx, newRunKey, domain.RedBase{
+					Repo: widgetsRepo, BaseSHA: "contract", TestsSHA: "tests", TestIDs: []string{"assertion-red"}, QAFiles: []string{"qa/proof_test.go"},
+				}, child.Clock.Now()))
+				child.Require().Equal(socket.CodeOK, child.enterQA(oldRunKey).Code)
+				proof := child.runningGate(oldRunKey)
+				defer func() { child.steps.Stop(oldRunKey); <-proof }()
+				child.tests.set(true)
+				owner, held, err := child.tests.Current()
+				child.Require().NoError(err)
+				child.Require().True(held)
+				before, err := child.runs.FindByKey(child.Ctx, newRunKey)
+				child.Require().NoError(err)
+				stored, err := child.runs.Repos(child.Ctx, newRunKey)
+				child.Require().NoError(err)
+				child.device.sample = busyDevice
+				control := child.qaCLI(func(context.Context, socket.Request) socket.Response {
+					child.Fail("model-only admission must not start a local proof")
+					return socket.Response{}
+				})
+				defer control.TearDownTest()
+				env := map[string]string{"AUTOPILOT_SOCKET": control.sockPath, "AUTOPILOT_HARNESS": harness}
+
+				code, _, errOut := control.cliRun(env, control.workspace, "status", string(newRunKey), "planning")
+
+				child.Require().Equal(cli.ExitOK, code, errOut)
+				after, err := child.runs.FindByKey(child.Ctx, newRunKey)
+				child.Require().NoError(err)
+				child.Equal(domain.Phase("planning"), after.Phase)
+				child.Equal(domain.PauseNone, after.Pause)
+				child.False(after.PauseHit)
+				child.Equal(before.SessionID, after.SessionID)
+				child.Equal(before.AgentSession, after.AgentSession)
+				child.Equal(before.WorktreeBase, after.WorktreeBase)
+				child.Equal(before.Priority, after.Priority)
+				again, err := child.runs.Repos(child.Ctx, newRunKey)
+				child.Require().NoError(err)
+				child.Equal(stored, again)
+				if pause.SessionClosed() {
+					child.Equal([]string{"ACM-3: autopilot resumed ACM-3: continue the run"}, child.waker.lines)
+				} else {
+					child.Empty(child.waker.lines)
+				}
+				code, _, errOut = control.cliRun(env, before.WorktreeBase, "status", string(newRunKey), "planning")
+				child.Equal(cli.ExitOK, code, errOut)
+				if pause.SessionClosed() { child.Len(child.waker.lines, 1) }
+				code, _, errOut = control.cliRun(env, before.WorktreeBase, "gate", string(newRunKey), "--repo", widgetsRepo, "--sha", "abcdef0")
+				child.Equal(cli.ExitPaused, code, errOut)
+				current, stillHeld, err := child.tests.Current()
+				child.Require().NoError(err)
+				child.True(stillHeld)
+				child.Equal(owner, current)
+				child.Equal([]domain.IssueKey{oldRunKey}, child.steps.Running())
+				child.Empty(child.device.killed)
+				child.Empty(child.device.stopped)
+				child.Empty(child.closer.closed)
+				child.tests.set(false)
+				child.device.sample = calmDevice
+				child.device.sample.MemAvailable = 8*gib
+				child.Equal(socket.CodeOK, child.enterQA(midRunKey).Code, "planning must release its unused QA grant")
+			})
+		}
+	}
+}
+
+func (s *ResourceTestSuite) TestNativePlanningWakeFailureRemainsRetryable() {
+	s.Require().NoError(s.runs.SetPause(s.Ctx, newRunKey, domain.PauseParked, nil, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPauseHit(s.Ctx, newRunKey, s.Clock.Now()))
+	s.waker.err = errors.New("temporary inbox delivery failure")
+	control := s.planningCLI()
+	defer control.TearDownTest()
+
+	code, _, errOut := control.viaEnv("status", string(newRunKey), "planning")
+
+	s.Equal(cli.ExitError, code, errOut)
+	after, err := s.runs.FindByKey(s.Ctx, newRunKey)
+	s.Require().NoError(err)
+	s.Equal(domain.Phase("planning"), after.Phase)
+	s.Equal(domain.PauseParked, after.Pause)
+	s.True(after.PauseHit)
+	s.Empty(s.waker.lines)
+	s.waker.err = nil
+	code, _, errOut = control.viaEnv("status", string(newRunKey), "planning")
+	s.Equal(cli.ExitOK, code, errOut)
+	s.Equal(domain.PauseNone, s.pauses()[newRunKey])
+	s.Equal([]string{"ACM-3: autopilot resumed ACM-3: continue the run"}, s.waker.lines)
+	s.Empty(s.device.killed)
+	s.Empty(s.closer.closed)
+}
+
+func (s *ResourceTestSuite) TestOwnerStartupKeepsModelOnlyPlanningAndTodoAvailable() {
+	for _, phase := range []domain.Phase{"planning", "todo"} {
+		s.Run(string(phase), func() {
+			child := new(ResourceTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			child.Require().NoError(child.runs.End(child.Ctx, oldRunKey, child.Clock.Now()))
+			child.Require().NoError(child.runs.End(child.Ctx, midRunKey, child.Clock.Now()))
+			child.Require().NoError(child.runs.SetPhase(child.Ctx, newRunKey, phase, child.Clock.Now()))
+			slot := child.ownerTest()
+			child.projects.set(widgetsRepo, domain.MemoryTestStartup, heavyQA)
+			child.device.sample = midDevice
+
+			child.Require().NoError(child.watch.ForTest(child.Ctx))
+			for range 2 { child.tick(midDevice) }
+
+			child.Equal(domain.PauseNone, child.pauses()[newRunKey])
+			run, err := child.runs.FindByKey(child.Ctx, newRunKey)
+			child.Require().NoError(err)
+			child.Equal(phase, run.Phase)
+			current, held, err := child.tests.Current()
+			child.Require().NoError(err)
+			child.True(held)
+			child.Equal(slot, current)
+			child.Empty(child.device.killed)
+			child.Empty(child.device.stopped)
+			child.Empty(child.closer.closed)
+			child.Equal(socket.CodePaused, child.enterQA(newRunKey).Code)
+		})
+	}
+}
+
+func (s *StartRunTestSuite) TestNativePlanningRestoresTheSameResourceClosedCoordinator() {
+	for _, harness := range []string{"claude", "opencode"} {
+		for _, emergency := range []bool{false, true} {
+			s.Run(fmt.Sprintf("%s/critical=%t", harness, emergency), func() {
+				child := new(StartRunTestSuite)
+				child.SetT(s.T())
+				child.SetupTest()
+				defer child.TearDownTest()
+				child.T().Setenv("AUTOPILOT_HARNESS", harness)
+				child.openCode = "ses_model"
+				child.Require().NoError(child.start())
+				child.writeTranscript(agentSession1)
+				child.Require().NoError(child.runs.SetPhase(child.Ctx, "ACM-7", "planning", child.Clock.Now()))
+				child.Require().NoError(child.runs.SetPause(child.Ctx, "ACM-7", domain.PauseParked, nil, child.Clock.Now()))
+				child.writeFake("tree.json", strings.Replace(treeEnded, `"ended":true`, `"ended":true},{"id":"sess-2","name":"y","realized":true`, 1))
+				checkpoint := filepath.Join(child.base(), "run", "checkpoint.md")
+				child.Require().NoError(os.WriteFile(checkpoint, []byte("unfinished model work\n"), 0o600))
+				before := child.stored()
+				guard := usecase.NewAsk(usecase.AskData{})
+				status := usecase.NewStatus(usecase.StatusData{Registry: testRegistry(), Runs: child.runs, Asks: repository.NewAsk(child.DB), Guard: guard, Now: child.Clock.Now})
+				device := &fakeDevice{sample: busyDevice, pids: map[string][]int{}, tools: map[string][]int{}}
+				watch := usecase.NewResourceWatch(usecase.ResourceWatchData{
+					Limits: testLimits, Sampler: device, Processes: device, Runs: child.runs,
+					Waker: child.starter, Steps: socket.NewSteps(), Guard: guard, Status: status, Now: child.Clock.Now,
+				})
+				control := new(CLISuite)
+				control.SetT(child.T())
+				control.SetupTest()
+				defer control.TearDownTest()
+				mux := socket.NewMux()
+				mux.Register(socket.VerbStatus, socket.PlanningStatus(watch, socket.NewStatusHandler(status)))
+				control.start(mux)
+				env := map[string]string{"AUTOPILOT_SOCKET": control.sockPath, "AUTOPILOT_HARNESS": harness}
+				if emergency {
+					device.sample = criticalDevice
+					code, _, errOut := control.cliRun(env, control.workspace, "status", "ACM-7", "planning")
+					child.Require().Equal(cli.ExitPaused, code, errOut)
+					child.Equal(domain.PauseFrozen, child.stored().Pause)
+					child.Len(child.callsOf("session", "new"), 1)
+					device.sample = domain.Resources{}
+					code, _, errOut = control.cliRun(env, child.base(), "status", "ACM-7", "planning")
+					child.Equal(cli.ExitPaused, code, errOut)
+					child.Len(child.callsOf("session", "new"), 1)
+					device.sample = busyDevice
+				}
+
+				code, _, errOut := control.cliRun(env, control.workspace, "status", "ACM-7", "planning")
+				child.starter.Wait()
+
+				child.Require().Equal(cli.ExitOK, code, errOut)
+				child.Equal(domain.PauseNone, child.stored().Pause)
+				child.Equal(domain.Phase("planning"), child.stored().Phase)
+				child.Equal(before.WorktreeBase, child.stored().WorktreeBase)
+				child.Equal(before.Priority, child.stored().Priority)
+				child.Equal(before.AgentSession, child.stored().AgentSession)
+				news := child.callsOf("session", "new")
+				child.Require().Len(news, 2, "the existing resume lifecycle restores exactly one terminal")
+				if harness == "claude" {
+					child.Contains(news[1][len(news[1])-1], fmt.Sprintf("--resume %s", before.AgentSession))
+				} else {
+					child.Contains(news[1][len(news[1])-1], "opencode --auto --session ses_model")
+				}
+				child.Contains(inboxLines(child.T(), child.base()), "autopilot resumed ACM-7: continue the run")
+				body, err := os.ReadFile(checkpoint)
+				child.Require().NoError(err)
+				child.Equal("unfinished model work\n", string(body))
+				code, _, errOut = control.cliRun(env, child.base(), "status", "ACM-7", "planning")
+				child.Equal(cli.ExitOK, code, errOut)
+				child.Len(child.callsOf("session", "new"), 2)
+				child.Empty(device.killed)
+			})
+		}
+	}
+}
+
 func (s *ResourceTestSuite) TestNativePlanningRequestCannotRelabelProtectedExecution() {
 	for _, reason := range []string{"frozen", "owner test", "lane wait", "QA proof", "QA grant", "running proof", "local tool"} {
 		s.Run(reason, func() {
@@ -1824,11 +2044,15 @@ func (s *ResourceTestSuite) TestNativePlanningRequestCannotRelabelProtectedExecu
 			case "local tool":
 				child.startTool(newRunKey, 399)
 			}
+			if reason == "owner test" || reason == "lane wait" || reason == "QA grant" {
+				child.startTool(newRunKey, 399)
+			}
 			before, err := child.runs.FindByKey(child.Ctx, newRunKey)
 			child.Require().NoError(err)
 			stopped := append([]int(nil), child.device.stopped...)
 			killed := append([]int(nil), child.device.killed...)
 			child.device.sample = calmDevice
+			if reason == "frozen" { child.device.sample.MemTotal, child.device.sample.MemAvailable = 0, 0 }
 			control := child.planningCLI()
 			defer control.TearDownTest()
 
@@ -3715,7 +3939,7 @@ func (s *CLISuite) TestResourceBridge_RetryCannotAcceptCallerStartOverride() {
 	s.Empty(rec.reqs)
 }
 
-func (s *ResourceTestSuite) TestOwnerPriorityParksPlanningToPreserveStartupHeadroomAndFiles() {
+func (s *ResourceTestSuite) TestOwnerPriorityParksLocalExecutionInPlanningAndPreservesFiles() {
 	slot := s.ownerTest()
 	s.projects.set(widgetsRepo, domain.MemoryTestStartup, 544)
 	s.projects.set(widgetsRepo, domain.MemoryTestRuntime, 128)
@@ -3725,14 +3949,15 @@ func (s *ResourceTestSuite) TestOwnerPriorityParksPlanningToPreserveStartupHeadr
 	s.Require().NoError(s.runs.SetPhase(s.Ctx, newRunKey, "planning", s.Clock.Now()))
 	base := s.T().TempDir()
 	s.Require().NoError(s.runs.SetSession(s.Ctx, newRunKey, "planning-session", base, s.Clock.Now()))
-	s.device.pids[base] = []int{301, 302}
+	s.device.pids[base] = []int{301, 302, 399}
+	s.device.tools[base] = []int{399}
 	receipt := filepath.Join(base, "receipt.json")
 	s.Require().NoError(os.WriteFile(receipt, []byte(`{"saved":true}`), 0o600))
 
 	s.Require().NoError(s.watch.ForTest(s.Ctx))
 	s.Equal(domain.PauseTest, s.pauses()[newRunKey])
 	s.Contains(s.closer.closed, "planning-session")
-	s.ElementsMatch([]int{301, 302}, s.device.killed)
+	s.ElementsMatch([]int{301, 302, 399}, s.device.killed)
 	run, err := s.runs.FindByKey(s.Ctx, newRunKey)
 	s.Require().NoError(err)
 	s.Equal(domain.Phase("planning"), run.Phase)
@@ -3922,6 +4147,7 @@ func (s *PRTestTestSuite) TestResourceBridge_OwnerStartupPreemptsOwnedDevelopmen
 			f.device.sample.MemAvailable = 1410 << 20
 			f.device.pids[child.checkout()] = nil
 			f.device.pids[child.base] = []int{811}
+			f.device.tools = map[string][]int{child.base: {811}}
 			f.device.memory[811] = 600 << 20
 			f.device.memory[999] = 1000 << 20
 			f.device.releaseOnKill = true

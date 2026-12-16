@@ -108,11 +108,8 @@ func (w *ResourceWatch) MovePlanning(ctx context.Context, key domain.IssueKey) e
 		}
 		return fmt.Errorf("run %s no longer permits planning", key)
 	}
-	if run.Pause != domain.PauseNone && run.Pause != domain.PauseStep || slices.Contains(w.d.Steps.Running(), key) {
-		return w.refusePlanning(ctx, key, "the run still has protected local execution or a resource wait")
-	}
-	if granted, ok := w.grants[key]; ok && w.d.Now().Sub(granted) <= grantTimeout {
-		return w.refusePlanning(ctx, key, "the run holds a QA execution grant")
+	if slices.Contains(w.d.Steps.Running(), key) {
+		return w.refusePlanning(ctx, key, "the run still has protected local execution")
 	}
 	sample, err := w.d.Sampler.Sample(ctx)
 	if err != nil {
@@ -124,6 +121,9 @@ func (w *ResourceWatch) MovePlanning(ctx context.Context, key domain.IssueKey) e
 		}
 		return w.refusePlanning(ctx, key, fmt.Sprintf("verified critical device memory prevents planning (%s)", sample))
 	}
+	if run.Pause.Frozen() && (sample.MemTotal == 0 || sample.MemoryFreePercent() < w.d.Limits.MemoryResumePercent) {
+		return w.refusePlanning(ctx, key, "the critical freeze still needs verified memory recovery")
+	}
 	if run.WorktreeBase != "" {
 		tools, err := w.d.Processes.Tools(ctx, run.WorktreeBase)
 		if err != nil {
@@ -133,6 +133,7 @@ func (w *ResourceWatch) MovePlanning(ctx context.Context, key domain.IssueKey) e
 			return w.refusePlanning(ctx, key, "the run still owns local tool processes")
 		}
 	}
+	before := run
 	if err := w.d.Status.Move(ctx, key, "planning"); err != nil {
 		return fmt.Errorf("cannot move run %s to planning: %w", key, err)
 	}
@@ -144,17 +145,35 @@ func (w *ResourceWatch) MovePlanning(ctx context.Context, key domain.IssueKey) e
 	if run.Phase != "planning" || !run.EndedAt.IsZero() {
 		return fmt.Errorf("run %s no longer permits planning", key)
 	}
-	if run.Pause == domain.PauseNone {
-		return nil
-	}
-	if run.Pause != domain.PauseStep {
+	if run.Pause != before.Pause || !slices.Equal(run.PausedPIDs, before.PausedPIDs) {
 		if err := w.d.Runs.SetPauseHit(ctx, key, w.d.Now()); err != nil {
 			return fmt.Errorf("cannot record the protected planning wait of run %s: %w", key, err)
 		}
 		return fmt.Errorf("%w: run %s acquired a protected resource wait", ErrLaneBusy, key)
 	}
-	if err := w.d.Runs.SetPause(ctx, key, domain.PauseNone, nil, w.d.Now()); err != nil {
-		return fmt.Errorf("cannot clear the ordinary planning hold of run %s: %w", key, err)
+	if err := w.unfreeze(ctx, run); err != nil {
+		return fmt.Errorf("cannot recover the model-only planning processes: %w", err)
+	}
+	if run.Pause != domain.PauseNone {
+		if err := w.d.Runs.SetPause(ctx, key, domain.PauseNone, nil, w.d.Now()); err != nil {
+			return fmt.Errorf("cannot clear the idle execution hold of planning run %s: %w", key, err)
+		}
+	}
+	delete(w.grants, key)
+	if run.Pause.SessionClosed() || run.Pause.Frozen() && run.PauseHit {
+		if err := w.d.Waker.Deliver(ctx, key, fmt.Sprintf(resumedLine, key)); err != nil {
+			retry, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			pause := run.Pause
+			if pause.Frozen() { pause = domain.PauseStep }
+			if restoreErr := w.d.Runs.SetPause(retry, key, pause, nil, w.d.Now()); restoreErr != nil {
+				return fmt.Errorf("cannot retain the failed planning wake of run %s: %w", key, restoreErr)
+			}
+			if restoreErr := w.d.Runs.SetPauseHit(retry, key, w.d.Now()); restoreErr != nil {
+				return fmt.Errorf("cannot record the failed planning wake of run %s: %w", key, restoreErr)
+			}
+			return fmt.Errorf("cannot wake model-only planning for run %s: %w", key, err)
+		}
 	}
 	return nil
 }

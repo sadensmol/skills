@@ -244,6 +244,13 @@ func (w *ResourceWatch) parkForTest(ctx context.Context, p lanePlan, kind domain
 			if !slices.Contains(workPhases, run.Phase) && !slices.Contains(idlePhases, run.Phase) {
 				continue
 			}
+			if (run.Phase == "planning" || run.Phase == "todo") && w.d.Limits.Pressure(p.sample) != domain.PressureCritical && !slices.Contains(w.d.Steps.Running(), run.IssueKey) {
+				tools, err := w.d.Processes.Tools(ctx, run.WorktreeBase)
+				if err != nil {
+					return acted, fmt.Errorf("cannot check model-only work beside the owner's test: %w", err)
+				}
+				if len(tools) == 0 { continue }
+			}
 			candidate = &run
 			break
 		}

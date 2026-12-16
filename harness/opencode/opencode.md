@@ -97,7 +97,7 @@ and report the missing agent.
 ## planner-subagent
 
 The `task` tool with `subagent_type: "task-planner"`. The global config defines that agent on
-the planning model at the `high` variant, with edits allowed. Pass its `task_id` to
+the planning model at the `medium` variant, with edits allowed. Pass its `task_id` to
 continue the same planner for a revision. The definition in `agents/task/task-planner.md`
 serves the task flow and standalone plans. If it is missing, report the installation
 fault; never substitute an Autopilot agent or ask permission to use `general` instead.
@@ -114,7 +114,7 @@ The remote box installs OpenCode, uses its own provider login, and keeps the cal
 The `task` tool with `subagent_type: "general"`. It has no model of its own, so it runs on
 the model of the session that starts it: the model of the task stage. The global config
 must also define the primary agent `planning` beside `main`, `runner` and `task-planner`: the
-planning model at the `high` variant, with the permissions of `main`. A task session
+planning model at the `medium` variant, with the permissions of `main`. A task session
 starts on `planning` in the PLAN stage and on `main` in IMPL (task skill → *Stages*). If
 `planning` does not exist, stop and report the missing agent.
 

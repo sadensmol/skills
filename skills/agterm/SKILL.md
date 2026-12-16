@@ -4,20 +4,20 @@ description: >
   Drive agterm, a native macOS terminal, through its agtermctl CLI and local control socket. Use when
   running inside an agterm session and asked to control the terminal — sessions, workspaces, windows,
   splits, overlays, HTML/URL pages in an overlay or as a page row (interactive, with saved logins), HUDs and
-  captions, notifications, the sidebar activity line, pane messages, pickers and question dialogs, images,
-  rendered markdown, source files and followed logs, session links, typing, restarting a pane, clipboard and
-  scrollback, keymap/custom commands/theme/config, events and event hooks, reopening closed sessions,
-  remote attach, agterm-server remote windows, installed vs running version and upgrades — or to diagnose or
+  captions, notifications, the sidebar activity line and progress bar, pane messages, pickers and question dialogs, images,
+  rendered markdown, source files, JSONL files, PDFs and followed logs, pages that take dropped files, session links, top-level sessions, file openers for clicked files, typing, restarting a pane, clipboard and
+  scrollback, pasting files and images, keymap/custom commands/theme/config, events and event hooks, reopening closed sessions,
+  remote attach, agterm-server remote windows, iPhone pairing, installed vs running version and upgrades — or to diagnose or
   report an agterm problem.
 when_to_use: >
   Trigger on: agterm, agtermctl, AGTERM_SESSION_ID, and, from inside a session, plain requests such as
   split the pane, print a link that jumps to a session, close the overlay, show a message over the session, show a question dialog, agtermctl ask,
-  show an image inline, show this markdown file rendered, show this source file or log at a line, show me the
+  show an image inline, show this markdown file rendered, show this PDF, show this source file or log at a line, show me the
   diff of a file or the changes as links, tail or follow this log file, search the log or text page in the
-  overlay, wrap long lines in the text or log page, show this HTML page or artifact, make an HTML page or explainer for this and show
-  it, make a page that switches sessions or returns a choice, preview the report you generated, show this
+  overlay, wrap long lines in the text or log page, show a JSONL file or expand its records, show this HTML page or artifact, make an HTML page or explainer for this and show
+  it, make a page that switches sessions or returns a choice, make a page that takes dropped or pasted files, preview the report you generated, show this
   URL or the running dev server, keep me logged in to a page shown in an overlay, search the scrollback,
-  flag every session in a workspace, tint a session or workspace row a color, show status or activity under a
+  put a session outside any workspace, make a top-level session, use my own renderer or viewer for clicked files, flag every session in a workspace, tint a session or workspace row a color, show status or activity under a
   session in the sidebar, make a companion session, make this session a companion,
   keep a related program next to a session, duplicate this session with its programs as a companion,
   show a page as a companion of this session, open a page as its own session row in the sidebar, fold a
@@ -27,7 +27,7 @@ when_to_use: >
   copy this to the clipboard, was agterm upgraded under the running app, upgrade agterm without losing sessions,
   what's new in agterm, update the agterm skill, attach a session from another Mac, attach a remote session
   with all its companions, open a remote window for my Linux server, run sessions on a Linux host with
-  agterm-server, install agterm-server on a Linux host, detach or reattach a remote session, what recipes are there,
+  agterm-server, install agterm-server on a Linux host, detach or reattach a remote session, create a session on another Mac or Linux host, check for an agterm update, what recipes are there,
   the keymap editor will not open.
 allowed-tools: Bash(agtermctl *)
 ---
@@ -65,8 +65,10 @@ Every process the session's shell spawns inherits these variables, long-lived da
 **Before starting a daemon, screen server or session manager from inside agterm, scrub them**
 (`env -u AGTERM_ENABLED -u AGTERM_PANE -u AGTERM_PANE_ID -u AGTERM_SESSION_ID -u AGTERM_SOCKET -u AGTERM_WINDOW_ID -u AGTERM_WORKSPACE_ID <cmd>`),
 or its children report to the WRONG session. Read `references/inherited-env.md` for the full rule and for
-the quick terminal's reduced variable set. Claude Code background sessions (`claude --bg`) get none of the
-variables; troubleshooting.md ("Claude Code background sessions have no status") passes them in through `--settings`.
+the quick terminal's reduced variable set. A Claude Code background session (`claude --bg` or `claude agents`;
+`CLAUDE_JOB_DIR` is set) can carry the `AGTERM_*` of whichever shell started its supervisor, not of the pane that
+shows it. Inside one, ask which session an agterm action is for unless the request names it, and use that session's
+socket and ids; troubleshooting.md ("Claude Code background session status lands on another session, or on none").
 
 ## Running agtermctl
 
@@ -90,7 +92,8 @@ is not on PATH, the user can install it, or you invoke it by absolute path.
 ## The model
 
 A **window** is the top level: a named bundle rendered in its own on-screen macOS window. Each window
-holds a tree of **workspaces**, each holding **sessions**. A session has a primary shell and can also
+holds a tree of **workspaces**, each holding **sessions**, plus its **top-level sessions**: sessions outside any
+workspace, shown first in the sidebar (in `tree`, the one workspace node with `root: true` and an empty name). A session has a primary shell and can also
 have: a **split** pane (a second shell side by side), a **scratch** terminal (a third full-coverage
 shell, toggled like the split), and an ephemeral **overlay** (runs one program on top, then vanishes).
 An overlay covers the whole session, or with `--pane left|right` exactly one split pane, leaving
@@ -115,7 +118,11 @@ read it when a session's local `cwd` is stale because it is connected to a remot
 
 Commands that target a session or workspace take `--target` (default `active`):
 
-- `active` — the selected session / current workspace.
+- `active` — the selected session / current workspace, the container a new session lands in (it can be the
+  top-level sessions).
+- `root` — the top-level sessions wherever a workspace is expected (`session new --workspace root`,
+  `session move root`, `zmx attach --workspace root`, `msg send --all --workspace root`). Commands acting on one
+  named workspace refuse it (`top-level sessions are not a workspace`).
 - a full UUID (case-insensitive), or a unique **prefix** of one (git-style). Zero matches → `notFound`
   error; two or more → `ambiguous` error listing candidates.
 
@@ -146,9 +153,9 @@ same process; needs zsh or fish as the login shell). **Before reasoning about wh
 crash** — capture, the cases that fall back to a fresh shell, `backedByZmx`, reattach limits — read the
 `## restore modes` section of `reference.md`.
 
-**A remote session never stays closed after agterm closes (MUST FOLLOW).** agterm never saves a row made
-by `zmx attach`, so a quit or restart drops it while the session keeps running on the host. When such a
-row is missing, attach it again: `zmx tree HOST` for its id, `zmx attach HOST ID --window "$AGTERM_WINDOW_ID"`,
+**A remote session never stays closed after agterm closes (MUST FOLLOW).** A newer agterm saves a row made by
+`zmx attach` and attaches it again at relaunch (`## restore`); an older one drops it while the session keeps running
+on the host. When such a row is missing after a relaunch, attach it again: `zmx tree HOST` for its id, `zmx attach HOST ID --window "$AGTERM_WINDOW_ID"`,
 then `session move --after` the session it followed, in the same workspace. Never bring it back through a
 remote window (see *Never open agterm windows*).
 
@@ -197,28 +204,37 @@ installable community workflows in `cookbook.md`.
   `remoteSessionID`, `liveHostStale`, `sidebarDensity`, `pendingMessages` on a surface.
 - **events** (`## events`) — `events [--json] [--kind …] [--run RUN --after SEQ] [--limit N]`: status,
   notify, `session.created`/`closed`/`selected`, `tree.changed`, `pane.split`/`pane.scratch`/`pane.focused`,
-  `remote.opened`/`closed`, `app.launched`, `message` (mail queued for a pane; never the body). No
-  terminal-output stream.
+  `remote.opened`/`closed`, `app.launched`, `message` (mail queued for a pane; never the body), `opener.run` (an
+  `open` rule ran on a clicked file), `progress` (a pane's progress bar started, paused, errored, resumed or
+  cleared; a clear carries no exit status). No terminal-output stream.
 - **workspace** (`## workspace`) — `new [--collapsed] [--tint C]`, `rename`, `delete`, `select`, `go`, `move`,
   `focus`, `filter`, `flag` (every session of the workspace), `tint` (its own row only), `collapse`, `expand`.
 - **session** (`## session`) — `new` (`--command`, `--wait`, `--name`, `--after`/`--before`,
-  `--no-select`, `--tint`/`--tint-on`, `--parent SID` for a companion), `duplicate` (`--companion` copies each
+  `--no-select`, `--tint`/`--tint-on`, `--parent SID` for a companion, `--remote HOST [--workspace ID|root]` for a new session on another
+  Mac or an agterm-server host), `duplicate` (`--companion` copies each
   pane's program), `convert --companion` (make a running top-level session a companion of a fresh shell in its
-  place), `collapse`/`expand` (fold a parent's companions), `close` (`--undoable`: ⌘W's undo grace), `select`, `rename`, `reveal`, `go`, `move`, `type`, `copy`,
-  `paste`, `select-all`, `text`, `search`, `split`, `swap`, `scratch`, `focus`, `resize`, `status` (`--if-idle`
-  sets it only on an idle row), `info` (one activity line under the sidebar row; `--markdown`, `--hide-after`),
+  place), `collapse`/`expand` (fold a parent's companions), `close` (`--undoable`: ⌘W's undo grace, answers `undoID` for `session undo`; `--terminate` also ends an attached
+  session on its host; `--expect-companions UUIDS` closes the group only if its companions still match the set read
+  from `tree`), `select`, `rename`, `reveal`, `go` (`--to back|forward` walks the user's Back/Forward history), `move` (`--parent SID` puts it under another session,
+  `--top-level` makes a companion top-level again), `type`, `copy`,
+  `paste` (copied files paste as paths, an image as a saved PNG's path; `--stdin` pastes text without the
+  clipboard), `select-all`, `text`, `search`, `split`, `swap`, `scratch`, `focus`, `resize`, `status` (`--if-idle`
+  sets it only on an idle row), `progress set|pause|error|indeterminate|clear [PERCENT]` (the sidebar progress bar
+  from a shell without the pane's output; expires 15 s after the last write, so repeat it), `info` (one activity line under the sidebar row; `--markdown`, `--hide-after`),
   `go --to N` (1-based sidebar place),
   `wait --until STATUS` (block until the agent status matches), `flag` (`move --before|--after` reorders), `tint`
   (also teal, pink, brown, indigo, mint or `#rrggbb`), `context`, `seen`, `restore`, `restart --pane-id ID [--command LINE]` (start a pane's program
   over in place), `lead`, `background` (`--pane` per-pane override), `overlay` (`open` a program,
   `--html FILE` or `--url URL`, `--companion` for a page companion row or `--page` for a top-level page row
   (both only with `--html`/`--url`; page rows survive a relaunch), `--image FILE`, `--markdown FILE`,
-  `--text FILE [--line N]`, `--follow-file`/`--tail N` for a log, `--width`/`--height` in points;
+  `--text FILE [--line N]`, `--pdf FILE`, `--js --accept-files` for a page that takes dropped or pasted files
+  (`agterm:files` event), `--follow-file`/`--tail N` for a log, `--width`/`--height` in points;
   `resize`/`reload`/`navigate`/`submit`/`close`/`result`/`copy`/`text`/`hide`/`show`/`toggle`, and on a text or log
-  page `follow`/`search`/`wrap`/`changes`),
+  page `follow`/`search`/`wrap`/`changes`/`files` (jump within a multi-file diff), `expand` on a `.jsonl` page),
   `hud` (`open`/`update`/`close`, `--hide-after SECONDS`, `--sticky`/`--no-frame` for an edge caption).
 - **window** (`## window`) — `new`, `list`, `select`, `go`, `close`, `rename`, `delete`, `resize`,
-  `move`, `zoom`, `fullscreen`, `minimize`, `remote open HOST` (a window mirroring a Linux host's agterm-server).
+  `move`, `zoom`, `fullscreen`, `minimize`, `remote open HOST` (a window mirroring a Linux host's agterm-server), `remote list` (`remotes.conf` hosts,
+  `self: true` on this Mac).
 - **remote server** (`## remote server`) — what `agtermctl` on an agterm-server host serves and refuses;
   `session detach`/`reattach`, `workspace detach`.
 - **server** (`## server`) — `server install HOST`: install or upgrade agterm-server on a Linux host over ssh.
@@ -237,8 +253,10 @@ installable community workflows in `cookbook.md`.
 - **msg** (`## msg`) — `msg send TEXT|--stdin --to SESSION:PANE` or `--all`, `msg read [--ack] [--wait]`,
   `msg ack ID…`: per-pane mailboxes, in memory only, dropped when the pane closes or restarts.
 - **font** (`## font`) — `font inc|dec|reset [--pane left|right|scratch]`.
-- **keymap** (`## keymap`, `### keymap.conf format`) — `keymap reload`, `keymap list`, `keymap run NAME`
+- **keymap** (`## keymap`, `### keymap.conf format`) — `keymap reload`, `keymap check FILE` (validate without
+  loading), `keymap list`, `keymap run NAME`
   (start a user custom command; the reply means it started, not that it succeeded).
+  A keymap.conf `open *.md,Makefile <shell...>` line runs your own program on a ⌘-clicked file (`$AGT_PATH`, the clicked line in `$AGT_LINE`).
 - **clipboard** (`## clipboard`) — `clipboard set [TEXT]` (stdin when omitted): set the clipboard of the terminal showing
   the pane. `session copy` does NOT touch the clipboard.
 - **browser** (`## browser`) — `browser clear` (drop `--persistent` page logins), `browser links [browser|overlay|overlay95|overlay75|overlay50]`
@@ -250,9 +268,12 @@ installable community workflows in `cookbook.md`.
 - **theme** (`## theme`) — `theme list`, `theme set [name]`, `--dark <name>|none`.
 - **restore** (`## restore`) — `restore capture`, `restore clear`, `restore mode [none|rerun|live]`.
 - **zmx** (`## restore`) — `zmx list`, `screen NAME` (a closed window's pane as text), `prune`, `kill`,
-  `reset`, `tree [HOST]`, `attach HOST SESSION [--companions]`.
+  `reset`, `tree [HOST]`, `attach HOST SESSION [--companions] [--workspace W | --workspace-name NAME]`.
 - **terminfo** (`## terminfo`) — `terminfo install DESTINATION`: install `xterm-ghostty` terminfo on a
   remote host over ssh (fixes `less`/`vim` "terminal not fully functional"). Local-only, no socket.
+- **phone** (`## phone`) — `phone pair|list|remove`: the iPhones allowed to reach this host over ssh (the agterm
+  iPhone app views sessions and gets an alert when a session turns `blocked`). Local-only, no socket.
+- **update** (`## update`) — `update check`: ask the app's feed for a newer version and open the update window.
 - **version** (`## version`) — `version` (`result.app` is the running app, `result.installed` the bundle
   on disk; they differ after an upgrade under the running app); pass `--socket "$AGTERM_SOCKET"` (or `"$AGT_SOCKET"` in a
   keymap child), since a bare call may answer for another app.
@@ -265,6 +286,7 @@ For a file that needs no page of your own, open it natively, with `--target "$AG
 - `session overlay open --markdown FILE [--navigation]` — a rendered markdown file.
 - `session overlay open --text FILE [--line N]` — a source, config or text file, read-only, at a line.
 - `session overlay open --text FILE --follow-file [--tail N]` — the end of a log, followed as it grows.
+- `session overlay open --pdf FILE` — a PDF, with its scripts off (64 MB at most).
 
 None of them can be `--companion` or `--page`. The user opens the same views by ⌘-clicking an absolute path
 (`path:line` too), so printing the path is often enough. A diff for the user goes to one `.diff` file per changed
@@ -274,7 +296,8 @@ file, each printed as a link. Before you use one, read `references/html-pages.md
 
 `agterm://session/<id>` selects that session and raises its window on a ⌘-click. In Claude Code markdown write
 `[label](agterm://session/<id>)`; in a shell print OSC 8 (`printf '\e]8;;agterm://session/%s\e\\%s\e]8;;\e\\\n' "$id" label`).
-A link in a HUD, quick terminal or program overlay does nothing.
+A link in a HUD, quick terminal or program overlay does nothing. The bare URL in plain text is a link too, and
+any app can open it (`open "agterm://session/$AGTERM_SESSION_ID"`, a notification's click-through URL).
 
 ## Troubleshooting and reporting
 

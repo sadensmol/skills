@@ -6,6 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2785,10 +2789,240 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeKeepsBothSidesOfAContractConfl
 	s.Contains(core, "register main api")
 }
 
-func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseBothSidesDoNotBuildStaysOnTheOriginalRedBase() {
+type compositionProfile struct {
+	*tests.StubProfile
+	validate func(profile.Dirs)
+}
+
+func (p *compositionProfile) Validate(_ context.Context, d profile.Dirs) error {
+	if p.validate != nil {
+		p.validate(d)
+	}
+	files := token.NewFileSet()
+	source, err := parser.ParseFile(files, filepath.Join(d.Repo, "src/model.go"), nil, parser.AllErrors)
+	if err != nil {
+		return fmt.Errorf("candidate syntax: %w", err)
+	}
+	_, err = (&types.Config{}).Check("example.test/model", files, []*ast.File{source}, nil)
+	if err != nil {
+		return fmt.Errorf("candidate types: %w", err)
+	}
+	return nil
+}
+
+func (p *compositionProfile) Tests(ctx context.Context, d profile.Dirs) (profile.TestRun, error) {
+	if err := p.Validate(ctx, d); err != nil {
+		return profile.TestRun{}, err
+	}
+	return p.StubProfile.Tests(ctx, d)
+}
+
+func (s *GateTestSuite) TestRed_ReProofComposesAdjacentDeclarationEditsBeforePublication() {
+	const original = `package model
+
+type Entry struct {
+	Item string
+}
+
+type State struct {
+	Active *struct { Elapsed int }
+}
+
+func Idle(s State) State { return s }
+`
+	const contract = `package model
+
+type Activity string
+
+type Entry struct {
+	Item string
+}
+
+type State struct {
+	Active *struct { Elapsed int; Kind Activity }
+}
+
+func Begin(s State, activity Activity) State { return s }
+
+func Idle(s State) State { return s }
+`
+	const upstream = `package model
+
+const Capacity = 12
+
+type Entry interface {
+	Value() string
+}
+
+type State struct {
+	Active *struct { Elapsed int }
+	Stored int
+}
+
+func Idle(s State) State { return s }
+`
+	const expected = `package model
+
+type Activity string
+
+const Capacity = 12
+
+type Entry interface {
+	Value() string
+}
+
+type State struct {
+	Active *struct { Elapsed int; Kind Activity }
+	Stored int
+}
+
+func Begin(s State, activity Activity) State { return s }
+
+func Idle(s State) State { return s }
+`
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	s.commit("original model", map[string]string{"src/model.go": original})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
+	contractSHA := s.commit("neutral contract", map[string]string{"src/model.go": contract})
+	p := &compositionProfile{StubProfile: s.stub}
+	s.uc = usecase.NewGate(usecase.GateData{
+		Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
+		Checker: gate.New(gate.Data{Timeout: gateTimeout, Detect: func(dir string, overrides map[string]string) (gate.Detected, error) {
+			detected, err := s.stub.Detect(dir, overrides)
+			detected.Profile = p
+			return detected, err
+		}}),
+	})
+	s.mixedProofSetup()
+	s.provenRed(nil)
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	merged := s.commit("upstream model", map[string]string{"src/model.go": upstream})
+	s.Require().NoError(p.Validate(s.Ctx, profile.Dirs{Repo: s.checkout}))
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
+	head := s.commit("integrate model", map[string]string{"src/model.go": expected})
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	refs := s.git(s.checkout, "for-each-ref", "--format=%(refname) %(objectname)", "refs/autopilot/red-base/")
+	validated := false
+	p.validate = func(d profile.Dirs) {
+		if filepath.Base(d.Out) == "composition" {
+			validated = true
+			s.Equal(refs, s.git(s.checkout, "for-each-ref", "--format=%(refname) %(objectname)", "refs/autopilot/red-base/"))
+		}
+	}
+
+	proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+	s.Require().NoError(err)
+	s.True(validated, "the complete candidate must type-check before publication")
+	s.Equal(strings.TrimSpace(expected), s.git(s.checkout, "show", fmt.Sprintf("%s:src/model.go", proof.BaseSHA)))
+	s.Equal(merged, s.git(s.checkout, "rev-parse", fmt.Sprintf("%s^1", proof.BaseSHA)))
+	s.Equal(contractSHA, s.git(s.checkout, "rev-parse", fmt.Sprintf("%s^2", proof.BaseSHA)))
+	s.Equal(head, proof.TestsSHA)
+	s.Equal([]string{testAdd, testAddNeg}, proof.TestIDs)
+	for _, test := range proof.CriteriaTests {
+		if test.Proof == "retained" {
+			s.Equal(proof.BaseSHA, test.BaselineSHA)
+		}
+	}
+	s.Empty(s.git(s.checkout, "status", "--porcelain"))
+	s.Equal(head, s.git(s.checkout, "rev-parse", "HEAD"))
+}
+
+func (s *GateTestSuite) TestRed_ReProofCompositionRefusalPreservesProofAndRefs() {
+	for _, failure := range []string{"overlapping replacements", "incompatible types", "compiler mutation", "compiler index mutation", "compiler untracked source", "passing red"} {
+		s.proofScenario(failure, func(s *GateTestSuite) {
+			const original = "package model\n\ntype State struct { Value int }\n"
+			const contract = "package model\n\ntype State struct { Value string }\n"
+			upstream := "package model\n\ntype State struct { Value int }\n\nfunc Count(s State) int { return s.Value }\n"
+			if failure == "overlapping replacements" {
+				upstream = "package model\n\ntype State struct { Value bool }\n"
+			}
+			if strings.HasPrefix(failure, "compiler ") || failure == "passing red" {
+				upstream = "package model\n\ntype State struct { Value int }\n\nconst Limit = 12\n"
+			}
+			s.git(s.checkout, "checkout", "--quiet", "main")
+			s.commit("original model", map[string]string{"src/model.go": original})
+			s.git(s.checkout, "push", "--quiet", "origin", "main")
+			s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+			s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
+			s.commit("neutral contract", map[string]string{"src/model.go": contract})
+			p := &compositionProfile{StubProfile: s.stub}
+			s.uc = usecase.NewGate(usecase.GateData{
+				Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
+				Checker: gate.New(gate.Data{Timeout: gateTimeout, Detect: func(dir string, overrides map[string]string) (gate.Detected, error) {
+					detected, err := s.stub.Detect(dir, overrides)
+					detected.Profile = p
+					return detected, err
+				}}),
+			})
+			s.mixedProofSetup()
+			s.provenRed(nil)
+			s.git(s.checkout, "checkout", "--quiet", "main")
+			s.commit("first upstream advance", map[string]string{"src/version.txt": "version two\n"})
+			s.git(s.checkout, "push", "--quiet", "origin", "main")
+			s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+			s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.git(s.checkout, "rev-parse", "HEAD"))
+			s.Require().NoError(err)
+			stored, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.git(s.checkout, "checkout", "--quiet", "main")
+			changes := map[string]string{"src/model.go": upstream}
+			if failure == "passing red" {
+				changes["src/add.txt"] = "implemented upstream\n"
+			}
+			s.commit("upstream model", changes)
+			s.Require().NoError(p.Validate(s.Ctx, profile.Dirs{Repo: s.checkout}))
+			s.git(s.checkout, "push", "--quiet", "origin", "main")
+			s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+			s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
+			head := s.git(s.checkout, "rev-parse", "HEAD")
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+			refs := s.git(s.checkout, "for-each-ref", "--format=%(refname) %(objectname)", "refs/autopilot/red-base/")
+			s.NotEmpty(refs, "a prior successful synthetic baseline must remain protected")
+			if strings.HasPrefix(failure, "compiler ") {
+				p.validate = func(d profile.Dirs) {
+					if filepath.Base(d.Out) == "composition" {
+						if failure == "compiler untracked source" {
+							s.Require().NoError(os.WriteFile(filepath.Join(d.Repo, "src/extra.go"), []byte("package model\n"), 0o644))
+						} else {
+							s.Require().NoError(os.WriteFile(filepath.Join(d.Repo, "src/model.go"), []byte(original), 0o644))
+							if failure == "compiler index mutation" {
+								s.git(d.Repo, "add", "src/model.go")
+							}
+						}
+					}
+				}
+			}
+
+			_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+			if failure == "passing red" {
+				s.Require().ErrorIs(err, gate.ErrNotRed)
+			} else {
+				s.Require().ErrorIs(err, gate.ErrRefused)
+				s.Contains(err.Error(), "baseline")
+			}
+			again, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(stored, again)
+			s.Equal(refs, s.git(s.checkout, "for-each-ref", "--format=%(refname) %(objectname)", "refs/autopilot/red-base/"))
+			s.Equal(head, s.git(s.checkout, "rev-parse", "HEAD"))
+			s.Empty(s.git(s.checkout, "status", "--porcelain"))
+		})
+	}
+}
+
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseBothSidesDoNotBuildPreservesTheStoredProof() {
 	s.commit("contract stubs", map[string]string{"src/core.txt": "core\ndeclare Repos []string\n"})
 	s.provenRed(nil)
-	original := s.git(s.checkout, "rev-parse", s.qaSHA+"^1")
+	stored, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
 	s.git(s.checkout, "checkout", "--quiet", "main")
 	s.commit("main moves on", map[string]string{"src/core.txt": "core\ndeclare Repos map[string]Repo\n"})
 	s.git(s.checkout, "push", "--quiet", "origin", "main")
@@ -2803,16 +3037,20 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseBothSidesDoNotBuildStaysO
 		{ID: "T3", Level: engine.LevelUnit, Kind: engine.KindNegative, File: addTestFile, JUnitName: "acme.add.TestAddZero"},
 	}}}})
 
-	red, err := s.uc.Red(s.Ctx, gateKey, gateRepo, reworked)
+	_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, reworked)
 
+	s.Require().ErrorIs(err, gate.ErrRefused)
+	again, err := s.runs.Repos(s.Ctx, gateKey)
 	s.Require().NoError(err)
-	s.Equal(original, red.BaseSHA, "a both-sides merge that does not build falls back to the original red base")
+	s.Equal(stored, again)
+	s.Empty(s.git(s.checkout, "for-each-ref", "--format=%(refname)", "refs/autopilot/red-base/"))
 }
 
-func (s *GateTestSuite) TestRed_ReProofAfterAMergeKeepsTheProofOfTheTestsThatBuildOnNoBaseWhenTheTestsOnlyAdapt() {
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeRefusesUnbuiltAdaptationsWithoutReplacingProof() {
 	s.commit("contract stubs", map[string]string{"src/core.txt": "core\ndeclare Repos []string\n"})
 	s.provenRed(nil)
-	original := s.git(s.checkout, "rev-parse", s.qaSHA+"^1")
+	stored, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
 	s.git(s.checkout, "checkout", "--quiet", "main")
 	s.commit("main moves on", map[string]string{"src/core.txt": "core\ndeclare Repos map[string]Repo\n", "src/main-api.txt": "api\n"})
 	s.git(s.checkout, "push", "--quiet", "origin", "main")
@@ -2823,16 +3061,13 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeKeepsTheProofOfTheTestsThatBui
 		addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative builds-with:src/main-api.txt\n",
 	})
 
-	red, err := s.uc.Red(s.Ctx, gateKey, gateRepo, adapted)
+	_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, adapted)
 
+	s.Require().ErrorIs(err, gate.ErrRefused)
+	again, err := s.runs.Repos(s.Ctx, gateKey)
 	s.Require().NoError(err)
-	s.Equal(original, red.BaseSHA)
-	s.Equal(adapted, red.TestsSHA)
-	s.Equal([]string{testAdd, testAddNeg}, red.TestIDs)
-	s.Require().Len(red.ReProofs, 1)
-	s.Contains(red.ReProofs[0], "kept")
-	verdict := s.runGate(adapted)
-	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckRedGreen).Status, checkOf(verdict, gate.CheckRedGreen).Detail)
+	s.Equal(stored, again)
+	s.Empty(s.git(s.checkout, "for-each-ref", "--format=%(refname)", "refs/autopilot/red-base/"))
 }
 
 func (s *GateTestSuite) TestRed_ReProofAfterAMergeThatBuildsOnNoBaseRefusesANewRedTest() {
@@ -2855,7 +3090,7 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeThatBuildsOnNoBaseRefusesANewR
 
 	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, reworked)
 
-	s.Require().ErrorIs(err, gate.ErrNotRed)
+	s.Require().ErrorIs(err, gate.ErrRefused)
 	repos, err := s.runs.Repos(s.Ctx, gateKey)
 	s.Require().NoError(err)
 	s.Equal(s.qaSHA, repos[0].RedTestsSHA)

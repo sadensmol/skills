@@ -148,10 +148,15 @@ side" are not passes. **[hook]** the exact commands per repo and language.
   alongside a check. Wait for all checks and findings before editing. CI/CD keeps its
   parallel execution; these flags and locks apply only locally.
 - **Design check before the local code review (MUST FOLLOW).** Before the review starts,
-  ask the user one question on an HTML question page (the harness file → *ask-user*): does
-  the design match? Its comparison has one row per requirement of the ticket and per
-  decision the user made. Its examples show each new or changed table, column, migration
-  and API field, before and after. Start the review only after the user says that it matches. The suites can run while the question
+  open an HTML question page (the harness file → *ask-user*): does the design match? The
+  page has one item per requirement of the ticket, per decision the user made, and per
+  change that nothing asked for (marked as such). **Each item gets its own answer, never
+  one answer for the whole page (MUST FOLLOW):** *Matches* or *Change* with a note, and
+  the page submits all items' answers together. Each item shows its source (the ticket
+  line or the user's words), what the diff does, and its own before/after example; the
+  examples show each new or changed table, column, migration and API field. Start the
+  review only after every item matches. A *Change* item goes back into the code first;
+  then the page asks again. The suites can run while the question
   waits. The delta has no persisted or contract change (no table, column, migration or
   API field) → do not ask; start the review at once. This check never approves a
   migration: §4a and §4b still ask for each one (`SKILL.md` → *DB and data migrations*).
