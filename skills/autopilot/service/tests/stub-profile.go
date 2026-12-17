@@ -75,12 +75,21 @@ func (p *StubProfile) OutsBeforeMutation() []string {
 	return append([]string(nil), p.outsBeforeMutation...)
 }
 
-func (p *StubProfile) Detect(string, map[string]string) (gate.Detected, error) {
+func (p *StubProfile) Detect(_ string, overrides map[string]string) (gate.Detected, error) {
+	var critical []string
+	if raw := strings.TrimSpace(overrides["critical_modules"]); raw != "" {
+		for _, tok := range strings.Split(raw, ",") {
+			if t := strings.TrimSpace(tok); t != "" {
+				critical = append(critical, t)
+			}
+		}
+	}
 	return gate.Detected{
-		Profile:     p,
-		Language:    profile.LanguageGo,
-		Floors:      profile.DefaultFloors,
-		SkipMarkers: []*regexp.Regexp{regexp.MustCompile(`\.Skip(f|Now)?\(`)},
+		Profile:         p,
+		Language:        profile.LanguageGo,
+		Floors:          profile.DefaultFloors,
+		CriticalModules: critical,
+		SkipMarkers:     []*regexp.Regexp{regexp.MustCompile(`\.Skip(f|Now)?\(`)},
 	}, nil
 }
 

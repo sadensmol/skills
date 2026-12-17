@@ -42,6 +42,8 @@ func pythonProfile(dir string) Profile {
 		runtime: []string{"uv"},
 		probes: []probe{
 			{tool: fmt.Sprintf("pytest %s with pytest-cov %s and pytest-xdist %s", pytestVersion, pytestCovVersion, pytestXdistVersion), command: fmt.Sprintf("%s --with pytest-cov==%s pytest --version", pytest, pytestCovVersion)},
+		},
+		mutationProbes: []probe{
 			{tool: fmt.Sprintf("mutmut %s", mutmutVersion), command: fmt.Sprintf("%s --with mutmut==%s python -c 'import mutmut'", uvRun, mutmutVersion)},
 		},
 		test:        fmt.Sprintf("%s --with pytest-cov==%s pytest -n 4 --junitxml={junit} --cov=. --cov-report=xml:{coverage}", pytest, pytestCovVersion),

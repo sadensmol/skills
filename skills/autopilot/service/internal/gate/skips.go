@@ -5,26 +5,28 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/engine"
 	"github.com/sadensmol/autopilot/internal/gate/profile"
 )
 
 var hunkHeader = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
 
-// testCountCheck is check (f): no fewer tests run on the head than on its merge base with the default branch, and the
-// change adds no skip marker of the profile. Tests the default branch gained after the merge base are not the change's
-// to keep. Skipped testcases do not count as run.
+// testCountCheck is check (f): no new skip marker exists, and a lower test count than the merge base is allowed only
+// when every removed base test is listed with a reason in run/deleted-tests.json.
 func (r *gateRun) testCountCheck(ctx context.Context, det Detected, compare string, head junitResults) domain.CheckResult {
 	mergeBase, err := git(ctx, r.d.Checkout, "merge-base", "--end-of-options", r.sha, compare)
 	if err != nil {
 		return stepResult(ctx, CheckTestCount, fmt.Errorf("cannot find the merge base of %s and origin/%s: %w", r.sha, r.d.DefaultBranch, err))
 	}
-	baseRan, err := r.baseTestCount(ctx, mergeBase)
+	baseResults, err := r.baseTestResults(ctx, mergeBase)
 	if err != nil {
 		return stepResult(ctx, CheckTestCount, err)
 	}
@@ -33,8 +35,42 @@ func (r *gateRun) testCountCheck(ctx context.Context, det Detected, compare stri
 		return stepResult(ctx, CheckTestCount, err)
 	}
 	var problems []string
-	if head.ran < baseRan {
-		problems = append(problems, fmt.Sprintf("%d tests on the head, %d on %s at the merge base %s", head.ran, baseRan, r.d.DefaultBranch, mergeBase))
+	deleted, delErr := engine.LoadDeletedTests(r.d.RunBase)
+	hasDeleted := true
+	if errors.Is(delErr, os.ErrNotExist) {
+		hasDeleted = false
+	} else if delErr != nil {
+		problems = append(problems, delErr.Error())
+	}
+	named := 0
+	if head.ran < baseResults.ran {
+		removed := removedTests(baseResults, head)
+		switch {
+		case !hasDeleted:
+			if len(removed) > 0 {
+				problems = append(problems, fmt.Sprintf("%d tests on the head, %d on %s at the merge base %s; list removed tests with reasons in run/deleted-tests.json: %s",
+					head.ran, baseResults.ran, r.d.DefaultBranch, mergeBase, strings.Join(removed, ", ")))
+			} else {
+				problems = append(problems, fmt.Sprintf("%d tests on the head, %d on %s at the merge base %s", head.ran, baseResults.ran, r.d.DefaultBranch, mergeBase))
+			}
+		case delErr == nil:
+			listed := make(map[string]bool, len(deleted.Deletions))
+			for _, item := range deleted.Deletions {
+				listed[item.JUnitName] = true
+			}
+			var unlisted []string
+			for _, id := range removed {
+				if !listed[id] {
+					unlisted = append(unlisted, id)
+				}
+			}
+			if len(unlisted) > 0 {
+				problems = append(problems, fmt.Sprintf("%d tests on the head, %d on %s at the merge base %s; unlisted removed tests: %s",
+					head.ran, baseResults.ran, r.d.DefaultBranch, mergeBase, strings.Join(unlisted, ", ")))
+			} else {
+				named = len(removed)
+			}
+		}
 	}
 	for _, at := range markers {
 		problems = append(problems, fmt.Sprintf("new skip marker at %s", at))
@@ -42,26 +78,41 @@ func (r *gateRun) testCountCheck(ctx context.Context, det Detected, compare stri
 	if len(problems) > 0 {
 		return domain.CheckResult{Name: CheckTestCount, Status: domain.CheckFail, Detail: strings.Join(problems, "; ")}
 	}
+	if named > 0 {
+		return domain.CheckResult{Name: CheckTestCount, Status: domain.CheckPass,
+			Detail: fmt.Sprintf("%d tests on the head, %d on %s at the merge base %s, %d named deletions, no new skip marker", head.ran, baseResults.ran, r.d.DefaultBranch, mergeBase, named)}
+	}
 	return domain.CheckResult{Name: CheckTestCount, Status: domain.CheckPass,
-		Detail: fmt.Sprintf("%d tests on the head, %d on %s at the merge base %s, no new skip marker", head.ran, baseRan, r.d.DefaultBranch, mergeBase)}
+		Detail: fmt.Sprintf("%d tests on the head, %d on %s at the merge base %s, no new skip marker", head.ran, baseResults.ran, r.d.DefaultBranch, mergeBase)}
 }
 
-// baseTestCount runs the tests of the base commit; a default branch with no test profile has no tests.
-func (r *gateRun) baseTestCount(ctx context.Context, compare string) (int, error) {
+func removedTests(base, head junitResults) []string {
+	var removed []string
+	for id, baseCount := range base.activeCounts {
+		if baseCount > head.activeCounts[id] {
+			removed = append(removed, id)
+		}
+	}
+	slices.Sort(removed)
+	return removed
+}
+
+// baseTestResults runs the tests of the base commit; a default branch with no test profile has no tests.
+func (r *gateRun) baseTestResults(ctx context.Context, compare string) (junitResults, error) {
 	dir, err := r.trees.add(ctx, "base", compare)
 	if err != nil {
-		return 0, err
+		return junitResults{}, err
 	}
 	// the base tests the folder of the head; a folder with no profile there yet has no tests
 	dirs := profile.Dirs{Repo: filepath.Join(dir, r.testRel), Out: filepath.Join(r.out, "base")}
 	_, _, results, err := r.gate.countRun(ctx, dirs, r.d.Overrides)
 	if errors.Is(err, profile.ErrNoProfile) {
-		return 0, nil
+		return junitResults{}, nil
 	}
 	if err != nil {
-		return 0, err
+		return junitResults{}, err
 	}
-	return results.ran, nil
+	return results, nil
 }
 
 // addedSkipMarkers lists file:line of every added line, since the merge base with compare, that holds a marker.

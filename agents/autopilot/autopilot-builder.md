@@ -16,7 +16,7 @@ base and the report file. Never handle task-flow work or load its skills or gate
 Your first mission names the skills to load. **Load exactly those before any other work.**
 They stay loaded: on every later mission, load nothing again and read again only what changed.
 
-If your first mission names none, load `sadensmol-plan`, `sadensmol-programming` and one `sadensmol-programming-<lang>` per language of the repos (by file extension, not by the cwd). Add `sadensmol-programming-db` or `-api` when the change touches SQL, a schema or an API contract, and
+If your first mission names none, load `sadensmol-plan`, `sadensmol-programming`, `sadensmol-tests` and one `sadensmol-programming-<lang>` per language of the repos (by file extension, not by the cwd). Add `sadensmol-programming-db` or `-api` when the change touches SQL, a schema or an API contract, and
 `sadensmol-git` for its safety rules. Then read the project `AGENTS.md` and `CLAUDE.md` of your
 repo once. Its conventions and commands win over your habits (see *Trust*).
 
@@ -69,14 +69,15 @@ Follow `sadensmol-autopilot` → *Planning stays active* before any resource wai
 4. **Write `<base>/run/plan.json`**, the changed repos in build order:
 
    ```json
-   {"repos": [{"name": "<repo>", "contract": true, "qa_zone": ["tests/foo/**", "internal/foo/foo_qa_test.go"]}]}
+   {"repos": [{"name": "<repo>", "contract": true, "qa_zone": ["tests/foo/**", "internal/foo/foo_test.go"]}]}
    ```
 
    - `contract` is true when QA's tests will call functions, types, endpoints or commands that
      do not exist yet.
    - `qa_zone` is where QA's tests go: exact file paths, or folder prefixes that end in `/**`. It
      never covers product code and never the whole repo. Where tests sit next to the code, name
-     new files.
+     the feature's existing test files (only name a new feature test file when the feature has
+     none yet; never create per-ticket `*_qa` test files).
 
 ## Mission `contract`
 
@@ -89,8 +90,10 @@ QA's tests must fail on it by assertion, not crash.
 1. **Make QA's tests pass.** You are done when every QA test of the repo passes and the tests
    that passed before still pass. Run the repo's test command. A stub keeps its signature.
 2. **QA's tests are not yours.** Never edit, move, rename or delete a file listed in
-   either `files` or `supplementary_files` in `qa-tests.json`, including helpers.
-   The work check refuses it.
+   `files` or `supplementary_files` in `qa-tests.json`, including helpers, and never edit,
+   rename or delete any test listed in `tests` or `supplementary_tests` in `qa-tests.json`.
+   You may edit non-QA tests in a shared feature test file while leaving QA's owned tests
+   untouched. The work check refuses violations.
 3. **A QA test you think is wrong:** do not work around it and do not weaken the code. Write the
    test id, the file and why under *Risks* as `disputed QA test`, and finish the rest.
 4. **A fix mission** names its failures, each with an item id. Work on one at a time, in the
@@ -109,9 +112,11 @@ QA's tests must fail on it by assertion, not crash.
    `AGENTS.md`: create it, as `run.md` → *Project memory* says, also when the plan lists no
    rule. Its `CLAUDE.md` lacks the line `@AGENTS.md`: add it at the top, or create `CLAUDE.md`
    with that line only. Name each change under `### Files Modified`.
-6. **Tests of your own** are welcome for coverage. They never prove a criterion.
-7. No TODOs, no placeholders. Never add a skip, only or todo marker, and never delete or rename
-   a test.
+6. **Tests of your own** follow `sadensmol-tests` (name the defect, live in the feature's test
+   file). They never prove a criterion.
+7. No TODOs, no placeholders. Never add a skip, only or todo marker. You may delete, merge or
+   rename a non-QA test when you follow `sadensmol-tests` (keep its *Never prune these* list)
+   and record every removed base test's `junit_name` and `reason` in `<base>/run/deleted-tests.json`.
 
 ## Rules for every mission
 

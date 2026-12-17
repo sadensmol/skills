@@ -71,10 +71,10 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 	if err != nil {
 		return domain.RedBase{}, nil, false, fmt.Errorf("cannot list the files of %s: %w", sha, err)
 	}
-	files, tests := redTests(criteria, qaFiles, tracked)
+	wholeFiles, transplantFiles, tests := redTests(criteria, qaFiles, tracked)
 	ids := junitNames(tests)
 	if d.Previous.TestsSHA != "" && (extendedEvidence(criteria) || hasExtendedProof(d.Previous.CriteriaTests)) {
-		if problems := droppedFromProof(d.Previous, files, tests); len(problems) > 0 {
+		if problems := droppedFromProof(d.Previous, wholeFiles, tests); len(problems) > 0 {
 			return domain.RedBase{}, nil, false, fmt.Errorf("%w: a re-proof keeps every stored proof identity and requirement:\n  - %s", ErrRefused, strings.Join(problems, "\n  - "))
 		}
 	}
@@ -108,10 +108,10 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 		}
 		if merged != "" {
 			afterMerge = true
-			if base, err = g.mergedBase(boxCtx, mergedBaseData{checkout: d.Checkout, merged: merged, previous: d.Previous.BaseSHA, files: files, overrides: d.Overrides, out: fmt.Sprintf("%s-composition", d.Out)}); err != nil {
+			if base, err = g.mergedBase(boxCtx, mergedBaseData{checkout: d.Checkout, merged: merged, previous: d.Previous.BaseSHA, files: transplantFiles, overrides: d.Overrides, out: fmt.Sprintf("%s-composition", d.Out)}); err != nil {
 				return domain.RedBase{}, nil, false, err
 			}
-		} else if problems := droppedFromProof(d.Previous, files, tests); len(problems) > 0 {
+		} else if problems := droppedFromProof(d.Previous, wholeFiles, tests); len(problems) > 0 {
 			return domain.RedBase{}, nil, false, fmt.Errorf("%w: a re-proof keeps every test of the proof at %s:\n  - %s", ErrRefused, d.Previous.TestsSHA, strings.Join(problems, "\n  - "))
 		}
 	}
@@ -122,7 +122,7 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 	retainedParent := parent
 	var changed []string
 	if d.Previous.TestsSHA != "" {
-		if changed, err = changedQAFiles(ctx, d.Checkout, d.Previous.TestsSHA, sha, union(d.Previous.QAFiles, files)); err != nil {
+		if changed, err = changedQAFiles(ctx, d.Checkout, d.Previous.TestsSHA, sha, union(d.Previous.QAFiles, transplantFiles)); err != nil {
 			return domain.RedBase{}, nil, false, err
 		}
 	}
@@ -136,7 +136,7 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 		return domain.RedBase{}, nil, false, err
 	}
 	defer func() { trees.remove(ctx) }()
-	det, results, err := g.redRun(boxCtx, trees, redRunData{parent: parent, sha: sha, files: files, overrides: d.Overrides, out: out})
+	det, results, err := g.redRun(boxCtx, trees, redRunData{parent: parent, sha: sha, files: transplantFiles, overrides: d.Overrides, out: out})
 	switch {
 	case ctx.Err() != nil:
 		return domain.RedBase{}, nil, false, fmt.Errorf("red proof of %s stopped: %w", sha, ctx.Err())
@@ -159,7 +159,7 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 			return domain.RedBase{}, nil, false, fmt.Errorf("cannot keep the verified red base %s: %w", parent, err)
 		}
 	}
-	return domain.RedBase{BaseSHA: parent, TestsSHA: sha, TestIDs: ids, QAFiles: files, CriteriaTests: tests}, changed, false, nil
+	return domain.RedBase{BaseSHA: parent, TestsSHA: sha, TestIDs: ids, QAFiles: wholeFiles, CriteriaTests: tests}, changed, false, nil
 }
 
 // droppedFromProof lists the QA test files and criterion tests of the previous proof that a re-proof no longer has.
@@ -196,7 +196,7 @@ func sameCriterionTest(a, b domain.CriterionTest) bool {
 	return a.Requirement == b.Requirement && (a.Proof == "fixture") == (b.Proof == "fixture") && (a.Proof == "retained") == (b.Proof == "retained") &&
 		(!b.HasInputs || a.HasInputs) &&
 		(b.CriterionID == "" || a.CriterionID == b.CriterionID) &&
-		a.ID == b.ID && a.JUnitName == b.JUnitName && engine.SameFile(a.File, b.File)
+		a.ID == b.ID && a.JUnitName == b.JUnitName && engine.SameFile(a.File, b.File) && a.OwnedTest == b.OwnedTest
 }
 
 func junitNames(tests []domain.CriterionTest) []string {
@@ -308,15 +308,25 @@ func (g *Gate) redRun(ctx context.Context, trees *scratch, d redRunData) (Detect
 }
 
 // redTests picks QA's test files that the commit holds, with their real spelling, and the criterion tests in them.
-func redTests(criteria engine.Criteria, qa engine.QATests, tracked []string) ([]string, []domain.CriterionTest) {
-	var files []string
+// wholeFiles holds whole-file red inputs (qa.Files); transplantFiles also includes files referenced by qa.Tests.
+func redTests(criteria engine.Criteria, qa engine.QATests, tracked []string) ([]string, []string, []domain.CriterionTest) {
+	var wholeFiles []string
 	for _, f := range qa.Files {
 		if real, ok := trackedPath(tracked, f); ok {
-			files = append(files, real)
+			wholeFiles = append(wholeFiles, real)
+		}
+	}
+	transplantFiles := slices.Clone(wholeFiles)
+	for _, qt := range qa.Tests {
+		if real, ok := trackedPath(tracked, qt.File); ok {
+			if !slices.ContainsFunc(transplantFiles, func(f string) bool { return strings.EqualFold(f, real) }) {
+				transplantFiles = append(transplantFiles, real)
+			}
 		}
 	}
 	var tests []domain.CriterionTest
-	owned := append(slices.Clone(qa.Files), qa.SupplementaryFiles...)
+	ownedWhole := append(slices.Clone(qa.Files), qa.SupplementaryFiles...)
+	ownedPerTest := append(slices.Clone(qa.Tests), qa.SupplementaryTests...)
 	for _, cr := range criteria.Criteria {
 		if cr.Pending != "" {
 			tests = append(tests, domain.CriterionTest{CriterionID: cr.ID, Requirement: "pending", HasInputs: cr.HasInputs})
@@ -325,20 +335,36 @@ func redTests(criteria engine.Criteria, qa engine.QATests, tracked []string) ([]
 			tests = append(tests, manualRequirement(cr))
 		}
 		for _, t := range cr.Tests {
-			allowed := files
-			if t.Proof == "retained" || t.Proof == "fixture" {
-				allowed = owned
-			}
-			if _, ok := trackedPath(allowed, t.File); !ok {
+			real, ok := trackedPath(tracked, t.File)
+			if !ok {
 				continue
 			}
-			if real, ok := trackedPath(tracked, t.File); ok {
+			allowedWhole := wholeFiles
+			if t.Proof == "retained" || t.Proof == "fixture" {
+				allowedWhole = ownedWhole
+			}
+			if _, ok := trackedPath(allowedWhole, t.File); ok {
 				ref := domain.CriterionTest{ID: t.ID, JUnitName: t.JUnitName, File: real, Proof: t.Proof, CriterionID: cr.ID, HasInputs: cr.HasInputs}
 				tests = append(tests, ref)
+				continue
+			}
+			if t.Proof == "fixture" {
+				continue
+			}
+			candidates := qa.Tests
+			if t.Proof == "retained" {
+				candidates = ownedPerTest
+			}
+			for _, qt := range candidates {
+				if engine.SameFile(qt.File, t.File) && engine.TestMatchesJUnit(qt.Name, t.JUnitName) {
+					ref := domain.CriterionTest{ID: t.ID, JUnitName: t.JUnitName, File: real, OwnedTest: qt.Name, Proof: t.Proof, CriterionID: cr.ID, HasInputs: cr.HasInputs}
+					tests = append(tests, ref)
+					break
+				}
 			}
 		}
 	}
-	return files, tests
+	return wholeFiles, transplantFiles, tests
 }
 
 // adaptsOnly tells whether a re-proof keeps every test of the previous proof and adds no red test to it.
@@ -406,7 +432,7 @@ func (r *gateRun) redGreenCheck(ctx context.Context, results junitResults) domai
 		if err != nil {
 			return stepResult(ctx, CheckRedGreen, err)
 		}
-		if _, tests := redTests(criteria, qaFiles, here); !slices.ContainsFunc(tests, func(t domain.CriterionTest) bool { return t.Requirement == "" }) {
+		if _, _, tests := redTests(criteria, qaFiles, here); !slices.ContainsFunc(tests, func(t domain.CriterionTest) bool { return t.Requirement == "" }) {
 			return domain.CheckResult{Name: CheckRedGreen, Status: domain.CheckNotApplicable, Detail: "no criterion test of the run is in this repo"}
 		}
 		check.Detail = "no red proof for this repo: run `autopilot red` on the commit with QA's tests"
@@ -432,14 +458,14 @@ func (r *gateRun) redGreenCheck(ctx context.Context, results junitResults) domai
 		}
 		return domain.CheckResult{Name: CheckRedGreen, Status: domain.CheckNotApplicable, Detail: fmt.Sprintf("manual-only acceptance checkpoint at %s; no automated red proof", red.TestsSHA)}
 	}
-	qaFiles, err := engine.LoadQATests(r.d.RunBase)
+	qaManifest, err := engine.LoadQATestManifest(r.d.RunBase)
 	if err != nil {
 		check.Detail = err.Error()
 		return check
 	}
 	var dropped []string
 	for _, f := range red.QAFiles {
-		if !slices.ContainsFunc(qaFiles, func(q string) bool { return strings.EqualFold(q, f) }) {
+		if !slices.ContainsFunc(qaManifest.Files, func(q string) bool { return strings.EqualFold(q, f) }) {
 			dropped = append(dropped, f)
 		}
 	}
@@ -453,6 +479,31 @@ func (r *gateRun) redGreenCheck(ctx context.Context, results junitResults) domai
 	}
 	if len(changed) > 0 {
 		check.Detail = fmt.Sprintf("QA test files changed after the red proof at %s: %s; prove red again", red.TestsSHA, strings.Join(changed, ", "))
+		return check
+	}
+	var perTestProblems []string
+	checkedPerTest := map[string]bool{}
+	for _, ct := range red.CriteriaTests {
+		if ct.Requirement != "" || ct.Proof == "retained" || ct.Proof == "fixture" || ct.OwnedTest == "" {
+			continue
+		}
+		key := fmt.Sprintf("%s\x00%s", strings.ToLower(ct.File), ct.OwnedTest)
+		if checkedPerTest[key] {
+			continue
+		}
+		checkedPerTest[key] = true
+		stillOwned := slices.ContainsFunc(qaManifest.Files, func(q string) bool { return engine.SameFile(q, ct.File) }) ||
+			slices.ContainsFunc(qaManifest.Tests, func(qt engine.QATest) bool { return engine.SameFile(qt.File, ct.File) && qt.Name == ct.OwnedTest })
+		if !stillOwned {
+			perTestProblems = append(perTestProblems, fmt.Sprintf("run/qa-tests.json no longer lists the red proof's QA test %s in %s", ct.OwnedTest, ct.File))
+			continue
+		}
+		if err := verifyOwnedTestUnchanged(ctx, checkout, red.TestsSHA, sha, ct.File, ct.OwnedTest); err != nil {
+			perTestProblems = append(perTestProblems, fmt.Sprintf("QA test %s in %s changed after the red proof at %s: %v; prove red again", ct.OwnedTest, ct.File, red.TestsSHA, err))
+		}
+	}
+	if len(perTestProblems) > 0 {
+		check.Detail = strings.Join(perTestProblems, "; ")
 		return check
 	}
 	var problems []string
@@ -485,4 +536,27 @@ func changedQAFiles(ctx context.Context, checkout, from, to string, files []stri
 		return nil, fmt.Errorf("cannot compare QA's test files: %w", err)
 	}
 	return splitZ(raw), nil
+}
+
+func verifyOwnedTestUnchanged(ctx context.Context, checkout, from, to, file, ownedTest string) error {
+	beforeFile, err := gitRaw(ctx, checkout, "show", fmt.Sprintf("%s:%s", from, file))
+	if err != nil {
+		return fmt.Errorf("cannot read %s at %s: %w", file, from, err)
+	}
+	afterFile, err := gitRaw(ctx, checkout, "show", fmt.Sprintf("%s:%s", to, file))
+	if err != nil {
+		return fmt.Errorf("cannot read %s at %s: %w", file, to, err)
+	}
+	beforeBlock, err := engine.ExtractTest(file, beforeFile, ownedTest)
+	if err != nil {
+		return err
+	}
+	afterBlock, err := engine.ExtractTest(file, afterFile, ownedTest)
+	if err != nil {
+		return err
+	}
+	if beforeBlock != afterBlock {
+		return fmt.Errorf("test body changed")
+	}
+	return nil
 }

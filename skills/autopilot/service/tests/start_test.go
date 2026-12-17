@@ -252,6 +252,9 @@ func (s *StartRunTestSuite) SetupTest() {
 	s.T().Setenv("FAKE_AGTERM_DIR", s.fake)
 	s.T().Setenv("AGTERM_SESSION_ID", "outer")
 	s.T().Setenv("AGTERM_SOCKET", "/wrong/socket")
+	for _, key := range []string{"AUTOPILOT_HARNESS", "AUTOPILOT_CALLER_SESSION", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID"} {
+		s.T().Setenv(key, "")
+	}
 	s.slack = NewFakeSlack(s.T())
 	s.linear = NewFakeLinear(s.T())
 	s.linear.On("IssueByKey", func(map[string]any) LinearReply {

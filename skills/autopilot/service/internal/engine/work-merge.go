@@ -67,8 +67,7 @@ func MergeWork(ctx context.Context, d MergeWorkData) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	protected := append(slices.Clone(qa.Files), qa.SupplementaryFiles...)
-	protected = append(protected, incomingQA...)
+	protected := append(qa.AllOwnedFiles(), incomingQA...)
 	state, err := readMergeWork(ctx, parents.Repo, protected)
 	if err != nil {
 		return "", err
@@ -189,8 +188,7 @@ func readMergeParents(ctx context.Context, d MergeWorkData) (mergeParents, error
 
 func proveMergeWork(ctx context.Context, d MergeWorkData, receipt mergeReceipt) error {
 	parents, state := receipt.Parents, receipt.State
-	protected := append(slices.Clone(receipt.QA.Files), receipt.QA.SupplementaryFiles...)
-	protected = append(protected, receipt.IncomingQA...)
+	protected := append(receipt.QA.AllOwnedFiles(), receipt.IncomingQA...)
 	scratch := filepath.Join(RunFolder(d.Base), "work-merge")
 	if err := os.MkdirAll(scratch, 0o700); err != nil {
 		return fmt.Errorf("cannot create merge scratch folder: %w", err)
@@ -344,19 +342,28 @@ func mergeWorkChanges(ctx context.Context, d WorkData) ([]string, error) {
 			}
 		}
 	}
+	for i, old := range [][]QATest{receipt.QA.Tests, receipt.QA.SupplementaryTests} {
+		current := [][]QATest{qa.Tests, qa.SupplementaryTests}[i]
+		for _, t := range old {
+			if !slices.ContainsFunc(current, func(q QATest) bool { return SameQATest(q, t) }) {
+				return nil, fmt.Errorf("merge baseline QA test ownership was dropped or moved: %s in %s", t.Name, t.File)
+			}
+		}
+	}
 	for _, f := range receipt.IncomingQA {
-		inProof := slices.ContainsFunc(qa.Files, func(q string) bool { return SameFile(q, f) })
-		inSupplementary := slices.ContainsFunc(qa.SupplementaryFiles, func(q string) bool { return SameFile(q, f) })
+		inProof := slices.ContainsFunc(qa.Files, func(q string) bool { return SameFile(q, f) }) ||
+			slices.ContainsFunc(qa.Tests, func(q QATest) bool { return SameFile(q.File, f) })
+		inSupplementary := slices.ContainsFunc(qa.SupplementaryFiles, func(q string) bool { return SameFile(q, f) }) ||
+			slices.ContainsFunc(qa.SupplementaryTests, func(q QATest) bool { return SameFile(q.File, f) })
 		if !inProof && !inSupplementary {
 			return nil, fmt.Errorf("incoming QA ownership is missing: %s", f)
 		}
-		alreadyOwned := slices.ContainsFunc(receipt.QA.Files, func(q string) bool { return SameFile(q, f) }) ||
-			slices.ContainsFunc(receipt.QA.SupplementaryFiles, func(q string) bool { return SameFile(q, f) })
+		alreadyOwned := slices.ContainsFunc(receipt.QA.AllOwnedFiles(), func(q string) bool { return SameFile(q, f) })
 		if !alreadyOwned && !inSupplementary {
 			return nil, fmt.Errorf("new incoming QA file must be supplementary: %s", f)
 		}
 	}
-	state, err := readMergeWork(ctx, parents.Repo, append(slices.Clone(qa.Files), qa.SupplementaryFiles...))
+	state, err := readMergeWork(ctx, parents.Repo, qa.AllOwnedFiles())
 	if err != nil {
 		return nil, err
 	}
@@ -392,8 +399,9 @@ func incomingMergeQA(ctx context.Context, d MergeWorkData, parents mergeParents)
 			tracked = append(tracked, path)
 		}
 	}
-	files := make([]string, 0, len(qa.Files)+len(qa.SupplementaryFiles))
-	for _, f := range append(slices.Clone(qa.Files), qa.SupplementaryFiles...) {
+	owned := qa.AllOwnedFiles()
+	files := make([]string, 0, len(owned))
+	for _, f := range owned {
 		i := slices.IndexFunc(tracked, func(path string) bool { return SameFile(path, f) })
 		if i == -1 {
 			return nil, fmt.Errorf("incoming QA file %q is not a tracked file of incoming commit %s", f, parents.Incoming)

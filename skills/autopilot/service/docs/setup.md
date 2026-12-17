@@ -146,10 +146,11 @@ A repo in a project file can set `profile_overrides` (values are strings, number
 |---|---|---|
 | `test` | the test command | the profile's own |
 | `mutation` | the mutation command | the profile's own |
-| `diff_coverage_min` | percent, 0 to 100 | 80 |
-| `mutation_min` | percent, 0 to 100 | 60 |
+| `diff_coverage_min` | percent, 0 to 80 (values above 80 are capped at 80) | 80 (50 for manual-QA repos) |
+| `critical_modules` | comma-separated repo-relative path prefixes (or `*`) where non-blocking diagnostic mutation runs; unset skips mutation and its tool probes | none |
+| `mutation_min` | deprecated advisory percent, 0 to 100; accepted for compatibility, never blocks the gate | 60 |
 | `assertion_pattern` | regular expression for an assertion failure | none |
-| `mutation_timeout_minutes` | whole minutes above 0; mutation runs last, in this time box after `gate_timeout_minutes`. For Python the box also gets two times the gate's test run, for the two test runs mutmut makes before its first mutant | 30 |
+| `mutation_timeout_minutes` | whole minutes above 0; diagnostic mutation runs last, in this time box after `gate_timeout_minutes` when `critical_modules` is set. For Python the box also gets two times the gate's test run, for the two test runs mutmut makes before its first mutant | 30 |
 
 An unknown key is an error.
 

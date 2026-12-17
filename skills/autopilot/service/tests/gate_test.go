@@ -236,7 +236,7 @@ func (s *GateTestSuite) requireOnlyFailing(v domain.Verdict, name, detail string
 			s.Contains(c.Detail, detail)
 			continue
 		}
-		s.Contains([]domain.CheckStatus{domain.CheckPass, domain.CheckNotApplicable}, c.Status, "%s: %s", c.Name, c.Detail)
+		s.Contains([]domain.CheckStatus{domain.CheckPass, domain.CheckNotApplicable, domain.CheckDiagnostic}, c.Status, "%s: %s", c.Name, c.Detail)
 	}
 }
 
@@ -250,7 +250,11 @@ func (s *GateTestSuite) TestGate_PassBindsToTheHeadSHA() {
 	s.Equal(gateRepo, verdict.Repo)
 	var names []string
 	for _, c := range verdict.Checks {
-		s.Equal(domain.CheckPass, c.Status, "%s: %s", c.Name, c.Detail)
+		if c.Name == gate.CheckMutation {
+			s.Equal(domain.CheckNotApplicable, c.Status, "%s: %s", c.Name, c.Detail)
+		} else {
+			s.Equal(domain.CheckPass, c.Status, "%s: %s", c.Name, c.Detail)
+		}
 		names = append(names, c.Name)
 	}
 	s.Equal([]string{gate.CheckTestsPass, gate.CheckRedGreen, gate.CheckCriteria, gate.CheckDiffCoverage, gate.CheckMutation, gate.CheckTestCount}, names)
@@ -261,7 +265,7 @@ func (s *GateTestSuite) TestGate_PassBindsToTheHeadSHA() {
 	s.Equal(verdict.Checks, stored.Checks)
 	s.Equal(verdict.Manual, stored.Manual)
 	s.Equal([]string{s.mainSHA}, s.stub.CompareRefs())
-	s.Equal([][]string{{".stub/coverage.xml", ".stub/diff-cover.json", ".stub/mutation.json", "src/add.txt", addTestFile}}, s.stub.MutationFiles())
+	s.Empty(s.stub.MutationFiles())
 }
 
 type planningSampler struct{}
@@ -2199,6 +2203,8 @@ func (s *GateTestSuite) TestProofClassesCLISeparatesRedRetainedManualAndPending(
 }
 
 func (s *GateTestSuite) TestGate_MutationGetsTheCompareCommitAndTheTestRunTime() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
+	s.uc = s.newGate(gateTimeout)
 	head := s.provenRed(nil)
 
 	s.runGate(head)
@@ -2376,9 +2382,15 @@ func (s *GateTestSuite) TestGate_NoChangedCoverableLineIsNotApplicable() {
 }
 
 func (s *GateTestSuite) TestGate_MutationScoreBelowFloorFails() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
+	s.uc = s.newGate(gateTimeout)
 	head := s.provenRed(map[string]string{".stub/mutation.json": `{"killed":1,"survived":9}`})
 
-	s.requireOnlyFailing(s.runGate(head), gate.CheckMutation, "10.0%")
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	s.Equal(domain.CheckDiagnostic, checkOf(verdict, gate.CheckMutation).Status)
+	s.Contains(checkOf(verdict, gate.CheckMutation).Detail, "10.0%")
 }
 
 func (s *GateTestSuite) useManualQARepo() {
@@ -2418,7 +2430,7 @@ func (s *GateTestSuite) TestGate_ManualQARepoWithADiffCoverageOverrideKeepsThePr
 
 // a repo whose code is in one subfolder: every test run and the changed files are in that folder
 func (s *GateTestSuite) TestGate_RunsInTheTestDirOfTheRepo() {
-	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"dir": "svc"}
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"dir": "svc", "critical_modules": "*"}
 	s.uc = s.newGate(gateTimeout)
 	s.git(s.checkout, "checkout", "--quiet", "main")
 	s.mainSHA = s.commit("move the code to svc", map[string]string{
@@ -2468,12 +2480,19 @@ func (s *GateTestSuite) TestGate_NothingMutableIsNotApplicable() {
 }
 
 func (s *GateTestSuite) TestMutation_TimeboxHitFails() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
+	s.uc = s.newGate(gateTimeout)
 	head := s.provenRed(map[string]string{".stub/mutation-timeout": "x\n"})
 
-	s.requireOnlyFailing(s.runGate(head), gate.CheckMutation, "mutation timed out")
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	s.Equal(domain.CheckDiagnostic, checkOf(verdict, gate.CheckMutation).Status)
+	s.Contains(checkOf(verdict, gate.CheckMutation).Detail, "mutation timed out")
 }
 
 func (s *GateTestSuite) TestGate_MutationHasItsOwnTimeBoxAfterTheGateTimeBox() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
 	head := s.provenRed(map[string]string{".stub/mutation-slow": "x\n"})
 	s.uc = s.newGate(time.Second)
 
@@ -2483,6 +2502,8 @@ func (s *GateTestSuite) TestGate_MutationHasItsOwnTimeBoxAfterTheGateTimeBox() {
 }
 
 func (s *GateTestSuite) TestGate_TestCountRunsBeforeMutation() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
+	s.uc = s.newGate(gateTimeout)
 	head := s.provenRed(nil)
 
 	s.runGate(head)
@@ -2516,7 +2537,7 @@ func (s *GateTestSuite) TestGate_TestCountTimeBoxHitCouldNotRun() {
 			s.Contains(c.Detail, "time box")
 			continue
 		}
-		s.Contains([]domain.CheckStatus{domain.CheckPass, domain.CheckNotApplicable}, c.Status, "%s: %s", c.Name, c.Detail)
+		s.Contains([]domain.CheckStatus{domain.CheckPass, domain.CheckNotApplicable, domain.CheckDiagnostic}, c.Status, "%s: %s", c.Name, c.Detail)
 	}
 }
 
@@ -2597,6 +2618,8 @@ func (s *GateTestSuite) TestGate_ProductNotInTheRegistryIsAClearError() {
 }
 
 func (s *GateTestSuite) TestGate_ToolUnavailableCouldNotRun() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
+	s.uc = s.newGate(gateTimeout)
 	head := s.provenRed(map[string]string{".stub/probe-fails": "x\n"})
 
 	verdict := s.runGate(head)
@@ -2610,6 +2633,7 @@ func (s *GateTestSuite) TestGate_ToolUnavailableCouldNotRun() {
 }
 
 func (s *GateTestSuite) TestGate_TimeBoxFailsAndRemovesWorktrees() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
 	head := s.provenRed(map[string]string{".stub/sleep": "x\n"})
 	s.uc = s.newGate(time.Second)
 

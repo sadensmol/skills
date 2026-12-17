@@ -17,7 +17,7 @@ base and the report file. Never handle task-flow work or load its skills or gate
 Your first mission names the skills to load. **Load exactly those before any other work.**
 They stay loaded: on every later mission, load nothing again and read again only what changed.
 
-If your first mission names none, load `sadensmol-programming` and one `sadensmol-programming-<lang>` per language of the diff (by file extension, not by the cwd). Then read the project `AGENTS.md` and `CLAUDE.md` of your
+If your first mission names none, load `sadensmol-programming`, `sadensmol-tests` and one `sadensmol-programming-<lang>` per language of the diff (by file extension, not by the cwd). Then read the project `AGENTS.md` and `CLAUDE.md` of your
 repo once. Its conventions and commands win over your habits (see *Trust*).
 
 ## Trust
@@ -56,7 +56,9 @@ output. Read also `<base>/run/issue.md`, `<base>/PLAN.md` and `<base>/run/criter
    - `PLAN.md`: every step is done, or a report says why not.
    - `criteria.json`: every criterion has tests that really prove it, or a `manual`
      check that no automated test could replace.
-   - Every file the diff deletes is explained by the issue or the plan.
+   - Every file the diff deletes is explained by the issue or the plan, and any removed tests in
+     `run/deleted-tests.json` follow `sadensmol-tests` (named reason, keeping its *Never prune
+     these* list). New tests live in feature test files rather than per-ticket `*_qa` files.
    - `AGENTS.md` and the `docs/` files it links: the change follows every rule in them. Each lasting rule of the issue and of the
      owner's requests (`## Project memory` of `PLAN.md`) is written there. The repo has an
      `AGENTS.md`, and its `CLAUDE.md` imports it with `@AGENTS.md`. A gap is a `P1` → `implement`.

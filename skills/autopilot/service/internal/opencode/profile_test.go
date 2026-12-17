@@ -70,12 +70,12 @@ func TestLines_TheShellPassesEveryWordUnchanged(t *testing.T) {
 	line := opencode.StartLine(profile, "say 'hi' $HOME #now")
 	shells := [][]string{{"sh", "-c", line}}
 	if _, err := exec.LookPath("zsh"); err == nil {
-		shells = append(shells, []string{"zsh", "-o", "extendedglob", "-c", line})
+		shells = append(shells, []string{"zsh", "-f", "-o", "extendedglob", "-c", line})
 	}
 	for _, shell := range shells {
 		t.Run(shell[0], func(t *testing.T) {
 			cmd := exec.Command(shell[0], shell[1:]...)
-			cmd.Env = append(os.Environ(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 			out, err := cmd.CombinedOutput()
 

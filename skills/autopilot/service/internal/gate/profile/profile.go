@@ -167,9 +167,10 @@ type Profile struct {
 	SkipMarkers     []*regexp.Regexp
 	CriticalModules []string
 
-	runtime []string
-	probes  []probe
-	setup   string
+	runtime        []string
+	probes         []probe
+	mutationProbes []probe
+	setup          string
 	test    string
 	// count runs the tests with the JUnit report but no coverage, for a run that only counts them, such as the
 	// merge base of test-count, which may not have the coverage tool yet. Empty means test.
@@ -348,10 +349,16 @@ func (p *Profile) applyOverrides(overrides map[string]string) error {
 				return fmt.Errorf("profile override %s is %q, want a percent from 0 to 100", key, value)
 			}
 			if key == "diff_coverage_min" {
-				p.Floors.DiffCoverageMin = floor
+				p.Floors.DiffCoverageMin = min(floor, MaxDiffCoverageMin)
 			} else {
 				p.Floors.MutationMin = floor
 			}
+		case "critical_modules":
+			modules, err := parseCriticalModules(value)
+			if err != nil {
+				return err
+			}
+			p.CriticalModules = modules
 		case "assertion_pattern":
 			pattern, err := regexp.Compile(value)
 			if err != nil || value == "" {
@@ -377,6 +384,14 @@ func (p Profile) Probe(ctx context.Context, d Dirs) error {
 		step := fmt.Sprintf("probe %s", pr.tool)
 		if err := p.runStep(ctx, d, step, fmt.Sprintf("probe-%d", i), pr.command); err != nil {
 			return err
+		}
+	}
+	if len(p.CriticalModules) > 0 {
+		for i, pr := range p.mutationProbes {
+			step := fmt.Sprintf("probe %s", pr.tool)
+			if err := p.runStep(ctx, d, step, fmt.Sprintf("probe-mutation-%d", i), pr.command); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -419,29 +434,126 @@ func (p Profile) CountTests(ctx context.Context, d Dirs) (TestRun, error) {
 }
 
 func (p Profile) StabilityTests(ctx context.Context, d Dirs, files []string) (TestRun, error) {
-	if p.Language != LanguagePython || p.count == "" || len(files) == 0 {
+	if p.count == "" || len(files) == 0 {
 		return p.CountTests(ctx, d)
 	}
-	selected := map[string]bool{}
-	var paths []string
-	for _, file := range files {
-		rel, ok := repoPath(d.Repo, file)
-		if !ok || !strings.HasSuffix(rel, ".py") || !exists(filepath.Join(d.Repo, rel)) {
+	switch p.Language {
+	case LanguagePython:
+		selected := map[string]bool{}
+		var paths []string
+		for _, file := range files {
+			rel, ok := repoPath(d.Repo, file)
+			if !ok || !strings.HasSuffix(rel, ".py") || !exists(filepath.Join(d.Repo, rel)) {
+				return p.CountTests(ctx, d)
+			}
+			if filepath.Base(rel) == "conftest.py" {
+				continue
+			}
+			if !selected[rel] {
+				selected[rel] = true
+				paths = append(paths, quote(fmt.Sprintf("./%s", rel)))
+			}
+		}
+		if len(paths) == 0 {
 			return p.CountTests(ctx, d)
 		}
-		if filepath.Base(rel) == "conftest.py" {
-			continue
+		sort.Strings(paths)
+		return p.tests(ctx, d, fmt.Sprintf("%s -- %s", p.count, strings.Join(paths, " ")))
+	case LanguageGo:
+		if !strings.HasSuffix(p.count, "./...") {
+			return p.CountTests(ctx, d)
 		}
-		if !selected[rel] {
-			selected[rel] = true
-			paths = append(paths, quote(fmt.Sprintf("./%s", rel)))
+		selected := map[string]bool{}
+		var pkgs []string
+		for _, file := range files {
+			rel, ok := repoPath(d.Repo, file)
+			if !ok || !strings.HasSuffix(rel, ".go") || !exists(filepath.Join(d.Repo, rel)) {
+				return p.CountTests(ctx, d)
+			}
+			dir := path.Dir(rel)
+			pkg := "."
+			if dir != "." {
+				pkg = fmt.Sprintf("./%s", dir)
+			}
+			if !selected[pkg] {
+				selected[pkg] = true
+				pkgs = append(pkgs, pkg)
+			}
 		}
-	}
-	if len(paths) == 0 {
+		if len(pkgs) == 0 {
+			return p.CountTests(ctx, d)
+		}
+		sort.Strings(pkgs)
+		quoted := make([]string, len(pkgs))
+		for i, pkg := range pkgs {
+			quoted[i] = quote(pkg)
+		}
+		base := strings.TrimSuffix(p.count, "./...")
+		return p.tests(ctx, d, fmt.Sprintf("%s%s", base, strings.Join(quoted, " ")))
+	case LanguageNode:
+		selected := map[string]bool{}
+		var paths []string
+		for _, file := range files {
+			rel, ok := repoPath(d.Repo, file)
+			if !ok || !exists(filepath.Join(d.Repo, rel)) {
+				return p.CountTests(ctx, d)
+			}
+			base := path.Base(rel)
+			if !nodeSourceExt[path.Ext(rel)] || (!strings.Contains(base, ".test.") && !strings.Contains(base, ".spec.")) {
+				continue
+			}
+			if !selected[rel] {
+				selected[rel] = true
+				paths = append(paths, rel)
+			}
+		}
+		if len(paths) == 0 {
+			return p.CountTests(ctx, d)
+		}
+		sort.Strings(paths)
+		quoted := make([]string, len(paths))
+		for i, rel := range paths {
+			if strings.HasPrefix(rel, "-") {
+				rel = fmt.Sprintf("./%s", rel)
+			}
+			quoted[i] = quote(rel)
+		}
+		return p.tests(ctx, d, fmt.Sprintf("%s %s", p.count, strings.Join(quoted, " ")))
+	default:
 		return p.CountTests(ctx, d)
 	}
-	sort.Strings(paths)
-	return p.tests(ctx, d, fmt.Sprintf("%s -- %s", p.count, strings.Join(paths, " ")))
+}
+
+func parseCriticalModules(value string) ([]string, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, fmt.Errorf("profile override critical_modules is %q, want comma-separated repo-relative prefixes or '*'", value)
+	}
+	parts := strings.Split(value, ",")
+	modules := make([]string, 0, len(parts))
+	for _, raw := range parts {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			return nil, fmt.Errorf("profile override critical_modules is %q, contains an empty entry", value)
+		}
+		if tok == "*" {
+			modules = append(modules, "*")
+			continue
+		}
+		if filepath.IsAbs(tok) || strings.HasPrefix(tok, "/") || strings.Contains(tok, "\\") {
+			return nil, fmt.Errorf("profile override critical_modules entry %q must be a repo-relative prefix", tok)
+		}
+		for _, seg := range strings.Split(tok, "/") {
+			if seg == ".." {
+				return nil, fmt.Errorf("profile override critical_modules entry %q must not contain '..'", tok)
+			}
+		}
+		clean := strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(filepath.Clean(tok)), "./"), "/")
+		if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+			return nil, fmt.Errorf("profile override critical_modules entry %q must be a repo-relative prefix", tok)
+		}
+		modules = append(modules, clean)
+	}
+	return modules, nil
 }
 
 func (p Profile) tests(ctx context.Context, d Dirs, test string) (TestRun, error) {

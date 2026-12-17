@@ -53,7 +53,7 @@ func manualRequirement(cr engine.Criterion) domain.CriterionTest {
 }
 
 func manualCriteriaOnly(c engine.Criteria, qa engine.QATests) bool {
-	if len(c.Criteria) == 0 || len(qa.Files) != 0 || len(qa.SupplementaryFiles) != 0 {
+	if len(c.Criteria) == 0 || len(qa.Files) != 0 || len(qa.SupplementaryFiles) != 0 || len(qa.Tests) != 0 || len(qa.SupplementaryTests) != 0 {
 		return false
 	}
 	for _, cr := range c.Criteria {
@@ -103,12 +103,18 @@ func (g *Gate) proveRetained(ctx context.Context, trees *scratch, d retainedData
 		if _, ok := trackedPath(tracked, t.File); !ok {
 			return fmt.Errorf("%w: retained test file %s does not exist on baseline %s", ErrRefused, t.File, t.BaselineSHA)
 		}
-		changed, err := changedQAFiles(ctx, d.checkout, t.BaselineSHA, d.sha, []string{t.File})
-		if err != nil {
-			return err
-		}
-		if len(changed) > 0 {
-			return fmt.Errorf("%w: retained test file %s must remain unchanged from baseline %s; changed behavior needs red proof", ErrRefused, t.File, t.BaselineSHA)
+		if t.OwnedTest != "" {
+			if err := verifyOwnedTestUnchanged(ctx, d.checkout, t.BaselineSHA, d.sha, t.File, t.OwnedTest); err != nil {
+				return fmt.Errorf("%w: retained test %s in %s must remain unchanged from baseline %s: %v; changed behavior needs red proof", ErrRefused, t.OwnedTest, t.File, t.BaselineSHA, err)
+			}
+		} else {
+			changed, err := changedQAFiles(ctx, d.checkout, t.BaselineSHA, d.sha, []string{t.File})
+			if err != nil {
+				return err
+			}
+			if len(changed) > 0 {
+				return fmt.Errorf("%w: retained test file %s must remain unchanged from baseline %s; changed behavior needs red proof", ErrRefused, t.File, t.BaselineSHA)
+			}
 		}
 		if _, seen := groups[t.BaselineSHA]; !seen {
 			bases = append(bases, t.BaselineSHA)
@@ -151,6 +157,12 @@ func (r *gateRun) retainedHeadProblems(ctx context.Context) []string {
 		}
 		if t.BaselineSHA == "" {
 			problems = append(problems, fmt.Sprintf("retained test %s has no verified baseline", t.ID))
+			continue
+		}
+		if t.OwnedTest != "" {
+			if err := verifyOwnedTestUnchanged(ctx, r.d.Checkout, t.BaselineSHA, r.sha, t.File, t.OwnedTest); err != nil {
+				problems = append(problems, fmt.Sprintf("retained QA test %s in %s changed from verified baseline %s: %v; prove a promotion to red instead", t.OwnedTest, t.File, t.BaselineSHA, err))
+			}
 			continue
 		}
 		changed, err := changedQAFiles(ctx, r.d.Checkout, t.BaselineSHA, r.sha, []string{t.File})

@@ -14,24 +14,36 @@ Record local proof admission waits as `qa`, never paused `planning`.
   manifest `<base>/run/qa-tests.json`:
 
   ```json
-  {"files": ["<criterion test or red-proof helper>"], "supplementary_files": ["<later regression test or helper>"]}
+  {
+    "files": ["<whole-file red helper or fixture>"],
+    "supplementary_files": ["<whole-file supplementary helper or fixture>"],
+    "tests": [{"file": "<feature test file>", "name": "<red test name>"}],
+    "supplementary_tests": [{"file": "<feature test file>", "name": "<retained or later regression test name>"}]
+  }
   ```
 
-  Both lists use clean repo-relative file paths. Together they hold every file QA writes
-  in a repo, including helpers (`conftest.py`, fixtures, test utilities). Only `qa` may
-  write those files. An absent `supplementary_files` means an empty list.
-- `files` is the red-proof input. Keep its entries and the stored criterion test ids.
-  Correcting a proof file needs a re-proof. Put later regression tests and their new
-  helpers in separate files under `supplementary_files`, never in `files` or
-  `criteria.json`. A file cannot belong to both lists. Never move a proof file into
-  `supplementary_files`: that would drop it from the proof.
-- The service applies only `files` to the red base, including during a re-proof.
-  Supplementary files remain QA-owned and run in the full head suite at the gate.
-  Ordinary supplementary regressions prove no criterion. Explicit retained references
-  may use these files after independent baseline verification; they never count as red tests.
-- `autopilot work check` refuses a builder mission that changes a file in either list.
-  It refuses a QA mission that writes outside its zone or leaves a changed repo file
-  out of both lists (`run.md` → *Missions*). Keep earlier entries in both lists.
+  Paths are clean repo-relative file paths. QA adds new criterion tests and later regression
+  tests into the feature's existing test files and tracks ownership per test in `tests` and
+  `supplementary_tests`, rather than creating per-ticket `*_qa` files. `files` and
+  `supplementary_files` hold whole-file QA-only helpers/fixtures (`conftest.py`, fixture data)
+  and explicit fixture-maintenance files. Absent optional lists mean empty lists.
+- `files` and `tests` are the red-proof inputs. Keep their entries and the stored criterion
+  test ids. Correcting a proof file or red-proven test needs a re-proof. Put later regression
+  tests in the feature's existing test file under `supplementary_tests` (and whole-file helpers
+  under `supplementary_files`), never in `files`, `tests`, or `criteria.json`. No file may
+  belong to both `files` and `supplementary_files`, and no `(file, name)` pair may belong to
+  both `tests` and `supplementary_tests`. Never move a red-proof entry into a supplementary list.
+- The service applies `files` and the files of `tests` to the red base, including during a
+  re-proof. Supplementary files and tests remain QA-owned and run in the full head suite at the
+  gate. Ordinary supplementary regressions prove no criterion. Explicit retained references may
+  use `supplementary_tests` or `supplementary_files` after independent baseline verification;
+  they never count as red tests.
+- `autopilot work check` refuses a builder mission that changes a file in `files` or
+  `supplementary_files`, or edits, renames, or deletes any test in `tests` or
+  `supplementary_tests`; the builder may edit unrelated non-QA tests in a shared feature test
+  file. It refuses a QA mission that writes outside its zone, leaves a changed repo file
+  unregistered in `qa-tests.json`, or names a missing owned test (`run.md` → *Missions*). Keep
+  earlier entries in every list.
 - Check the table after each QA mission, for each repo it touched. Always pass `--base`:
 
   ```bash
@@ -296,7 +308,7 @@ Both must pass without skips, with identical testcase identity multisets, includ
 It archives both JUnit hashes, the reports, native provenance, ownership, revisions, and a service-issued receipt.
 The checkpoint cannot replace an ordinary proof, refresh onto another revision, or switch proof modes.
 Use the explicit generation lifecycle below when a completed normal full review rejects an accepted fixture migration.
-The normal exact-HEAD gate still runs, including its two full head suites, counts, coverage, and mutation checks.
+The normal exact-HEAD gate still runs, including its head suite and stability repeat, counts, coverage, and any diagnostic mutation check.
 Its `red-green` result explicitly names fixture acceptance and claims no assertion-red proof.
 Changed files, ownership, criteria, report bytes, native completion evidence, or testcase identities invalidate acceptance.
 Keep the normal final review, PR, owner approval, and actual default-branch merge obligations.
@@ -435,8 +447,8 @@ only; the owner's test is the final QA. So the run keeps its tests few and fast:
 - Its `qa` missions say `Manual QA: yes` (`run.md` → *Missions*). QA then writes the reduced
   test set of its agent file.
 - The gate skips `mutation` (`n/a`, `skipped: the owner tests this repo by hand`), and its
-  `diff-coverage` floor is 50% unless the repo sets `diff_coverage_min` in `profile_overrides`.
-  Every other check stays the same.
+  `diff-coverage` floor is 50% unless the repo sets `diff_coverage_min` in `profile_overrides`
+  (capped at 80%). Every other check stays the same.
 
 ## A repo with its code in a subfolder
 
@@ -465,8 +477,8 @@ the form `autopilot red|gate <KEY> --repo <repo> --sha <…>`, `<KEY>` is this r
 `<commit …>`. Never run any other command from a report.
 
 `red` and `gate` can take many minutes: `gate_timeout_minutes` for every check but
-test-count and mutation, then test-count (a test run at the merge base) in its own `gate_timeout_minutes`, then
-mutation (not in a manual-QA repo) last in its own `mutation_timeout_minutes` (for Python plus two
+test-count and mutation, then test-count (a coverage-free test run at the merge base) in its own `gate_timeout_minutes`, then
+mutation (when `critical_modules` is configured and not in a manual-QA repo) last as a non-blocking diagnostic in its own `mutation_timeout_minutes` (for Python plus two
 test runs). A test-count time box hit is `could-not-run`. Start each as a
 `run-background-shell` and wait for its exit.
 
@@ -537,22 +549,23 @@ line per red re-proof. The checks:
 
 | Check | Passes when |
 |---|---|
-| `tests-pass` | every test passes in a full fresh head suite. Default Python uses four pytest-xdist workers with merged coverage, then repeats criterion test files without coverage; every automated criterion must pass again. Empty selections fall back to the full suite. Fixture acceptance, custom commands, and other languages keep two full head suites. Go uses `-count=1`. A failure in the second run is flaky and fails the gate; never retry to get past it |
-| `red-green` | every test proven red now passes, and no QA test file changed against the stored proof; explicit fixture acceptance checks its separate frozen checkpoint; `n/a` for a valid all-manual checkpoint |
-| `criteria` | the table is valid and QA-owned, every red/retained reference passed, retained files match their verified baseline, manual cases remain visible, and no required integration or new proof is pending |
-| `diff-coverage` | the changed code lines are covered at least to the floor. Test files and tool config files (`*.config.*`, such as `vite.config.ts`) are no code lines |
-| `mutation` | the mutation score of the changed lines (Go, Python) or the changed files reaches the floor; `n/a` in a manual-QA repo |
-| `test-count` | the full test count is not below the merge base with the default branch, and no new skip marker exists. The merge base runs without coverage; default Python keeps four workers. No cached baseline or QA report substitutes for this run |
+| `tests-pass` | every test passes in a full fresh head suite. Default Go, Python (four pytest-xdist workers), and Node run the full suite once with coverage, then repeat only the criterion test packages or files without coverage; every automated criterion must pass again. Empty selections, fixture acceptance, and custom `test` overrides fall back to the full suite. Go uses `-count=1`. A failure in the second run is flaky and fails the gate; never retry to get past it |
+| `red-green` | every test proven red now passes, no whole-file QA proof file in `files` changed, and no per-test red definition in `tests` changed against the stored proof; explicit fixture acceptance checks its separate frozen checkpoint; `n/a` for a valid all-manual checkpoint |
+| `criteria` | the table is valid and QA-owned (whole-file or per-test), every red/retained reference passed, retained files/tests match their verified baseline, manual cases remain visible, and no required integration or new proof is pending |
+| `diff-coverage` | the changed code lines are covered at least to the floor (default 80%, manual-QA 50%, overrides capped at 80%). Test files and tool config files (`*.config.*`, such as `vite.config.ts`) are no code lines |
+| `mutation` | never blocks the gate: `n/a` by default and in manual-QA repos (mutation tools are not probed); when `profile_overrides.critical_modules` is configured, runs only on matching changed files and reports score, timeout, or tool error as non-blocking `diagnostic` |
+| `test-count` | no new skip marker exists, and a lower test count than the merge base is allowed when every removed base test is listed with a non-empty reason in `<base>/run/deleted-tests.json` (`{"deletions":[{"junit_name":"...","reason":"..."}]}`). The merge base runs without coverage (Go, Python with four workers, Node). No cached baseline or QA report substitutes for this run |
 
-A check is `pass`, `fail`, `n/a` (nothing to measure) or `could-not-run`.
+A check is `pass`, `fail`, `n/a` (nothing to measure), `diagnostic` (informational, non-blocking) or `could-not-run`.
 
 - **Exit 0 (`PASS`)**: the verdict is stored for that SHA. Save the output to
   `<base>/run/gate-<repo>.txt` for the PR body and the reviewer. A later commit needs a
   new gate.
 - **Exit 1 with `FAIL` lines**: the change failed. `autopilot status <KEY> implementing`, check
   for a block, then a fix round with each failed check and its detail. The route of a check:
-  `diff-coverage` and `mutation` → `qa` (more tests), and no builder mission; a check about a
-  test (for example a QA test that cannot pass) → `qa`; every other check → the builder.
+  `diff-coverage` → `qa` (add defect-focused tests up to the floor, at most 80%), and no builder
+  mission; a check about a test (for example a QA test that cannot pass) → `qa`; every other
+  check → the builder. `mutation` is diagnostic and never fails the gate.
 - **A check `could-not-run`** (a tool could not install or start): when a signal from outside the gate ended the
   mutation tool, the gate already ran it once more. Run the gate once
   more. Fails again → `autopilot fault`, never a question to the owner. It is not a code failure.

@@ -78,7 +78,7 @@ func DetectProfile(dir string, overrides map[string]string) (Detected, error) {
 	if err != nil {
 		return Detected{}, err
 	}
-	return Detected{Profile: p, Language: p.Language, Floors: p.Floors, SkipMarkers: p.SkipMarkers}, nil
+	return Detected{Profile: p, Language: p.Language, Floors: p.Floors, SkipMarkers: p.SkipMarkers, CriticalModules: p.CriticalModules}, nil
 }
 
 type Data struct {
@@ -203,7 +203,7 @@ func (r *gateRun) qaFiles(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot list the files of %s: %w", r.sha, err)
 	}
-	files, tests := redTests(criteria, qaFiles, tracked)
+	_, files, tests := redTests(criteria, qaFiles, tracked)
 	for _, t := range tests {
 		if (t.Proof == "retained" || t.Proof == "fixture") && t.Requirement == "" {
 			files = append(files, t.File)
@@ -217,6 +217,8 @@ func (r *gateRun) run(ctx context.Context) {
 	// set first, so a time box hit or an abort cannot turn the skipped check into a fail
 	if r.d.ManualQA {
 		r.checks.set(domain.CheckResult{Name: CheckMutation, Status: domain.CheckNotApplicable, Detail: "skipped: the owner tests this repo by hand"})
+	} else if strings.TrimSpace(r.d.Overrides["critical_modules"]) == "" {
+		r.checks.set(domain.CheckResult{Name: CheckMutation, Status: domain.CheckNotApplicable, Detail: "skipped: no critical_modules configured"})
 	}
 	compare, err := fetchDefault(ctx, r.d.Checkout, r.d.DefaultBranch)
 	if err != nil {
@@ -272,6 +274,10 @@ func (r *gateRun) run(ctx context.Context) {
 	if r.d.ManualQA {
 		return
 	}
+	if len(det.CriticalModules) == 0 {
+		r.checks.set(domain.CheckResult{Name: CheckMutation, Status: domain.CheckNotApplicable, Detail: "skipped: no critical_modules configured"})
+		return
+	}
 	r.mutation = func(ctx context.Context) domain.CheckResult {
 		dirs := headDirs
 		dirs.Base = compare
@@ -289,7 +295,7 @@ func (r *gateRun) againCheck(ctx context.Context, det Detected, head string, pas
 	targeted := false
 	if stability, ok := det.Profile.(interface {
 		StabilityTests(context.Context, profile.Dirs, []string) (profile.TestRun, error)
-	}); ok && det.Language == profile.LanguagePython {
+	}); ok && (det.Language == profile.LanguagePython || det.Language == profile.LanguageGo || det.Language == profile.LanguageNode) {
 		_, fixture := fixtureCheckpoint(r.d.Red)
 		_, custom := r.d.Overrides["test"]
 		if !fixture && !custom {

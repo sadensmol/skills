@@ -251,7 +251,7 @@ func TestDetect_Overrides(t *testing.T) {
 		"mutation_timeout_minutes": "5",
 	})
 	require.NoError(t, err)
-	assert.Equal(t, profile.Floors{DiffCoverageMin: 90, MutationMin: 72.5, MutationTimeout: 5 * time.Minute}, p.Floors)
+	assert.Equal(t, profile.Floors{DiffCoverageMin: 80, MutationMin: 72.5, MutationTimeout: 5 * time.Minute}, p.Floors)
 }
 
 func TestDetect_BadOverride(t *testing.T) {
@@ -482,7 +482,7 @@ func TestProbe_FailingToolMeansCouldNotRun(t *testing.T) {
 		"go":  `case "$*" in *gremlins*) echo "download failed" >&2; exit 1;; esac`,
 		"uvx": "exit 0",
 	})
-	p, err := profile.Detect(repo, nil)
+	p, err := profile.Detect(repo, map[string]string{"critical_modules": "*"})
 	require.NoError(t, err)
 
 	err = p.Probe(context.Background(), dirs(t, repo))
