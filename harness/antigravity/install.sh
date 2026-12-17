@@ -180,7 +180,7 @@ cmd = lambda mode: {"type": "command", "command": f"python3 -I {shlex.quote(str(
 hooks[ns] = {
     "SessionStart": [cmd("session-start")],
     "PreInvocation": [cmd("pre-invocation")],
-    "PreToolUse": [{"matcher": "run_command|write_file|edit_file", "hooks": [cmd("pre-tool")]}],
+    "PreToolUse": [{"matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content", "hooks": [cmd("pre-tool")]}],
     "PostToolUse": [{"matcher": "*", "hooks": [cmd("post-tool")]}],
     "Stop": [cmd("stop")],
 }

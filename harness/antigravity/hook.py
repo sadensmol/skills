@@ -47,7 +47,9 @@ PAIR_PY = Path(os.environ.get("AGY_HOOK_PAIR_PY") or REPO / "skills" / "task" / 
 PLUGIN_HOOKS = REPO / "plugin" / "hooks"
 FRESH = re.compile(r"^[A-Za-z ]+: your context was cleared on purpose")
 COMMIT = re.compile(r"\bgit(\s+-[Cc]\s+\S+)*\s+commit\b")
-FILE_TOOLS = {"write_file": "Write", "edit_file": "Edit"}
+# the hook payload names (checked on agy 1.5.32), and the names the model sees, in case they reach a hook
+FILE_TOOLS = {"write_file": "Write", "edit_file": "Edit", "write_to_file": "Write",
+              "replace_file_content": "Edit", "multi_replace_file_content": "Edit"}
 QUOTE_RULE = (
     "QUOTE THE QUESTION (HARD RULE, instructions/AGENTS.md): start your chat reply with a quote "
     'of the user message it answers: > <their words, verbatim; shorten a long one with "…">.'
@@ -171,7 +173,8 @@ def take_notes(p: dict) -> str:
 # ------------------------------------------------------- claude adapters ----
 
 def claude_payload(p: dict, event: str, **extra) -> dict:
-    out = {"session_id": p.get("conversationId"), "cwd": p.get("cwd"), "hook_event_name": event}
+    out = {"session_id": p.get("conversationId"), "cwd": p.get("cwd"), "hook_event_name": event,
+           "transcript_path": p.get("transcriptPath") or ""}
     if not is_main(p):
         out["agent_id"] = p.get("conversationId")
     out.update(extra)

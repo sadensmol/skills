@@ -4,7 +4,11 @@
 
 `discuss` opens a clean chat in a floating agterm popup over the task session. The user
 talks there about one question while the main agent keeps working. The popup is a fresh
-Claude Code chat with no hooks, plugins, MCP servers, skills or main conversation. It
+Claude Code chat with no hooks, plugins, MCP servers, skills or main conversation. When the
+main agent runs in Antigravity, the popup is a new `agy` conversation instead (its
+`--settings` file trusts the folder, so no trust question stops it): it has
+no main conversation, but `agy` keeps its global skills and hooks, and it asks the user
+before each tool it is not allowed. It
 reaches the main agent only through `scripts/discuss.py`:
 
 | Popup runs | What happens |
@@ -16,7 +20,7 @@ reaches the main agent only through `scripts/discuss.py`:
 **Every way out sends the result.** `open` also starts a detached watcher. When the popup's
 Claude ends without `done` (`exit`, Ctrl+C, ⌘W, the overlay closed, a crash), the watcher
 turns the chat into the same record (summary, decisions, Q&A, action points) with a clean
-`claude -p` and types the same `decided` line. A chat with no user message sends nothing.
+`claude -p` (`agy -p --output-format json` for an `agy` popup) and types the same `decided` line. A chat with no user message sends nothing.
 A lock lets only one of `done` and the watcher send. Its log is `.task-discuss/<n>.log`.
 
 The popup's own instructions are `references/discuss-popup.md` (its appended system prompt).
@@ -24,7 +28,8 @@ The popup's own instructions are `references/discuss-popup.md` (its appended sys
 ## Open (the main agent)
 
 1. Pre-flight: `[ -n "${AGTERM_ENABLED:-}" ]`, otherwise tell the user "You need to run
-   Claude inside agterm first." and stop. The popup needs `claude` on `PATH`.
+   Claude inside agterm first." and stop. The popup needs `claude` on `PATH`; from an
+   `agy` session it starts `agy` through `ensure-agy.sh` instead.
 2. Run, from the task worktree, with the user's topic verbatim (empty when none):
 
    ```bash

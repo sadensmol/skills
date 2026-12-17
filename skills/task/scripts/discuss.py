@@ -2,7 +2,10 @@
 """`/task discuss`: a clean side chat in a popup over the task session.
 
 The popup is a fresh, clean Claude Code chat: no hooks, plugins, MCP servers or skills,
-and none of the main conversation. It talks to the main agent only through this script:
+and none of the main conversation. When the main agent runs in Antigravity, the popup and
+its wrap-up run in `agy` instead: a fresh conversation without the main one (agy has no
+flag that turns off its global skills and hooks). It talks to the main agent only through
+this script:
 
   context  read the main agent's conversation (user and assistant text only), read-only
   ask      put one question to the main agent and wait for its reply
@@ -41,6 +44,11 @@ REFERENCE = HERE.parent.parent / "references" / "discuss.md"
 POPUP_PROMPT = HERE.parent.parent / "references" / "discuss-popup.md"
 MAX_QUESTION = 800      # one typed line; longer text goes to the question file only
 MAX_MESSAGE = 2000      # per message printed by `context`
+# every agy launch runs this first: install or update agy, check the sign-in, print its path
+AGY_ENSURE = HERE.parents[3] / "skills" / "antigravity" / "scripts" / "ensure-agy.sh"
+# a test or another machine points this at its own agy data folder
+AGY_DIR_ENV = "AGY_DATA_DIR"
+AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.S)
 
 
 class DiscussError(Exception):
@@ -96,6 +104,13 @@ def claude_transcript(session_id: str) -> str | None:
     return str(found[0]) if found else None
 
 
+def agy_transcript(conversation: str) -> str | None:
+    root = Path(os.environ.get(AGY_DIR_ENV) or Path.home() / ".gemini" / "antigravity-cli")
+    path = (root / "brain" / conversation / ".system_generated" / "logs"
+            / "transcript_full.jsonl")
+    return str(path) if conversation and path.is_file() else None
+
+
 def latest_opencode_session(base: Path) -> str | None:
     try:
         # v2 lists the sessions of the project of the cwd
@@ -112,6 +127,12 @@ def latest_opencode_session(base: Path) -> str | None:
 
 def detect_main(base: Path, session: str | None) -> tuple[str, str]:
     """The main agent's harness and conversation id."""
+    # agy first: an agy started from a Claude Code shell inherits CLAUDE_CODE_SESSION_ID
+    agy_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID")
+    if agy_id or os.environ.get("ANTIGRAVITY_AGENT") == "1":
+        if not (session or agy_id):
+            raise DiscussError("no Antigravity conversation id: pass --session")
+        return "antigravity", session or agy_id
     claude_id = os.environ.get("CLAUDE_CODE_SESSION_ID")
     if claude_id and not os.environ.get("OPENCODE"):
         return "claude", session or claude_id
@@ -120,8 +141,8 @@ def detect_main(base: Path, session: str | None) -> tuple[str, str]:
         if not sid:
             raise DiscussError("no OpenCode session found for this worktree: pass --session")
         return "opencode", sid
-    raise DiscussError("not inside Claude Code or OpenCode: run /task discuss from the "
-                       "task agent")
+    raise DiscussError("not inside Claude Code, OpenCode or Antigravity: run /task discuss "
+                       "from the task agent")
 
 
 # ---- the main conversation, as plain chat -------------------------------------------
@@ -151,6 +172,31 @@ def claude_messages(path: str) -> list[tuple[str, str]]:
             if role not in ("user", "assistant") or d.get("isMeta") or d.get("isSidechain"):
                 continue
             text = text_of((d.get("message") or {}).get("content")).strip()
+            if text and not text.startswith(NOISE):
+                out.append((role, text))
+    return out
+
+
+def agy_messages(path: str) -> list[tuple[str, str]]:
+    """The user and assistant texts of an agy transcript, oldest first: one JSON step per
+    line, USER_INPUT (the typed text inside <USER_REQUEST>) and PLANNER_RESPONSE."""
+    out = []
+    with open(path, errors="ignore") as fh:
+        for line in fh:
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(d, dict) or not isinstance(d.get("content"), str):
+                continue
+            if d.get("type") == "USER_INPUT":
+                role = "user"
+                match = AGY_USER_REQUEST_RE.search(d["content"])
+                text = (match.group(1) if match else d["content"]).strip()
+            elif d.get("type") == "PLANNER_RESPONSE":
+                role, text = "assistant", d["content"].strip()
+            else:
+                continue
             if text and not text.startswith(NOISE):
                 out.append((role, text))
     return out
@@ -191,6 +237,11 @@ def export_messages(data: dict) -> list[tuple[str, str]]:
 
 
 def main_messages(state: dict) -> list[tuple[str, str]]:
+    if state["harness"] == "antigravity":
+        path = state.get("main_transcript") or agy_transcript(state["main_conversation"])
+        if not path:
+            raise DiscussError("the main conversation's transcript was not found")
+        return agy_messages(path)
     if state["harness"] == "claude":
         path = state.get("main_transcript") or claude_transcript(state["main_conversation"])
         if not path:
@@ -206,8 +257,7 @@ def popup_command(state_file: Path, folder: Path, topic: str, popup_id: str) -> 
     allowed = ["Read", "Grep", "Glob", "AskUserQuestion",
                f"Edit(/{folder}/**)",            # `//` makes the path absolute
                f"Bash(python3 {HERE}:*)"]
-    first = (f"State: {state_file}. Topic: "
-             f"{topic or '(none: ask me what to discuss)'}")
+    first = popup_first(state_file, topic)
     argv = ["claude", "--session-id", popup_id,
             # clean: no user/project settings (hooks, plugins), no MCP, no skills
             "--setting-sources", "", "--strict-mcp-config", "--mcp-config",
@@ -217,6 +267,42 @@ def popup_command(state_file: Path, folder: Path, topic: str, popup_id: str) -> 
             "--append-system-prompt-file", str(POPUP_PROMPT),
             "--", first]
     return "exec zsh -lc " + shlex.quote(shlex.join(argv))
+
+
+def popup_first(state_file: Path, topic: str) -> str:
+    return f"State: {state_file}. Topic: {topic or '(none: ask me what to discuss)'}"
+
+
+def write_agy_settings(path: Path, cwd: Path) -> None:
+    """The popup's agy --settings file: it trusts the overlay's folder.
+
+    agy asks "Do you trust the contents of this project?" in a folder that is not in its
+    trustedWorkspaces, and the -i prompt waits behind it (agy 1.5.32). The main agy may be
+    trusted only through its own --settings, which saves nothing, and agy matches the exact
+    path of its $PWD: the file lists the folder's physical path and the caller's logical
+    $PWD when it names the same folder."""
+    paths = [os.path.realpath(cwd)]
+    pwd = os.environ.get("PWD", "")
+    if os.path.isabs(pwd) and os.path.realpath(pwd) == paths[0]:
+        paths.append(os.path.normpath(pwd))
+    path.write_text(json.dumps({"trustedWorkspaces": list(dict.fromkeys(paths))}, indent=2)
+                    + "\n", encoding="utf-8")
+
+
+def agy_popup_command(state_file: Path, topic: str, session_file: Path,
+                      settings_file: Path) -> str:
+    """The overlay's shell line when the main agent runs in agy: a new agy conversation.
+
+    agy has no system prompt flag, so the first prompt names the popup instructions. It has
+    no permission flags per tool either: it asks the user before each tool it is not
+    allowed, which keeps the popup from editing code. The conversation id reaches
+    `session_file` through the agy hook (AGY_SESSION_FILE)."""
+    first = (f"{popup_first(state_file, topic)}. Your instructions for this whole chat are "
+             f"in {POPUP_PROMPT}: read that file now and follow it.")
+    inner = (f"AGY=$(sh {shlex.quote(str(AGY_ENSURE))} --require-login) && exec env "
+             f"AGY_SESSION_FILE={shlex.quote(str(session_file))} \"$AGY\" "
+             f"--settings {shlex.quote(str(settings_file))} -i {shlex.quote(first)}")
+    return "exec zsh -lc " + shlex.quote(inner)
 
 
 def load_state(path: str) -> tuple[Path, dict]:
@@ -256,8 +342,22 @@ def cmd_open(args: argparse.Namespace) -> int:
         "script": str(HERE),
         "popup_conversation": str(uuid.uuid4()),
     }
+    if harness == "antigravity":
+        state["main_transcript"] = agy_transcript(session)
+        # agy takes no conversation id up front: its hook writes the id to this file
+        state.update(popup_harness="antigravity", popup_conversation=None,
+                     popup_session_file=str(folder / f"{n}.agy-session"),
+                     popup_settings_file=str(folder / f"{n}.agy-settings.json"),
+                     popup_mark=f"-i State: {state_file}. Topic:")
     state_file.write_text(json.dumps(state, indent=2) + "\n")
-    command = popup_command(state_file, folder, args.topic or "", state["popup_conversation"])
+    if harness == "antigravity":
+        settings_file = Path(state["popup_settings_file"])
+        write_agy_settings(settings_file, Path.cwd())
+        command = agy_popup_command(state_file, args.topic or "",
+                                    Path(state["popup_session_file"]), settings_file)
+    else:
+        command = popup_command(state_file, folder, args.topic or "",
+                                state["popup_conversation"])
     if args.dry_run:
         print(json.dumps({**state, "command": command}, indent=2))
         return 0
@@ -382,26 +482,62 @@ The discussion:
 
 
 def popup_chat(state: dict) -> list[tuple[str, str]]:
-    path = claude_transcript(state.get("popup_conversation", ""))
-    if not path:
-        return []
-    chat = claude_messages(path)
+    if state.get("popup_harness") == "antigravity":
+        try:
+            conversation = Path(state["popup_session_file"]).read_text().strip()
+        except OSError:
+            return []
+        path = agy_transcript(conversation)
+        chat = agy_messages(path) if path else []
+    else:
+        path = claude_transcript(state.get("popup_conversation", ""))
+        if not path:
+            return []
+        chat = claude_messages(path)
     # the first message is the generated `State: ... Topic: ...` line, not the user's
     return chat[1:] if chat and chat[0][1].startswith("State: ") else chat
 
 
-def write_record(state: dict, chat: list[tuple[str, str]]) -> None:
-    text = "\n\n".join(f"{role.upper()}: {body}" for role, body in chat)
+def summarize_claude(prompt: str) -> tuple[str, str]:
+    """(the record, the error text) from a clean `claude -p`."""
     result = subprocess.run(
         ["claude", "-p", "--setting-sources", "", "--strict-mcp-config", "--mcp-config",
          '{"mcpServers":{}}', "--disable-slash-commands", "--tools", "",
-         "--no-session-persistence", "--", SUMMARY_PROMPT.format(n=state["n"]) + text],
+         "--no-session-persistence", "--", prompt],
         capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL, check=False)
-    record = result.stdout.strip()
-    if result.returncode != 0 or not record.startswith("#"):
+    return (result.stdout.strip() if result.returncode == 0 else ""), result.stderr.strip()
+
+
+def summarize_agy(prompt: str) -> tuple[str, str]:
+    """(the record, the error text) from a headless `agy -p`. Its answer may open with a
+    quote of the prompt: the record starts at its first heading."""
+    ready = subprocess.run(["sh", str(AGY_ENSURE), "--require-login"], capture_output=True,
+                           text=True, timeout=600, stdin=subprocess.DEVNULL, check=False)
+    if ready.returncode != 0 or not ready.stdout.strip():
+        return "", f"ensure-agy exited {ready.returncode}: {ready.stderr.strip()}"
+    agy = ready.stdout.strip().splitlines()[-1]
+    result = subprocess.run(
+        [agy, "-p", prompt, "--output-format", "json", "--print-timeout", "5m",
+         "--disable-slash-commands"],
+        capture_output=True, text=True, timeout=360, stdin=subprocess.DEVNULL, check=False)
+    try:
+        response = str(json.loads(result.stdout).get("response") or "")
+    except (json.JSONDecodeError, AttributeError):
+        return "", (result.stderr or result.stdout).strip()
+    if not response.startswith("#") and "\n#" in response:
+        response = response[response.index("\n#") + 1:]
+    return response.strip(), result.stderr.strip()
+
+
+def write_record(state: dict, chat: list[tuple[str, str]]) -> None:
+    text = "\n\n".join(f"{role.upper()}: {body}" for role, body in chat)
+    prompt = SUMMARY_PROMPT.format(n=state["n"]) + text
+    summarize = summarize_agy if state.get("popup_harness") == "antigravity" else summarize_claude
+    record, error = summarize(prompt)
+    if not record.startswith("#"):
         # never lose the discussion: hand over the raw chat instead
         record = (f"# Discussion #{state['n']}\n\nThe summary failed "
-                  f"({result.stderr.strip()[:200]}). The raw chat follows; read it and "
+                  f"({error[:200]}). The raw chat follows; read it and "
                   f"apply only what the user decided.\n\n{text}")
     Path(state["actions"]).write_text(record + "\n")
 
@@ -415,13 +551,23 @@ def state_lock(state_file: Path):
 
 
 def popup_pid(state: dict) -> str | None:
+    if state.get("popup_harness") == "antigravity":
+        # the agy popup is the agy process whose first prompt names this state file
+        table = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True,
+                               text=True, check=False).stdout
+        for row in table.splitlines():
+            pid, _, command = row.strip().partition(" ")
+            words = command.split()
+            if words and Path(words[0]).name == "agy" and state["popup_mark"] in command:
+                return pid
+        return None
     out = subprocess.run(["pgrep", "-f", f"^claude --session-id {state['popup_conversation']}"],
                          capture_output=True, text=True, check=False).stdout.split()
     return out[0] if out else None
 
 
 def cmd_watch(args: argparse.Namespace) -> int:
-    """Wait until the popup's Claude ends, however it ends, then `finish`."""
+    """Wait until the popup's agent ends, however it ends, then `finish`."""
     _, state = load_state(args.state)
     deadline = time.time() + 120
     while not popup_pid(state):

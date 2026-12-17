@@ -3,9 +3,10 @@
 
 The protocol both agents follow is in ../pair.md. Every message is one JSON line of
 <worktree-base>/.pair/bus.jsonl; .pair/bus-state.json holds the read cursors and the
-held FYIs. A Claude Code agent receives through a `wait` that wakes on each append
-(kqueue); an OpenCode agent gets each batch as a prompt through the OpenCode 2 server,
-and the server's event stream tells the waiting side when the reviewer stops without a reply.
+held FYIs. A Claude Code or Antigravity (`agy`) agent receives through a `wait` that wakes
+on each append (kqueue); an OpenCode agent gets each batch as a prompt through the OpenCode
+2 server, and the server's event stream tells the waiting side when the reviewer stops
+without a reply.
 """
 
 from __future__ import annotations
@@ -40,7 +41,17 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 ROLES = ("writer", "reviewer")
-KINDS = ("claude", "opencode")
+KINDS = ("claude", "opencode", "antigravity")
+# the kinds that receive through `pair.py wait` (a background command) and the pair hooks;
+# an Antigravity agent gets the Claude-shaped hook payloads from harness/antigravity/hook.py
+WAITER_KINDS = ("claude", "antigravity")
+# the process name of each kind, as agterm lists the foreground command of a pane
+PROCESS_NAMES = {"claude": "claude", "opencode": "opencode", "antigravity": "agy"}
+KIND_LABELS = {"claude": "Claude Code", "opencode": "OpenCode", "antigravity": "Antigravity"}
+# how each waiter kind starts the wait as a background command (its harness runtime file)
+BACKGROUND_HOW = {"claude": "with the Bash tool and run_in_background",
+                  "antigravity": "with run_command and WaitMsBeforeAsync 500, so it goes on "
+                                 "as a background task"}
 PANES = {"writer": "left", "reviewer": "right"}
 USER_SAID_LABEL = ("The user said to the {role} (context only, never send an ack: a STOP: "
                    "only when its answer or change is wrong):")
@@ -72,15 +83,23 @@ STAGES = ("plan", "impl")
 MODELS = {
     "plan": {"claude": {"model": "claude-opus-5-5", "effort": "high"},
              "opencode": {"model": "openai/gpt-6.3-astra", "variant": "medium"},
+             "antigravity": {"model": "gemini-4-carbon-high"},
              "writer_agent": "planning"},
     "impl": {"claude": {"model": "claude-opus-5-5", "effort": "medium"},
              "opencode": {"model": "openai/gpt-6.1-sol", "variant": "high"},
+             "antigravity": {"model": "gemini-4-neon-high"},
              "writer_agent": "main"},
 }
 # the OpenCode provider of a task: chosen when the pair or the session is created, and kept
 # by every later launch, stage change, reviewer and thread of the task
 PROVIDERS = ("openai", "google")
 DEFAULT_PROVIDER = "openai"
+# the --provider values of the command line. `google` runs the OpenCode role of the pair on
+# Antigravity instead (the user's decision: Google models run in `agy`); `google-opencode`
+# is the explicit way to OpenCode on the google provider of the table.
+CLI_PROVIDERS = ("openai", "google", "google-opencode")
+GOOGLE_ON_AGY = "google"
+GOOGLE_OPENCODE = "google-opencode"
 # the per-role OpenCode models of each provider (harness/opencode/provider-models.json):
 # a provider with "inherit" runs the user's own config and the stage models of MODELS
 PROVIDER_MODELS_FILE = "harness/opencode/provider-models.json"
@@ -190,9 +209,32 @@ THREAD_IDLE_EXIT = 9
 THREAD_ERROR_EXIT = 10
 # edit tools the writer's PreToolUse hook checks against the open pair threads
 EDIT_TOOLS = "Edit|Write|MultiEdit|NotebookEdit"
+# the native file writes of an agy agent (harness/antigravity/antigravity.md, write-file)
+AGY_EDIT_TOOLS = ("write_to_file", "replace_file_content", "multi_replace_file_content")
 THREADS_LISTED = 12
 PAIR_PY = Path(__file__).resolve()
 SKILL_DIR = PAIR_PY.parent.parent
+# every agy launch runs this first: it installs or updates agy, checks the sign-in (exit 3)
+# and prints the binary path (sadensmol-antigravity)
+AGY_ENSURE = PAIR_PY.parents[3] / "skills" / "antigravity" / "scripts" / "ensure-agy.sh"
+# the conversation id of a single agy session, at the worktree base; a pair role keeps its
+# own in .pair/agy-<role>.session. agy cannot take an id up front: harness/antigravity/hook.py
+# writes the id it got to the file that AGY_SESSION_FILE names.
+AGY_SINGLE_SESSION_FILE = ".task-agy.session"
+# agy asks "Do you trust the contents of this project?" in a folder that is not in its
+# trustedWorkspaces, and the -i prompt waits behind that question (agy 1.5.32). Every agy
+# start line passes --settings with this file, next to the session file: it trusts the base
+# by its logical and its physical path, since agy matches the exact path of its $PWD.
+# --settings saves nothing to the user's own agy settings.
+AGY_SINGLE_SETTINGS_FILE = ".task-agy.settings.json"
+# the --base of this call as the caller gave it, absolute with its links kept: pair.py
+# resolves every base, but agy trusts a folder by its logical path
+CALL_BASES: list[str] = []
+# agy has no system prompt flag: the standing instructions follow the first prompt in its
+# -i text, after this line. The pair hooks forward only the part before it.
+AGY_BRIEF_SEP = "--- STANDING INSTRUCTIONS FROM THE LAUNCHER, NOT TYPED BY THE USER ---"
+# the first prompt of an agy session that has no task to start
+AGY_IDLE_PROMPT = "Session start: read the standing instructions below, then wait for the user."
 # a folder: OpenCode 2 loads a local plugin from its server/tui entry files
 PAIR_PANE_PLUGIN = PAIR_PY.parent / "pair-opencode-plugin"
 
@@ -894,7 +936,7 @@ def note_landed(base: Path, cfg: dict, payload: dict) -> None:
 
     The reviewer reviews each change as it lands; the writer no longer types an FYI for it.
     """
-    if payload.get("tool_name") not in EDIT_TOOLS.split("|"):
+    if payload.get("tool_name") not in (*EDIT_TOOLS.split("|"), *AGY_EDIT_TOOLS):
         return
     tool_input = payload.get("tool_input") or {}
     raw = tool_input.get("file_path") or tool_input.get("notebook_path")
@@ -919,8 +961,9 @@ def note_landed(base: Path, cfg: dict, payload: dict) -> None:
 
 
 def uses_threads(cfg: dict, role: str) -> bool:
-    """A Claude writer with an OpenCode reviewer settles decisions in liaison threads."""
-    return (role == "writer" and cfg["roles"]["writer"]["kind"] == "claude"
+    """A Claude or Antigravity writer with an OpenCode reviewer settles decisions in liaison
+    threads."""
+    return (role == "writer" and cfg["roles"]["writer"]["kind"] in WAITER_KINDS
             and cfg["roles"]["reviewer"]["kind"] == "opencode")
 
 
@@ -1008,9 +1051,11 @@ UNKNOWN_STAGE_NOTE = (
 
 
 def stage_note(base: Path, cfg: dict, role: str, session_id: object) -> str:
-    """The stage line for a hook; records an unknown stage as plan and the Claude session id.
+    """The stage line for a hook; records an unknown stage as plan and the session id.
 
-    The session id changes after /clear, and `stage` resumes the recorded one.
+    The session id changes after /clear, and `stage` resumes the recorded one. A Claude
+    session id goes to the config; an agy conversation id goes to the role's session file,
+    which harness/antigravity/hook.py also writes (agy cannot take an id up front).
     """
     changed = False
     if cfg.get("stage") != "impl" and impl_reached(base):
@@ -1028,6 +1073,12 @@ def stage_note(base: Path, cfg: dict, role: str, session_id: object) -> str:
             and cfg["roles"][role]["kind"] == "claude" and sessions.get(role) != session_id):
         sessions[role] = session_id
         changed = True
+    if (isinstance(session_id, str) and SESSION_ID_RE.fullmatch(session_id)
+            and cfg["roles"][role]["kind"] == "antigravity"):
+        path = agy_session_file(base, role, True)
+        if read_agy_session(path) != session_id:
+            with contextlib.suppress(OSError, PairError):
+                write_agy_session(path, session_id)
     if changed:
         try:
             save_config(base, cfg)
@@ -1037,7 +1088,7 @@ def stage_note(base: Path, cfg: dict, role: str, session_id: object) -> str:
 
 
 def cmd_user_prompt(args: argparse.Namespace) -> int:
-    """UserPromptSubmit hook of a Claude Code agent in pair mode.
+    """UserPromptSubmit hook of a Claude Code or Antigravity agent in pair mode.
 
     Forwards what the user typed to the peer and reminds this agent, in its
     context, that a clear message is handled alone and a hard one by the pair. It
@@ -1049,6 +1100,9 @@ def cmd_user_prompt(args: argparse.Namespace) -> int:
         prompt = str(payload.get("prompt", "")).strip()
     except (json.JSONDecodeError, AttributeError):
         payload, prompt = {}, ""
+    # the first prompt of an agy launch carries the standing instructions after the first
+    # prompt itself: they are what claude gets as its system prompt, never a user message
+    prompt = prompt.split(AGY_BRIEF_SEP, 1)[0].strip()
     # claude code also fires the hook for background-task notifications, which no user typed
     if not prompt or prompt.startswith("<task-notification>"):
         return 0
@@ -1116,7 +1170,8 @@ def print_threads_and_waiter(base: Path, cfg: dict, role: str, errors: tuple) ->
             print(routes)
     try:
         idle_marker(base, role).unlink(missing_ok=True)  # a user message is new work
-        note = waiter_down_note(base, role) if cfg["roles"][role]["kind"] == "claude" else ""
+        kind = cfg["roles"][role]["kind"]
+        note = waiter_down_note(base, role, kind=kind) if kind in WAITER_KINDS else ""
     except errors:
         note = ""
     if note:
@@ -1149,8 +1204,8 @@ def claude_settings(base: Path, role: str) -> dict:
 WAITER_DOWN = (
     "PAIR WAITER DOWN: your pair.py wait is not running (it delivered a batch and you did not "
     "start it again, or it stopped), so the {peer}'s messages do not reach you. Before any "
-    "other step, start python3 {py} wait --base {base} --role {role} with the Bash tool and "
-    "run_in_background (it has no timeout), then handle the messages above, if any, per pair.md. "
+    "other step, start python3 {py} wait --base {base} --role {role} {how} "
+    "(it has no timeout), then handle the messages above, if any, per pair.md. "
     "If the task is finished and nothing is pending, run python3 {py} idle --base {base} "
     "--role {role} instead and end the turn.")
 
@@ -1165,7 +1220,7 @@ IDLE_NOTE = (
     "ends idle mode.")
 
 
-def waiter_down_note(base: Path, role: str, stop: bool = False) -> str:
+def waiter_down_note(base: Path, role: str, stop: bool = False, kind: str = "claude") -> str:
     """Hand over the backlog of a dead waiter and say how to re-arm it; '' when listening.
 
     A wait that delivered a batch counts as down once the grace passes, or at once when the
@@ -1188,7 +1243,8 @@ def waiter_down_note(base: Path, role: str, stop: bool = False) -> str:
     if messages:
         parts.append(f"PAIR MESSAGES for the {role} ({len(messages)}), queued while no waiter ran:")
         parts.append(render_all(messages))
-    parts.append(WAITER_DOWN.format(peer=other(role), py=PAIR_PY, base=base, role=role))
+    parts.append(WAITER_DOWN.format(peer=other(role), py=PAIR_PY, base=base, role=role,
+                                    how=BACKGROUND_HOW[kind]))
     return "\n".join(parts)
 
 
@@ -1199,7 +1255,10 @@ STOP_ASKS = (
     "diff gate, end the turn again.")
 ASKS_RE = re.compile(r"\b(shall i|should i|do you want me to|want me to|tell me if|"
                      r"let me know if|waiting for (you|your))\b", re.IGNORECASE)
-ASK_USER_TOOLS = ("AskUserQuestion",)
+ASK_USER_TOOLS = ("AskUserQuestion", "ask_question")
+# the step types of an agy transcript (harness/antigravity/antigravity.md, session-transcript)
+AGY_USER_STEP = "USER_INPUT"
+AGY_MODEL_STEP = "PLANNER_RESPONSE"
 
 
 def asks_instead_of_deciding(payload: dict) -> bool:
@@ -1214,6 +1273,17 @@ def asks_instead_of_deciding(payload: dict) -> bool:
         try:
             entry = json.loads(raw)
         except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("type") == AGY_USER_STEP:
+            break  # an agy transcript: the turn starts at the user's input
+        if entry.get("type") == AGY_MODEL_STEP:
+            for call in entry.get("tool_calls") or []:
+                if isinstance(call, dict) and call.get("name") in ASK_USER_TOOLS:
+                    asked = True
+            if text is None and isinstance(entry.get("content"), str):
+                text = entry["content"]
             continue
         content = (entry.get("message") or {}).get("content")
         if entry.get("type") == "user":
@@ -1240,12 +1310,14 @@ def starts_wait(payload: dict) -> bool:
     tool = payload.get("tool_name")
     if tool == "Monitor":
         return True
-    command = (payload.get("tool_input") or {}).get("command", "")
-    return tool == "Bash" and bool(WAIT_START_RE.search(str(command)))
+    tool_input = payload.get("tool_input") or {}
+    # agy's run_command names its command CommandLine
+    command = tool_input.get("command") or tool_input.get("CommandLine") or ""
+    return tool in ("Bash", "run_command") and bool(WAIT_START_RE.search(str(command)))
 
 
 def cmd_guard(args: argparse.Namespace) -> int:
-    """PostToolUse and Stop hook of a Claude Code agent in pair mode.
+    """PostToolUse and Stop hook of a Claude Code or Antigravity agent in pair mode.
 
     A `wait` exits after each batch, and an agent busy with long work forgets to start
     it again: the peer's messages then pile up unseen. This hands the backlog over and
@@ -1273,9 +1345,10 @@ def cmd_guard(args: argparse.Namespace) -> int:
     try:
         base = resolve_base(args.base)
         cfg = load_config(base)
-        if cfg["roles"][args.role]["kind"] != "claude":
+        kind = cfg["roles"][args.role]["kind"]
+        if kind not in WAITER_KINDS:
             return 0
-        note = waiter_down_note(base, args.role, stop=event == "Stop")
+        note = waiter_down_note(base, args.role, stop=event == "Stop", kind=kind)
     except errors:
         return 0
     if not note and event == "Stop" and asks_instead_of_deciding(payload):
@@ -1297,7 +1370,8 @@ EDIT_DENIED = ("PAIR: {file} belongs to pair thread {id} ({topic}), which is sti
 
 
 def cmd_edit_guard(args: argparse.Namespace) -> int:
-    """PreToolUse hook of a Claude writer: refuse an edit to a file of an open thread.
+    """PreToolUse hook of a Claude or Antigravity writer: refuse an edit to a file of an
+    open thread.
 
     It covers the writer and its subagents (builders, fixers, a planner). It never fails the
     tool call on its own error: a broken guard must not stop the work.
@@ -1337,14 +1411,12 @@ SESSION_START_NOTE = (
     "{base}/" + USER_DECISIONS_READ + " to catch up, and the latest files in "
     "{base}/.pair/bus.jsonl (newest last) for what they do not cover.{rearm}")
 
-SESSION_START_REARM = (
-    " Start python3 {py} wait --base {base} --role {role} now with the Bash tool and "
-    "run_in_background.")
+SESSION_START_REARM = " Start python3 {py} wait --base {base} --role {role} now {how}."
 SESSION_START_IDLE = " You are idle (no work): do not start the wait until new work arrives."
 
 
 def cmd_session_start(args: argparse.Namespace) -> int:
-    """SessionStart hook (matcher clear) of a Claude Code agent in pair mode."""
+    """SessionStart hook (matcher clear) of a Claude Code or Antigravity agent in pair mode."""
     errors = (PairError, OSError, KeyError, ValueError, subprocess.TimeoutExpired)
     try:
         base = resolve_base(args.base)
@@ -1367,8 +1439,9 @@ def cmd_session_start(args: argparse.Namespace) -> int:
             focused = f" and put the {peer} pane back on the pair session"
         except errors:
             pass
+    how = BACKGROUND_HOW.get(cfg["roles"][role]["kind"], BACKGROUND_HOW["claude"])
     rearm = (SESSION_START_IDLE if idle_marker(base, role).exists()
-             else SESSION_START_REARM.format(py=PAIR_PY, base=base, role=role))
+             else SESSION_START_REARM.format(py=PAIR_PY, base=base, role=role, how=how))
     print(SESSION_START_NOTE.format(role_upper=role.upper(), role=role, peer=peer,
                                     pane=PANES[peer], focused=focused, base=base,
                                     pair_md=SKILL_DIR / "pair.md", rearm=rearm))
@@ -1501,7 +1574,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
 
 
 def agent_kind(argv: list | None) -> str:
-    for kind in ("opencode", "claude"):
+    # agy first: an agy started with a claude-* model names claude on its command line
+    for kind in ("antigravity", "opencode", "claude"):
         if runs(argv, kind):
             return kind
     return "none"
@@ -1569,8 +1643,10 @@ def cmd_respawn(args: argparse.Namespace) -> int:
 def cmd_flush(args: argparse.Namespace) -> int:
     base = resolve_base(args.base)
     cfg = load_config(base)
-    if cfg["roles"][args.to]["kind"] != "opencode":
-        raise PairError(f"the {args.to} is a Claude Code agent; its next wait delivers the backlog")
+    kind = cfg["roles"][args.to]["kind"]
+    if kind != "opencode":
+        raise PairError(f"the {args.to} runs in {KIND_LABELS[kind]}; its next wait delivers "
+                        "the backlog")
     release_held(base, args.to)
     flush_opencode(base, cfg, args.to)
     print(json.dumps({"flushed": True}))
@@ -1606,7 +1682,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         out["stage_note"] = note
     for role in ROLES:
         kind = cfg["roles"][role]["kind"]
-        reachable = waiter_alive(base, role) if kind == "claude" else opencode_up()
+        reachable = waiter_alive(base, role) if kind in WAITER_KINDS else opencode_up()
         out["roles"][role] = {"kind": kind, "pane": PANES[role], "reachable": reachable,
                               "unread": len(unread(base, role))}
     with bus_lock(base) as state:
@@ -1735,6 +1811,160 @@ def stage_flags(base: Path, rec: dict, role: str, pair: bool) -> str:
     return flags
 
 
+# a test or another machine points this at its own agy data folder
+AGY_DIR_ENV = "AGY_DATA_DIR"
+
+
+def agy_data_dir() -> Path:
+    return Path(os.environ.get(AGY_DIR_ENV) or Path.home() / ".gemini" / "antigravity-cli")
+
+
+def agy_conversation_exists(conversation: str) -> bool:
+    root = agy_data_dir()
+    return ((root / "conversations" / f"{conversation}.db").is_file()
+            or (root / "brain" / conversation).is_dir())
+
+
+def agy_session_file(base: Path, role: str, pair: bool) -> Path:
+    """The file the agy of a role writes its conversation id to (AGY_SESSION_FILE)."""
+    return pair_dir(base) / f"agy-{role}.session" if pair else base / AGY_SINGLE_SESSION_FILE
+
+
+def agy_settings_file(base: Path, role: str, pair: bool) -> Path:
+    """The agy --settings file of a role: it trusts the base (AGY_SINGLE_SETTINGS_FILE)."""
+    return (pair_dir(base) / f"agy-{role}.settings.json" if pair
+            else base / AGY_SINGLE_SETTINGS_FILE)
+
+
+def same_folder(path: str, base: Path) -> bool:
+    return os.path.isabs(path) and os.path.realpath(path) == os.path.realpath(base)
+
+
+def agy_trusted_paths(base: Path, settings_file: Path) -> list[str]:
+    """Every path of the base that agy may see as its $PWD: the physical path, the --base
+    of this call and the caller's $PWD when they name the base, and the logical paths an
+    earlier call wrote (a restart may run from a shell that has only the physical one)."""
+    try:
+        earlier = json.loads(settings_file.read_text(encoding="utf-8")).get("trustedWorkspaces")
+    except (OSError, ValueError, AttributeError):
+        earlier = None
+    candidates = [os.path.realpath(base), str(base), *CALL_BASES, os.environ.get("PWD", ""),
+                  *(p for p in earlier or () if isinstance(p, str))]
+    paths: list[str] = []
+    for path in candidates:
+        path = os.path.normpath(path) if path else path
+        if path and same_folder(path, base) and path not in paths:
+            paths.append(path)
+    return paths
+
+
+def write_agy_settings(base: Path, role: str, pair: bool) -> Path:
+    path = agy_settings_file(base, role, pair)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    settings = {"trustedWorkspaces": agy_trusted_paths(base, path)}
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def read_agy_session(path: Path) -> str | None:
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return text if SESSION_ID_RE.fullmatch(text) else None
+
+
+def write_agy_session(path: Path, conversation: str) -> None:
+    if not SESSION_ID_RE.fullmatch(conversation):
+        raise PairError(f"{conversation} is not an agy conversation id")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(conversation + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def agy_flags(base: Path, rec: dict, role: str, pair: bool) -> tuple[str, Path]:
+    """The agy flags of the stage and the role's session file.
+
+    agy cannot take a conversation id up front, so the id is never assigned here: it is
+    read from the session file that the session's hook wrote. A recorded conversation
+    resumes; a missing file, or a conversation agy no longer has, starts a new one. A
+    `fresh` restart drops the file first, except for the reviewer that keeps its
+    conversation (WRITER_ONLY_FRESH)."""
+    stage = record_stage(rec)
+    path = agy_session_file(base, role, pair)
+    fresh = rec.get("fresh")
+    if fresh and not (pair and role == "reviewer" and fresh in WRITER_ONLY_FRESH):
+        path.unlink(missing_ok=True)
+        conversation = None
+    else:
+        conversation = read_agy_session(path)
+        if conversation is None and pair and role == "writer":
+            # a single session turned into the writer of a pair goes on with its conversation
+            conversation = read_agy_session(agy_session_file(base, role, False))
+    flags = [f"--model {MODELS[stage]['antigravity']['model']}", "--dangerously-skip-permissions"]
+    if conversation and agy_conversation_exists(conversation):
+        flags.append(f"--conversation {conversation}")
+    return " ".join(flags), path
+
+
+def refuse_shell_special(*texts: object) -> None:
+    """The launchers nest the agy line in '...' on a shell line, with "..." inside."""
+    bad = sorted(SHELL_SPECIAL.intersection("".join(str(t) for t in texts)))
+    if bad:
+        raise PairError(f"the agy start line would contain shell-special characters {bad} "
+                        "(from a path or a prompt); the launcher cannot quote them")
+
+
+def agy_start_line(base: Path, rec: dict, role: str, pair: bool, text: str,
+                   log_file: Path | None = None, exec_: bool = False) -> str:
+    """The shell line that starts agy for a role: ensure-agy first, then agy with the pair
+    environment, the stage flags and `text` as its first prompt (-i).
+
+    `text` goes in "..." as it is: the caller checks it, and may use $(cat <file>)."""
+    flags, session_file = agy_flags(base, rec, role, pair)
+    settings_file = agy_settings_file(base, role, pair)
+    env = [f"AGY_SESSION_FILE=\"{session_file}\""]
+    if pair:
+        # harness/antigravity/hook.py runs the pair hooks of this role when both are set
+        env = [f"PAIR_BASE=\"{base}\"", f"PAIR_ROLE={role}", *env]
+    log = f" --log-file \"{log_file}\"" if log_file else ""
+    refuse_shell_special(AGY_ENSURE, session_file, settings_file, base, log_file or "")
+    write_agy_settings(base, role, pair)
+    return (f"AGY=$(sh \"{AGY_ENSURE}\" --require-login) && {'exec ' if exec_ else ''}env "
+            f"{' '.join(env)} \"$AGY\" --settings \"{settings_file}\" {flags}{log} "
+            f"-i \"{text}\"")
+
+
+def agy_text(prompt: str, system: str) -> str:
+    """The -i text of an agy launch: the first prompt, then the standing instructions."""
+    return f"{prompt} {AGY_BRIEF_SEP} {system}" if system else prompt
+
+
+def cmd_agy_command(args: argparse.Namespace) -> int:
+    """Print the start line of an agy writer (or single session) on the task stage."""
+    base = Path(args.base).resolve()
+    pair = is_pair(base, args.single)
+    if args.role == "reviewer" and not pair:
+        raise PairError("--role reviewer needs a pair (.pair/config.json)")
+    rec = load_record(base, args.single)
+    record_launcher(rec, args)
+    if args.resume_id:
+        # the agy that runs the launcher: its conversation is the one to resume
+        write_agy_session(agy_session_file(base, args.role, pair), args.resume_id)
+    text = agy_text(args.prompt or AGY_IDLE_PROMPT, args.system or "")
+    refuse_shell_special(text)
+    line = agy_start_line(base, rec, args.role, pair, text)
+    save_record(base, args.single, rec)
+    if not pair:
+        exclude_from_git(base, f"/{AGY_SINGLE_SESSION_FILE}*")
+        exclude_from_git(base, f"/{AGY_SINGLE_SETTINGS_FILE}*")
+    print(line)
+    return 0
+
+
 # plugins whose SessionStart hook loads a skill into every new conversation. A `fresh`
 # conversation runs them without their hooks: their skills load on request only.
 AUTO_CONTEXT_PLUGINS = ("superpowers@claude-plugins-official",)
@@ -1807,6 +2037,46 @@ LOCATION_HEADER = "x-opencode-directory"
 def check_provider(provider: str) -> None:
     if provider not in PROVIDERS:
         raise PairError(f"unknown provider {provider}: use {' or '.join(PROVIDERS)}")
+
+
+GOOGLE_RUNS_ON_AGY = ("the google provider runs on Antigravity (agy), not in OpenCode: {fix}, "
+                      f"or pass --provider {GOOGLE_OPENCODE} for OpenCode on Google")
+
+
+def cli_provider(value: str | None) -> tuple[str | None, bool]:
+    """A --provider value as (the OpenCode provider it sets, whether it asks for agy).
+
+    `google` runs the OpenCode role of the task on Antigravity instead, and sets no OpenCode
+    provider; `google-opencode` is the OpenCode google provider of the table."""
+    if value is None:
+        return None, False
+    if value not in CLI_PROVIDERS:
+        raise PairError(f"unknown provider {value}: use {', '.join(CLI_PROVIDERS[:-1])} or "
+                        f"{CLI_PROVIDERS[-1]}")
+    if value == GOOGLE_ON_AGY:
+        return None, True
+    if value == GOOGLE_OPENCODE:
+        return "google", False
+    return value, False
+
+
+def pair_reviewer(writer: str, reviewer: str | None, on_agy: bool) -> str:
+    """The reviewer kind of a new pair: never the writer's kind. Left out, it is the other of
+    Claude Code and OpenCode, and Claude Code for an Antigravity writer. On agy (`--provider
+    google`) the OpenCode role of the pair runs in agy instead."""
+    chosen = reviewer or {"claude": "opencode", "opencode": "claude",
+                          "antigravity": "claude"}[writer]
+    if on_agy:
+        if writer == "opencode":
+            raise PairError(GOOGLE_RUNS_ON_AGY.format(
+                fix="start the writer with agy (--writer antigravity)"))
+        if chosen == "opencode":
+            if reviewer:
+                raise PairError(GOOGLE_RUNS_ON_AGY.format(fix="leave out --reviewer opencode"))
+            chosen = "antigravity"
+    if chosen == writer:
+        raise PairError(f"the reviewer must be another agent kind than the {writer} writer")
+    return chosen
 
 
 def record_provider(rec: dict, wanted: str | None) -> str:
@@ -2203,7 +2473,10 @@ def cmd_opencode_args(args: argparse.Namespace) -> int:
     base = Path(args.base).resolve()
     rec = load_record(base, args.single)
     record_launcher(rec, args)
-    provider = args.provider
+    provider, on_agy = cli_provider(args.provider)
+    if on_agy:
+        raise PairError(GOOGLE_RUNS_ON_AGY.format(
+            fix="start the session with agy (new-task.sh --harness antigravity)"))
     if (args.single and not provider and not rec.get("opencode_provider")
             and (pair_dir(base) / "config.json").is_file()):
         # beside a pair, the single session of the same task follows its provider
@@ -2493,8 +2766,12 @@ def cmd_stage(args: argparse.Namespace) -> int:
         refuse_plan_reopen(base)
     rec = restart_record(args)
     pair = is_pair(base, args.single)
-    # a Claude writer runs this command: its own conversation is the one to resume
-    own = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    # the writer runs this command: its own conversation is the one to resume. An agy
+    # started from a Claude Code shell inherits CLAUDE_CODE_SESSION_ID, so agy comes first.
+    own_agy = os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
+    own = "" if own_agy else os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    if own_agy and (not pair or rec["roles"]["writer"]["kind"] == "antigravity"):
+        write_agy_session(agy_session_file(base, "writer", pair), own_agy)
     if UUID_RE.fullmatch(own):
         if not pair:
             rec["claude_session"] = own
@@ -2508,6 +2785,8 @@ def cmd_stage(args: argparse.Namespace) -> int:
             if role != "writer":
                 raise PairError("only the OpenCode writer resumes a recorded session")
             rec["opencode_session"] = sid
+        elif pair and rec["roles"][role]["kind"] == "antigravity":
+            write_agy_session(agy_session_file(base, role, pair), sid)
         elif pair:
             rec.setdefault("claude_session", {})[role] = sid
         else:
@@ -2545,8 +2824,11 @@ def launcher_command(rec: dict, single: bool, kind: str, pair: bool) -> str:
     if single:
         argv.append("--single")
     env = dict(os.environ)
-    env.pop("OPENCODE", None)
-    env.pop("TASK_CONTINUE", None)
+    for name in ("OPENCODE", "TASK_CONTINUE", "TASK_HARNESS", "ANTIGRAVITY_AGENT",
+                 "ANTIGRAVITY_CONVERSATION_ID", "AGY_SESSION_FILE"):
+        # the process that runs the restart is no proof of the writer's harness
+        env.pop(name, None)
+    env["TASK_HARNESS"] = kind
     if kind == "opencode":
         env["OPENCODE"] = "1"
     if rec.get("fresh"):
@@ -2677,50 +2959,60 @@ def cmd_end(args: argparse.Namespace) -> int:
     return 0
 
 
-def init_pair(base: Path, writer: str, provider: str | None = None) -> None:
+def init_pair(base: Path, writer: str, provider: str | None = None,
+              reviewer: str | None = None) -> None:
     """Create or refresh .pair/ and the OpenCode overlay of a task.
 
-    The provider is checked, and signed in, before anything is written: the launcher
-    opens the writer only after init succeeds.
+    The provider and the roles are checked, and signed in, before anything is written: the
+    launcher opens the writer only after init succeeds. A pair without an OpenCode role
+    (Claude Code with Antigravity) needs no OpenCode sign-in, plugin or overlay.
     """
-    if provider is not None:
-        check_provider(provider)
+    wanted, on_agy = cli_provider(provider)
     root = pair_dir(base)
     known = load_config(base) if (root / "config.json").is_file() else {}
+    if known:
+        started = known["roles"]["writer"]["kind"]
+        if started != writer:
+            raise PairError(f"this task was started with a {started} writer; "
+                            "re-open it with the same agent")
+        reviewer_kind = known["roles"]["reviewer"]["kind"]
+        if (reviewer or on_agy) and pair_reviewer(writer, reviewer, on_agy) != reviewer_kind:
+            raise PairError(f"this task was started with the {reviewer_kind} reviewer; "
+                            "re-open it with the same agents")
+    else:
+        reviewer_kind = pair_reviewer(writer, reviewer, on_agy)
+    has_opencode = "opencode" in (writer, reviewer_kind)
     # a single session turned into a pair keeps its provider too
-    provider = (provider or known.get("opencode_provider")
+    provider = (wanted or known.get("opencode_provider")
                 or single_record(base).get("opencode_provider") or DEFAULT_PROVIDER)
-    check_provider_sign_in(provider)
-    require_provider_follow(OpenCodeApi(), base,
-                            profile(STAGES[0], "writer", provider)["model"]["providerID"])
+    if has_opencode:
+        check_provider_sign_in(provider)
+        require_provider_follow(OpenCodeApi(), base,
+                                profile(STAGES[0], "writer", provider)["model"]["providerID"])
     (root / "files").mkdir(parents=True, exist_ok=True)
     bus_file(base).touch(exist_ok=True)
     with bus_lock(base):
         pass  # creates the bus state, and moves an old task's inbox files into the journal
-    if (root / "config.json").is_file():
+    if known:
         # an existing config keeps its stage and session ids: a re-open reads them
         cfg = load_config(base)
-        started = cfg["roles"]["writer"]["kind"]
-        if started != writer:
-            raise PairError(f"this task was started with a {started} writer; "
-                            "re-open it with the same agent")
         if impl_reached(base):
             cfg["stage"] = "impl"
     else:
-        reviewer = "opencode" if writer == "claude" else "claude"
         # a single session turned into a pair keeps its stage
         stage = single_record(base).get("stage")
         stage = stage if stage in STAGES else "plan"
         cfg = {"version": 1, "stage": stage,
-               "roles": {"writer": {"kind": writer}, "reviewer": {"kind": reviewer}}}
-        if reviewer == "opencode":
+               "roles": {"writer": {"kind": writer}, "reviewer": {"kind": reviewer_kind}}}
+        if reviewer_kind == "opencode":
             cfg["roles"]["reviewer"]["agent"] = REVIEWER_AGENT
     cfg["pair_py"] = str(PAIR_PY)
     cfg.pop("started_ms", None)
-    record_provider(cfg, provider)
     # no session until launch binds one: a new reviewer session, or the writer's
     cfg["opencode"] = {"session": None}
-    write_overlay(base, record_stage(cfg), cfg["opencode_provider"])
+    if has_opencode:
+        record_provider(cfg, provider)
+        write_overlay(base, record_stage(cfg), cfg["opencode_provider"])
     for role in ROLES:
         if cfg["roles"][role]["kind"] == "claude":
             # the agent starts with --settings <this file>: its hook forwards user messages
@@ -2733,7 +3025,7 @@ def init_pair(base: Path, writer: str, provider: str | None = None) -> None:
 
 
 def cmd_init(args: argparse.Namespace) -> int:
-    init_pair(Path(args.base).resolve(), args.writer, args.provider)
+    init_pair(Path(args.base).resolve(), args.writer, args.provider, args.reviewer)
     return 0
 
 
@@ -2774,9 +3066,9 @@ def brief(base: Path, cfg: dict, role: str, then: str | None = None,
         f"Send every message to the {peer} with: python3 {py} send --base {base} "
         f"--to {peer} --stdin",
     ]
-    if kind == "claude":
+    if kind in WAITER_KINDS:
         parts.append(f"Receive messages now: start python3 {py} wait --base {base} "
-                     f"--role {role} with the Bash tool and run_in_background. It has no "
+                     f"--role {role} {BACKGROUND_HOW[kind]}. It has no "
                      "timeout and exits when a batch of messages arrives, so each batch "
                      "comes as one completion notice. Start it again before you handle "
                      "each batch.")
@@ -2874,7 +3166,8 @@ def wait_until(check, what: str, seconds: float):
 
 
 def runs(argv: list | None, kind: str) -> bool:
-    return any(kind in Path(str(arg)).name for arg in (argv or []))
+    name = PROCESS_NAMES.get(kind, kind)
+    return any(name in Path(str(arg)).name for arg in (argv or []))
 
 
 def reviewer_command(base: Path, cfg: dict, reopen: bool) -> str:
@@ -2888,19 +3181,29 @@ def reviewer_command(base: Path, cfg: dict, reopen: bool) -> str:
     brief_file = root / "reviewer-brief.txt"
     brief_file.write_text(brief(base, cfg, "reviewer", reopen=reopen), encoding="utf-8")
     brief_arg = f"\"$(cat {shlex.quote(str(brief_file))})\""
-    if cfg["roles"]["reviewer"]["kind"] == "claude":
+    kind = cfg["roles"]["reviewer"]["kind"]
+    # after `fresh` the first prompt carries FRESH_MARK, so the router hooks skip it too
+    fresh_start = reopen and cfg.get("fresh") and cfg["fresh"] not in WRITER_ONLY_FRESH
+    where = "below" if kind == "antigravity" else "in your system prompt"
+    first = (f"Pair mode start: {FRESH_MARK}. Follow the pair brief {where} now."
+             if fresh_start else f"Pair mode start: follow the pair brief {where} now.")
+    if kind == "claude":
         settings = shlex.quote(str(claude_settings_file(base, "reviewer")))
         # the stage model, and --resume of the recorded conversation after a restart
         flags = stage_flags(base, cfg, "reviewer", pair=True)
         save_config(base, cfg)
-        # after `fresh` the first prompt carries FRESH_MARK, so the router hooks skip it too
-        first = (f"Pair mode start: {FRESH_MARK}. Follow the pair brief in your system "
-                 "prompt now." if reopen and cfg.get("fresh")
-                 and cfg["fresh"] not in WRITER_ONLY_FRESH else
-                 "Pair mode start: follow the pair brief in your system prompt now.")
         start = ("exec claude --dangerously-skip-permissions --disallowedTools Edit Write "
                  f"NotebookEdit --settings {settings} {flags} --append-system-prompt {brief_arg} "
                  f"\"{first}\"")
+    elif kind == "antigravity":
+        # agy has no flag that takes the edit tools away, and --mode plan turns every
+        # request into a plan that waits for approval (agy 1.5.32), so the reviewer could
+        # not run pair.py send or git diff either: the brief alone keeps it read-only.
+        # The brief is its first prompt (-i), after the start line; --log-file puts a path
+        # on its command line that only this reviewer has (reviewer_pids).
+        text = f"{first} {AGY_BRIEF_SEP} $(cat {shlex.quote(str(brief_file))})"
+        start = agy_start_line(base, cfg, "reviewer", True, text,
+                               log_file=agy_reviewer_log(base), exec_=True)
     else:
         # the session exists before the pane starts, on the agent and model of the stage
         start = f"exec opencode --auto --session {shlex.quote(cfg['opencode']['session'])}"
@@ -2950,6 +3253,10 @@ def bind_reviewer_session(base: Path, cfg: dict, reopen: bool, wait_seconds: flo
 def launch(base: Path, sid: str, reopen: bool, wait_seconds: float,
            provider: str | None = None) -> dict:
     cfg = load_config(base)
+    provider, on_agy = cli_provider(provider)
+    if on_agy and "opencode" in (cfg["roles"]["writer"]["kind"], cfg["roles"]["reviewer"]["kind"]):
+        raise PairError(GOOGLE_RUNS_ON_AGY.format(
+            fix="this pair has an OpenCode role, so start a new pair with --provider google"))
     before = cfg.get("opencode_provider") or DEFAULT_PROVIDER
     if (reopen and provider and provider != before and cfg.get("reviewer_resume")
             and cfg["roles"]["reviewer"]["kind"] == "opencode"):
@@ -2982,6 +3289,8 @@ def start_reviewer(base: Path, cfg: dict, sid: str, reopen: bool, wait_seconds: 
     kind = cfg["roles"]["reviewer"]["kind"]
     if kind == "opencode":
         bind_reviewer_session(base, cfg, reopen, wait_seconds)
+    elif cfg["roles"]["writer"]["kind"] != "opencode":
+        pass  # Claude Code with Antigravity: no OpenCode session to bind
     elif cfg.get("opencode_session"):
         # the OpenCode writer runs the session that opencode-args created or resumed
         cfg["opencode"]["session"] = cfg["opencode_session"]
@@ -3028,8 +3337,17 @@ def process_command(pid: int) -> str:
                           text=True, check=False).stdout.strip()
 
 
+def agy_reviewer_log(base: Path) -> Path:
+    return pair_dir(base) / "agy-reviewer.log"
+
+
 def is_reviewer_process(base: Path, cfg: dict, command: str) -> bool:
     """Only the reviewer runs this command line: a recycled pid or a neighbour does not."""
+    if cfg["roles"]["reviewer"]["kind"] == "antigravity":
+        words = command.split()
+        mark = ["--log-file", str(agy_reviewer_log(base))]
+        return (bool(words) and Path(words[0]).name == PROCESS_NAMES["antigravity"]
+                and any(words[i:i + 2] == mark for i in range(len(words))))
     if cfg["roles"]["reviewer"]["kind"] == "opencode":
         session = cfg["opencode"].get("session")
         words = command.split()
@@ -3040,12 +3358,14 @@ def is_reviewer_process(base: Path, cfg: dict, command: str) -> bool:
 
 def reviewer_pids(base: Path, cfg: dict) -> list[int]:
     """The live reviewer processes: the terminal of the OpenCode reviewer session, or the
-    Claude Code reviewer."""
+    Claude Code or Antigravity reviewer."""
     if cfg["roles"]["reviewer"]["kind"] == "opencode":
         session = cfg["opencode"].get("session")
         if not session:
             return []
         mark = f"--session {session}"
+    elif cfg["roles"]["reviewer"]["kind"] == "antigravity":
+        mark = str(agy_reviewer_log(base))
     else:
         mark = str(claude_settings_file(base, "reviewer"))
     out = subprocess.run(["pgrep", "-f", "--", mark], capture_output=True, text=True,
@@ -3726,7 +4046,8 @@ COMMANDS = {"send": cmd_send, "wait": cmd_wait, "status": cmd_status, "log": cmd
             "plan-log-flush": cmd_plan_log_flush,
             "thread": cmd_thread, "threads": cmd_threads, "stage": cmd_stage, "fresh": cmd_fresh,
             "stage-handoff": cmd_stage_handoff, "claude-args": cmd_claude_args,
-            "opencode-args": cmd_opencode_args, "opencode-run": cmd_opencode_run}
+            "opencode-args": cmd_opencode_args, "opencode-run": cmd_opencode_run,
+            "agy-command": cmd_agy_command}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3836,8 +4157,12 @@ def build_parser() -> argparse.ArgumentParser:
     init = sub.add_parser("init", help="create or refresh .pair/ for a task")
     init.add_argument("--base", required=True)
     init.add_argument("--writer", choices=KINDS, required=True)
-    init.add_argument("--provider", help="the OpenCode provider of the pair: openai "
-                                         "(default) or google; a re-init keeps the stored one")
+    init.add_argument("--reviewer", choices=KINDS,
+                      help="the reviewer kind, never the writer's (default: OpenCode for a "
+                           "Claude writer, Claude for an OpenCode or Antigravity writer)")
+    init.add_argument("--provider", help="openai (default), google (the OpenCode role runs on "
+                                         "Antigravity) or google-opencode; a re-init keeps "
+                                         "the stored one")
 
     brief_cmd = sub.add_parser("brief", help="print the start brief for a role")
     brief_cmd.add_argument("--base")
@@ -3851,7 +4176,7 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument("--reopen", action="store_true",
                         help="add the catch-up sentence to the reviewer brief")
     launch.add_argument("--wait-seconds", type=float, default=30)
-    launch.add_argument("--provider", help="the OpenCode provider: openai or google "
+    launch.add_argument("--provider", help="the OpenCode provider: openai or google-opencode "
                                            "(default: the stored one)")
 
     restart = sub.add_parser("restart-reviewer",
@@ -3918,8 +4243,9 @@ def build_parser() -> argparse.ArgumentParser:
                                    help="the opencode writer flags of the task stage")
     opencode_args.add_argument("--resume", action="store_true",
                                help="no session recorded: take the newest of the base")
-    opencode_args.add_argument("--provider", help="the OpenCode provider: openai or google "
-                                                  "(default: the stored one, else openai)")
+    opencode_args.add_argument("--provider", help="the OpenCode provider: openai or "
+                                                  "google-opencode (default: the stored one, "
+                                                  "else openai); google runs on agy instead")
 
     opencode_run = sub.add_parser(
         "opencode-run", help="send the first prompt through the server, then open the "
@@ -3927,11 +4253,20 @@ def build_parser() -> argparse.ArgumentParser:
     opencode_run.add_argument("--session", required=True)
     opencode_run.add_argument("--prompt", help="the first prompt; `/name args` runs a command")
 
-    for p in (stage, fresh, handoff, claude_args, opencode_args):
+    agy_command = sub.add_parser("agy-command",
+                                 help="the agy start line of the task stage: ensure-agy, the "
+                                      "pair environment, the stage model, the first prompt")
+    agy_command.add_argument("--role", choices=ROLES, default="writer")
+    agy_command.add_argument("--resume-id", help="the conversation of the role, given by the "
+                                                 "agy that runs the launcher")
+    agy_command.add_argument("--prompt", help="the first prompt (default: wait for the user)")
+    agy_command.add_argument("--system", help="the standing instructions, after the prompt")
+
+    for p in (stage, fresh, handoff, claude_args, opencode_args, agy_command):
         p.add_argument("--base", required=True)
         p.add_argument("--single", action="store_true",
                        help="the record of a single session (.task-stage), even beside a pair")
-    for p in (stage, fresh, claude_args, opencode_args):
+    for p in (stage, fresh, claude_args, opencode_args, agy_command):
         p.add_argument("--launcher", help="the workspace new-task.sh, recorded for stage")
         p.add_argument("--branch", help="the task branch, with --launcher")
     return parser
@@ -3939,6 +4274,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if isinstance(getattr(args, "base", None), str):
+        CALL_BASES.append(os.path.abspath(args.base))
     try:
         return COMMANDS[args.cmd](args)
     except PairError as exc:

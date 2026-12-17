@@ -38,6 +38,11 @@ else:
 """
 
 
+# the variables of the harness the tests may run in; a test sets the ones it needs
+HARNESS_ENV = ("CLAUDE_CODE_SESSION_ID", "OPENCODE", "ANTIGRAVITY_AGENT",
+               "ANTIGRAVITY_CONVERSATION_ID", "AGY_SESSION_FILE", "TASK_HARNESS")
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -50,9 +55,10 @@ def dead_pid():
     return proc.pid
 
 
-def make_base(root, writer="claude", session="ses_test", agterm="SID", stage="impl"):
+def make_base(root, writer="claude", session="ses_test", agterm="SID", stage="impl",
+              reviewer=None):
     base = Path(root)
-    reviewer = "opencode" if writer == "claude" else "claude"
+    reviewer = reviewer or ("opencode" if writer == "claude" else "claude")
     roles = {"writer": {"kind": writer}, "reviewer": {"kind": reviewer}}
     if reviewer == "opencode":
         roles["reviewer"]["agent"] = "review"
@@ -380,6 +386,8 @@ class PairTestCase(unittest.TestCase):
                     "PAIR_OPENCODE_URL": f"http://127.0.0.1:{free_port()}",
                     # claude transcripts (--resume or --session-id) live here, not in ~/.claude
                     "CLAUDE_CONFIG_DIR": str(self.root / "claude"),
+                    # agy conversations (--conversation) live here, not in ~/.gemini
+                    "AGY_DATA_DIR": str(self.root / "agy"),
                     "PAIR_STAGE_SETTLE_SECONDS": "0"}
         self.base_dir = self.root / "wt"
         self.base_dir.mkdir()
@@ -412,9 +420,9 @@ class PairTestCase(unittest.TestCase):
 
     def run_pair(self, *args, stdin=None, cwd=None):
         env = dict(os.environ)
-        # the tests may run inside a Claude Code session or an OPENCODE=1 shell
-        env.pop("CLAUDE_CODE_SESSION_ID", None)
-        env.pop("OPENCODE", None)
+        # the tests may run inside a Claude Code session, an OPENCODE=1 shell or agy
+        for name in HARNESS_ENV:
+            env.pop(name, None)
         env.update(self.env)
         return subprocess.run([sys.executable, str(PAIR), *args], input=stdin,
                               capture_output=True, text=True, env=env, cwd=cwd, timeout=60)
@@ -422,8 +430,8 @@ class PairTestCase(unittest.TestCase):
     def popen_pair(self, *args):
         """Start pair.py in the background; the test reads its result with communicate."""
         env = dict(os.environ)
-        env.pop("CLAUDE_CODE_SESSION_ID", None)
-        env.pop("OPENCODE", None)
+        for name in HARNESS_ENV:
+            env.pop(name, None)
         env.update(self.env)
         proc = subprocess.Popen([sys.executable, str(PAIR), *args], stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, env=env)
@@ -1368,7 +1376,7 @@ class LaunchTests(PairTestCase):
     def test_launch_with_a_new_provider_moves_the_opencode_writer_session(self):
         self.signed_in("google-ai-plan")
         self.setup_pair("opencode")
-        r = self.launch("--provider", "google")
+        r = self.launch("--provider", "google-opencode")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.stub.calls()[-1], ("POST", "/api/session/ses_writer/model",
                                                  {"model": GOOGLE_CARBON}))
@@ -1413,7 +1421,7 @@ class LaunchTests(PairTestCase):
         cfg = self.cfg()
         cfg["reviewer_resume"] = "ses_kept"
         self.write_cfg(cfg)
-        r = self.launch("--reopen", "--provider", "google")
+        r = self.launch("--reopen", "--provider", "google-opencode")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stderr.strip(), "pair.py: this re-open keeps the reviewer session on "
                          "openai: re-open without --provider")
@@ -1457,7 +1465,7 @@ class LaunchTests(PairTestCase):
         self.signed_in("google-ai-plan", "openai")
         self.stub = self.serve_opencode()
         r = self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude",
-                          "--provider", "google")
+                          "--provider", "google-opencode")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.tree.write_text(json.dumps({"result": {"tree": {"workspaces": [{"sessions": [{
             "id": "SID-1", "hasSplit": True, "splitForegroundShell": "zsh",
@@ -1479,7 +1487,7 @@ class LaunchTests(PairTestCase):
     def test_a_google_pair_without_its_sign_in_stops_before_any_session(self):
         self.signed_in("openai")
         self.setup_pair("claude")
-        r = self.launch("--provider", "google")
+        r = self.launch("--provider", "google-opencode")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stderr.strip(), "pair.py: OpenCode is not signed in to google-ai-plan: "
                          "run opencode auth login google-ai-plan, then start the task again")
@@ -1489,7 +1497,7 @@ class LaunchTests(PairTestCase):
     def test_a_google_init_without_its_sign_in_writes_nothing(self):
         self.signed_in("openai")
         r = self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude",
-                          "--provider", "google")
+                          "--provider", "google-opencode")
         self.assertEqual(r.returncode, 1)
         # one line, and no pair for the launcher to open a writer on
         self.assertEqual(r.stderr, "pair.py: OpenCode is not signed in to google-ai-plan: "
@@ -1626,7 +1634,8 @@ class ProviderTests(PairTestCase):
                 r = self.run_pair(*argv, "--provider", "anthropic")
                 self.assertEqual(r.returncode, 1)
                 self.assertEqual(r.stderr.strip(),
-                                 "pair.py: unknown provider anthropic: use openai or google")
+                                 "pair.py: unknown provider anthropic: use openai, google or "
+                                 "google-opencode")
         self.assertFalse((self.base_dir / ".pair").exists())
         self.assertFalse((self.base_dir / ".task-stage").exists())
 
@@ -1634,7 +1643,7 @@ class ProviderTests(PairTestCase):
         self.signed_in("google-ai-plan")
         stub = self.serve_opencode()
         location = {"directory": os.path.realpath(self.base_dir)}
-        r = self.opencode_args("--provider", "google")
+        r = self.opencode_args("--provider", "google-opencode")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "--session ses_created1"), r.stderr)
         # the provider-follow plugin is checked at the location, once, before the session
         self.assertEqual(stub.api_calls(), [("GET", "/api/plugin", None), ("POST", "/api/session", {
@@ -1658,7 +1667,7 @@ class ProviderTests(PairTestCase):
         stub = self.serve_opencode()
         self.assertEqual(self.opencode_args().returncode, 0)
         self.assertNotIn("opencode_provider", self.single())
-        self.assertEqual(self.opencode_args("--provider", "google").stdout.strip(),
+        self.assertEqual(self.opencode_args("--provider", "google-opencode").stdout.strip(),
                          "--session ses_created1")
         self.assertEqual(stub.calls()[-1],
                          ("POST", "/api/session/ses_created1/model", {"model": GOOGLE_CARBON}))
@@ -1667,7 +1676,7 @@ class ProviderTests(PairTestCase):
         self.signed_in("google-ai-plan")
         self.serve_opencode()
         self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude",
-                      "--provider", "google")
+                      "--provider", "google-opencode")
         r = self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude")
         self.assertEqual(r.returncode, 0, r.stderr)
         cfg = json.loads((self.base_dir / ".pair/config.json").read_text())
@@ -1690,7 +1699,7 @@ class ProviderTests(PairTestCase):
         self.signed_in("google-ai-plan")
         stub = self.serve_opencode()
         self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude",
-                      "--provider", "google")
+                      "--provider", "google-opencode")
         r = self.opencode_args("--single")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(stub.api_calls()[-1:], [("POST", "/api/session", {
@@ -1702,7 +1711,7 @@ class ProviderTests(PairTestCase):
         self.signed_in("google-ai-plan")
         stub = self.serve_opencode()
         (self.base_dir / ".task-stage").write_text(json.dumps({"stage": "impl"}))
-        r = self.opencode_args("--provider", "google")
+        r = self.opencode_args("--provider", "google-opencode")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "--session ses_created1"), r.stderr)
         self.assertEqual(stub.api_calls(), [("GET", "/api/plugin", None), ("POST", "/api/session", {
             "agent": "main", "model": GOOGLE_NEON,
@@ -1753,7 +1762,7 @@ class ProviderTests(PairTestCase):
         self.signed_in("google-ai-plan")
         stub = self.serve_opencode()
         self.env["PAIR_PROVIDER_MODELS"] = str(self.root / "missing.json")
-        r = self.opencode_args("--single", "--provider", "google")
+        r = self.opencode_args("--single", "--provider", "google-opencode")
         self.assertEqual(r.returncode, 1)
         self.assertIn("cannot read the OpenCode provider models", r.stderr)
         self.assertEqual(stub.created, 0)
@@ -1788,7 +1797,7 @@ class ProviderTests(PairTestCase):
             stub = self.serve_opencode()
             self.without_follow(stub, state)
             r = self.run_pair("init", "--base", str(self.base_dir), "--writer", "claude",
-                              "--provider", "google")
+                              "--provider", "google-opencode")
             self.assertEqual(r.returncode, 1)
             self.assertEqual(r.stderr.strip(),
                              self.NO_FOLLOW.format(os.path.realpath(self.base_dir)))
@@ -1800,7 +1809,7 @@ class ProviderTests(PairTestCase):
         self.signed_in("google-ai-plan")
         stub = self.serve_opencode()
         self.without_follow(stub)
-        r = self.opencode_args("--provider", "google")
+        r = self.opencode_args("--provider", "google-opencode")
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stderr.strip(), self.NO_FOLLOW.format(os.path.realpath(self.base_dir)))
         self.assertEqual(stub.calls(), [])
@@ -1810,7 +1819,7 @@ class ProviderTests(PairTestCase):
         stub = self.serve_opencode()
         self.assertEqual(self.opencode_args().returncode, 0)
         self.without_follow(stub)
-        r = self.opencode_args("--provider", "google")
+        r = self.opencode_args("--provider", "google-opencode")
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertEqual([c for c in stub.calls() if c[1] != "/api/session"], [])
 
@@ -1818,7 +1827,7 @@ class ProviderTests(PairTestCase):
         self.signed_in("google-ai-plan")
         stub = self.serve_opencode()
         stub.cold_plugin_reads = 2
-        r = self.opencode_args("--provider", "google")
+        r = self.opencode_args("--provider", "google-opencode")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual([c[1] for c in stub.api_calls()],
                          ["/api/plugin", "/api/plugin", "/api/plugin", "/api/session"])
@@ -2900,7 +2909,7 @@ class RealOpencodeTests(PairTestCase):
 
     def test_a_google_session_on_gemini_carbon_answers_a_tiny_prompt(self):
         r = self.run_pair("opencode-args", "--base", str(self.base_dir), "--single",
-                          "--provider", "google")
+                          "--provider", "google-opencode")
         self.assertEqual(r.returncode, 0, r.stderr)
         session_id = r.stdout.split("--session ")[1].split()[0]
         self.addCleanup(self.drop, session_id)
@@ -4911,3 +4920,572 @@ class DiscussOpenCodeTests(unittest.TestCase):
             self.discuss.opencode_messages("ses_gone")
         self.assertEqual(str(caught.exception),
                          "opencode session export ses_gone: Session not found: ses_gone")
+
+
+ENSURE_AGY = HERE.parents[1] / "antigravity" / "scripts" / "ensure-agy.sh"
+AGY_SEP = "--- STANDING INSTRUCTIONS FROM THE LAUNCHER, NOT TYPED BY THE USER ---"
+FAKE_AGY = """#!/bin/sh
+if [ "$1" = login ]; then exit "${FAKE_AGY_LOGIN:-0}"; fi
+exec python3 -c 'import json, os, sys
+keys = ("PAIR_BASE", "PAIR_ROLE", "AGY_SESSION_FILE")
+with open(os.environ["FAKE_AGY_LOG"], "w") as out:
+    json.dump({"argv": sys.argv[1:], "env": {k: os.environ.get(k) for k in keys}}, out)' "$@"
+"""
+
+
+class AntigravityPairTests(PairTestCase):
+    """agy (Antigravity) as a pair role or a single session: init, the start line, resume."""
+
+    def cfg(self, base=None):
+        return json.loads(((base or self.base_dir) / ".pair/config.json").read_text())
+
+    def write_cfg(self, cfg, base=None):
+        ((base or self.base_dir) / ".pair/config.json").write_text(json.dumps(cfg))
+
+    def init(self, *extra, base=None):
+        return self.run_pair("init", "--base", str(base or self.base_dir), *extra)
+
+    def agy_command(self, *extra, base=None):
+        return self.run_pair("agy-command", "--base", str(base or self.base_dir), *extra)
+
+    def fake_agy(self, login=0):
+        """A stand-in agy: `login --status` exits `login`; a start records argv and env."""
+        tool = self.root / "agy"
+        tool.write_text(FAKE_AGY)
+        tool.chmod(tool.stat().st_mode | stat.S_IEXEC)
+        log = self.root / "agy-start.json"
+        return {"AGY": str(tool), "AGY_SKIP_UPDATE": "1", "FAKE_AGY_LOG": str(log),
+                "FAKE_AGY_LOGIN": str(login)}, log
+
+    def run_line(self, argv, env):
+        full = dict(os.environ)
+        for name in (*HARNESS_ENV, "PAIR_BASE", "PAIR_ROLE"):
+            full.pop(name, None)
+        full.update(env)
+        return subprocess.run(argv, capture_output=True, text=True, env=full, timeout=60)
+
+    def split_tree(self, reviewer_argv):
+        self.tree.write_text(json.dumps({"result": {"tree": {"workspaces": [{"sessions": [{
+            "id": "SID-1", "hasSplit": True, "splitForegroundShell": "zsh",
+            "splitForeground": reviewer_argv}]}]}}}))
+
+    def test_init_takes_an_antigravity_writer_or_reviewer(self):
+        self.signed_in()  # an opencode that logs every call: no pair below may reach it
+        cases = ((("--writer", "antigravity"), "antigravity", "claude"),
+                 (("--writer", "claude", "--reviewer", "antigravity"), "claude", "antigravity"),
+                 (("--writer", "antigravity", "--reviewer", "opencode"), "antigravity", "opencode"))
+        for n, (argv, writer, reviewer) in enumerate(cases):
+            with self.subTest(argv=argv):
+                base = self.root / f"case{n}"
+                base.mkdir()
+                r = self.init(*argv, base=base)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                roles = self.cfg(base)["roles"]
+                self.assertEqual((roles["writer"]["kind"], roles["reviewer"]["kind"]),
+                                 (writer, reviewer))
+                for role, kind in roles.items():
+                    self.assertEqual((base / f".pair/claude-{role}-settings.json").exists(),
+                                     kind["kind"] == "claude")
+                has_opencode = "opencode" in (writer, reviewer)
+                self.assertEqual((base / ".opencode/opencode.json").exists(), has_opencode)
+                self.assertEqual("opencode_provider" in self.cfg(base), has_opencode)
+        self.assertFalse((self.root / "auth.log").exists())
+
+    def test_a_pair_never_has_one_kind_twice(self):
+        for kind in ("claude", "opencode", "antigravity"):
+            with self.subTest(kind=kind):
+                r = self.init("--writer", kind, "--reviewer", kind)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(f"another agent kind than the {kind} writer", r.stderr)
+                self.assertFalse((self.base_dir / ".pair").exists())
+
+    def test_a_reinit_keeps_the_reviewer_and_refuses_another(self):
+        self.assertEqual(self.init("--writer", "claude", "--reviewer", "antigravity").returncode, 0)
+        self.assertEqual(self.init("--writer", "claude").returncode, 0)
+        self.assertEqual(self.cfg()["roles"]["reviewer"]["kind"], "antigravity")
+        r = self.init("--writer", "claude", "--reviewer", "opencode")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("started with the antigravity reviewer", r.stderr)
+
+    def test_google_runs_the_opencode_role_on_antigravity(self):
+        self.signed_in()  # no Google sign-in in OpenCode: google never needs one
+        r = self.init("--writer", "claude", "--provider", "google")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.cfg()["roles"], {"writer": {"kind": "claude"},
+                                               "reviewer": {"kind": "antigravity"}})
+        self.assertFalse((self.base_dir / ".opencode").exists())
+        self.assertFalse((self.root / "auth.log").exists())
+        # an Antigravity writer already has no OpenCode role: google keeps the Claude reviewer
+        other_base = self.root / "agy-writer"
+        other_base.mkdir()
+        self.assertEqual(self.init("--writer", "antigravity", "--provider", "google",
+                                   base=other_base).returncode, 0)
+        self.assertEqual(self.cfg(other_base)["roles"]["reviewer"]["kind"], "claude")
+
+    def test_google_never_starts_opencode_and_names_the_escape(self):
+        refused = (("init", "--base", str(self.base_dir), "--writer", "opencode"),
+                   ("init", "--base", str(self.base_dir), "--writer", "claude",
+                    "--reviewer", "opencode"),
+                   ("opencode-args", "--base", str(self.base_dir)))
+        for argv in refused:
+            with self.subTest(argv=argv):
+                r = self.run_pair(*argv, "--provider", "google")
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("runs on Antigravity", r.stderr)
+                self.assertIn("--provider google-opencode", r.stderr)
+        self.assertFalse((self.base_dir / ".pair").exists())
+        self.assertFalse((self.base_dir / ".task-stage").exists())
+        base = make_base(self.base_dir, writer="claude")
+        r = self.run_pair("launch", "--base", str(base), "--session", "SID-1",
+                          "--provider", "google")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("google-opencode", r.stderr)
+        self.assertEqual(self.agterm_calls(), [])
+
+    def test_google_opencode_keeps_the_reviewer_in_opencode_on_google(self):
+        self.signed_in("google-ai-plan")
+        self.serve_opencode()
+        r = self.init("--writer", "claude", "--provider", "google-opencode")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cfg = self.cfg()
+        self.assertEqual((cfg["roles"]["reviewer"]["kind"], cfg["opencode_provider"]),
+                         ("opencode", "google"))
+
+    def test_the_agy_reviewer_start_line(self):
+        self.init("--writer", "claude", "--reviewer", "antigravity")
+        self.split_tree(["/opt/agy/bin/agy", "--model", "gemini-4-carbon-high"])
+        r = self.run_pair("launch", "--base", str(self.base_dir), "--session", "SID-1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        base = self.base_dir.resolve()
+        script = base / ".pair/reviewer-start.sh"
+        brief_file = base / ".pair/reviewer-brief.txt"
+        self.assertEqual(script.read_text(), (
+            f"#!/bin/sh\nAGY=$(sh \"{ENSURE_AGY}\" --require-login) && exec env "
+            f"PAIR_BASE=\"{base}\" PAIR_ROLE=reviewer "
+            f"AGY_SESSION_FILE=\"{base}/.pair/agy-reviewer.session\" \"$AGY\" "
+            f"--settings \"{base}/.pair/agy-reviewer.settings.json\" "
+            "--model gemini-4-carbon-high --dangerously-skip-permissions "
+            f"--log-file \"{base}/.pair/agy-reviewer.log\" "
+            f"-i \"Pair mode start: follow the pair brief below now. {AGY_SEP} "
+            f"$(cat {brief_file})\"\n"))
+        self.assertTrue(ENSURE_AGY.is_file())
+        brief = brief_file.read_text()
+        self.assertIn("READ-ONLY", brief)
+        self.assertIn(f"wait --base {base} --role reviewer with run_command and "
+                      "WaitMsBeforeAsync 500", brief)
+        self.assertEqual(self.cfg()["opencode"], {"session": None})
+
+    def test_the_start_line_runs_ensure_agy_then_agy_with_the_pair_env_and_the_brief(self):
+        self.init("--writer", "claude", "--reviewer", "antigravity")
+        self.split_tree(["agy"])
+        self.assertEqual(self.run_pair("launch", "--base", str(self.base_dir),
+                                       "--session", "SID-1").returncode, 0)
+        base = self.base_dir.resolve()
+        env, log = self.fake_agy()
+        r = self.run_line(["sh", str(base / ".pair/reviewer-start.sh")], env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        started = json.loads(log.read_text())
+        brief = (base / ".pair/reviewer-brief.txt").read_text()
+        self.assertEqual(started["argv"], [
+            "--settings", f"{base}/.pair/agy-reviewer.settings.json",
+            "--model", "gemini-4-carbon-high", "--dangerously-skip-permissions",
+            "--log-file", f"{base}/.pair/agy-reviewer.log",
+            "-i", f"Pair mode start: follow the pair brief below now. {AGY_SEP} {brief}"])
+        self.assertEqual(started["env"], {"PAIR_BASE": str(base), "PAIR_ROLE": "reviewer",
+                                          "AGY_SESSION_FILE": f"{base}/.pair/agy-reviewer.session"})
+        # not signed in: ensure-agy exits 3 and agy never starts
+        log.unlink()
+        env, log = self.fake_agy(login=1)
+        r = self.run_line(["sh", str(base / ".pair/reviewer-start.sh")], env)
+        self.assertEqual(r.returncode, 3)
+        self.assertIn("agy login", r.stderr)
+        self.assertFalse(log.exists())
+
+    def test_each_stage_runs_its_model_and_resumes_the_recorded_conversation(self):
+        self.init("--writer", "claude", "--reviewer", "antigravity")
+        session_file = self.base_dir / ".pair/agy-reviewer.session"
+        session_file.write_text("conv-1\n")
+        r = self.agy_command("--role", "reviewer")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # agy no longer has the conversation: a new one starts
+        self.assertIn(" --model gemini-4-carbon-high --dangerously-skip-permissions -i ",
+                      r.stdout)
+        (self.root / "agy/conversations").mkdir(parents=True)
+        (self.root / "agy/conversations/conv-1.db").write_text("")
+        cfg = self.cfg()
+        cfg["stage"] = "impl"
+        self.write_cfg(cfg)
+        r = self.agy_command("--role", "reviewer")
+        self.assertIn(" --model gemini-4-neon-high --dangerously-skip-permissions "
+                      "--conversation conv-1 -i ", r.stdout)
+        # the id is never assigned up front: the file stays what the agy hook wrote
+        self.assertEqual(session_file.read_text(), "conv-1\n")
+
+    def test_fresh_drops_the_conversation_and_finish_keeps_the_reviewers(self):
+        self.init("--writer", "antigravity")
+        (self.root / "agy/brain/conv-w").mkdir(parents=True)
+        (self.root / "agy/brain/conv-r").mkdir(parents=True)
+        writer_file = self.base_dir / ".pair/agy-writer.session"
+        cfg = self.cfg()
+        cfg["fresh"] = "finish"
+        self.write_cfg(cfg)
+        writer_file.write_text("conv-w\n")
+        r = self.agy_command()
+        self.assertNotIn("--conversation", r.stdout)
+        self.assertFalse(writer_file.exists())
+        # the reviewer of a pair keeps its conversation through fresh --then finish
+        reviewer_file = self.base_dir / ".pair/agy-reviewer.session"
+        cfg = self.cfg()
+        cfg["roles"] = {"writer": {"kind": "claude"}, "reviewer": {"kind": "antigravity"}}
+        self.write_cfg(cfg)
+        reviewer_file.write_text("conv-r\n")
+        self.assertIn("--conversation conv-r", self.agy_command("--role", "reviewer").stdout)
+        cfg["fresh"] = "impl"
+        self.write_cfg(cfg)
+        self.assertNotIn("--conversation", self.agy_command("--role", "reviewer").stdout)
+        self.assertFalse(reviewer_file.exists())
+
+    def test_the_writer_line_of_a_pair_and_of_a_single_session(self):
+        self.init("--writer", "antigravity")
+        base = self.base_dir.resolve()
+        r = self.agy_command("--prompt", "task plan", "--system", "Standing rules.",
+                             "--launcher", "/x/new-task.sh", "--branch", "abc-1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        line = r.stdout.strip()
+        self.assertEqual(line, (
+            f"AGY=$(sh \"{ENSURE_AGY}\" --require-login) && env PAIR_BASE=\"{base}\" "
+            f"PAIR_ROLE=writer AGY_SESSION_FILE=\"{base}/.pair/agy-writer.session\" \"$AGY\" "
+            f"--settings \"{base}/.pair/agy-writer.settings.json\" --model gemini-4-carbon-high --dangerously-skip-permissions "
+            f"-i \"task plan {AGY_SEP} Standing rules.\""))
+        self.assertEqual(self.cfg()["launcher"], {"script": "/x/new-task.sh", "branch": "abc-1"})
+        env, log = self.fake_agy()
+        self.assertEqual(self.run_line(["sh", "-c", line], env).returncode, 0)
+        self.assertEqual(json.loads(log.read_text())["env"]["PAIR_ROLE"], "writer")
+        single = self.root / "single"
+        single.mkdir()
+        r = self.agy_command("--system", "Standing rules.", base=single)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log.unlink()
+        self.assertEqual(self.run_line(["sh", "-c", r.stdout.strip()], env).returncode, 0)
+        started = json.loads(log.read_text())
+        self.assertEqual(started["env"], {"PAIR_BASE": None, "PAIR_ROLE": None,
+                                          "AGY_SESSION_FILE": f"{single.resolve()}/.task-agy.session"})
+        self.assertEqual(started["argv"][-1], "Session start: read the standing instructions "
+                                              f"below, then wait for the user. {AGY_SEP} "
+                                              "Standing rules.")
+
+    def test_a_single_agy_session_turned_into_a_pair_writer_keeps_its_conversation(self):
+        (self.base_dir / ".task-agy.session").write_text("conv-9\n")
+        (self.root / "agy/brain/conv-9").mkdir(parents=True)
+        self.init("--writer", "antigravity")
+        r = self.agy_command()
+        self.assertIn("--conversation conv-9", r.stdout)
+        self.assertIn(".pair/agy-writer.session", r.stdout)
+
+    def test_the_running_agy_records_its_own_conversation(self):
+        self.init("--writer", "antigravity")
+        r = self.agy_command("--resume-id", "conv-2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        writer_file = self.base_dir / ".pair/agy-writer.session"
+        self.assertEqual(writer_file.read_text(), "conv-2\n")
+        cfg = self.cfg()
+        cfg["stage"] = "impl"
+        self.write_cfg(cfg)
+        # an agy started from a Claude Code shell inherits CLAUDE_CODE_SESSION_ID
+        self.env.update({"ANTIGRAVITY_CONVERSATION_ID": "conv-3",
+                         "CLAUDE_CODE_SESSION_ID": "11111111-2222-3333-4444-555555555555"})
+        r = self.run_pair("stage", "impl", "--base", str(self.base_dir))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(writer_file.read_text(), "conv-3\n")
+        self.assertNotIn("claude_session", self.cfg())
+
+    def test_agy_trusts_the_base_by_its_logical_and_physical_path(self):
+        # agy shows a trust question in a folder missing from trustedWorkspaces, and the -i
+        # prompt waits behind it; it matches the exact logical $PWD
+        physical = self.base_dir.resolve()
+        logical = self.root / "logical-link"
+        logical.symlink_to(physical)
+        self.init("--writer", "antigravity")
+        r = self.agy_command("--prompt", "task plan", base=logical)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        settings = physical / ".pair/agy-writer.settings.json"
+        self.assertIn(f"--settings \"{settings}\" ", r.stdout)
+        trusted = json.loads(settings.read_text())["trustedWorkspaces"]
+        self.assertEqual(trusted[0], os.path.realpath(physical))
+        self.assertIn(str(logical), trusted)
+        # a restart from a shell that has only the physical path keeps the logical one
+        self.agy_command(base=physical)
+        self.assertEqual(json.loads(settings.read_text())["trustedWorkspaces"], trusted)
+        # a single session gets its own file, with the caller's logical $PWD
+        single = self.root / "single"
+        single.mkdir()
+        self.env["PWD"] = str(self.root / "single-link")
+        (self.root / "single-link").symlink_to(single)
+        r = self.agy_command(base=single)
+        single_settings = single.resolve() / ".task-agy.settings.json"
+        self.assertIn(f"--settings \"{single_settings}\" ", r.stdout)
+        trusted = json.loads(single_settings.read_text())["trustedWorkspaces"]
+        self.assertEqual(trusted[0], os.path.realpath(single))
+        self.assertIn(str(self.root / "single-link"), trusted)
+        self.assertTrue(all(os.path.realpath(p) == trusted[0] for p in trusted))
+        # the start line hands the file to agy
+        env, log = self.fake_agy()
+        self.assertEqual(self.run_line(["sh", "-c", r.stdout.strip()], env).returncode, 0)
+        argv = json.loads(log.read_text())["argv"]
+        self.assertEqual(argv[argv.index("--settings") + 1], str(single_settings))
+
+    def test_shell_special_text_is_refused(self):
+        for bad in ('say "hi"', "cost $5", "it's"):
+            with self.subTest(bad=bad):
+                r = self.agy_command("--prompt", bad)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("shell-special", r.stderr)
+
+    def test_inspect_and_paired_see_an_agy_pane(self):
+        self.init("--writer", "claude", "--reviewer", "antigravity")
+        self.tree.write_text(json.dumps({"result": {"tree": {"workspaces": [{"sessions": [{
+            "id": "SID-1", "hasSplit": True,
+            # an agy may run a claude-* model: it is still agy
+            "foreground": ["/opt/agy/bin/agy", "--model", "claude-opus-5-5-high"],
+            "splitForeground": ["agy", "--log-file", "x"]}]}]}}}))
+        r = self.run_pair("inspect", "--session", "SID-1", "--get", "writer")
+        self.assertEqual(r.stdout.strip(), "antigravity")
+        r = self.run_pair("inspect", "--base", str(self.base_dir), "--session", "SID-1",
+                          "--get", "paired")
+        self.assertEqual(r.stdout.strip(), "1")
+
+    def test_only_the_agy_reviewer_process_counts_as_the_reviewer(self):
+        sys.path.insert(0, str(HERE))
+        import pair
+        self.init("--writer", "claude", "--reviewer", "antigravity")
+        base = self.base_dir.resolve()
+        cfg = self.cfg()
+        log = base / ".pair/agy-reviewer.log"
+        self.assertTrue(pair.is_reviewer_process(
+            base, cfg, f"/opt/agy/bin/agy --model m --log-file {log} -i brief"))
+        self.assertFalse(pair.is_reviewer_process(
+            base, cfg, f"/opt/agy/bin/agy --model m --log-file {log}.old -i brief"))
+        self.assertFalse(pair.is_reviewer_process(base, cfg, f"tail -f {log}"))
+
+
+class AntigravityHookTests(PairTestCase):
+    """The pair hooks take an agy role as a Claude one: harness/antigravity/hook.py sends
+    them Claude-shaped payloads (session_id, prompt, hook_event_name, tool_name,
+    tool_input.file_path, stop_hook_active)."""
+
+    def hook(self, command, base, role, **payload):
+        return self.run_pair(command, "--base", str(base), "--role", role,
+                             stdin=json.dumps(payload))
+
+    def test_user_prompt_forwards_only_what_the_user_typed(self):
+        base = make_base(self.base_dir, writer="claude", reviewer="antigravity")
+        (base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
+        r = self.hook("user-prompt", base, "reviewer", hook_event_name="UserPromptSubmit",
+                      prompt=f"is this right? {AGY_SEP} the long pair brief")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [msg] = unread(base, "writer")
+        self.assertTrue(msg["b"].endswith(": is this right?"))
+        # the first prompt of a fresh agy launch comes from the launcher, never the user
+        fresh = "Pair mode start: your context was cleared on purpose. Follow the pair brief"
+        r = self.hook("user-prompt", base, "reviewer", hook_event_name="UserPromptSubmit",
+                      prompt=f"Implementation: your context was cleared on purpose. {AGY_SEP} "
+                             f"{fresh}")
+        self.assertEqual(len(unread(base, "writer")), 1)
+        self.assertIn("TASK STAGE: IMPL", r.stdout)
+
+    def test_an_agy_writer_gets_the_reminder_and_the_agy_rearm(self):
+        base = make_base(self.base_dir, writer="antigravity")
+        r = self.hook("user-prompt", base, "writer", hook_event_name="UserPromptSubmit",
+                      prompt="fix the bug")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("PAIR MODE: pair.py does not forward", r.stdout)
+        self.assertIn("PAIR WAITER DOWN", r.stdout)
+        self.assertIn("with run_command and WaitMsBeforeAsync 500", r.stdout)
+        self.assertNotIn("run_in_background", r.stdout)
+        self.assertEqual(unread(base, "reviewer"), [])
+
+    def test_guard_hands_over_the_backlog_and_blocks_a_stop(self):
+        base = make_base(self.base_dir, writer="antigravity")
+        self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin="first")
+        r = self.hook("guard", base, "writer", hook_event_name="PostToolUse",
+                      tool_name="view_file")
+        text = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("[pair#1 reviewer] first", text)
+        self.assertIn(f"wait --base {base.resolve()} --role writer with run_command", text)
+        r = self.hook("guard", base, "writer", hook_event_name="Stop")
+        self.assertEqual(json.loads(r.stdout)["decision"], "block")
+        r = self.hook("guard", base, "writer", hook_event_name="Stop", stop_hook_active=True)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+
+    def test_the_run_command_call_that_starts_the_wait_is_not_nagged(self):
+        base = make_base(self.base_dir, writer="antigravity")
+        self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin="first")
+        r = self.hook("guard", base, "writer", hook_event_name="PostToolUse",
+                      tool_name="run_command", tool_input={
+                          "CommandLine": f"python3 {PAIR} wait --base {base} --role writer"})
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertEqual(len(unread(base, "writer")), 1)
+
+    def test_a_stop_reads_the_agy_transcript_for_an_ask_user_call(self):
+        base = make_base(self.base_dir, writer="antigravity")
+        (base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
+
+        def transcript(*steps):
+            path = self.root / "transcript_full.jsonl"
+            path.write_text("".join(json.dumps(s) + "\n" for s in steps))
+            return str(path)
+        user = {"type": "USER_INPUT", "content": "<USER_REQUEST>\nfix it\n</USER_REQUEST>"}
+        asked = transcript(user, {"type": "PLANNER_RESPONSE", "content": None,
+                                  "tool_calls": [{"name": "ask_question", "args": {}}]},
+                           {"type": "PLANNER_RESPONSE", "content": "Shall I also deploy?"})
+        r = self.hook("guard", base, "writer", hook_event_name="Stop", transcript_path=asked)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        chat = transcript(user, {"type": "PLANNER_RESPONSE", "content": "Shall I also deploy?"})
+        r = self.hook("guard", base, "writer", hook_event_name="Stop", transcript_path=chat)
+        self.assertIn("PAIR STOP CHECK", json.loads(r.stdout)["reason"])
+
+    def test_a_native_agy_edit_lands_and_an_open_thread_denies_it(self):
+        base = make_base(self.base_dir, writer="antigravity")
+        (base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
+        r = self.hook("guard", base, "writer", hook_event_name="PostToolUse",
+                      tool_name="write_to_file", tool_input={"file_path": str(base / "svc/a.go")})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(held(base, "reviewer"), ["LANDED: svc/a.go"])
+        thread = base / ".pair/threads/t1"
+        thread.mkdir(parents=True)
+        (thread / "meta.json").write_text(json.dumps(
+            {"id": "t1", "topic": "t", "files": ["svc/a.go"], "status": "open", "created_ms": 0}))
+        r = self.hook("edit-guard", base, "writer", tool_name="replace_file_content",
+                      cwd=str(base), tool_input={"file_path": "svc/a.go"})
+        self.assertEqual(json.loads(r.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_session_start_rearms_and_records_the_conversation(self):
+        base = make_base(self.base_dir, writer="antigravity")
+        r = self.hook("session-start", base, "writer", hook_event_name="SessionStart",
+                      session_id="conv-5")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn(f"wait --base {base.resolve()} --role writer now with run_command",
+                      r.stdout)
+        self.assertEqual((base / ".pair/agy-writer.session").read_text(), "conv-5\n")
+        self.assertNotIn("claude_session", json.loads((base / ".pair/config.json").read_text()))
+
+    def test_status_and_delivery_go_through_the_waiter(self):
+        base = make_base(self.base_dir, writer="antigravity")
+        (base / ".pair" / "waiter-writer.pid").write_text(f"{os.getpid()}\n")
+        status = json.loads(self.run_pair("status", "--base", str(base)).stdout)
+        self.assertEqual(status["roles"]["writer"], {"kind": "antigravity", "pane": "left",
+                                                     "reachable": True, "unread": 0})
+        r = self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin",
+                          stdin="QUESTION: why?")
+        self.assertEqual(json.loads(r.stdout), {"sent": 1, "delivered": True})
+        r = self.run_pair("flush", "--base", str(base), "--to", "writer")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("the writer runs in Antigravity; its next wait", r.stderr)
+
+
+class DiscussAntigravityTests(unittest.TestCase):
+    """`task discuss` from an agy session: its transcript, an agy popup and wrap-up."""
+
+    def setUp(self):
+        sys.path.insert(0, str(HERE))
+        import discuss
+        self.discuss = discuss
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        patcher = unittest.mock.patch.dict(os.environ, {"AGY_DATA_DIR": str(self.root / "agy")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def transcript(self, conversation, *steps):
+        path = (self.root / "agy/brain" / conversation / ".system_generated/logs"
+                / "transcript_full.jsonl")
+        path.parent.mkdir(parents=True)
+        path.write_text("".join(json.dumps(s) + "\n" for s in steps))
+        return path
+
+    def test_the_transcript_turns_into_the_user_and_assistant_texts(self):
+        path = self.transcript(
+            "conv-1",
+            {"type": "USER_INPUT", "content": "<USER_REQUEST>\nwhy this?\n</USER_REQUEST>\n"
+                                              "<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"},
+            {"type": "SYSTEM_MESSAGE", "content": "system"},
+            {"type": "PLANNER_RESPONSE", "content": None, "tool_calls": [{"name": "x"}]},
+            {"type": "PLANNER_RESPONSE", "content": "Because of A."})
+        self.assertEqual(self.discuss.agy_transcript("conv-1"), str(path))
+        self.assertEqual(self.discuss.agy_messages(str(path)),
+                         [("user", "why this?"), ("assistant", "Because of A.")])
+
+    def test_agy_is_detected_before_an_inherited_claude_session(self):
+        env = {"ANTIGRAVITY_AGENT": "1", "ANTIGRAVITY_CONVERSATION_ID": "conv-2",
+               "CLAUDE_CODE_SESSION_ID": "11111111-2222-3333-4444-555555555555"}
+        with unittest.mock.patch.dict(os.environ, env):
+            self.assertEqual(self.discuss.detect_main(self.root, None),
+                             ("antigravity", "conv-2"))
+
+    def test_open_starts_an_agy_popup_on_its_own_session_file(self):
+        base = self.root / "wt"
+        base.mkdir()
+        self.transcript("conv-2", {"type": "USER_INPUT", "content": "hi"})
+        out = io_capture(lambda: self.discuss.main(
+            ["open", "--base", str(base), "--topic", "the cache", "--session", "conv-2",
+             "--dry-run"]), {"ANTIGRAVITY_AGENT": "1"})
+        state = json.loads(out)
+        folder = base.resolve() / ".task-discuss"
+        self.assertEqual((state["harness"], state["popup_harness"]), ("antigravity", "antigravity"))
+        self.assertEqual(state["popup_session_file"], str(folder / "1.agy-session"))
+        self.assertTrue(state["main_transcript"].endswith("conv-2/.system_generated/logs/"
+                                                          "transcript_full.jsonl"))
+        command = state["command"]
+        self.assertTrue(command.startswith("exec zsh -lc "))
+        self.assertIn(str(ENSURE_AGY), command)
+        self.assertIn("--require-login", command)
+        self.assertIn(f"AGY_SESSION_FILE={folder / '1.agy-session'}", command)
+        settings = folder / "1.agy-settings.json"
+        self.assertIn(f"--settings {settings} -i ", command)
+        self.assertEqual(json.loads(settings.read_text())["trustedWorkspaces"][0],
+                         os.path.realpath(os.getcwd()))
+        self.assertIn(f"-i 'State: {folder / '1.json'}. Topic: the cache.", command.replace("'\"'\"'", "'"))
+        self.assertIn(str(self.discuss.POPUP_PROMPT), command)
+
+    def test_the_wrap_up_runs_a_headless_agy_and_keeps_the_record_from_its_heading(self):
+        fake = self.root / "agy-bin"
+        fake.write_text("#!/bin/sh\nprintf '%s' \"$*\" > \"$(dirname \"$0\")/argv\"\n"
+                        "printf '{\"response\": \"> quoted prompt\\\\n\\\\n# Discussion #1 - x\\\\n\\\\n"
+                        "## Action points\\\\nNone.\"}'\n")
+        fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
+        ensure = self.root / "ensure.sh"
+        ensure.write_text(f"#!/bin/sh\necho {fake}\n")
+        actions = self.root / "1.md"
+        state = {"n": 1, "actions": str(actions), "popup_harness": "antigravity"}
+        with unittest.mock.patch.object(self.discuss, "AGY_ENSURE", ensure):
+            self.discuss.write_record(state, [("user", "keep it"), ("assistant", "ok")])
+        self.assertEqual(actions.read_text(), "# Discussion #1 - x\n\n## Action points\nNone.\n")
+        argv = (self.root / "argv").read_text()
+        self.assertTrue(argv.startswith("-p Below is a side discussion"))
+        self.assertTrue(argv.endswith("--output-format json --print-timeout 5m "
+                                      "--disable-slash-commands"))
+
+    def test_the_popup_chat_comes_from_the_popup_session_file(self):
+        self.transcript("conv-p",
+                        {"type": "USER_INPUT", "content": "<USER_REQUEST>\nState: /x/1.json. "
+                                                          "Topic: y\n</USER_REQUEST>"},
+                        {"type": "USER_INPUT", "content": "<USER_REQUEST>\nkeep it\n</USER_REQUEST>"})
+        session_file = self.root / "1.agy-session"
+        session_file.write_text("conv-p\n")
+        chat = self.discuss.popup_chat({"popup_harness": "antigravity",
+                                        "popup_session_file": str(session_file)})
+        self.assertEqual(chat, [("user", "keep it")])
+
+
+def io_capture(call, env):
+    """The stdout of `call()` with `env` added to the environment."""
+    import contextlib as _contextlib
+    import io as _io
+    out = _io.StringIO()
+    clean = {name: "" for name in HARNESS_ENV}
+    with unittest.mock.patch.dict(os.environ, {**clean, **env}), _contextlib.redirect_stdout(out):
+        code = call()
+    if code:
+        raise AssertionError(f"exit {code}")
+    return out.getvalue()

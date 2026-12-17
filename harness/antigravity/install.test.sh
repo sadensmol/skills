@@ -32,7 +32,7 @@ run; rc=$?
   && ok "hooks.json holds one named hook" || bad "hooks.json names" "$(cat "$CFG/hooks.json")"
 [ "$(jget "$CFG/hooks.json" "sorted(d['$NS'])")" = "['PostToolUse', 'PreInvocation', 'PreToolUse', 'SessionStart', 'Stop']" ] \
   && ok "the hook covers the five events" || bad "hook events"
-grep -q 'hook.py.* pre-invocation' "$CFG/hooks.json" && grep -q '"matcher": "run_command|write_file|edit_file"' "$CFG/hooks.json" \
+grep -q 'hook.py.* pre-invocation' "$CFG/hooks.json" && grep -q '"matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content"' "$CFG/hooks.json" \
   && ok "PreInvocation runs hook.py; PreToolUse matches agy's hook tool names" || bad "hook commands"
 want="$(find "$REPO/agents" -name '*.md' | wc -l | tr -d ' ')"; got="$(ls "$CFG/agents" | wc -l | tr -d ' ')"
 [ "$want" = "$got" ] && ok "one subagent per agents/*.md ($got)" || bad "subagent count" "want $want got $got"
@@ -153,6 +153,8 @@ PE() { AGY_HOOK_PAIR_PY="$FP" PAIR_BASE="$PB" PAIR_ROLE="${ROLE:-writer}" AGY_SE
 echo '{"invocationNum":0,"lastUserInput":"do it","conversationId":"p1","rootConversationId":"p1","cwd":"'"$PB"'"}' | PE pre-invocation > "$T/h"
 jget "$T/h" "d['injectSteps'][0]['systemMessage']['systemMessage']" | grep -q "PAIR NOTE for do it" && ok "user-prompt output reaches the model" || bad "pair user-prompt"
 grep -q '"user-prompt", "writer", {"session_id": "p1"' "$PB/calls" && ok "user-prompt gets a Claude Code payload" || bad "user-prompt payload" "$(cat "$PB/calls")"
+echo '{"conversationId":"p1","rootConversationId":"p1","transcriptPath":"/t/transcript_full.jsonl"}' | PE stop >/dev/null
+grep -q '"Stop".*"transcript_path": "/t/transcript_full.jsonl"' "$PB/calls" && ok "Stop passes agy's transcript path" || bad "stop transcript_path" "$(tail -1 "$PB/calls")"
 echo '{"toolCall":{"name":"edit_file","args":{"Path":"'"$PB"'/locked.txt"}},"conversationId":"p1","rootConversationId":"p1"}' | PE pre-tool > "$T/h"
 [ "$(jget "$T/h" "d.get('decision')")" = deny ] && ok "edit-guard deny becomes an agy deny" || bad "edit-guard" "$(cat "$T/h")"
 [ "$(echo '{"toolCall":{"name":"edit_file","args":{"Path":"'"$PB"'/free.txt"}},"conversationId":"p1"}' | PE pre-tool)" = "{}" ] && ok "a free file is not blocked" || bad "free file"

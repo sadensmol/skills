@@ -83,7 +83,8 @@ If recovery genuinely needs user action, name that specific blocker instead of g
 
 - It refuses with exit 5 while a pair thread is open, and with exit 1 without an agterm
   session or a recorded launcher. A refusal changes nothing.
-- It drops the recorded conversations: the Claude session ids and the OpenCode session.
+- It drops the recorded conversations: the Claude session ids, the `agy` session files and
+  the OpenCode session.
   It never resumes an old one, and never the newest OpenCode session of the base. With
   `--then finish` it drops only the writer's conversation, and the reviewer resumes its
   recorded one.

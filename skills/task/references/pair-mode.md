@@ -6,9 +6,12 @@ brief). A liaison subagent reads only `../pair-liaison.md`; a thread reviewer re
 
 `--pair` makes the workspace's `new-task.sh` open the task session as a split: the
 **writer** (driver, the only agent that edits) in the left pane, a read-only **reviewer**
-of the other agent kind (navigator) in the right pane — Claude Code ↔ OpenCode. The
+of another agent kind (navigator) in the right pane. The kinds are Claude Code, OpenCode
+and Antigravity (`agy`). A Claude Code writer gets an OpenCode reviewer, and an OpenCode or
+Antigravity writer gets a Claude Code reviewer, unless `pair.py init --reviewer` names
+another. A pair never runs one kind twice. The
 reviewer runs on the model of the task stage, as the writer does (`../SKILL.md` →
-*Stages*; the ids are in `MODELS` and `OPENCODE_MODELS` in `scripts/pair.py`). Without `--pair` nothing changes. Apart from the decision loop it is
+*Stages*; the ids are in `MODELS` in `scripts/pair.py`). Without `--pair` nothing changes. Apart from the decision loop it is
 the same task flow with two agents: the writer is seeded with `task plan` by the same
 rule as a solo session, every user gate is unchanged, and the plan gate opens only after
 the reviewer has answered on `PLAN.md`.
@@ -44,10 +47,17 @@ work (`pair.md` → *Idle*).
 
 ## Mechanics — `scripts/pair.py`
 
-- `--provider openai|google` (`init`, `launch`, `opencode-args`): the OpenCode provider
-  of the task, stored as `opencode_provider` (`../SKILL.md` → *Stages*). Left out, the
-  stored provider stays (a single session turned into a pair keeps its own), else
-  `openai`. An unknown provider fails with one line before anything is written.
+- `--provider openai|google|google-opencode` (`init`, `launch`, `opencode-args`): the
+  provider of the task's OpenCode role, stored as `opencode_provider` (`../SKILL.md` →
+  *Stages*). `google` runs that role in Antigravity instead: `init --writer claude
+  --provider google` makes the reviewer an `agy` agent. Where the OpenCode role cannot
+  move (an OpenCode writer, `--reviewer opencode`, a pair that already has an OpenCode
+  role, `opencode-args`), `google` fails with one line that names the escape:
+  `google-opencode` is OpenCode on Google (`google-ai-plan`). Left out, the stored
+  provider stays (a single session turned into a pair keeps its own), else `openai`. An
+  unknown provider fails with one line before anything is written.
+- `init --reviewer claude|opencode|antigravity`: the reviewer kind of a new pair (default
+  above). A re-open keeps the recorded kinds and refuses other ones.
 - `init`: create `.pair/` at the worktree base (cleanup removes it with the base), and
   the task's OpenCode config `.opencode/opencode.json` there: the `review` agent of the
   stage (`provider/model#variant`; read-only through `permissions: [edit deny]`, the
@@ -57,7 +67,8 @@ work (`pair.md` → *Idle*).
   the repository tracks that file, when the file is a config that pair mode did not write,
   or when `.opencode` or the file is a symbolic link; it writes a temporary file in the
   checked folder and renames it into place, and excludes the file from git. It prints
-  nothing.
+  nothing. A pair without an OpenCode role (Claude Code with Antigravity) gets no
+  OpenCode config and no OpenCode sign-in check.
 - `end`: the end of a pair. It removes the overlay that pair mode wrote (never another
   file, never through a link) and the `.opencode` folder when nothing else is in it.
   `cleanup-task.sh` runs it before it removes the base.
@@ -71,7 +82,8 @@ work (`pair.md` → *Idle*).
   them by `PATCH`); the pane then runs `opencode --auto
   --session <id>`, and `pair.py` sends the brief as the session's first prompt before it
   flushes any queued peer message. With a Claude Code reviewer it binds the OpenCode
-  writer session that `opencode-args` recorded, by id. OpenCode 2 runs one shared server:
+  writer session that `opencode-args` recorded, by id. An Antigravity reviewer starts
+  with the agy start line below, on the brief as its first prompt. OpenCode 2 runs one shared server:
   `pair.py` reaches it through `opencode api` (`PAIR_OPENCODE_URL` points tests at a
   stub), with no port of its own.
 - `restart-reviewer [--check]`: kill a dead or stuck reviewer (identity-checked by its
@@ -79,7 +91,8 @@ work (`pair.md` → *Idle*).
   OpenCode reviewer's running turn is interrupted, it gets a new session, and its old
   threads are closed; a lock and `reviewer_generation` in `config.json` make a second
   caller a no-op. The OpenCode reviewer process is the terminal whose command line has
-  `opencode` and `--session <id>`. A resumed OpenCode reviewer (`reviewer_resume`, kept
+  `opencode` and `--session <id>`; the Antigravity reviewer is the `agy` whose command
+  line has `--log-file <base>/.pair/agy-reviewer.log`. A resumed OpenCode reviewer (`reviewer_resume`, kept
   by `fresh --then finish`) gets its brief the same way; a kept session that no longer
   exists is replaced. While the OpenCode server does not answer, the restart refuses and
   keeps the bound session. `send` to a dead or unbound OpenCode reviewer runs the
@@ -93,7 +106,31 @@ work (`pair.md` → *Idle*).
   switch itself: OpenCode 2 runs the next step of a running turn on the switched agent
   and model. An interrupt is best effort: a server that does not answer runs no turn. On IMPL `stage plan` refuses (`stages.md`). `claude-args` /
   `opencode-args` print the stage flags of a launch and record the session id and the
-  launcher.
+  launcher. `agy-command` prints the whole agy start line (below) and records the
+  launcher. `pair.py` passes the writer's harness to the launcher as `TASK_HARNESS`.
+- **The agy start line** (`agy-command`, and the Antigravity reviewer's
+  `.pair/reviewer-start.sh`): `sh <repo>/skills/antigravity/scripts/ensure-agy.sh
+  --require-login` first (it installs or updates `agy`, and exits 3 when `agy` is not
+  signed in), then `agy --settings <file> --model <stage model> --dangerously-skip-permissions
+  [--conversation <id>] -i "<first prompt> <separator> <standing instructions>"`, with
+  `PAIR_BASE`, `PAIR_ROLE` (pair mode) and `AGY_SESSION_FILE` in its environment. `agy`
+  has no system prompt flag: the standing instructions (what Claude Code gets with
+  `--append-system-prompt`) follow the first prompt, after the line `--- STANDING
+  INSTRUCTIONS FROM THE LAUNCHER, NOT TYPED BY THE USER ---`, and `user-prompt` forwards
+  only the part before it. `agy` cannot take a conversation id up front: the Antigravity
+  hook writes the id to `AGY_SESSION_FILE` (`.pair/agy-<role>.session`, or
+  `.task-agy.session` for a single session). A later start reads it and resumes with
+  `--conversation <id>` when `agy` still has that conversation; a missing file starts a
+  new one. `fresh` deletes the file of each role it restarts. The `--settings` file
+  (`.pair/agy-<role>.settings.json`, or `.task-agy.settings.json` for a single session)
+  holds `trustedWorkspaces` with the logical and the physical path of the base: in a
+  folder that is not trusted, `agy` asks "Do you trust the contents of this project?"
+  and the `-i` prompt waits behind that question. `agy` matches the exact path of its
+  `$PWD`, and `--settings` saves nothing to the user's `agy` settings. Cleanup removes
+  both files with the base. The reviewer stays
+  read-only by its brief only: `agy` has no flag that takes the edit tools away, and
+  `--mode plan` turns every request into a plan that waits for approval, so the reviewer
+  could not run `pair.py send` either.
 - `opencode-run --session <id> [--prompt <text>]`: the OpenCode writer's pane command (see
   `new.md` → *Task autonomy*): the first prompt goes through the server once the location
   lists the session's agent, then `opencode --auto --session <id>` starts without
@@ -108,7 +145,7 @@ work (`pair.md` → *Idle*).
 - `send` / `wait` / `status` / `log`: the message bus. Every message (main channel and
   threads) is one JSON line of `.pair/bus.jsonl`; `.pair/bus-state.json` holds the read
   cursor of each box (`<ch>:<role>`), the held FYIs and the `pending` writer request. A
-  Claude Code agent runs `wait` as a background shell with no timeout: it exits on each
+  Claude Code or Antigravity agent runs `wait` as a background shell with no timeout: it exits on each
   batch and the agent starts it again; it wakes on each append (kqueue), with no polling. An OpenCode agent
   gets each delivery as ONE prompt. `send` holds an `FYI:` or `LANDED:` and releases the
   held ones as ONE message with the next other message to that role, a forwarded user
@@ -127,9 +164,9 @@ work (`pair.md` → *Idle*).
   or a stream refused for `PAIR_DOWN_GRACE_SECONDS` (default 15), becomes `ERROR:` /
   `DOWN:` or exit 10 (`pair.md` → *Reviewer health*).
 - `guard` (PostToolUse) also holds `LANDED: <file>` for the reviewer after each edit of
-  a Claude writer or its subagents, inside the base and outside `.pair/` and `.scratch/`.
-- `edit-guard`: the `PreToolUse` hook of a Claude writer (`Edit|Write|MultiEdit|
-  NotebookEdit`, subagents included). It denies an edit to a file an `open` thread
+  a Claude or Antigravity writer or its subagents, inside the base and outside `.pair/` and `.scratch/`.
+- `edit-guard`: the `PreToolUse` hook of a Claude or Antigravity writer (`Edit|Write|MultiEdit|
+  NotebookEdit`, and the `agy` file writes; subagents included). It denies an edit to a file an `open` thread
   covers; an agreed or closed thread, `.pair/` and paths outside the base pass. It
   never blocks on its own error.
 - `decided --topic <t> --stdin` and `thread close --status agreed|disputed` append the
@@ -150,7 +187,7 @@ work (`pair.md` → *Idle*).
   the pair reviewer after each of its turns. `thread close` keeps the session for
   `thread resume`; when the pair reviewer gets a new session, the thread sessions of the
   old one are deleted.
-  A Claude Code writer runs each thread in a background liaison subagent, so the
+  A Claude Code or Antigravity writer runs each thread in a background liaison subagent, so the
   exchange stays out of its context (`pair.md` → *Liaison*). With an OpenCode
   reviewer, `send` refuses a writer `DECISION:`/`VIEW:`/`MERGE:` (exit 7): decisions
   never fall back to the one main reviewer session.
@@ -168,10 +205,14 @@ work (`pair.md` → *Idle*).
   shared OpenCode server, in a temporary folder: the overlay and an OpenAI session need
   no model turn; the thread test starts two short turns on `PAIR_REAL_MODEL` (default a
   small Google model), interrupts them and deletes its sessions.
-- `user-prompt`: the `UserPromptSubmit` hook of a Claude Code agent; it forwards each
-  user message to the peer. `init` writes its settings to
+- `user-prompt`: the `UserPromptSubmit` hook of a Claude Code or Antigravity agent; it
+  forwards each user message to the peer. `init` writes its settings to
   `.pair/claude-<role>-settings.json`, and a workspace's `new-task.sh` MUST start a Claude
-  writer with `--settings` pointing at that file.
+  writer with `--settings` pointing at that file. An Antigravity agent gets the same hooks
+  (`user-prompt`, `guard`, `edit-guard`, `session-start`) from
+  `harness/antigravity/hook.py`, which runs them with the Claude Code payload when
+  `PAIR_BASE` and `PAIR_ROLE` are set on the `agy` process: a workspace's `new-task.sh`
+  MUST start an Antigravity writer with the `agy-command` line.
 - `session-start`: the `SessionStart` hook (matcher `clear`) in the same settings file.
   After `/clear` it stops the stale waiter and re-arms the agent (the pair plugin keeps
   an OpenCode peer's pane on its pair session). `wait` also retires the stale waiter of its role.
@@ -190,7 +231,7 @@ work (`pair.md` → *Idle*).
 *`switch`*). When `--pair` turns a worktree without `.pair/config.json` into a pair, ask the
 user once through `ask-user`: **pair with OpenAI** or **pair with Google**, unless the user
 already named one, and add `--provider openai|google` (`references/new.md` → *Pair
-provider*). An existing pair keeps its recorded provider. `task pair` enables pair mode for the current worktree: it runs `task switch
+provider*). Google pairs the writer with an Antigravity reviewer. An existing pair keeps its recorded provider. `task pair` enables pair mode for the current worktree: it runs `task switch
 --pair` on it. Never `new <branch> --pair` on an existing worktree: the `new` path
 stashes and rebases every repo. All of them behave like this:
 
@@ -198,8 +239,8 @@ stashes and rebases every repo. All of them behave like this:
 - A live session already paired → only select it.
 - A live session without a reviewer → **replace** it: `pair.py respawn` opens a new
   session right after it and closes the old one. The writer resumes its recorded
-  conversation (`claude --resume <id>` / `opencode --session <id>`, from `pair.py
-  claude-args` / `opencode-args`); the reviewer starts with
+  conversation (`claude --resume <id>` / `opencode --session <id>` / `agy --conversation
+  <id>`, from `pair.py claude-args` / `opencode-args` / `agy-command`); the reviewer starts with
   the catch-up brief. The script refuses while that writer is busy, unless the request
   comes from the writer itself. `respawn` refuses with exit 5 while the old session has a
   companion. Tell the user the old session is being replaced first.

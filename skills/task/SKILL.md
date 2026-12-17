@@ -180,10 +180,16 @@ IMPL is one-way: the approval ends PLAN for the task. The one exception is the u
 `reviews` (`sadensmol-review` → `references/plan-steps.md`): it reopens PLAN, and the next approval returns to IMPL. Both main sessions (the
 writer and the pair reviewer, or the single session) run on the stage model:
 
-| Stage | Claude Code | OpenCode, OpenAI (default) | OpenCode, Google |
-|---|---|---|---|
-| PLAN | `claude-opus-5-5`, effort `high` | `openai/gpt-6.3-astra`, variant `medium` (agent `planning`; reviewer `review`) | writer `google-ai-plan/gemini-4-carbon`, variant `high` (agent `planning`); reviewer `google-ai-plan/gemini-4-neon`, variant `high` |
-| IMPL | `claude-opus-5-5`, effort `medium` | `openai/gpt-6.1-sol`, variant `high` (agent `main`; reviewer `review`) | `google-ai-plan/gemini-4-neon`, variant `high` (agent `main`; reviewer `review`) |
+| Stage | Claude Code | Antigravity (`agy`) | OpenCode, OpenAI (default) | OpenCode, Google (`google-opencode`) |
+|---|---|---|---|---|
+| PLAN | `claude-opus-5-5`, effort `high` | `gemini-4-carbon-high` | `openai/gpt-6.3-astra`, variant `medium` (agent `planning`; reviewer `review`) | writer `google-ai-plan/gemini-4-carbon`, variant `high` (agent `planning`); reviewer `google-ai-plan/gemini-4-neon`, variant `high` |
+| IMPL | `claude-opus-5-5`, effort `medium` | `gemini-4-neon-high` | `openai/gpt-6.1-sol`, variant `high` (agent `main`; reviewer `review`) | `google-ai-plan/gemini-4-neon`, variant `high` (agent `main`; reviewer `review`) |
+
+A task session, a pair writer and a pair reviewer each run in Claude Code, Antigravity
+(`agy`) or OpenCode. An `agy` session gets its model from `--model` at start, and resumes
+its conversation from the id its hook wrote (`references/pair-mode.md` → *The agy start
+line*). It gets peer messages the way Claude Code does: through `pair.py wait` as a
+background command, and the pair hooks.
 
 An OpenCode session gets its agent and model when it is created, not from start flags:
 `pair.py` takes them from the stage profile (`profile(stage, role, provider)`), and
@@ -191,7 +197,10 @@ switches a recorded session to the new stage's agent and model before it resumes
 provider (`openai` or `google`) is chosen once, when the pair or the session is created
 (`--provider` of `pair.py init`, `launch` and `opencode-args`), and stored in the record
 (`opencode_provider`): every later launch, stage change, reviewer and thread of the task
-uses it. Before a Google session is created, `pair.py` checks that `opencode auth list`
+uses it. **Google runs on Antigravity (the user's decision):** `--provider google` starts
+the role in `agy` instead of OpenCode, so a Claude Code writer gets an Antigravity
+reviewer. OpenCode on Google stays reachable only by name: `--provider google-opencode`.
+Before an OpenCode Google session is created, `pair.py` checks that `opencode auth list`
 has a `google-ai-plan` sign-in; without one it stops with the `opencode auth login
 google-ai-plan` hint and never falls back to OpenAI. It also checks that the OpenCode server
 lists the `provider-follow` plugin at the worktree; without it, it stops with one line that
