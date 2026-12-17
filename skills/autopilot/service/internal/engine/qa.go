@@ -20,9 +20,16 @@ func RunFolder(base string) string {
 	return filepath.Join(base, runFolderName)
 }
 
+type QATest struct {
+	File string `json:"file"`
+	Name string `json:"name"`
+}
+
 type QATests struct {
 	Files              []string `json:"files"`
 	SupplementaryFiles []string `json:"supplementary_files,omitempty"`
+	Tests              []QATest `json:"tests,omitempty"`
+	SupplementaryTests []QATest `json:"supplementary_tests,omitempty"`
 }
 
 // ErrQATestsMissing means run/qa-tests.json does not exist.

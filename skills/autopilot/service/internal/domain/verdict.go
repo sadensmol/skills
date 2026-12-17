@@ -8,6 +8,7 @@ const (
 	CheckPass          CheckStatus = "pass"
 	CheckFail          CheckStatus = "fail"
 	CheckNotApplicable CheckStatus = "n/a"
+	CheckDiagnostic    CheckStatus = "diagnostic"
 	CheckCouldNotRun   CheckStatus = "could-not-run"
 )
 

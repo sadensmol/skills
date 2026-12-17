@@ -62,10 +62,11 @@ type IProfile interface {
 
 // Detected is the profile of a checkout with the data the gate reads from it.
 type Detected struct {
-	Profile     IProfile
-	Language    profile.Language
-	Floors      profile.Floors
-	SkipMarkers []*regexp.Regexp
+	Profile         IProfile
+	Language        profile.Language
+	Floors          profile.Floors
+	SkipMarkers     []*regexp.Regexp
+	CriticalModules []string
 }
 
 // DetectFunc picks the profile of a checkout and applies the repo's overrides.

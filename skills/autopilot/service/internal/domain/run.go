@@ -207,6 +207,7 @@ type CriterionTest struct {
 	ID        string `json:"id"`
 	JUnitName string `json:"junit_name"`
 	File      string `json:"file"`
+	OwnedTest string `json:"owned_test,omitempty"`
 	CriterionID string `json:"criterion_id,omitempty"`
 	Proof string `json:"proof,omitempty"`
 	BaselineSHA string `json:"baseline_sha,omitempty"`

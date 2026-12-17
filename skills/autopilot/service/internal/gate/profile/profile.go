@@ -51,6 +51,8 @@ type Floors struct {
 	MutationTimeout time.Duration
 }
 
+const MaxDiffCoverageMin = 80
+
 var DefaultFloors = Floors{DiffCoverageMin: 80, MutationMin: 60, MutationTimeout: 30 * time.Minute}
 
 // Status says whether a measurement exists. StatusNotApplicable means there was
@@ -160,9 +162,10 @@ type probe struct {
 //   - mutation: {files} (the changed mutable files), {report} (the report the
 //     language's default tool writes).
 type Profile struct {
-	Language    Language
-	Floors      Floors
-	SkipMarkers []*regexp.Regexp
+	Language        Language
+	Floors          Floors
+	SkipMarkers     []*regexp.Regexp
+	CriticalModules []string
 
 	runtime []string
 	probes  []probe
