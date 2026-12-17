@@ -21,6 +21,7 @@ type ManualPolicyData struct {
 	Reason string
 	Previous domain.RedBase
 	Scope *domain.ManualScopeCorrection
+	Overrides map[string]string
 }
 
 func (g *Gate) ManualPolicy(ctx context.Context, d ManualPolicyData) (domain.ManualPolicyChange, error) {

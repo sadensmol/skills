@@ -130,17 +130,20 @@ func (p Providers) models(provider string) (ProviderModels, error) {
 	return ProviderModels{}, fmt.Errorf("autopilot has no models for the OpenCode provider %q: use %s", provider, strings.Join(names, " or "))
 }
 
-// overlay adds the default and the small model of the provider to the config overlay base; a key of base that the
-// table does not set stays. Agents get no entry: a subagent follows the provider of its parent session through the
-// provider-follow plugin.
-func (m ProviderModels) overlay(base string) (string, error) {
+// overlay adds the default and the small model of the provider to the config overlay base; an explicit model
+// overrides the table's default model. Agents get no entry: a subagent follows the provider of its parent session
+// through the provider-follow plugin.
+func (m ProviderModels) overlay(base, model string) (string, error) {
 	doc := map[string]any{}
 	if base != "" {
 		if err := json.Unmarshal([]byte(base), &doc); err != nil {
 			return "", fmt.Errorf("cannot read the config overlay OPENCODE_CONFIG_CONTENT: %w", err)
 		}
 	}
-	doc["model"] = m.Model
+	if model == "" {
+		model = m.Model
+	}
+	doc["model"] = model
 	if m.SmallModel != "" {
 		doc["small_model"] = m.SmallModel
 	}

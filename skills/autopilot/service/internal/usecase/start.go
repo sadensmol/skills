@@ -112,6 +112,7 @@ type IStartRuns interface {
 	SetSession(ctx context.Context, key domain.IssueKey, sessionID, worktreeBase string, now time.Time) error
 	SetAgentSession(ctx context.Context, key domain.IssueKey, agentSession string, now time.Time) error
 	SetProvider(ctx context.Context, key domain.IssueKey, provider string, now time.Time) error
+	SetModel(ctx context.Context, key domain.IssueKey, model string, now time.Time) error
 	SetIssueCreatedAt(ctx context.Context, key domain.IssueKey, createdAt, now time.Time) error
 	ListActive(ctx context.Context) ([]domain.Run, error)
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
@@ -181,6 +182,9 @@ type RunStarterData struct {
 	// ControlProvider is the OpenCode provider of the control room, which a run takes at its first OpenCode start;
 	// empty when the control room has none. Nil is empty.
 	ControlProvider func() (string, error)
+	// ControlModel is the OpenCode model (provider/model#variant) of the control room, which a new run takes at its
+	// first OpenCode start when present. Nil is empty.
+	ControlModel func() (string, error)
 	// SignedIn fails when OpenCode on this machine has no sign-in for a provider; nil is opencode.SignedIn.
 	SignedIn func(ctx context.Context, provider string) error
 	// Providers reads the per-role model table; nil is opencode.LoadProviders.
@@ -385,6 +389,18 @@ func (s *RunStarter) openCodeProfile(ctx context.Context, run *domain.Run, resum
 		}
 		run.Provider = provider
 	}
+	if run.Model == "" && !resumes && s.d.ControlModel != nil {
+		model, err := s.d.ControlModel()
+		if err != nil {
+			return opencode.Profile{}, fmt.Errorf("cannot read the OpenCode model of the control room: %w", err)
+		}
+		if model != "" && strings.HasPrefix(model, fmt.Sprintf("%s/", run.Provider)) {
+			if err := s.d.Runs.SetModel(ctx, run.IssueKey, model, s.d.Now()); err != nil {
+				return opencode.Profile{}, fmt.Errorf("cannot store the OpenCode model of run %s: %w", run.IssueKey, err)
+			}
+			run.Model = model
+		}
+	}
 	providers, err := s.providers(run.Provider)
 	if err != nil {
 		return opencode.Profile{}, err
@@ -392,6 +408,9 @@ func (s *RunStarter) openCodeProfile(ctx context.Context, run *domain.Run, resum
 	profile, err := providers.Profile(run.Provider)
 	if err != nil {
 		return opencode.Profile{}, err
+	}
+	if run.Model != "" {
+		profile.Model = run.Model
 	}
 	if profile.Provider != "" {
 		if err := s.d.SignedIn(ctx, profile.Provider); err != nil {

@@ -753,6 +753,215 @@ func (s *GateTestSuite) scopeNativeClient() (func(string, ...string) (int, strin
 	return call, func() { cancel(); s.Require().NoError(<-done) }
 }
 
+func (s *GateTestSuite) scopeRunnerSetup(language profile.Language, folder string) (string, domain.Ask) {
+	s.mixedProofSetup()
+	criteria, err := engine.LoadCriteria(filepath.Join(engine.RunFolder(s.base), "criteria.json"))
+	s.Require().NoError(err)
+	primary, retained := filepath.ToSlash(filepath.Join(folder, addTestFile)), filepath.ToSlash(filepath.Join(folder, oldTestFile))
+	redClass, oldClass := "acme.add", "acme.core"
+	baseline := map[string]string{"go.mod": "module example.test/host\n"}
+	if language == profile.LanguageNode {
+		baseline[filepath.Join(folder, "package.json")] = `{"devDependencies":{"vitest":"5.1.2"}}`
+		redClass, oldClass = addTestFile, oldTestFile
+		if folder == "" { delete(baseline, "go.mod") }
+	} else if language == profile.LanguagePython {
+		delete(baseline, "go.mod")
+		baseline["pyproject.toml"] = "[project]\nname = 'acme'\nversion = '1.0'\n"
+	}
+	baseline[retained] = fmt.Sprintf("%s TestOld pass\n%s TestOld2 pass\n", oldClass, oldClass)
+	for i := range criteria.Criteria {
+		for j, ref := range criteria.Criteria[i].Tests {
+			criteria.Criteria[i].Tests[j].File = filepath.ToSlash(filepath.Join(folder, ref.File))
+			if language == profile.LanguageNode {
+				class := redClass
+				if ref.Proof == "retained" { class = oldClass }
+				parts := strings.Split(ref.JUnitName, ".")
+				criteria.Criteria[i].Tests[j].JUnitName = fmt.Sprintf("%s > arithmetic > %s", class, parts[len(parts)-1])
+			}
+		}
+	}
+	s.mainSHA = s.commit("runner baseline", baseline)
+	s.git(s.checkout, "push", "--quiet", "origin", "HEAD:main")
+	s.writeCriteria(criteria)
+	ownership, err := json.Marshal(engine.QATests{Files: []string{primary}, SupplementaryFiles: []string{retained}})
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), ownership, 0o600))
+	store := repository.NewAsk(s.DB)
+	var calls atomic.Int32
+	var fail atomic.Bool
+	s.uc = usecase.NewGate(usecase.GateData{OwnerAsks: store, Guard: usecase.NewAsk(usecase.AskData{}), Registry: s.registry,
+		Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
+		Checker: gate.New(gate.Data{Timeout: gateTimeout, Detect: func(dir string, overrides map[string]string) (gate.Detected, error) {
+			metadata, err := profile.Detect(dir, overrides)
+			if err != nil { return gate.Detected{}, err }
+			return gate.Detected{Profile: &publicationProfileTool{StubProfile: s.stub, metadata: metadata, calls: &calls, fail: &fail}, Language: metadata.Language, Floors: metadata.Floors}, nil
+		}})})
+	head := s.commit("runner assertion proof", map[string]string{primary: fmt.Sprintf("%s TestAdd needs:src/add.txt\n%s TestAddRejectsNegative needs:src/add.txt\n", redClass, redClass)})
+	_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+	s.Require().NoError(err)
+	ask, err := store.Create(s.Ctx, repository.CreateAskData{IssueKey: gateKey, Question: "Was the additional scenario requested?", Now: s.Clock.Now()})
+	s.Require().NoError(err)
+	s.Require().NoError(store.Answer(s.Ctx, ask.ID, domain.AskAnswer{Text: "Keep the original scope.", By: domain.AnsweredBySlack}, s.Clock.Now()))
+	for name, body := range map[string]string{
+		"issue.md": "Original owner scope: recognizable pictures and the required integration.\n",
+		"scope-proposal.md": "Full QA proposal: clarify only the existing human summary. Keep every automated identity, human case and pending integration.\n",
+		"scope-corrections.json": `{"changes":[{"criterion_id":"AC2","field":"manual","before":"Owner checks the actual pictures","after":"Owner checks the requested recognizable pictures"}]}`,
+	} {
+		s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), name), []byte(body), 0o600))
+	}
+	return head, ask
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeUsesSelectedRunner() {
+	for _, harness := range []string{"claude", "opencode"} {
+		for _, runner := range []struct { name string; language profile.Language; folder string }{
+			{name: "nested Vitest", language: profile.LanguageNode, folder: "web"},
+			{name: "Vitest dir override", language: profile.LanguageNode, folder: "web"},
+			{name: "root Vitest", language: profile.LanguageNode},
+			{name: "Go", language: profile.LanguageGo},
+			{name: "Python", language: profile.LanguagePython},
+		} {
+			s.proofScenario(fmt.Sprintf("%s/%s", harness, runner.name), func(s *GateTestSuite) {
+				if runner.name == "Vitest dir override" { s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"dir": runner.folder} }
+				head, ask := s.scopeRunnerSetup(runner.language, runner.folder)
+				before, err := s.runs.Repos(s.Ctx, gateKey)
+				s.Require().NoError(err)
+				criteriaPath := filepath.Join(engine.RunFolder(s.base), "criteria.json")
+				original, err := os.ReadFile(criteriaPath)
+				s.Require().NoError(err)
+				proofRuns := len(s.stub.TestOuts())
+				call, stop := s.scopeNativeClient()
+				defer stop()
+				args := []string{"manual-policy-refresh", string(gateKey), "--repo", gateRepo, "--sha", head, "--reason", "Source-bound wording correction only",
+					"--owner-ask", fmt.Sprint(ask.ID), "--qa-proposal", "run/scope-proposal.md", "--corrections", "run/scope-corrections.json"}
+
+				code, output, errOut := call(harness, args...)
+
+				s.Require().Equal(cli.ExitOK, code, errOut)
+				var preview usecase.ManualPolicyRefreshResult
+				s.Require().NoError(json.Unmarshal([]byte(output), &preview))
+				s.False(preview.Applied)
+				s.Equal(fmt.Sprintf("%x", sha256.Sum256(original)), preview.BeforeHash)
+				expected := bytes.Replace(original, []byte(`"Owner checks the actual pictures"`), []byte(`"Owner checks the requested recognizable pictures"`), 1)
+				s.Equal(string(expected), preview.Criteria)
+				s.Equal(fmt.Sprintf("%x", sha256.Sum256(expected)), preview.AfterHash)
+				unchanged, err := os.ReadFile(criteriaPath)
+				s.Require().NoError(err)
+				s.Equal(original, unchanged)
+				after, err := s.runs.Repos(s.Ctx, gateKey)
+				s.Require().NoError(err)
+				s.Equal(before, after)
+				s.Require().NoError(os.WriteFile(criteriaPath, expected, 0o600))
+				code, output, errOut = call(harness, append(args, "--receipt", preview.Receipt)...)
+				s.Require().Equal(cli.ExitOK, code, errOut)
+				var applied usecase.ManualPolicyRefreshResult
+				s.Require().NoError(json.Unmarshal([]byte(output), &applied))
+				s.True(applied.Applied)
+				s.Equal(preview.Receipt, applied.Receipt)
+				after, err = s.runs.Repos(s.Ctx, gateKey)
+				s.Require().NoError(err)
+				s.Equal(before[0].RedBaseSHA, after[0].RedBaseSHA)
+				s.Equal(before[0].RedTestsSHA, after[0].RedTestsSHA)
+				s.Equal(before[0].RedTestIDs, after[0].RedTestIDs)
+				s.Equal(before[0].RedQAFiles, after[0].RedQAFiles)
+				for i, claim := range before[0].RedCriteriaTests {
+					if claim.Requirement != "manual" { s.Equal(claim, after[0].RedCriteriaTests[i]) }
+				}
+				s.Equal(proofRuns, len(s.stub.TestOuts()), "scope correction must not execute tests")
+			})
+		}
+	}
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeRejectsInvalidRunnerEvidence() {
+	for _, harness := range []string{"claude", "opencode"} {
+		for _, invalid := range []string{"malformed name", "Go grammar", "retained file", "missing working evidence", "missing index evidence", "changed evidence", "missing profile", "mixed folders", "missing source"} {
+			s.proofScenario(fmt.Sprintf("%s/%s", harness, invalid), func(s *GateTestSuite) {
+				head, ask := s.scopeRunnerSetup(profile.LanguageNode, "web")
+				criteriaPath := filepath.Join(engine.RunFolder(s.base), "criteria.json")
+				criteria, err := engine.LoadCriteria(criteriaPath)
+				s.Require().NoError(err)
+				file := filepath.Join("web", addTestFile)
+				switch invalid {
+				case "malformed name": criteria.Criteria[0].Tests[0].JUnitName = "tests/add_test.stub >  > TestAdd"
+				case "Go grammar": criteria.Criteria[0].Tests[0].JUnitName = "acme.add.TestAdd"
+				case "retained file": criteria.Criteria[2].Tests[0].JUnitName = "unrelated/old_test.stub > arithmetic > TestOld"
+				case "missing working evidence": s.Require().NoError(os.Remove(filepath.Join(s.checkout, file)))
+				case "missing index evidence": s.git(s.checkout, "update-index", "--force-remove", "--", file)
+				case "changed evidence": s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, file), []byte("changed assertion\n"), 0o644))
+				case "missing profile":
+					s.Require().NoError(os.Remove(filepath.Join(s.checkout, "web/package.json")))
+					s.Require().NoError(os.Remove(filepath.Join(s.checkout, "go.mod")))
+				case "mixed folders":
+					body, err := json.Marshal(engine.QATests{Files: []string{file, oldTestFile}, SupplementaryFiles: []string{filepath.ToSlash(filepath.Join("web", oldTestFile))}})
+					s.Require().NoError(err)
+					s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), body, 0o600))
+				case "missing source": ask.ID = 9999
+				}
+				s.writeCriteria(criteria)
+				before, err := s.runs.Repos(s.Ctx, gateKey)
+				s.Require().NoError(err)
+				call, stop := s.scopeNativeClient()
+				defer stop()
+
+				code, _, errOut := call(harness, "manual-policy-refresh", string(gateKey), "--repo", gateRepo, "--sha", head, "--reason", "Scope correction cannot waive evidence",
+					"--owner-ask", fmt.Sprint(ask.ID), "--qa-proposal", "run/scope-proposal.md", "--corrections", "run/scope-corrections.json")
+
+				s.Equal(cli.ExitError, code, errOut)
+				switch invalid {
+				case "malformed name", "Go grammar": s.Contains(errOut, `not "file > suite > test"`)
+				case "retained file": s.Contains(errOut, "JUnit file does not match")
+				case "mixed folders": s.Contains(errOut, "2 test folders")
+				case "missing working evidence", "missing index evidence", "changed evidence": s.Contains(errOut, "scope evidence")
+				}
+				after, err := s.runs.Repos(s.Ctx, gateKey)
+				s.Require().NoError(err)
+				s.Equal(before, after)
+			})
+		}
+	}
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeRejectsStaleRunnerSource() {
+	for _, harness := range []string{"claude", "opencode"} {
+		for _, changed := range []string{"issue", "proposal", "corrections", "HEAD", "working evidence"} {
+			s.proofScenario(fmt.Sprintf("%s/%s", harness, changed), func(s *GateTestSuite) {
+				head, ask := s.scopeRunnerSetup(profile.LanguageNode, "web")
+				call, stop := s.scopeNativeClient()
+				defer stop()
+				args := []string{"manual-policy-refresh", string(gateKey), "--repo", gateRepo, "--sha", head, "--reason", "Source-bound wording correction only",
+					"--owner-ask", fmt.Sprint(ask.ID), "--qa-proposal", "run/scope-proposal.md", "--corrections", "run/scope-corrections.json"}
+				code, body, errOut := call(harness, args...)
+				s.Require().Equal(cli.ExitOK, code, errOut)
+				var preview usecase.ManualPolicyRefreshResult
+				s.Require().NoError(json.Unmarshal([]byte(body), &preview))
+				s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "criteria.json"), []byte(preview.Criteria), 0o600))
+				switch changed {
+				case "issue", "proposal", "corrections":
+					name := "issue.md"
+					if changed == "proposal" { name = "scope-proposal.md" }
+					if changed == "corrections" { name = "scope-corrections.json" }
+					path := filepath.Join(engine.RunFolder(s.base), name)
+					body, err := os.ReadFile(path)
+					s.Require().NoError(err)
+					s.Require().NoError(os.WriteFile(path, append(body, '\n'), 0o600))
+				case "HEAD": s.commit("later product revision", map[string]string{"src/later.txt": "later\n"})
+				case "working evidence": s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "web", addTestFile), []byte("changed assertion\n"), 0o644))
+				}
+				before, err := s.runs.Repos(s.Ctx, gateKey)
+				s.Require().NoError(err)
+
+				code, _, errOut = call(harness, append(args, "--receipt", preview.Receipt)...)
+
+				s.Equal(cli.ExitError, code, errOut)
+				after, err := s.runs.Repos(s.Ctx, gateKey)
+				s.Require().NoError(err)
+				s.Equal(before, after)
+			})
+		}
+	}
+}
+
 func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeApplyKeepsAutomatedProofAndPendingClass() {
 	for _, harness := range []string{"claude", "opencode"} {
 		s.proofScenario(harness, func(s *GateTestSuite) {
@@ -2019,6 +2228,93 @@ func (s *GateTestSuite) TestGate_TestsPassInBothRunsAtTheHead() {
 
 	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckTestsPass).Status, checkOf(verdict, gate.CheckTestsPass).Detail)
 	s.Subset(s.stub.TestOuts(), []string{"head", "head-again"})
+}
+
+type stabilityProfileTool struct {
+	*tests.StubProfile
+	files []string
+	mode string
+	fullRuns []string
+}
+
+func (p *stabilityProfileTool) Tests(ctx context.Context, d profile.Dirs) (profile.TestRun, error) {
+	p.fullRuns = append(p.fullRuns, filepath.Base(d.Out))
+	return p.StubProfile.Tests(ctx, d)
+}
+
+func (p *stabilityProfileTool) StabilityTests(ctx context.Context, d profile.Dirs, files []string) (profile.TestRun, error) {
+	p.files = append([]string(nil), files...)
+	run, err := p.StubProfile.Tests(ctx, d)
+	if err != nil || p.mode == "pass" {
+		return run, err
+	}
+	body := `<testsuites><testsuite><testcase classname="acme.core" name="TestOld"/></testsuite></testsuites>`
+	if p.mode == "flaky" {
+		body = `<testsuites><testsuite><testcase classname="acme.add" name="TestAdd"><failure message="assert false"/></testcase><testcase classname="acme.add" name="TestAddRejectsNegative"/></testsuite></testsuites>`
+	}
+	if err := os.WriteFile(run.JUnit, []byte(body), 0o644); err != nil {
+		return profile.TestRun{}, fmt.Errorf("cannot write external runner report: %w", err)
+	}
+	return run, nil
+}
+
+func (s *GateTestSuite) TestPythonStabilityGateThroughBothHarnessCLIs() {
+	head := s.provenRed(nil)
+	p := &stabilityProfileTool{StubProfile: s.stub}
+	s.uc = usecase.NewGate(usecase.GateData{
+		Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
+		Checker: gate.New(gate.Data{Timeout: gateTimeout, Detect: func(dir string, overrides map[string]string) (gate.Detected, error) {
+			det, err := s.stub.Detect(dir, overrides)
+			det.Language, det.Profile = profile.LanguagePython, p
+			return det, err
+		}}),
+	})
+	mux := socket.NewMux()
+	mux.Register(socket.VerbGate, socket.NewGateHandler(s.uc))
+	path := filepath.Join(s.root, "stability.sock")
+	server, err := socket.NewServer(path, mux)
+	s.Require().NoError(err)
+	ctx, cancel := context.WithCancel(s.Ctx)
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(ctx) }()
+	defer func() { cancel(); s.Require().NoError(<-done) }()
+	for _, harness := range []string{"claude", "opencode"} {
+		for _, mode := range []string{"pass", "missing", "flaky", "custom"} {
+			s.Run(fmt.Sprintf("%s %s", harness, mode), func() {
+				p.mode, p.files, p.fullRuns = mode, nil, nil
+				s.registry.Projects[0].Repos[0].ProfileOverrides = nil
+				if mode == "custom" {
+					s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"test": "owner full suite"}
+				}
+				var out, errOut bytes.Buffer
+				code := cli.Run([]string{"gate", string(gateKey), "--repo", gateRepo, "--sha", head}, cli.Env{
+					Getenv: func(name string) string {
+						if name == "AUTOPILOT_SOCKET" { return path }
+						if name == "AUTOPILOT_HARNESS" { return harness }
+						return ""
+					}, Getwd: func() (string, error) { return s.root, nil },
+				}, &out, &errOut)
+				if mode == "custom" {
+					s.Empty(p.files)
+					s.Equal([]string{"head", "head-again"}, p.fullRuns)
+				} else {
+					s.Equal([]string{addTestFile}, p.files)
+					s.Equal([]string{"head"}, p.fullRuns)
+				}
+				if mode == "missing" {
+					s.Equal(cli.ExitError, code, out.String())
+					s.Contains(out.String(), "stability repeat:")
+				} else if mode == "flaky" {
+					s.Equal(cli.ExitError, code, out.String())
+					s.Contains(out.String(), "flaky: acme.add.TestAdd")
+				} else {
+					s.Equal(cli.ExitOK, code, errOut.String())
+					s.Contains(out.String(), "gate PASS")
+					if mode == "pass" { s.Contains(out.String(), "fresh criterion-file stability repeat:") }
+				}
+			})
+		}
+	}
 }
 
 func (s *GateTestSuite) TestGate_ErroringTestFails() {

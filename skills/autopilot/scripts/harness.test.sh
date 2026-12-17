@@ -92,6 +92,7 @@ SH
 chmod +x "$work/bin/opencode"
 export FAKE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan
 [ "$(OPENCODE_SESSION_ID=ses_caller OPENCODE_PASSWORD=private bash "$here/provider.sh")" = google-ai-plan ]
+[ "$(OPENCODE_SESSION_ID=ses_caller OPENCODE_PASSWORD=private bash "$here/provider.sh" --model)" = google-ai-plan/m#high ]
 [ "$(FAKE_SESSION_PROVIDER=openai OPENCODE_SESSION_ID=ses_caller bash "$here/provider.sh")" = openai ]
 [ "$(FAKE_NO_SERVICE=1 OPENCODE_SESSION_ID=ses_caller bash "$here/provider.sh")" = google-ai-plan ]
 if bash "$here/provider.sh" >/dev/null 2>&1; then echo 'a caller without a session was given a provider' >&2; exit 1; fi
@@ -101,12 +102,15 @@ if FAKE_SESSION_PROVIDER="x'y" OPENCODE_SESSION_ID=ses_caller bash "$here/provid
   echo 'a provider with quotes was printed' >&2; exit 1
 fi
 # --record: a failed detection keeps the previous record; a detection replaces it, with no temp file left
-rec="$work/record/provider"; mkdir -p "$work/record"; echo google-ai-plan > "$rec"
-if bash "$here/provider.sh" --record "$rec" >/dev/null 2>&1; then echo 'a failed detection wrote the record' >&2; exit 1; fi
+rec="$work/record/provider"; mrec="$work/record/model"; srec="$work/record/control-session"; mkdir -p "$work/record"; echo google-ai-plan > "$rec"
+if bash "$here/provider.sh" --record "$rec" --record-model "$mrec" >/dev/null 2>&1; then echo 'a failed detection wrote the record' >&2; exit 1; fi
 [ "$(cat "$rec")" = google-ai-plan ] || { echo "a failed detection changed the record: $(cat "$rec")" >&2; exit 1; }
-FAKE_SESSION_PROVIDER=openai OPENCODE_SESSION_ID=ses_caller bash "$here/provider.sh" --record "$rec"
+[ ! -e "$mrec" ] || { echo 'a failed detection wrote the model record' >&2; exit 1; }
+FAKE_SESSION_PROVIDER=openai OPENCODE_SESSION_ID=ses_caller bash "$here/provider.sh" --record "$rec" --record-model "$mrec" --record-session "$srec"
 [ "$(cat "$rec")" = openai ] || { echo "the detection did not replace the record" >&2; exit 1; }
-[ "$(ls "$work/record")" = provider ] || { echo "the record write left a temp file" >&2; exit 1; }
+[ "$(cat "$mrec")" = openai/m#high ] || { echo "the detection did not write the model record: $(cat "$mrec")" >&2; exit 1; }
+[ "$(cat "$srec")" = ses_caller ] || { echo "the detection did not write the session record: $(cat "$srec")" >&2; exit 1; }
+[ "$(ls -1 "$work/record" | wc -l | tr -d ' ')" = 3 ] || { echo "the record write left a temp file" >&2; exit 1; }
 echo 'caller provider detection: PASS'
 # a session with no stored model: its agent's model, else the config's default model, read at its location
 nomodel() { rm -f "$work/agent-reads" "$work/agent-late"; FAKE_SESSION_PROVIDER= OPENCODE_SESSION_ID=ses_caller \
@@ -151,6 +155,7 @@ case "$cmd" in
     else echo '{"result":{"tree":{"workspaces":[]}}}'; fi ;;
   'cat '*'/.workspace/autopilot/harness'*) echo "$FAKE_BOX_HARNESS" ;;
   'cat '*'/.workspace/autopilot/provider'*) if [ -n "${FAKE_BOX_PROVIDER+set}" ]; then echo "$FAKE_BOX_PROVIDER"; else echo missing; fi ;;
+  'cat '*'/.workspace/autopilot/model'*) if [ -n "${FAKE_BOX_MODEL+set}" ]; then echo "$FAKE_BOX_MODEL"; else echo missing; fi ;;
   'bash -s -- '*) bash -c "$cmd" ;;
   'tar -C '*)
     mkdir -p "$FAKE_AUTOPILOT_TEST/payload"
@@ -233,21 +238,23 @@ echo 'the other harness switches: PASS'
 
 if (cd "$work/ws" && bash "$here/remote.sh" --harness vim) >/dev/null 2>&1; then fail 'an unknown harness was accepted'; fi
 
-# the box takes the provider of an OpenCode caller; a new provider is a switch, the same one a sync
+# the box takes the provider and model of an OpenCode caller; a new provider or model is a switch, the same one a sync
 export FAKE_BOX_HARNESS=opencode
 OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan run_remote
-case "$(box_args)" in "switch example "*" opencode old-main google-ai-plan ") ;; *) fail "a Google caller did not switch an OpenAI box: $(box_args)" ;; esac
-FAKE_BOX_PROVIDER=google-ai-plan OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan run_remote
-case "$(box_args)" in "sync example "*" opencode old-main google-ai-plan ") ;; *) fail "the same provider is not a sync: $(box_args)" ;; esac
-FAKE_BOX_PROVIDER=google-ai-plan OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=openai run_remote
-case "$(box_args)" in "switch example "*" opencode old-main openai ") ;; *) fail "an OpenAI caller did not switch a Google box: $(box_args)" ;; esac
-OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=openai run_remote
-case "$(box_args)" in "sync example "*" opencode old-main openai ") ;; *) fail "an OpenAI caller switched a box from before the provider record: $(box_args)" ;; esac
-FAKE_BOX_PROVIDER=google-ai-plan run_remote
-case "$(box_args)" in "sync example "*" opencode old-main '' ") ;; *) fail "a caller outside OpenCode changed the provider of the box: $(box_args)" ;; esac
+case "$(box_args)" in "switch example "*" opencode old-main google-ai-plan google-ai-plan/m#high ") ;; *) fail "a Google caller did not switch an OpenAI box: $(box_args)" ;; esac
+FAKE_BOX_PROVIDER=google-ai-plan FAKE_BOX_MODEL=google-ai-plan/m#high OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan run_remote
+case "$(box_args)" in "sync example "*" opencode old-main google-ai-plan google-ai-plan/m#high ") ;; *) fail "the same provider and model is not a sync: $(box_args)" ;; esac
+FAKE_BOX_PROVIDER=google-ai-plan FAKE_BOX_MODEL=google-ai-plan/other#high OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan run_remote
+case "$(box_args)" in "switch example "*" opencode old-main google-ai-plan google-ai-plan/m#high ") ;; *) fail "a new model on the same provider did not switch: $(box_args)" ;; esac
+FAKE_BOX_PROVIDER=google-ai-plan FAKE_BOX_MODEL=google-ai-plan/m#high OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=openai run_remote
+case "$(box_args)" in "switch example "*" opencode old-main openai openai/m#high ") ;; *) fail "an OpenAI caller did not switch a Google box: $(box_args)" ;; esac
+FAKE_BOX_MODEL=openai/m#high OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=openai run_remote
+case "$(box_args)" in "sync example "*" opencode old-main openai openai/m#high ") ;; *) fail "an OpenAI caller switched a box with the same model: $(box_args)" ;; esac
+FAKE_BOX_PROVIDER=google-ai-plan FAKE_BOX_MODEL=google-ai-plan/m#high run_remote
+case "$(box_args)" in "sync example "*" opencode old-main '' '' ") ;; *) fail "a caller outside OpenCode changed the provider of the box: $(box_args)" ;; esac
 FAKE_BOX_PROVIDER= OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=openai run_remote
-case "$(box_args)" in "switch example "*" opencode old-main openai ") ;; *) fail "an empty box record was read as openai: $(box_args)" ;; esac
+case "$(box_args)" in "switch example "*" opencode old-main openai openai/m#high ") ;; *) fail "an empty box record was read as openai: $(box_args)" ;; esac
 FAKE_BOX_PROVIDER=google-ai-plan OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER= FAKE_AGENT_PROVIDER=openai run_remote
-case "$(box_args)" in "switch example "*" opencode old-main openai ") ;; *) fail "an OpenAI caller with no stored model did not switch a Google box: $(box_args)" ;; esac
+case "$(box_args)" in "switch example "*" opencode old-main openai openai/m ") ;; *) fail "an OpenAI caller with no stored model did not switch a Google box: $(box_args)" ;; esac
 if (cd "$work/ws" && OPENCODE_SESSION_ID=ses_other bash "$here/remote.sh") >/dev/null 2>&1; then fail 'an OpenCode caller whose provider is unknown went on'; fi
-echo 'the box takes the provider of an OpenCode caller: PASS'
+echo 'the box takes the provider and model of an OpenCode caller: PASS'

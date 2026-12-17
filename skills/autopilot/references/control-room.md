@@ -58,12 +58,12 @@ First do *Find the local data* in `SKILL.md`. It gives `<workspace>`, `<settings
    after it. A run cannot start when the workspace has no `auto main` session.
    Detect the caller first: `bash <this-skill-dir>/scripts/harness.sh`. Keep its result
    (`claude` or `opencode`) as `<harness>` for the supervisor. A detection error stops startup.
-   With `opencode`, detect the caller's provider too, and record it for the runs:
-   `bash <this-skill-dir>/scripts/provider.sh --record "<settings>/provider"`. It reads the provider of the model the
+   With `opencode`, detect the caller's provider and model too, and record them for the runs:
+   `bash <this-skill-dir>/scripts/provider.sh --record "<settings>/provider" --record-model "<settings>/model" --record-session "<settings>/control-session"`. It reads the model the
    session runs on: its stored model, else its agent's model, else the config's default model (an OpenAI control
-   room of `autopilot opencode` stores no model). It writes the record only
-   after the detection succeeded; never redirect its output into the record. With `claude`, remove
-   `<settings>/provider`. A detection error stops startup and keeps the previous record. Step 7 refuses
+   room of `autopilot opencode` stores no model). It writes the records only
+   after the detection succeeded; never redirect its output into the records. With `claude`, remove
+   `<settings>/provider`, `<settings>/model` and `<settings>/control-session`. A detection error stops startup and keeps the previous records. Step 7 refuses
    an empty record and a provider that has no models; the service never reads an empty record as OpenAI.
 5. **Build the binary when it is missing or old.** Read the key `service.source_dir` from
    `<settings>/config.yaml`: the service source, which is the folder `service/` of this

@@ -37,6 +37,8 @@ type Run struct {
 	// Provider is the OpenCode provider whose per-role models the run uses, kept from its first OpenCode start;
 	// empty before that and in Claude Code.
 	Provider      string
+	// Model is the OpenCode session model (provider/model#variant) of the run, kept from its first OpenCode start.
+	Model         string
 	WorktreeBase  string
 	Phase         Phase
 	PreviousPhase Phase

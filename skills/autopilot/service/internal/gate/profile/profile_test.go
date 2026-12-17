@@ -381,6 +381,77 @@ func TestCountTests_VitestRunsWithoutCoverage(t *testing.T) {
 	assert.Empty(t, run.Coverage)
 }
 
+func TestPythonTestsUseParallelWorkersAndCountWithoutCoverage(t *testing.T) {
+	for _, count := range []bool{false, true} {
+		t.Run(fmt.Sprintf("count=%t", count), func(t *testing.T) {
+			repo := repoWith(t, "pyproject.toml")
+			fakePath(t, map[string]string{"uv": `printf '%s\n' "$*"; for a in "$@"; do case "$a" in --junitxml=*) printf '<testsuites/>' > "${a#*=}";; esac; done`})
+			p, err := profile.Detect(repo, nil)
+			require.NoError(t, err)
+			d := dirs(t, repo)
+			if count {
+				_, err = p.CountTests(context.Background(), d)
+			} else {
+				_, err = p.Tests(context.Background(), d)
+			}
+			require.NoError(t, err)
+			body, err := os.ReadFile(filepath.Join(d.Out, "test.log"))
+			require.NoError(t, err)
+			assert.Contains(t, string(body), "--with pytest-xdist==3.8.0")
+			assert.Contains(t, string(body), "pytest -n 4")
+			if count {
+				assert.NotContains(t, string(body), "--cov")
+				assert.NotContains(t, string(body), "pytest-cov")
+			} else {
+				assert.Contains(t, string(body), "--cov=.")
+				assert.Contains(t, string(body), "--cov-report=xml:")
+			}
+		})
+	}
+}
+
+func TestPythonStabilityRepeatsCriterionFilesWithoutCoverage(t *testing.T) {
+	for _, selection := range []string{"criterion files", "empty", "helper only", "missing", "custom command"} {
+		t.Run(selection, func(t *testing.T) {
+			repo := repoWith(t, "pyproject.toml", "tests/test_quote's case.py", "tests/conftest.py")
+			fakePath(t, map[string]string{"uv": `printf '%s\n' "$@"; for a in "$@"; do case "$a" in --junitxml=*) printf '<testsuites/>' > "${a#*=}";; esac; done`})
+			var overrides map[string]string
+			if selection == "custom command" {
+				overrides = map[string]string{"test": "printf 'custom suite'; printf '<testsuites/>' > {junit}"}
+			}
+			p, err := profile.Detect(repo, overrides)
+			require.NoError(t, err)
+			files := []string{"tests/test_quote's case.py", "tests/conftest.py", "tests/test_quote's case.py"}
+			switch selection {
+			case "empty":
+				files = nil
+			case "helper only":
+				files = []string{"tests/conftest.py"}
+			case "missing":
+				files = []string{"tests/missing.py"}
+			}
+			d := dirs(t, repo)
+
+			run, err := p.StabilityTests(context.Background(), d, files)
+
+			require.NoError(t, err)
+			body, err := os.ReadFile(filepath.Join(d.Out, "test.log"))
+			require.NoError(t, err)
+			assert.Empty(t, run.Coverage)
+			assert.NotContains(t, string(body), "--cov")
+			if selection == "criterion files" {
+				assert.Equal(t, 1, strings.Count(string(body), "./tests/test_quote's case.py\n"))
+				assert.NotContains(t, string(body), "conftest.py")
+			} else if selection == "custom command" {
+				assert.Equal(t, "custom suite", string(body))
+			} else {
+				assert.NotContains(t, string(body), "./tests/")
+				assert.Contains(t, string(body), "pytest\n-n\n4\n")
+			}
+		})
+	}
+}
+
 func TestCountTests_ATestOverrideCountsWithTheOwnersCommand(t *testing.T) {
 	repo := t.TempDir()
 	writeFile(t, filepath.Join(repo, "package.json"), `{"devDependencies":{"vitest":"5.1.0"}}`)

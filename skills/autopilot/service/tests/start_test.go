@@ -1117,6 +1117,34 @@ func (s *StartRunTestSuite) TestRevive_KeepsTheProviderOfTheRunWhenTheControlRoo
 	}
 }
 
+func (s *StartRunTestSuite) TestStart_KeepsControlRoomsExplicitModelAndPreservesItOnRevive() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+	s.writeFake("tree.json", treeServerLive)
+	controlModel := "google-ai-plan/gemini-4-hydrogen#high"
+	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
+		d.ControlModel = func() (string, error) { return controlModel, nil }
+		d.SignedIn = func(context.Context, string) error { return nil }
+	})
+
+	s.Require().NoError(s.start())
+
+	news := s.callsOf("session", "new")
+	s.Require().Len(news, 1)
+	allowAll := `OPENCODE_CONFIG_CONTENT='\''{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'\''`
+	s.Equal(`zsh -lic 'AUTOPILOT_HARNESS=opencode `+allowAll+` autopilot opencode --provider google-ai-plan --model '\''google-ai-plan/gemini-4-hydrogen#high'\'' --prompt '\''/autopilot run ACM-7'\'''`, news[0][len(news[0])-1])
+	s.Equal("google-ai-plan/gemini-4-hydrogen#high", s.stored().Model)
+
+	controlModel = "google-ai-plan/gemini-4-neon#high"
+	s.writeFake("tree.json", strings.Replace(treeServerLive, `"id":"sess-1"`, `"id":"sess-2"`, 1))
+	revived, err := s.revive()
+	s.Require().NoError(err)
+	s.True(revived)
+	news = s.callsOf("session", "new")
+	s.Require().Len(news, 2)
+	s.Equal(`zsh -lic 'AUTOPILOT_HARNESS=opencode `+allowAll+` autopilot opencode --provider google-ai-plan --model '\''google-ai-plan/gemini-4-hydrogen#high'\'' --prompt '\''/autopilot run ACM-7'\'''`, news[1][len(news[1])-1])
+}
+
 func (s *StartRunTestSuite) TestRevive_OpenCodeRunFromBeforeTheProviderRecordKeepsTheOwnersConfig() {
 	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
 	s.writeFake("tree.json", treeServerLive)

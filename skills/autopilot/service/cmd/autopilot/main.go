@@ -95,6 +95,10 @@ func checkConfig(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return exitError
 	}
+	if _, err := controlModel(*settingsDir); err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitError
+	}
 	fmt.Fprintln(stdout, "OK")
 	return exitOK
 }

@@ -187,6 +187,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		NewID:            uuid.NewString,
 		OpenCodeSession:  transcript.OpenCodeSession,
 		ControlProvider:  func() (string, error) { return controlProvider(settingsDir) },
+		ControlModel:     func() (string, error) { return controlModel(settingsDir) },
 		SignedIn:         opencode.SignedIn,
 	})
 	defer func() {

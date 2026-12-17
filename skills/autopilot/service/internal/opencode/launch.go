@@ -76,6 +76,8 @@ type Launcher struct {
 	SignedIn func(ctx context.Context, provider string) error
 	// Providers reads the per-role model table.
 	Providers func() (Providers, error)
+	// OnSession runs with the created or opened session id before Exec takes over.
+	OnSession func(sessionID string)
 }
 
 // Launch runs the pane until the terminal takes over; it stops the server when it fails before that.
@@ -123,6 +125,9 @@ func (l Launcher) Launch(ctx context.Context, d LaunchData) error {
 		server.Stop()
 		return err
 	}
+	if l.OnSession != nil {
+		l.OnSession(session)
+	}
 	argv := []string{"opencode", "--server", server.URL, "--auto", "--session", session}
 	if err := l.Exec(argv, env, server.Lease); err != nil {
 		server.Stop()
@@ -163,7 +168,7 @@ func (l Launcher) withProvider(ctx context.Context, d *LaunchData) ([]string, bo
 		}
 		env = append(env, e)
 	}
-	overlay, err := models.overlay(base)
+	overlay, err := models.overlay(base, d.Model)
 	if err != nil {
 		return nil, false, err
 	}
@@ -400,20 +405,20 @@ func (c client) hasAgent(ctx context.Context, agent string) (bool, error) {
 	return reply.Data.ID == agent, nil
 }
 
-type model struct {
+type Model struct {
 	ProviderID string `json:"providerID"`
 	ID         string `json:"id"`
 	Variant    string `json:"variant,omitempty"`
 }
 
-// parseModel reads provider/model#variant; the model id can hold a slash, the provider cannot.
-func parseModel(s string) (model, error) {
+// ParseModel reads provider/model#variant; the model id can hold a slash, the provider cannot.
+func ParseModel(s string) (Model, error) {
 	name, variant, _ := strings.Cut(s, "#")
 	provider, id, ok := strings.Cut(name, "/")
 	if !ok || provider == "" || id == "" {
-		return model{}, fmt.Errorf("model %q is not provider/model#variant", s)
+		return Model{}, fmt.Errorf("model %q is not provider/model#variant", s)
 	}
-	return model{ProviderID: provider, ID: id, Variant: variant}, nil
+	return Model{ProviderID: provider, ID: id, Variant: variant}, nil
 }
 
 func (c client) create(ctx context.Context, agent, modelName string) (string, error) {
@@ -422,11 +427,11 @@ func (c client) create(ctx context.Context, agent, modelName string) (string, er
 	}
 	body := struct {
 		Agent    string   `json:"agent"`
-		Model    *model   `json:"model,omitempty"`
+		Model    *Model   `json:"model,omitempty"`
 		Location location `json:"location"`
 	}{Agent: agent, Location: location{Directory: c.dir}}
 	if modelName != "" {
-		m, err := parseModel(modelName)
+		m, err := ParseModel(modelName)
 		if err != nil {
 			return "", err
 		}

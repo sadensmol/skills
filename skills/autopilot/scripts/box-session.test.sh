@@ -146,8 +146,13 @@ provider_switches broken google-ai-plan || fail "a broken record did not switch"
 [ "$(signin_provider openai openai)" = openai ] || fail "openai record: not the config default"
 [ "$(signin_provider openai google-ai-plan)" = google-ai-plan ] || fail "Google record: not Google"
 [ -z "$(signin_provider "" "")" ] || fail "no default and no record gave a provider"
-# the control room line refuses an invalid provider
+# the control room line refuses an invalid provider or model, and quotes a model with #
 if control_room_line "x'; touch pwned; '" >/dev/null 2>&1; then fail "control_room_line took an invalid provider"; fi
+if control_room_line google-ai-plan "bad model" >/dev/null 2>&1; then fail "control_room_line took an invalid model"; fi
+case "$(control_room_line google-ai-plan "google-ai-plan/gemini-4-hydrogen#high")" in
+  *"--provider google-ai-plan --model 'google-ai-plan/gemini-4-hydrogen#high' --prompt /autopilot") ;;
+  *) fail "control_room_line did not include model: $(control_room_line google-ai-plan "google-ai-plan/gemini-4-hydrogen#high")" ;;
+esac
 
 # the helpers are called where the box needs them (the call lines, not only the helpers)
 grep -q '^if \[ "$harness" = opencode \]; then ensure_opencode; fi$' "$here/box-session.sh" || fail "ensure_opencode is not called"

@@ -66,9 +66,10 @@ if [ -f "$remote_file" ]; then
   if [ -z "$harness" ] && [ "$(yaml_value harness)" = opencode ]; then harness=opencode; fi
 fi
 [ -n "$harness" ] || harness="$(bash "$here/harness.sh")" || exit 1
-provider=""
+provider="" model=""
 if [ "$harness" = opencode ] && [ -n "${OPENCODE_SESSION_ID:-}" ]; then
   provider="$(bash "$here/provider.sh")" || exit 1
+  model="$(bash "$here/provider.sh" --model)" || exit 1
 fi
 agent_home="$HOME/.claude" skills_source="$HOME/.claude/skills"
 if [ "$harness" = opencode ]; then
@@ -359,23 +360,28 @@ main_id="$(box_session_id "auto main")"
 # empty record is a failed detection: a caller with a provider replaces it, and box-session.sh refuses it otherwise.
 box_provider="$(B "cat '$dest/.workspace/autopilot/provider' 2>/dev/null || echo missing")"
 case "$box_provider" in missing) box_provider=openai ;; "") box_provider=broken ;; esac
+box_model="$(B "cat '$dest/.workspace/autopilot/model' 2>/dev/null || echo missing")"
+case "$box_model" in missing) box_model="" ;; "") box_model=broken ;; esac
 same_provider=1
 [ "$harness" != opencode ] || [ -z "$provider" ] || [ "$box_provider" = "$provider" ] || same_provider=0
+same_model=1
+[ "$harness" != opencode ] || [ -z "$model" ] || [ "$box_model" = "$model" ] || same_model=0
 if [ -z "$main_id" ]; then
   mode=main name="auto main"
-elif [ "$(B "cat '$dest/.workspace/autopilot/harness' 2>/dev/null || echo claude")" = "$harness" ] && [ "$same_provider" = 1 ]; then
+elif [ "$(B "cat '$dest/.workspace/autopilot/harness' 2>/dev/null || echo claude")" = "$harness" ] && [ "$same_provider" = 1 ] && [ "$same_model" = 1 ]; then
   mode=sync name="autopilot sync"
 else
   mode=switch name="autopilot switch"
-  echo "   auto main moves to $harness${provider:+ on $provider}"
+  dest_label="${model:-$provider}"
+  echo "   auto main moves to $harness${dest_label:+ on $dest_label}"
 fi
 token="$(openssl rand -hex 8)"  # pragma: allowlist secret
 b64="$(base64 < "$here/box-session.sh" | tr -d '\n')"
 echo "== box session \"$name\": the owner answers its prompts (disk passphrase, sign-ins) there"
 # shellcheck disable=SC2016
-rid="$(B "bash -s -- $(printf '%q ' "$b64" "$ws" "$name" "$mode" "$token" "$size" "$harness" "$main_id" "$provider")" <<'EOS' | jq -r '.result.id'
-b64="$1" ws="$2" name="$3" mode="$4" token="$5" size="${6:-}" harness="$7" old_main="${8:-}" provider="${9:-}"
-cmd="bash -c \"\$(printf %s $b64 | base64 -d)\" box-session $(printf '%q ' "$mode" "$ws" "$token" "$size" "$harness" "$old_main" "$provider")"
+rid="$(B "bash -s -- $(printf '%q ' "$b64" "$ws" "$name" "$mode" "$token" "$size" "$harness" "$main_id" "$provider" "$model")" <<'EOS' | jq -r '.result.id'
+b64="$1" ws="$2" name="$3" mode="$4" token="$5" size="${6:-}" harness="$7" old_main="${8:-}" provider="${9:-}" model="${10:-}"
+cmd="bash -c \"\$(printf %s $b64 | base64 -d)\" box-session $(printf '%q ' "$mode" "$ws" "$token" "$size" "$harness" "$old_main" "$provider" "$model")"
 "$HOME/.local/bin/agtermctl" session new --workspace-name "$ws" --create-workspace --cwd "$HOME" --name "$name" \
   --no-select --json --command "zsh -lc $(printf %q "$cmd")"
 EOS

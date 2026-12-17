@@ -296,7 +296,7 @@ Both must pass without skips, with identical testcase identity multisets, includ
 It archives both JUnit hashes, the reports, native provenance, ownership, revisions, and a service-issued receipt.
 The checkpoint cannot replace an ordinary proof, refresh onto another revision, or switch proof modes.
 Use the explicit generation lifecycle below when a completed normal full review rejects an accepted fixture migration.
-The normal exact-HEAD gate still runs, including its two head suites, counts, coverage, and mutation checks.
+The normal exact-HEAD gate still runs, including its two full head suites, counts, coverage, and mutation checks.
 Its `red-green` result explicitly names fixture acceptance and claims no assertion-red proof.
 Changed files, ownership, criteria, report bytes, native completion evidence, or testcase identities invalidate acceptance.
 Keep the normal final review, PR, owner approval, and actual default-branch merge obligations.
@@ -537,12 +537,12 @@ line per red re-proof. The checks:
 
 | Check | Passes when |
 |---|---|
-| `tests-pass` | every test passes on the head in two fresh runs of the test command (Go runs with `-count=1`, so no result comes from the cache). A test that fails only in the second run is flaky: the detail is `flaky: <test ids> failed in one of two runs`. Fix the race in the test or the code; never retry the gate to get past it |
+| `tests-pass` | every test passes in a full fresh head suite. Default Python uses four pytest-xdist workers with merged coverage, then repeats criterion test files without coverage; every automated criterion must pass again. Empty selections fall back to the full suite. Fixture acceptance, custom commands, and other languages keep two full head suites. Go uses `-count=1`. A failure in the second run is flaky and fails the gate; never retry to get past it |
 | `red-green` | every test proven red now passes, and no QA test file changed against the stored proof; explicit fixture acceptance checks its separate frozen checkpoint; `n/a` for a valid all-manual checkpoint |
 | `criteria` | the table is valid and QA-owned, every red/retained reference passed, retained files match their verified baseline, manual cases remain visible, and no required integration or new proof is pending |
 | `diff-coverage` | the changed code lines are covered at least to the floor. Test files and tool config files (`*.config.*`, such as `vite.config.ts`) are no code lines |
 | `mutation` | the mutation score of the changed lines (Go, Python) or the changed files reaches the floor; `n/a` in a manual-QA repo |
-| `test-count` | the test count is not below the merge base with the default branch, and no new skip marker exists. The merge base runs without coverage, so a coverage tool that the change adds is not needed there |
+| `test-count` | the full test count is not below the merge base with the default branch, and no new skip marker exists. The merge base runs without coverage; default Python keeps four workers. No cached baseline or QA report substitutes for this run |
 
 A check is `pass`, `fail`, `n/a` (nothing to measure) or `could-not-run`.
 
