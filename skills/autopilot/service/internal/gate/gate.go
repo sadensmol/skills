@@ -279,14 +279,37 @@ func (r *gateRun) run(ctx context.Context) {
 	}
 }
 
-// againCheck runs the test command once more at the head, after the first run passed. A test that fails in this
-// second run is flaky and fails tests-pass. The other checks keep the first run.
 func (r *gateRun) againCheck(ctx context.Context, det Detected, head string, passed domain.CheckResult) domain.CheckResult {
 	dirs := profile.Dirs{Repo: head, Out: filepath.Join(r.out, "head-again")}
 	if err := os.MkdirAll(dirs.Out, 0o755); err != nil {
 		return stepResult(ctx, CheckTestsPass, fmt.Errorf("cannot create report folder: %w", err))
 	}
-	again, err := det.Profile.Tests(ctx, dirs)
+	repeat := det.Profile.Tests
+	targeted := false
+	if stability, ok := det.Profile.(interface {
+		StabilityTests(context.Context, profile.Dirs, []string) (profile.TestRun, error)
+	}); ok && det.Language == profile.LanguagePython {
+		_, fixture := fixtureCheckpoint(r.d.Red)
+		_, custom := r.d.Overrides["test"]
+		if !fixture && !custom {
+			files, err := r.qaFiles(ctx)
+			if err != nil {
+				return stepResult(ctx, CheckTestsPass, err)
+			}
+			for i, file := range files {
+				rel, err := filepath.Rel(r.testRel, file)
+				if err != nil {
+					return stepResult(ctx, CheckTestsPass, err)
+				}
+				files[i] = rel
+			}
+			targeted = len(files) > 0
+			repeat = func(ctx context.Context, d profile.Dirs) (profile.TestRun, error) {
+				return stability.StabilityTests(ctx, d, files)
+			}
+		}
+	}
+	again, err := repeat(ctx, dirs)
 	if err != nil {
 		return stepResult(ctx, CheckTestsPass, err)
 	}
@@ -300,7 +323,20 @@ func (r *gateRun) againCheck(ctx context.Context, det Detected, head string, pas
 			return domain.CheckResult{Name: CheckTestsPass, Status: domain.CheckFail, Detail: err.Error()}
 		}
 	}
-	return flakyCheck(passed, again.ExitCode, results)
+	check := flakyCheck(passed, again.ExitCode, results)
+	if check.Status != domain.CheckPass {
+		return check
+	}
+	if targeted {
+		if red := r.redGreenCheck(ctx, results); red.Status == domain.CheckFail {
+			return domain.CheckResult{Name: CheckTestsPass, Status: domain.CheckFail, Detail: fmt.Sprintf("stability repeat: %s", red.Detail)}
+		}
+		if criteria, _ := r.criteriaCheck(ctx, det.Language, results); criteria.Status != domain.CheckPass {
+			return domain.CheckResult{Name: CheckTestsPass, Status: criteria.Status, Detail: fmt.Sprintf("stability repeat: %s", criteria.Detail)}
+		}
+		check.Detail = fmt.Sprintf("%s; fresh criterion-file stability repeat: %d tests ran, none failed", passed.Detail, results.ran)
+	}
+	return check
 }
 
 // abort records err for every check left, unless the time box ended the step: Run fills those as fails.

@@ -40,12 +40,7 @@ func (a Activity) VerifyAudits(ctx context.Context, d AuditData) ([]domain.Nativ
 		if err != nil {
 			return nil, err
 		}
-		var audit domain.NativeAudit
-		if d.Run.AgentSession != "" {
-			audit, err = a.claudeAudit(ctx, nativeAuditData{run: d.Run, role: role, report: d.Reports[i], body: body, after:d.After})
-		} else {
-			audit, err = a.openCodeAudit(ctx, nativeAuditData{run: d.Run, role: role, report: d.Reports[i], body: body, after:d.After})
-		}
+		audit, err := a.nativeAudit(ctx, nativeAuditData{run: d.Run, role: role, report: d.Reports[i], body: body, after: d.After})
 		if err != nil {
 			return nil, fmt.Errorf("cannot verify native %s audit: %w", role, err)
 		}
@@ -55,6 +50,18 @@ func (a Activity) VerifyAudits(ctx context.Context, d AuditData) ([]domain.Nativ
 		return nil, errors.New("audits must come from distinct children of the same run coordinator")
 	}
 	return audits, nil
+}
+
+// nativeAudit verifies the audit in the transcripts of the run's own harness.
+func (a Activity) nativeAudit(ctx context.Context, d nativeAuditData) (domain.NativeAudit, error) {
+	switch d.run.NativeHarness() {
+	case domain.HarnessAntigravity:
+		return a.antigravityAudit(ctx, d)
+	case domain.HarnessClaude:
+		return a.claudeAudit(ctx, d)
+	default:
+		return a.openCodeAudit(ctx, d)
+	}
 }
 
 func auditBytes(path string) ([]byte, error) {

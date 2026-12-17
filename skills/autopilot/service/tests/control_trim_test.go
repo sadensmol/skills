@@ -18,7 +18,8 @@ const (
 
 type trimFixture struct {
 	*queueFixture
-	tokens int
+	tokens   int
+	agyReads int
 }
 
 // newTrimFixture is a control room whose waiter waits with no line, on this screen.
@@ -30,8 +31,12 @@ func newTrimFixture(t *testing.T, screen string) *trimFixture {
 		Sessions:        f.room,
 		Projects:        f.projects,
 		ClaudeTokens:    func(string) (int, error) { return f.tokens, nil },
-		Tick:            time.Second,
-		Now:             func() time.Time { return f.now },
+		AntigravityTokens: func(string) (int, error) {
+			f.agyReads++
+			return f.tokens, nil
+		},
+		Tick: time.Second,
+		Now:  func() time.Time { return f.now },
 	})
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -125,4 +130,12 @@ func TestControlTrim_NoWaiterMeansALineIsInWork(t *testing.T) {
 	f.queue.Trim(context.Background())
 
 	require.Empty(t, f.room.lines())
+}
+
+func TestControlTrim_AntigravityCompactsWithItsOwnSize(t *testing.T) {
+	agyIdle := "a reply\n─────────\n> \n─────────\n? for shortcuts        auto · Gemini 4 Neon · high"
+	f := newTrimFixture(t, agyIdle)
+
+	require.Equal(t, []string{"/compact"}, f.room.lines())
+	require.Positive(t, f.agyReads)
 }

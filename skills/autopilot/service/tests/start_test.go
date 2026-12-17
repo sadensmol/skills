@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/sadensmol/autopilot/internal/agterm"
+	"github.com/sadensmol/autopilot/internal/antigravity"
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/git"
@@ -170,6 +171,16 @@ const (
 
 const startOwnerID = "U-OWNER"
 
+const (
+	ensureAgy      = "/skills/skills/antigravity/scripts/ensure-agy.sh"
+	conversation1  = "0a1f5f1f-62c5-4dbe-a66e-e27c3f1f9842"
+	agyReadyScreen = "──────\n> \n──────\n? for shortcuts        auto · Gemini 4 Neon · high\n"
+	agyTrustScreen = "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n        auto · Gemini 4 Neon · high\n"
+)
+
+// pinOpenCode is the owner's record that keeps the runs on the Google provider in OpenCode.
+func pinOpenCode() (string, error) { return "opencode", nil }
+
 type StartRunTestSuite struct {
 	// openCode is the OpenCode session that the run base has.
 	openCode string
@@ -179,6 +190,8 @@ type StartRunTestSuite struct {
 	fake    string
 	// projects is the folder of the Claude Code transcripts.
 	projects string
+	// brain is the folder of the agy conversations.
+	brain   string
 	ids      int
 	slack   *FakeSlack
 	linear  *FakeLinear
@@ -232,6 +245,7 @@ func (s *StartRunTestSuite) SetupTest() {
 	s.makeRepo("web")
 	s.fake = s.T().TempDir()
 	s.projects = s.T().TempDir()
+	s.brain = s.T().TempDir()
 	s.ids = 0
 	s.writeFake("tree.json", treeRealized)
 	s.openCode = ""
@@ -316,6 +330,8 @@ func (s *StartRunTestSuite) buildStarter(change func(*usecase.RunStarterData)) *
 			return fmt.Sprintf("00000000-0000-4000-8000-%012d", s.ids)
 		},
 		OpenCodeSession: func(context.Context, string) (string, error) { return s.openCode, nil },
+		AntigravityBrain: s.brain,
+		EnsureAgy:        func() (string, error) { return ensureAgy, nil },
 	}
 	if change != nil {
 		change(&d)
@@ -537,7 +553,7 @@ func (s *StartRunTestSuite) TestStart_UnsupportedControlRoomProgramDoesNotLaunch
 
 	err := s.start()
 
-	s.Require().ErrorContains(err, "neither Claude Code nor OpenCode")
+	s.Require().ErrorContains(err, "neither Claude Code, OpenCode nor Antigravity")
 	s.Empty(s.callsOf("session", "new"))
 }
 
@@ -971,6 +987,7 @@ func (s *StartRunTestSuite) TestStart_OpenCodeRunTakesTheProviderOfTheControlRoo
 			child.writeFake("tree.json", treeServerLive)
 			var signedIn []string
 			child.starter = child.newStarterWith(func(d *usecase.RunStarterData) {
+				d.GoogleHarness = pinOpenCode
 				d.ControlProvider = func() (string, error) { return c.control, nil }
 				d.SignedIn = func(_ context.Context, provider string) error {
 					signedIn = append(signedIn, provider)
@@ -1008,6 +1025,7 @@ func (s *StartRunTestSuite) TestStart_GoogleRunWithoutTheSignInIsStuckAndStartsN
 	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
 	s.writeFake("tree.json", treeServerLive)
 	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.GoogleHarness = pinOpenCode
 		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
 		d.SignedIn = func(context.Context, string) error {
 			return errors.New("OpenCode is not signed in to google-ai-plan here")
@@ -1039,6 +1057,7 @@ func (s *StartRunTestSuite) TestStart_GoogleRunWithoutTheModelTableStartsNoSessi
 	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
 	s.writeFake("tree.json", treeServerLive)
 	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.GoogleHarness = pinOpenCode
 		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
 		d.SignedIn = func(context.Context, string) error { return nil }
 		d.Providers = func() (opencode.Providers, error) { return nil, errors.New("the per-role model table is missing") }
@@ -1097,6 +1116,7 @@ func (s *StartRunTestSuite) TestRevive_KeepsTheProviderOfTheRunWhenTheControlRoo
 			child.writeFake("tree.json", treeServerLive)
 			control := c.first
 			child.starter = child.newStarterWith(func(d *usecase.RunStarterData) {
+				d.GoogleHarness = pinOpenCode
 				d.ControlProvider = func() (string, error) { return control, nil }
 				d.SignedIn = func(context.Context, string) error { return nil }
 			})
@@ -1117,11 +1137,41 @@ func (s *StartRunTestSuite) TestRevive_KeepsTheProviderOfTheRunWhenTheControlRoo
 	}
 }
 
+func (s *StartRunTestSuite) TestStart_KeepsControlRoomsExplicitModelAndPreservesItOnRevive() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+	s.writeFake("tree.json", treeServerLive)
+	controlModel := "google-ai-plan/gemini-4-hydrogen#high"
+	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.GoogleHarness = pinOpenCode
+		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
+		d.ControlModel = func() (string, error) { return controlModel, nil }
+		d.SignedIn = func(context.Context, string) error { return nil }
+	})
+
+	s.Require().NoError(s.start())
+
+	news := s.callsOf("session", "new")
+	s.Require().Len(news, 1)
+	allowAll := `OPENCODE_CONFIG_CONTENT='\''{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'\''`
+	s.Equal(`zsh -lic 'AUTOPILOT_HARNESS=opencode `+allowAll+` autopilot opencode --provider google-ai-plan --model '\''google-ai-plan/gemini-4-hydrogen#high'\'' --prompt '\''/autopilot run ACM-7'\'''`, news[0][len(news[0])-1])
+	s.Equal("google-ai-plan/gemini-4-hydrogen#high", s.stored().Model)
+
+	controlModel = "google-ai-plan/gemini-4-neon#high"
+	s.writeFake("tree.json", strings.Replace(treeServerLive, `"id":"sess-1"`, `"id":"sess-2"`, 1))
+	revived, err := s.revive()
+	s.Require().NoError(err)
+	s.True(revived)
+	news = s.callsOf("session", "new")
+	s.Require().Len(news, 2)
+	s.Equal(`zsh -lic 'AUTOPILOT_HARNESS=opencode `+allowAll+` autopilot opencode --provider google-ai-plan --model '\''google-ai-plan/gemini-4-hydrogen#high'\'' --prompt '\''/autopilot run ACM-7'\'''`, news[1][len(news[1])-1])
+}
+
 func (s *StartRunTestSuite) TestRevive_OpenCodeRunFromBeforeTheProviderRecordKeepsTheOwnersConfig() {
 	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
 	s.writeFake("tree.json", treeServerLive)
 	s.openCode = "ses_old"
 	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.GoogleHarness = pinOpenCode
 		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
 		d.SignedIn = func(context.Context, string) error { return nil }
 	})
@@ -1525,4 +1575,198 @@ func (s *StartRunTestSuite) TestRevive_EndedServerSession_IsClosedAndReplaced() 
 	s.Require().Len(closed, 1)
 	s.Contains(closed[0], "sess-1")
 	s.Equal("sess-2", s.stored().SessionID)
+}
+
+// agyCommand is the agterm command of an agy run pane of ACM-7.
+func (s *StartRunTestSuite) agyCommand(model, conversation, prompt string) string {
+	line, err := antigravity.Line(antigravity.LineData{
+		Ensure: ensureAgy, SessionFile: filepath.Join(s.base(), "run", "agy-session"), Model: model, Prompt: prompt, Conversation: conversation,
+		Trusted: antigravity.Trusted(s.base()),
+	})
+	s.Require().NoError(err)
+	return fmt.Sprintf("zsh -lic '%s'", strings.ReplaceAll(line, "'", `'\''`))
+}
+
+// writeAgyConversation stores an agy transcript of the conversation in the brain.
+func (s *StartRunTestSuite) writeAgyConversation(conversation string) {
+	dir := filepath.Join(s.brain, conversation, ".system_generated", "logs")
+	s.Require().NoError(os.MkdirAll(dir, 0o755))
+	s.Require().NoError(os.WriteFile(filepath.Join(dir, "transcript_full.jsonl"), []byte(`{"step_index":0,"type":"USER_INPUT"}`+"\n"), 0o644))
+}
+
+func (s *StartRunTestSuite) TestStart_GoogleRunOfAnOpenCodeControlRoomStartsInAntigravity() {
+	cases := map[string]struct {
+		model string
+		want  string
+	}{
+		"control room model":    {model: "google-ai-plan/gemini-4-carbon#high", want: "gemini-4-carbon-high"},
+		"no control room model": {want: "gemini-4-neon-high"},
+	}
+	for name, c := range cases {
+		s.Run(name, func() {
+			child := new(StartRunTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			child.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+			child.writeFake("tree.json", treeServerLive)
+			child.starter = child.newStarterWith(func(d *usecase.RunStarterData) {
+				d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
+				d.ControlModel = func() (string, error) { return c.model, nil }
+				d.SignedIn = func(context.Context, string) error { return errors.New("no OpenCode sign-in check for agy") }
+				d.Providers = func() (opencode.Providers, error) { return nil, errors.New("no OpenCode model table for agy") }
+			})
+
+			child.Require().NoError(child.start())
+
+			news := child.callsOf("session", "new")
+			child.Require().Len(news, 1)
+			child.Equal(child.agyCommand(c.want, "", "/autopilot run ACM-7"), news[0][len(news[0])-1])
+			child.Equal("--cwd", news[0][8])
+			child.Equal(child.base(), news[0][9])
+			run := child.stored()
+			child.Equal("antigravity", run.Harness)
+			child.Equal("google-ai-plan", run.Provider)
+			child.Empty(run.AgentSession, "agy names its conversation only after the start")
+		})
+	}
+}
+
+func (s *StartRunTestSuite) TestStart_AntigravityControlRoomStartsAgyRuns() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "antigravity")
+	s.writeFake("tree.json", treeServerLive)
+
+	s.Require().NoError(s.start())
+
+	news := s.callsOf("session", "new")
+	s.Require().Len(news, 1)
+	s.Equal(s.agyCommand("gemini-4-neon-high", "", "/autopilot run ACM-7"), news[0][len(news[0])-1])
+	s.Equal("antigravity", s.stored().Harness)
+	s.Empty(s.stored().Provider)
+}
+
+func (s *StartRunTestSuite) TestStart_AntigravityStoresTheConversationThatTheHookReports() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "antigravity")
+	s.writeFake("tree.json", treeServerLive)
+	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) { d.DialogAttempts = 5000 })
+	file := filepath.Join(s.base(), "run", "agy-session")
+
+	s.Require().NoError(s.starter.Start(s.Ctx, s.run, s.product))
+	s.NoFileExists(file, "an old id is cleared before the start")
+	s.Require().NoError(os.WriteFile(file, []byte(conversation1+"\n"), 0o644))
+	s.starter.Wait()
+
+	s.Equal(conversation1, s.stored().AgentSession)
+}
+
+func (s *StartRunTestSuite) TestStart_AntigravityAnswersAStrayTrustDialogOnce() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "antigravity")
+	s.writeFake("tree.json", treeServerLive)
+	s.writeFake("text.txt", agyTrustScreen)
+
+	s.Require().NoError(s.start())
+
+	typed := s.callsOf("session", "type")
+	s.Require().Len(typed, 1)
+	s.Equal("\r", typed[0][len(typed[0])-1])
+	s.Empty(s.stored().AgentSession, "no conversation before the hook reports it")
+}
+
+func (s *StartRunTestSuite) TestStart_AntigravityClearsTheIdOfAnEarlierConversation() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "antigravity")
+	s.writeFake("tree.json", treeServerLive)
+	file := filepath.Join(s.base(), "run", "agy-session")
+	s.Require().NoError(os.MkdirAll(filepath.Dir(file), 0o755))
+	s.Require().NoError(os.WriteFile(file, []byte("stale-conversation\n"), 0o644))
+
+	s.Require().NoError(s.start())
+
+	s.NoFileExists(file)
+	s.Empty(s.stored().AgentSession)
+}
+
+func (s *StartRunTestSuite) TestRevive_AntigravityRunResumesItsConversationWhileAgyHasIt() {
+	cases := map[string]struct {
+		stored, file string
+		kept         bool
+		want         string
+	}{
+		"stored conversation":                  {stored: conversation1, kept: true, want: conversation1},
+		"conversation only in the hook's file": {file: conversation1, kept: true, want: conversation1},
+		"conversation agy no longer has":       {stored: conversation1},
+	}
+	for name, c := range cases {
+		s.Run(name, func() {
+			child := new(StartRunTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			child.T().Setenv("AUTOPILOT_HARNESS", "antigravity")
+			child.writeFake("tree.json", treeServerLive)
+			child.Require().NoError(child.start())
+			child.Require().NoError(child.runs.SetAgentSession(child.Ctx, child.run.IssueKey, c.stored, child.Clock.Now()))
+			if c.file != "" {
+				child.Require().NoError(os.WriteFile(filepath.Join(child.base(), "run", "agy-session"), []byte(c.file), 0o644))
+			}
+			if c.kept {
+				child.writeAgyConversation(conversation1)
+			}
+			child.writeFake("tree.json", strings.Replace(treeServerLive, `"id":"sess-1"`, `"id":"sess-2"`, 1))
+
+			revived, err := child.revive()
+
+			child.Require().NoError(err)
+			child.True(revived)
+			news := child.callsOf("session", "new")
+			child.Require().Len(news, 2)
+			prompt := "/autopilot run ACM-7"
+			if c.want != "" {
+				prompt = restartLine
+			}
+			child.Equal(child.agyCommand("gemini-4-neon-high", c.want, prompt), news[1][len(news[1])-1])
+			child.Equal(c.want, child.stored().AgentSession)
+		})
+	}
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_AgyRunOnTheGoogleProviderStaysBesideAnOpenCodeControlRoom() {
+	cases := map[string]struct {
+		pin    func() (string, error)
+		closed int
+	}{
+		"google runs in agy":               {closed: 0},
+		"owner pinned OpenCode for google": {pin: pinOpenCode, closed: 1},
+	}
+	for name, c := range cases {
+		s.Run(name, func() {
+			child := new(StartRunTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			child.Require().NoError(child.start())
+			child.Require().NoError(child.runs.SetPhase(child.Ctx, "ACM-7", "pr", child.Clock.Now()))
+			child.Require().NoError(child.runs.SetProvider(child.Ctx, "ACM-7", "google-ai-plan", child.Clock.Now()))
+			mixed := strings.Replace(treeRealized, `"id":"ctl-1"`, `"id":"ctl-1","foreground":["opencode"]`, 1)
+			child.writeFake("tree.json", strings.Replace(mixed, `"id":"sess-1"`, `"id":"sess-1","foreground":["agy","-i","/autopilot run ACM-7"]`, 1))
+			child.starter = child.newStarterWith(func(d *usecase.RunStarterData) { d.GoogleHarness = c.pin })
+
+			child.starter.ReviveStuck(child.Ctx, map[string]config.Project{"C1": child.product})
+			child.starter.Wait()
+
+			child.Len(child.callsOf("session", "close"), c.closed)
+		})
+	}
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_LiveAgySessionAtItsPrompt_GetsTheContinueLineInItsInbox() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "antigravity")
+	s.writeFake("tree.json", treeServerLive)
+	s.Require().NoError(s.start())
+	s.writeFake("text.txt", agyReadyScreen)
+
+	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+	s.starter.Wait()
+
+	s.Len(s.callsOf("session", "new"), 1)
+	s.Equal([]string{restartLine}, inboxLines(s.T(), s.base()))
 }

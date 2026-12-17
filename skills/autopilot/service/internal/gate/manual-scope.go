@@ -52,7 +52,14 @@ func (g *Gate) manualScope(ctx context.Context, d ManualPolicyData) (domain.Manu
 	if err := uniqueScopeJSON(qaBody); err != nil { return domain.ManualPolicyChange{}, err }
 	var qa engine.QATests
 	if err := json.Unmarshal(qaBody, &qa); err != nil { return domain.ManualPolicyChange{}, fmt.Errorf("cannot decode scope ownership: %w", err) }
-	problems := append(engine.ValidateCriteria(criteria, ""), engine.QAOwnershipProblems(criteria, qa)...)
+	r := &gateRun{d: RunData{Checkout: d.Checkout, RunBase: d.RunBase}, sha: sha}
+	selected, err := r.qaFiles(ctx)
+	if err != nil { return domain.ManualPolicyChange{}, fmt.Errorf("cannot resolve scope QA files: %w", err) }
+	dirs, err := testDirs(d.Checkout, "", d.Overrides, selected)
+	if err != nil { return domain.ManualPolicyChange{}, fmt.Errorf("cannot resolve scope test folder: %w", err) }
+	det, err := g.d.Detect(dirs.Repo, d.Overrides)
+	if err != nil { return domain.ManualPolicyChange{}, fmt.Errorf("cannot detect scope test profile: %w", err) }
+	problems := append(engine.ValidateCriteria(criteria, det.Language), engine.QAOwnershipProblems(criteria, qa)...)
 	problems = append(problems, frozenTestProblems(criteria, d.Previous.CriteriaTests)...)
 	if len(problems) != 0 { return domain.ManualPolicyChange{}, fmt.Errorf("%w: prior scope is not preserved: %s", ErrRefused, strings.Join(problems, "; ")) }
 	var edits domain.ManualScopeEdits
@@ -66,7 +73,7 @@ func (g *Gate) manualScope(ctx context.Context, d ManualPolicyData) (domain.Manu
 	if applying && !bytes.Equal(current, after) { return domain.ManualPolicyChange{}, fmt.Errorf("%w: current criteria are not the exact previewed correction", ErrRefused) }
 	var corrected engine.Criteria
 	if err := json.Unmarshal(after, &corrected); err != nil { return domain.ManualPolicyChange{}, fmt.Errorf("cannot decode corrected scope: %w", err) }
-	if problems := engine.ValidateCriteria(corrected, ""); len(problems) != 0 { return domain.ManualPolicyChange{}, fmt.Errorf("%w: corrected scope is invalid: %s", ErrRefused, strings.Join(problems, "; ")) }
+	if problems := engine.ValidateCriteria(corrected, det.Language); len(problems) != 0 { return domain.ManualPolicyChange{}, fmt.Errorf("%w: corrected scope is invalid: %s", ErrRefused, strings.Join(problems, "; ")) }
 	next := d.Previous
 	next.CriteriaTests = slices.Clone(d.Previous.CriteriaTests)
 	for i, claim := range next.CriteriaTests {

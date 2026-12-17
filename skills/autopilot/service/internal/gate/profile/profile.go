@@ -415,6 +415,32 @@ func (p Profile) CountTests(ctx context.Context, d Dirs) (TestRun, error) {
 	return p.tests(ctx, d, p.count)
 }
 
+func (p Profile) StabilityTests(ctx context.Context, d Dirs, files []string) (TestRun, error) {
+	if p.Language != LanguagePython || p.count == "" || len(files) == 0 {
+		return p.CountTests(ctx, d)
+	}
+	selected := map[string]bool{}
+	var paths []string
+	for _, file := range files {
+		rel, ok := repoPath(d.Repo, file)
+		if !ok || !strings.HasSuffix(rel, ".py") || !exists(filepath.Join(d.Repo, rel)) {
+			return p.CountTests(ctx, d)
+		}
+		if filepath.Base(rel) == "conftest.py" {
+			continue
+		}
+		if !selected[rel] {
+			selected[rel] = true
+			paths = append(paths, quote(fmt.Sprintf("./%s", rel)))
+		}
+	}
+	if len(paths) == 0 {
+		return p.CountTests(ctx, d)
+	}
+	sort.Strings(paths)
+	return p.tests(ctx, d, fmt.Sprintf("%s -- %s", p.count, strings.Join(paths, " ")))
+}
+
 func (p Profile) tests(ctx context.Context, d Dirs, test string) (TestRun, error) {
 	if p.setup != "" {
 		if err := p.runStep(ctx, d, "dependency install", "setup", p.setup); err != nil {

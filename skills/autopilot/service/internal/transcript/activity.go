@@ -22,6 +22,8 @@ type Progress struct {
 type Activity struct {
 	ClaudeProjects string
 	OpenCodeDB     string
+	// AntigravityBrain is the folder of the agy conversations.
+	AntigravityBrain string
 }
 
 func (a Activity) Progress(ctx context.Context, dir, agent string) (progress Progress, err error) {

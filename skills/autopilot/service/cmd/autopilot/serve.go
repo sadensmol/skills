@@ -135,6 +135,16 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		ClaudeTokens: func(session string) (int, error) {
 			return transcript.ClaudeTokens(claudeProjects(), session)
 		},
+		AntigravityTokens: func(conversation string) (int, error) {
+			// a waiter that runs outside agy names no conversation: the control room's hook wrote it to the settings
+			if conversation == "" {
+				var err error
+				if conversation, err = transcript.ReadAntigravitySessionFile(filepath.Join(settingsDir, domain.AntigravitySessionFile)); err != nil {
+					return 0, err
+				}
+			}
+			return transcript.AntigravityTokens(antigravityBrain(), conversation)
+		},
 		Tick:            controlQueueTick,
 		Now:             timeNow,
 	})
@@ -187,7 +197,10 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		NewID:            uuid.NewString,
 		OpenCodeSession:  transcript.OpenCodeSession,
 		ControlProvider:  func() (string, error) { return controlProvider(settingsDir) },
+		ControlModel:     func() (string, error) { return controlModel(settingsDir) },
 		SignedIn:         opencode.SignedIn,
+		GoogleHarness:    func() (string, error) { return googleHarness(settingsDir) },
+		AntigravityBrain: antigravityBrain(),
 	})
 	defer func() {
 		// the watches end with starterCtx; a serve that fails earlier must stop them before the store closes
@@ -283,9 +296,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		OwnerAsks: repository.NewAsk(db),
 		Fixtures: fixtureStore,
 		FixtureGit: git.New(),
-		Review: (transcript.Activity{ClaudeProjects:claudeProjects()}).VerifyReview,
+		Review: nativeActivity().VerifyReview,
 		Guard: asks,
-		Audits: (transcript.Activity{ClaudeProjects: claudeProjects()}).VerifyAudits,
+		Audits: nativeActivity().VerifyAudits,
 		Registry: registry,
 		Runs:     repository.NewRun(db),
 		Verdicts: repository.NewVerdict(db),
@@ -698,7 +711,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Asks:           repository.NewAsk(db),
 		Inbox:          runInbox,
 		Control:        controlQueue,
-		Progress:       (transcript.Activity{ClaudeProjects: claudeProjects()}).Progress,
+		Progress:       nativeActivity().RunProgress,
 		Waiting: func(run domain.Run) (bool, error) {
 			product, ok := served[run.ChannelID]
 			if !ok {
@@ -762,6 +775,16 @@ func claudeProjects() string {
 		config = filepath.Join(os.Getenv("HOME"), ".claude")
 	}
 	return filepath.Join(config, "projects")
+}
+
+// antigravityBrain is the folder of the agy conversations of this user.
+func antigravityBrain() string {
+	return transcript.AntigravityBrain(os.Getenv("HOME"))
+}
+
+// nativeActivity reads the transcripts of every harness of this user.
+func nativeActivity() transcript.Activity {
+	return transcript.Activity{ClaudeProjects: claudeProjects(), AntigravityBrain: antigravityBrain()}
 }
 
 // startingIntake takes the test reply and request verbs from the start of the socket; the intake exists only after the start

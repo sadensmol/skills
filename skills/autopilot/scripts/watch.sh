@@ -30,22 +30,44 @@ sessions() { # <agterm workspace> <live|ended>: the ids of its `auto main` sessi
 }
 
 start_session() { # <dir> <agterm workspace> <harness>
-  local command id provider flag=""
+  local command id provider flag="" file conversation=""
   case "$3" in
     claude) command="AUTOPILOT_HARNESS=claude claude /autopilot" ;;
     # no permissions mode on a private server, as scripts/box-session.sh starts it (opencode.StartLine), on the
     # provider of the control room (opencode.Providers.Profile): a missing record is the owner's config, openai; an
     # empty or invalid one starts nothing, so a control room never falls back to the owner's config
     opencode)
-      provider=""
+      provider="" model="" flag=""
       if [ -e "$1/.workspace/autopilot/provider" ]; then
         provider="$(cat "$1/.workspace/autopilot/provider" 2>/dev/null || true)"
         case "$provider" in
           ""|*[!a-z0-9-]*) log "$2: the provider record is empty or invalid: run /autopilot from OpenCode again"; return ;;
         esac
       fi
+      if [ -e "$1/.workspace/autopilot/model" ]; then
+        model="$(cat "$1/.workspace/autopilot/model" 2>/dev/null || true)"
+        if ! [[ "$model" =~ ^[a-z0-9-]+/[^#[:space:]\'\"\\]+(#[^[:space:]\'\"\\]+)?$ ]]; then
+          log "$2: the model record is empty or invalid: run /autopilot from OpenCode again"; return
+        fi
+      fi
       case "$provider" in ""|openai) ;; *) flag=" --provider $provider" ;; esac
+      if [ -n "$model" ]; then
+        local mw="$model"
+        case "$mw" in *[!A-Za-z0-9_./:@+,-]*) mw="'\\''$mw'\\''" ;; esac
+        flag="$flag --model $mw"
+      fi
       command="AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\\''{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}'\\'' autopilot opencode$flag --prompt /autopilot" ;;
+    # as scripts/box-session.sh starts it (agy_line): no permissions mode, and the conversation that
+    # harness/antigravity/hook.py recorded in AGY_SESSION_FILE resumes while agy still stores it
+    antigravity)
+      file="$1/.workspace/autopilot/agy-session"
+      case "$file" in *[!A-Za-z0-9_./-]*) log "$2: the folder $1 has characters that a start line cannot hold"; return ;; esac
+      [ ! -f "$file" ] || conversation="$(head -n 1 "$file" | tr -d '[:space:]')"
+      case "$conversation" in *[!A-Za-z0-9-]*) conversation="" ;; esac
+      if [ -n "$conversation" ] && [ -f "$HOME/.gemini/antigravity-cli/conversations/$conversation.db" ]; then
+        flag=" --conversation $conversation"
+      fi
+      command="AUTOPILOT_HARNESS=antigravity AGY_SESSION_FILE=$file agy$flag --dangerously-skip-permissions --model gemini-4-neon-high -i /autopilot" ;;
     *) log "$2: unknown harness $3"; return ;;
   esac
   sessions "$2" ended | while read -r id; do agtermctl session close --target "$id" >/dev/null; done
@@ -66,6 +88,10 @@ check() { # <dir>
   ws="$(jq -r '.agterm_workspace // empty' "$dir/.workspace/settings.json" 2>/dev/null)"
   ws="${ws:-$(basename "$dir")}"
   if [ -e "$settings/stopped" ]; then
+    misses["$ws session"]=0 misses["$ws supervisor"]=0 misses["$ws ping"]=0 grace[$ws]=0
+    return
+  fi
+  if pgrep -f "box-session (main|switch) $ws " >/dev/null 2>&1; then
     misses["$ws session"]=0 misses["$ws supervisor"]=0 misses["$ws ping"]=0 grace[$ws]=0
     return
   fi

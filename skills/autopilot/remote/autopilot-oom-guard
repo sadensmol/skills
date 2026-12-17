@@ -1,8 +1,8 @@
 #!/usr/bin/python3 -I
 # autopilot-oom-guard — the kernel's out-of-memory killer never picks a control room (root, a system service).
 # Protected: the `auto main` harness (`claude /autopilot`; OpenCode: `autopilot opencode --prompt /autopilot`, then its
-# terminal and its private server, which carry AUTOPILOT_OPENCODE_PROMPT=/autopilot) and the service
-# (`autopilot supervise`, `autopilot serve`). They get oom_score_adj -1000. A child inherits that value, so
+# terminal and its private server, which carry AUTOPILOT_OPENCODE_PROMPT=/autopilot; Antigravity: `agy … -i /autopilot`)
+# and the service (`autopilot supervise`, `autopilot serve`). They get oom_score_adj -1000. A child inherits that value, so
 # every other descendant (git, gates, tunnels, test apps, shell commands) gets back the value of the
 # nearest unprotected ancestor: the kernel kills such a task, never the control room. Run sessions start
 # from agterm-server, not from a protected process, and keep their own value.
@@ -55,7 +55,7 @@ def is_control_room(pid, args):
     if not args:
         return False
     names = [os.path.basename(a) for a in args[:2]]
-    if args[-1] == "/autopilot" and ("claude" in names or "opencode" in names):
+    if args[-1] == "/autopilot" and ("claude" in names or "opencode" in names or "agy" in names):
         return True
     if "opencode" in names and opencode_prompt(pid) == "/autopilot":
         return True

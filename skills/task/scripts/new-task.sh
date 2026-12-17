@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Create (or re-open) the git worktree for a sadensmol project task and drop into it
-# in a dedicated agterm session running claude.
+# in a dedicated agterm session running claude, or agy (Antigravity).
 #
 # A task belongs to ONE project repo. The projects and their repos are in the
 # workspace registry (.workspace/settings.json, read through sadensmol-project's
@@ -10,12 +10,17 @@ set -euo pipefail
 # reads it and passes --product. A re-open finds the repo in the existing worktree,
 # and a branch whose key prefix is a repo name still resolves from its key.
 
-# Usage: new-task.sh <branch-name> --product <project> [--base <base>]... [--pair [--provider openai|google] | --single]
+# Usage: new-task.sh <branch-name> --product <project> [--base <base>]... [--harness claude|antigravity] [--pair [--provider openai|google|google-opencode] | --single]
 #        new-task.sh <branch-name> --print-command
-#        new-task.sh <branch-name> --open [--pair [--provider openai|google] | --single]
+#        new-task.sh <branch-name> --open [--harness claude|antigravity] [--pair [--provider openai|google|google-opencode] | --single]
 #
-# `--provider` is the OpenCode provider of a new pair (pair.py init): openai, the
-# default, or google. A pair that recorded one keeps it when the flag is left out.
+# `--provider` is the provider of the pair's OpenCode reviewer (pair.py init): openai, the
+# default; google, which runs that reviewer in agy instead; or google-opencode, OpenCode on
+# Google. A pair that recorded one keeps it when the flag is left out.
+#
+# `--harness` is the agent of the task session: claude or antigravity (agy). Without it:
+# TASK_HARNESS (set by `pair.py stage` and `fresh`), else the writer a pair recorded, else
+# antigravity when the caller runs inside agy (ANTIGRAVITY_AGENT=1), else claude.
 #
 # `--print-command` prints the start line that resumes the claude of an existing
 # task on the model of its recorded stage and changes nothing; `pair.py stage`
@@ -37,6 +42,7 @@ PRODUCT_ARG=""
 BASE_ARGS=()
 PAIR=0
 PROVIDER_ARGS=()
+HARNESS=""
 PRINT_COMMAND=0
 OPEN=0
 
@@ -54,8 +60,13 @@ while [ $# -gt 0 ]; do
       PRODUCT_ARG="${1#*=}"; shift ;;
     --pair)
       PAIR=1; shift ;;
+    --harness)
+      [ $# -ge 2 ] || { echo "ERROR: --harness needs claude or antigravity"; exit 1; }
+      HARNESS="$2"; shift 2 ;;
+    --harness=*)
+      HARNESS="${1#*=}"; shift ;;
     --provider)
-      [ $# -ge 2 ] || { echo "ERROR: --provider needs openai or google"; exit 1; }
+      [ $# -ge 2 ] || { echo "ERROR: --provider needs openai, google or google-opencode"; exit 1; }
       PROVIDER_ARGS=(--provider "$2"); shift 2 ;;
     --provider=*)
       PROVIDER_ARGS=(--provider "${1#*=}"); shift ;;
@@ -79,10 +90,18 @@ if [ "${#PROVIDER_ARGS[@]}" -gt 0 ] && [ "${PAIR}" != 1 ]; then
   echo "ERROR: --provider chooses the OpenCode provider of a pair: add --pair"; exit 1
 fi
 if [ -z "${BRANCH_NAME}" ]; then
-  echo "Usage: new-task.sh <branch-name> --product <project> [--base <base>]... [--pair [--provider openai|google] | --single]"
+  echo "Usage: new-task.sh <branch-name> --product <project> [--base <base>]... [--harness claude|antigravity] [--pair [--provider openai|google|google-opencode] | --single]"
   echo "       new-task.sh <branch-name> --print-command"
-  echo "       new-task.sh <branch-name> --open [--pair [--provider openai|google] | --single]"
+  echo "       new-task.sh <branch-name> --open [--harness claude|antigravity] [--pair [--provider openai|google|google-opencode] | --single]"
   exit 1
+fi
+case "${HARNESS}" in
+  ""|claude|antigravity) ;;
+  *) echo "ERROR: --harness ${HARNESS}: use claude or antigravity"; exit 1 ;;
+esac
+# pair.py stage and fresh name the harness of the writer they restart
+if [ -z "${HARNESS}" ]; then
+  case "${TASK_HARNESS:-}" in claude|antigravity) HARNESS="${TASK_HARNESS}" ;; esac
 fi
 
 # Normalize each base to `<branch>` or `<repo>:<branch>`, tolerating a pasted
@@ -191,6 +210,35 @@ if [ ! -f "${PAIR_PY}" ]; then
 fi
 SELF="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
 
+# --- The harness of the task session: claude or antigravity (agy) ---
+#
+# A re-opened pair keeps the writer it recorded (pair.py init refuses another one). A
+# caller inside agy gets agy: an agy started from a Claude Code shell inherits its
+# CLAUDE_* variables, so ANTIGRAVITY_AGENT is the proof.
+if [ -z "${HARNESS}" ] && [ -f "${WORKTREE_BASE}/.pair/config.json" ]; then
+  HARNESS="$(python3 -c 'import json, sys
+kind = json.load(open(sys.argv[1]))["roles"]["writer"]["kind"]
+print(kind if kind in ("claude", "antigravity") else "")' "${WORKTREE_BASE}/.pair/config.json" 2>/dev/null || true)"
+fi
+if [ -z "${HARNESS}" ] && [ "${ANTIGRAVITY_AGENT:-}" = 1 ]; then
+  HARNESS=antigravity
+fi
+HARNESS="${HARNESS:-claude}"
+# every agy launch runs it first: install or update agy, and check the sign-in
+ENSURE_AGY="$(cd -P "$(dirname "${PAIR_PY}")/../.." && pwd -P)/antigravity/scripts/ensure-agy.sh"
+if [ "${PRINT_COMMAND}" = 0 ] && [ "${HARNESS}" = antigravity ]; then
+  # ensure-agy prints the binary path; exit 3 means agy is not signed in
+  agy_rc=0
+  sh "${ENSURE_AGY}" --require-login >/dev/null || agy_rc=$?
+  if [ "${agy_rc}" = 3 ]; then
+    echo "ERROR: agy is not signed in. Run: agy login (agy login --no-browser on a remote machine), then start the task again."
+    exit 1
+  elif [ "${agy_rc}" != 0 ]; then
+    echo "ERROR: agy is not ready (${ENSURE_AGY} exited ${agy_rc})."
+    exit 1
+  fi
+fi
+
 # Autopilot: every spawned claude runs with auto-approved permissions and a
 # system-prompt instruction to resolve routine questions itself, asking the
 # user only critical ones. No apostrophes in AUTOPILOT — the string is nested
@@ -207,6 +255,16 @@ STAGE_ARGS=(--base "${WORKTREE_BASE}" --launcher "${SELF}" --branch "${BRANCH_NA
 STAGE_CONTINUE="${TASK_CONTINUE:-The task stage changed and you run on its model now: continue the task where you left off.}"
 
 if [ "${PRINT_COMMAND}" = 1 ]; then
+  if [ "${HARNESS}" = antigravity ]; then
+    # agy has no system prompt flag: pair.py puts the standing instructions after the
+    # first prompt of its -i text, and the agy session id comes from its session file
+    AGY_SYSTEM="${AUTOPILOT}"
+    if [ -f "${WORKTREE_BASE}/.pair/config.json" ]; then
+      AGY_SYSTEM="${AUTOPILOT} $(python3 "${PAIR_PY}" brief --base "${WORKTREE_BASE}" --role writer)"
+    fi
+    echo "zsh -lc '$(python3 "${PAIR_PY}" agy-command "${STAGE_ARGS[@]}" --system "${AGY_SYSTEM}" --prompt "${STAGE_CONTINUE}")'"
+    exit 0
+  fi
   if [ -f "${WORKTREE_BASE}/.pair/config.json" ]; then
     PAIR_BRIEF="$(python3 "${PAIR_PY}" brief --base "${WORKTREE_BASE}" --role writer)"
     echo "zsh -lc 'claude --dangerously-skip-permissions --settings \"${WORKTREE_BASE}/.pair/claude-writer-settings.json\" $(python3 "${PAIR_PY}" claude-args "${STAGE_ARGS[@]}") --append-system-prompt \"${AUTOPILOT} ${PAIR_BRIEF}\" \"${STAGE_CONTINUE}\"'"
@@ -460,10 +518,12 @@ echo "Worktrees ready under: ${WORKTREE_BASE}"
 # AUTOPILOT is defined above, before --print-command. A single session takes the
 # stage flags here (the model of the task stage); a pair gets them below.
 WRITER_STAGE_ARGS=""
-if [ "${PAIR}" = 0 ] && [ ! -f "${WORKTREE_BASE}/.pair/config.json" ]; then
+if [ "${HARNESS}" = claude ] && [ "${PAIR}" = 0 ] && [ ! -f "${WORKTREE_BASE}/.pair/config.json" ]; then
   WRITER_STAGE_ARGS="$(python3 "${PAIR_PY}" claude-args "${STAGE_ARGS[@]}")"
 fi
 CLAUDE_CMD="claude --dangerously-skip-permissions ${WRITER_STAGE_ARGS} --append-system-prompt \"${AUTOPILOT}\""
+# the standing instructions of an agy writer: what claude gets as --append-system-prompt
+AGY_SYSTEM="${AUTOPILOT}"
 
 # agterm sessions are named "<task id> <descriptor>" (e.g.
 # "ABC-21 add-health-endpoint") when the branch carries a <KEY>-<n> id —
@@ -526,7 +586,12 @@ fi
 RESUME_ARGS=()
 if [ "${PAIR_REQUESTED}" = 1 ] && [ -n "${existing_id}" ] \
    && [ "$(python3 "${PAIR_PY}" inspect --base "${WORKTREE_BASE}" --session "${existing_id}" --get paired)" != 1 ]; then
-  if [ "$(python3 "${PAIR_PY}" inspect --session "${existing_id}" --get writer)" = claude ] \
+  existing_writer="$(python3 "${PAIR_PY}" inspect --session "${existing_id}" --get writer)"
+  if [ "${existing_writer}" = antigravity ] && [ "${HARNESS}" = antigravity ] \
+     && [ "${AGTERM_SESSION_ID:-}" = "${existing_id}" ] && [ -n "${ANTIGRAVITY_CONVERSATION_ID:-}" ]; then
+    # that agy runs this script: its conversation is the one to resume
+    RESUME_ARGS=(--resume-id "${ANTIGRAVITY_CONVERSATION_ID}")
+  elif [ "${existing_writer}" = claude ] && [ "${HARNESS}" = claude ] \
      && [ "${AGTERM_SESSION_ID:-}" = "${existing_id}" ] && [ -n "${CLAUDE_CODE_SESSION_ID:-}" ]; then
     # that claude runs this script: its conversation is the one to resume
     RESUME_ARGS=(--resume-id "${CLAUDE_CODE_SESSION_ID}")
@@ -543,18 +608,36 @@ if [ "${#PROVIDER_ARGS[@]}" -gt 0 ] && [ -n "${existing_id}" ] && [ "${PAIR_RESP
   echo "NOTE: '${AGTERM_NAME}' is already paired and keeps its recorded provider; --provider changed nothing."
 fi
 if [ "${PAIR}" = 1 ] && { [ -z "${existing_id}" ] || [ "${PAIR_RESPAWN}" = 1 ]; }; then
-  python3 "${PAIR_PY}" init --base "${WORKTREE_BASE}" --writer claude ${PROVIDER_ARGS[@]+"${PROVIDER_ARGS[@]}"} >/dev/null
+  python3 "${PAIR_PY}" init --base "${WORKTREE_BASE}" --writer "${HARNESS}" ${PROVIDER_ARGS[@]+"${PROVIDER_ARGS[@]}"} >/dev/null
   PAIR_BRIEF="$(python3 "${PAIR_PY}" brief --base "${WORKTREE_BASE}" --role writer)"
-  # --settings: the pair hook forwards every user message to the reviewer
-  CLAUDE_CMD="claude $(python3 "${PAIR_PY}" claude-args "${STAGE_ARGS[@]}" ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"}) --dangerously-skip-permissions --settings \"${WORKTREE_BASE}/.pair/claude-writer-settings.json\" --append-system-prompt \"${AUTOPILOT} ${PAIR_BRIEF}\""
+  AGY_SYSTEM="${AUTOPILOT} ${PAIR_BRIEF}"
+  if [ "${HARNESS}" = claude ]; then
+    # --settings: the pair hook forwards every user message to the reviewer
+    CLAUDE_CMD="claude $(python3 "${PAIR_PY}" claude-args "${STAGE_ARGS[@]}" ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"}) --dangerously-skip-permissions --settings \"${WORKTREE_BASE}/.pair/claude-writer-settings.json\" --append-system-prompt \"${AUTOPILOT} ${PAIR_BRIEF}\""
+  fi
 fi
+
+# The writer's start line, with its first prompt ('' for none). An agy line comes from
+# pair.py agy-command: ensure-agy, the pair environment (its hooks), the stage model, and
+# the first prompt with the standing instructions after it (-i).
+start_command() {
+  if [ "${HARNESS}" = antigravity ]; then
+    python3 "${PAIR_PY}" agy-command "${STAGE_ARGS[@]}" ${RESUME_ARGS[@]+"${RESUME_ARGS[@]}"} \
+      --system "${AGY_SYSTEM}" ${1:+--prompt "$1"}
+  elif [ -n "$1" ]; then
+    printf '%s "%s"\n' "${CLAUDE_CMD}" "$1"
+  else
+    printf '%s\n' "${CLAUDE_CMD}"
+  fi
+}
 
 session_id="${existing_id}"
 if [ "${PAIR_RESPAWN}" = 1 ]; then
-  echo "Restarting '${AGTERM_NAME}' in pair mode; claude continues its conversation..."
+  echo "Restarting '${AGTERM_NAME}' in pair mode; ${HARNESS} continues its conversation..."
+  START_CMD="$(start_command "Pair mode is now on for this task: continue the task where you left off.")"
   session_id="$(python3 "${PAIR_PY}" respawn --old "${existing_id}" --name "${AGTERM_NAME}" \
     --cwd "${WORKTREE_BASE}" \
-    --command "zsh -lc '${CLAUDE_CMD} \"Pair mode is now on for this task: continue the task where you left off.\"'")"
+    --command "zsh -lc '${START_CMD}'")"
 elif [ -n "${existing_id}" ]; then
   # Never move the user's focus: the existing session stays where it is.
   echo "agterm session '${AGTERM_NAME}' already exists; focus is not moved to it."
@@ -569,12 +652,12 @@ else
   # zsh -lc so claude resolves via the login PATH (agterm --command uses the GUI PATH).
   # --no-select opens the session in the background, so the user's focus never moves to it.
   if [ "${should_plan}" -eq 1 ]; then
-    new_out="$(agtermctl session new --cwd "${WORKTREE_BASE}" --name "${AGTERM_NAME}" ${after_args[@]+"${after_args[@]}"} \
-      --no-select --command "zsh -lc '${CLAUDE_CMD} \"task plan\"'")"
+    START_CMD="$(start_command "task plan")"
   else
-    new_out="$(agtermctl session new --cwd "${WORKTREE_BASE}" --name "${AGTERM_NAME}" ${after_args[@]+"${after_args[@]}"} \
-      --no-select --command "zsh -lc '${CLAUDE_CMD}'")"
+    START_CMD="$(start_command "")"
   fi
+  new_out="$(agtermctl session new --cwd "${WORKTREE_BASE}" --name "${AGTERM_NAME}" ${after_args[@]+"${after_args[@]}"} \
+    --no-select --command "zsh -lc '${START_CMD}'")"
   # `session new` prints the new session id — capture it so the context/flag
   # calls below can target the session just created. `|| true` because pipefail
   # turns a non-matching grep into a fatal error.

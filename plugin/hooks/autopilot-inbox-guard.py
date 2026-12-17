@@ -42,9 +42,9 @@ def is_program(argv, *words):
     return len(argv) >= len(words) and os.path.basename(argv[0]) == words[0] and tuple(argv[1:len(words)]) == words[1:]
 
 
-def has_waiter(table, claude):
+def has_waiter(table, agent):
     for pid, (_, argv) in table.items():
-        if is_program(argv, "autopilot", "inbox", "wait") and "--run" not in argv and claude in ancestors(table, pid):
+        if is_program(argv, "autopilot", "inbox", "wait") and "--run" not in argv and agent in ancestors(table, pid):
             return True
     return False
 
@@ -67,8 +67,10 @@ def main():
     table = processes()
     if not any(is_program(argv, "autopilot", "supervise") for _, argv in table.values()):
         return
-    claude = next((p for p in ancestors(table, os.getppid()) if is_program(table[p][1], "claude")), None)
-    if claude is None or has_waiter(table, claude) or session_name(session) != "auto main":
+    # the agent process of this session: Claude Code, or Antigravity through harness/antigravity/hook.py
+    agent = next((p for p in ancestors(table, os.getppid())
+                  if is_program(table[p][1], "claude") or is_program(table[p][1], "agy")), None)
+    if agent is None or has_waiter(table, agent) or session_name(session) != "auto main":
         return
     name = event.get("hook_event_name")
     if name == "Stop":

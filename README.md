@@ -42,6 +42,12 @@ body. All three harnesses read that format, so the same folder serves all of the
 │   │   ├── install.sh                writes the hook, links AGENTS.md and the commands,
 │   │   │                             generates the agents as TOML
 │   │   └── install.test.sh           its checks; hermetic, no Codex needed
+│   ├── antigravity/
+│   │   ├── antigravity.md            injected by the PreInvocation hook
+│   │   ├── hook.py                   the hooks: router, commit secret scan, pair and autopilot
+│   │   ├── install.sh                installs/updates agy, writes skills.json, hooks.json,
+│   │   │                             GEMINI.md, generates the commands and agents
+│   │   └── install.test.sh           its checks; hermetic, no agy needed
 │   └── opencode/
 │       ├── opencode.md               injected through the config's `instructions`
 │       ├── install.sh                writes that entry into the config, and the
@@ -174,6 +180,36 @@ the router is not injected and nothing says so.
 See [The always-on router](#the-always-on-router) for what the installers do and do not
 touch.
 
+### Antigravity
+
+The Antigravity CLI (`agy`) runs the same skills on a Google AI plan's own Antigravity
+quota. Its installer also installs `agy` when it is missing and updates it once a day
+(`skills/antigravity/scripts/ensure-agy.sh`, Google's official installer):
+
+```bash
+harness/antigravity/install.sh # agy itself, skills.json, commands, agents, GEMINI.md, hooks
+agy login                      # once, in a terminal: the sign-in is yours
+```
+
+Everything it writes is under `~/.gemini`:
+
+- `config/skills.json` lists this repository's `skills/` and every other namespace folder
+  linked in `~/.agents/skills/<ns>`, by real path: `agy` skips a symlinked skill folder.
+- `<ns>-commands/<name>/SKILL.md` is generated from `commands/*.md`; `agy` offers each skill
+  as `/<name>`.
+- `config/agents/<name>.md` is generated from `agents/`, with the frontmatter `agy` reads
+  (`subagent`, `mainAgent`, `tools`).
+- `GEMINI.md` -> `instructions/AGENTS.md`.
+- `config/hooks.json` gets one named hook, `<ns>`, which runs `harness/antigravity/hook.py` on
+  `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse` and `Stop`: the router and
+  `harness/antigravity/antigravity.md` at the start of every user turn, the commit secret scan,
+  the pair-mode and autopilot hooks of the Claude Code plugin (adapted to `agy`'s payloads), and
+  the conversation id in `$AGY_SESSION_FILE` for a launcher that set it.
+
+Re-run it after adding an agent or a command, or after moving the clone. `--dry-run` prints
+the plan; `--no-cli` leaves the CLI alone. The `sadensmol-antigravity` skill covers the CLI
+itself.
+
 ### Short commands
 
 Skill ids stay namespaced (`sadensmol-task`), so typing `/sadensmol-task new …` is what a
@@ -189,8 +225,9 @@ for f in "$PWD"/commands/*.md; do                      # /task, /retro, /learn, 
 done
 ```
 
-Codex's copies are linked by `harness/codex/install.sh`, into `~/.codex/prompts/`, so they
-are not in the loop above.
+Codex's copies are linked by `harness/codex/install.sh`, into `~/.codex/prompts/`, and
+Antigravity's are generated as skills by `harness/antigravity/install.sh`, so they are not in
+the loop above.
 
 All three take the command name from the **filename**, read `description` from the
 frontmatter for the `/` menu, and substitute the user's arguments for `$ARGUMENTS` in the
@@ -201,13 +238,13 @@ See [Adding a command](#adding-a-command) for how to add the next one.
 
 ### Standing instructions
 
-`instructions/AGENTS.md` is the one copy of the standing instructions. All three harnesses
-read it through a symlink — Claude Code as `~/.claude/CLAUDE.md`, Codex as
-`~/.codex/AGENTS.md`, OpenCode as `~/.config/opencode/AGENTS.md` — so an edit lands in all
-of them at once and none can drift.
+`instructions/AGENTS.md` is the one copy of the standing instructions. Every harness
+reads it through a symlink — Claude Code as `~/.claude/CLAUDE.md`, Codex as
+`~/.codex/AGENTS.md`, OpenCode as `~/.config/opencode/AGENTS.md`, Antigravity as
+`~/.gemini/GEMINI.md` — so an edit lands in all of them at once and none can drift.
 It holds nothing harness-specific: rules that apply to only one runtime go in that
 harness's file under `harness/`, which is in context there anyway.
-Its harness-parity rule requires Claude Code and OpenCode changes and checks together.
+Its harness-parity rule requires Claude Code, OpenCode and Antigravity changes and checks together.
 
 The file lives in `instructions/`, not at the repository root: a root `AGENTS.md` is what Codex
 and OpenCode read as the *project* rules for this repository, which is `CLAUDE.md`'s job.
@@ -223,6 +260,7 @@ here loads automatically. Each harness delivers it differently, and both are set
 | Claude Code | the plugin's `UserPromptSubmit` hook runs `skill-activation.sh`, which prints the router **and `harness/claude-code.md`** | every prompt |
 | Codex | the `UserPromptSubmit` hook in `~/.codex/hooks.json` runs `harness/codex/router-inject.sh`, which prints the router **and `harness/codex/codex.md`** | every prompt |
 | OpenCode | `instructions` in `~/.config/opencode/opencode.json`, listing the router **and `harness/opencode/opencode.md`** | once per session, in the system prompt |
+| Antigravity | the `<ns>` hook in `~/.gemini/config/hooks.json` runs `harness/antigravity/hook.py pre-invocation`, which injects the router **and `harness/antigravity/antigravity.md`** as a system message | every user turn (`invocationNum` 0) |
 
 Codex's hook is the same event as Claude Code's, but not the same contract, and
 `skill-activation.sh` does **not** work there unchanged: Codex parses a hook's stdout as
@@ -248,6 +286,8 @@ harness/opencode/install.test.sh       # its checks: every case runs against a t
 harness/codex/install.sh               # --dry-run prints the merged hooks.json instead
 harness/codex/install.test.sh          # the same, for the Codex side and its injector
 harness/claude-code/install.test.sh    # the status line merge and both status line scripts
+harness/antigravity/install.test.sh    # the Antigravity side: skills.json, hooks.json, agents, commands, hook.py
+skills/antigravity/scripts/ensure-agy.test.sh  # installing and updating the agy CLI
 ```
 
 It owns two keys of the config — `instructions` and `skills.paths` — the same ground the
@@ -311,8 +351,8 @@ so it keeps working across updates:
 Skills are harness-neutral prose. What differs between harnesses is mechanical — how to run
 something in the background, launch and stop a subagent, fan out, ask the user, keep a todo
 list, isolate work — and those are properties of the harness, not of the skill. They are
-written once each in `harness/claude-code.md`, `harness/codex/codex.md` and
-`harness/opencode/opencode.md`, against the capability contract in
+written once each in `harness/claude-code.md`, `harness/codex/codex.md`,
+`harness/opencode/opencode.md` and `harness/antigravity/antigravity.md`, against the capability contract in
 [harness/README.md](harness/README.md).
 
 A skill therefore says "fan out one reviewer per area" or "run this as a background
@@ -352,6 +392,11 @@ drops the frontmatter keys that mean nothing there (`mode`, and `model` — a Cl
 slug is not a Codex one). They are generated files: after editing an agent, re-run that
 installer.
 
+Antigravity is generated too: `harness/antigravity/install.sh` writes one
+`~/.gemini/config/agents/<name>.md` per markdown agent with the same id, the same body, and the
+frontmatter `agy` reads (`subagent: true`, `mainAgent: false`, and an explicit `tools` list,
+because an omitted one gives a subagent only read-only tools). Re-run it after editing an agent.
+
 Two frontmatter rules, both verified against the harnesses:
 
 - **No `color:` with a named value.** Claude Code accepts `red`; OpenCode rejects it and
@@ -371,6 +416,7 @@ the whole point: the skill keeps its namespaced id, and the user types a short n
 | Claude Code | `~/.claude/commands/` | the filename (`task.md` -> `/task`) | `$ARGUMENTS` |
 | Codex | `~/.codex/prompts/` | the filename (`task.md` -> `/prompts:task`) | `$ARGUMENTS` |
 | OpenCode | `~/.config/opencode/command/` | the filename (`task.md` -> `/task`) | `$ARGUMENTS` |
+| Antigravity | `~/.gemini/<ns>-commands/<name>/SKILL.md`, generated by its installer | the filename, as the skill `name` (`task.md` -> `/task`) | the installer replaces `$ARGUMENTS` with a pointer to the text after `/<name>` |
 
 Same filename, same frontmatter key, same placeholder — so one file in `commands/` is
 linked into all three and there is nothing per-harness to keep in sync. Codex scans only
@@ -435,19 +481,19 @@ serves Codex and OpenCode, so it stays.
 Editing a skill needs no refresh: every harness reads through a symlink into this clone,
 so the change is live in the next session. Only these cases need an action.
 
-| What changed | Claude Code | Codex | OpenCode |
-| --- | --- | --- | --- |
-| A `SKILL.md` or a reference file | nothing | nothing | nothing |
-| A new skill folder | re-run the link loop from *Install* — it is idempotent | nothing | nothing |
-| A skill renamed or deleted | re-run the loop, then `rm ~/.claude/skills/<old-name>` | nothing | nothing |
-| An agent in `agents/` | nothing | re-run `harness/codex/install.sh` — the TOML is generated | nothing |
-| A new agent file | nothing — the whole directory is linked | re-run `harness/codex/install.sh` | nothing |
-| `instructions/AGENTS.md` | nothing — the destination is a symlink | nothing — same symlink | nothing — same symlink |
-| A `commands/*.md` body | nothing — the destination is a symlink | nothing — same symlink | nothing — same symlink |
-| A new command file | re-run the command link loop from *Install* — `ln -sf` is idempotent | re-run `harness/codex/install.sh` | re-run the same loop |
-| A command renamed or deleted | re-run the loop, then `rm ~/.claude/commands/<old>.md` | re-run the installer, then `rm ~/.codex/prompts/<old>.md` | re-run the loop, then `rm ~/.config/opencode/command/<old>.md` |
-| `harness/codex/router-inject.sh` | not applicable | re-run the installer if it moved, then trust it again with `/hooks` | not applicable |
-| `plugin/hooks/` | bump `version` in `plugin/.claude-plugin/plugin.json`, then `claude plugin marketplace update sadensmol` and `claude plugin update sadensmol` | not applicable | not applicable |
+| What changed | Claude Code | Codex | OpenCode | Antigravity |
+| --- | --- | --- | --- | --- |
+| A `SKILL.md` or a reference file | nothing | nothing | nothing | nothing |
+| A new skill folder | re-run the link loop from *Install* — it is idempotent | nothing | nothing | nothing — `skills.json` lists the folder |
+| A skill renamed or deleted | re-run the loop, then `rm ~/.claude/skills/<old-name>` | nothing | nothing | nothing |
+| An agent in `agents/` | nothing | re-run `harness/codex/install.sh` — the TOML is generated | nothing | re-run `harness/antigravity/install.sh` — the agent is generated |
+| A new agent file | nothing — the whole directory is linked | re-run `harness/codex/install.sh` | nothing | re-run `harness/antigravity/install.sh` |
+| `instructions/AGENTS.md` | nothing — the destination is a symlink | nothing — same symlink | nothing — same symlink | nothing — same symlink |
+| A `commands/*.md` body | nothing — the destination is a symlink | nothing — same symlink | nothing — same symlink | re-run `harness/antigravity/install.sh` — the skill is generated |
+| A new command file | re-run the command link loop from *Install* — `ln -sf` is idempotent | re-run `harness/codex/install.sh` | re-run the same loop | re-run `harness/antigravity/install.sh` |
+| A command renamed or deleted | re-run the loop, then `rm ~/.claude/commands/<old>.md` | re-run the installer, then `rm ~/.codex/prompts/<old>.md` | re-run the loop, then `rm ~/.config/opencode/command/<old>.md` | re-run `harness/antigravity/install.sh` — it removes the old one |
+| `harness/codex/router-inject.sh` | not applicable | re-run the installer if it moved, then trust it again with `/hooks` | not applicable | not applicable |
+| `plugin/hooks/` | bump `version` in `plugin/.claude-plugin/plugin.json`, then `claude plugin marketplace update sadensmol` and `claude plugin update sadensmol` | not applicable | not applicable | not applicable; `harness/antigravity/hook.py` is read live |
 
 After `git pull`, apply the rows that match what the commits changed. Nothing else is
 needed, because the working tree is what every harness reads.
@@ -468,6 +514,7 @@ Skills:
 | Claude Code | `~/.claude/skills` | `.claude/skills` |
 | Codex | `~/.agents/skills`, `~/.codex/skills` | `.agents/skills` |
 | OpenCode | `~/.config/opencode/skills`, `~/.agents/skills` | `.opencode/skills`, `.claude/skills`, `.agents/skills` |
+| Antigravity | `~/.gemini/config/skills`, the folders in `~/.gemini/config/skills.json`, `~/.agents/skills` (real folders only, one level) | `.agents/skills`, `.agents/skills.json` (folders inside the project only) |
 
 Commands:
 
@@ -476,6 +523,7 @@ Commands:
 | Claude Code | `~/.claude/commands` | `.claude/commands` |
 | Codex | `~/.codex/prompts` (top level only) | — |
 | OpenCode | `~/.config/opencode/command` | `.opencode/command` |
+| Antigravity | skills, offered as `/<skill-name>` | skills, offered as `/<skill-name>` |
 
 ## Checking your work
 

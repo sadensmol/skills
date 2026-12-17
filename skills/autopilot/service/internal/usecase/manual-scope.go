@@ -129,7 +129,7 @@ func (g *Gate) scopeChange(ctx context.Context, t gateTarget, d ManualPolicyRefr
 	scope := &domain.ManualScopeCorrection{Purpose: "source-provenance correction; no policy outcome selected", Ask: ask, ChannelID: t.run.ChannelID, ThreadTS: t.run.ThreadTS, ProposalPath: d.QAProposal,
 		Proposal: string(proposal), CorrectionsPath: d.Corrections, Corrections: string(corrections), Issue: string(issue), BeforeCriteria: before}
 	return g.d.Checker.ManualPolicy(ctx, gate.ManualPolicyData{IssueKey: d.Key, Repo: d.Repo, Checkout: t.checkout, RunBase: t.run.WorktreeBase,
-		SHA: d.SHA, Reason: d.Reason, Previous: previous, Scope: scope})
+		SHA: d.SHA, Reason: d.Reason, Previous: previous, Scope: scope, Overrides: t.repo.ProfileOverrides})
 }
 
 func scopeFile(base, name string) ([]byte, error) {

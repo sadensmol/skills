@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# V14: the OpenCode 2 helpers of box-session.sh, with a fake opencode, npm and autopilot.
+# V14: the OpenCode 2 and Antigravity helpers of box-session.sh, with a fake opencode, agy, npm and autopilot.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"
 base="${AUTOPILOT_TEST_TMPDIR:-$PWD/.scratch}"
@@ -146,8 +146,13 @@ provider_switches broken google-ai-plan || fail "a broken record did not switch"
 [ "$(signin_provider openai openai)" = openai ] || fail "openai record: not the config default"
 [ "$(signin_provider openai google-ai-plan)" = google-ai-plan ] || fail "Google record: not Google"
 [ -z "$(signin_provider "" "")" ] || fail "no default and no record gave a provider"
-# the control room line refuses an invalid provider
+# the control room line refuses an invalid provider or model, and quotes a model with #
 if control_room_line "x'; touch pwned; '" >/dev/null 2>&1; then fail "control_room_line took an invalid provider"; fi
+if control_room_line google-ai-plan "bad model" >/dev/null 2>&1; then fail "control_room_line took an invalid model"; fi
+case "$(control_room_line google-ai-plan "google-ai-plan/gemini-4-hydrogen#high")" in
+  *"--provider google-ai-plan --model 'google-ai-plan/gemini-4-hydrogen#high' --prompt /autopilot") ;;
+  *) fail "control_room_line did not include model: $(control_room_line google-ai-plan "google-ai-plan/gemini-4-hydrogen#high")" ;;
+esac
 
 # the helpers are called where the box needs them (the call lines, not only the helpers)
 grep -q '^if \[ "$harness" = opencode \]; then ensure_opencode; fi$' "$here/box-session.sh" || fail "ensure_opencode is not called"
@@ -157,4 +162,68 @@ grep -q '^  quote_question_ready "$dest" ' "$here/box-session.sh" || fail "the q
 
 # the script no longer carries the v1 pieces
 ! grep -qE 'background-shell|auth login -p|auth\.json' "$here/box-session.sh" || fail "a v1 piece remains in box-session.sh"
+# --- Antigravity: a fake agy and a fake ensure-agy.sh (exit code in $FAKE/ensure-rc, then 0 after a sign-in) ---
+cat > "$work/bin/agy" <<'SH'
+#!/bin/bash
+echo "agy $*" >> "$FAKE/agy.log"
+case "$1" in
+  --version) echo 1.5.32 ;;
+  login) [ "$2" = --no-browser ] && echo 0 > "$FAKE/ensure-rc" ;;
+esac
+SH
+chmod +x "$work/bin/agy"
+cat > "$work/ensure-agy.sh" <<'SH'
+echo "ensure $*" >> "$FAKE/agy.log"
+rc="$(cat "$FAKE/ensure-rc")"
+[ "$rc" = 0 ] && command -v agy
+exit "$rc"
+SH
+sed -n '/^# --- Antigravity helpers/,/^# --- end of the Antigravity helpers/p' "$here/box-session.sh" > "$work/agy-helpers.sh"
+# shellcheck disable=SC1091
+source "$work/agy-helpers.sh"
+
+# ensure_agy: signed in, nothing more; signed out, the owner signs in with a code here; a failed install stops
+echo 0 > "$work/ensure-rc"; : > "$work/agy.log"
+ensure_agy "$work/ensure-agy.sh" || fail "a signed-in agy was refused"
+[ "$(cat "$work/agy.log")" = "ensure --require-login" ] || fail "ensure_agy did more than the check: $(cat "$work/agy.log")"
+echo 3 > "$work/ensure-rc"; : > "$work/agy.log"
+out="$(ensure_agy "$work/ensure-agy.sh")" || fail "the sign-in did not go on: $out"
+grep -qx 'agy login --no-browser' "$work/agy.log" || fail "agy login --no-browser did not run: $(cat "$work/agy.log")"
+grep -qx 'ensure --no-update --require-login' "$work/agy.log" || fail "the sign-in was not checked again"
+case "$out" in *"agy login --no-browser"*) ;; *) fail "no sign-in line for the owner: $out" ;; esac
+echo 1 > "$work/ensure-rc"
+if out="$( (ensure_agy "$work/ensure-agy.sh") 2>&1)"; then fail "a failed install went on"; fi
+case "$out" in *"install failed"*) ;; *) fail "no line for a failed install: $out" ;; esac
+if (ensure_agy "$work/missing.sh") >/dev/null 2>&1; then fail "a missing CLI script went on"; fi
+
+# agy_trust: both paths of the workspace folder once, the owner's entries and keys kept, mode 600
+st="$HOME/.gemini/antigravity-cli/settings.json"
+agy_trust "$st" "$HOME/workspaces/ws" /secure/ws || fail "agy_trust failed on a new settings file"
+mkdir -p "$(dirname "$st")"; echo '{"colorScheme":"dark","trustedWorkspaces":["/owner/dir"]}' > "$st"
+agy_trust "$st" "$HOME/workspaces/ws" /secure/ws && agy_trust "$st" "$HOME/workspaces/ws" /secure/ws || fail "agy_trust failed"
+[ "$(jq -c .trustedWorkspaces "$st")" = "$(jq -cn --arg a "$HOME/workspaces/ws" '["/owner/dir", $a, "/secure/ws"]')" ] \
+  || fail "agy_trust wrote $(jq -c .trustedWorkspaces "$st")"
+[ "$(jq -r .colorScheme "$st")" = dark ] || fail "agy_trust dropped a setting"
+[ "$(stat -c %a "$st" 2>/dev/null || stat -f %Lp "$st")" = 600 ] || fail "the agy settings are not mode 600"
+
+# agy_line: no permissions mode on the control room's model, the session file for hook.py, and a resume only of a
+# conversation that agy still stores
+dir="$HOME/workspaces/ws" file="$HOME/workspaces/ws/.workspace/autopilot/agy-session"
+want="AUTOPILOT_HARNESS=antigravity AGY_SESSION_FILE=$file agy --dangerously-skip-permissions --model gemini-4-neon-high -i /autopilot"
+[ "$(agy_line "$dir")" = "$want" ] || fail "agy_line without a session: $(agy_line "$dir")"
+echo 0a1f5f1f-62c5-4dbe-a66e-e27c3f1f9842 > "$file"
+[ "$(agy_line "$dir")" = "$want" ] || fail "agy_line resumed a conversation that agy does not store"
+mkdir -p "$HOME/.gemini/antigravity-cli/conversations" && touch "$HOME/.gemini/antigravity-cli/conversations/0a1f5f1f-62c5-4dbe-a66e-e27c3f1f9842.db"
+[ "$(agy_line "$dir")" = "${want/ agy / agy --conversation 0a1f5f1f-62c5-4dbe-a66e-e27c3f1f9842 }" ] \
+  || fail "agy_line did not resume: $(agy_line "$dir")"
+echo "x;touch pwned" > "$file"
+[ "$(agy_line "$dir")" = "$want" ] || fail "agy_line took an invalid conversation id"
+if agy_line "$HOME/it's here" >/dev/null 2>&1; then fail "agy_line took a folder with a quote"; fi
+
+# the helpers are called where the box needs them
+grep -q '^  ensure_agy "$(field ensure_agy)"$' "$here/box-session.sh" || fail "ensure_agy is not called"
+grep -q '^  agy_trust "$HOME/.gemini/antigravity-cli/settings.json" "$dest" "$(readlink -f "$dest")"' "$here/box-session.sh" \
+  || fail "the agy folder trust is not recorded"
+grep -q '^    line="$(agy_line "$dest")"' "$here/box-session.sh" || fail "the Antigravity control room does not start from agy_line"
+grep -q '^link_into_disk "$HOME/.gemini" /secure/home/.gemini$' "$here/box-session.sh" || fail "~/.gemini is not on the disk"
 echo "box-session.test.sh: ok"

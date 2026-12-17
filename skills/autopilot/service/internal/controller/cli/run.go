@@ -59,7 +59,7 @@ func Run(args []string, env Env, stdout, stderr io.Writer) int {
 		return ExitError
 	}
 	if req.Verb == socket.VerbInbox {
-		req.Session = env.Getenv(claudeSessionEnv)
+		req.Session = nativeSession(env)
 		return waitInbox(path, req, stdout, stderr)
 	}
 	resp, err := socket.Call(context.Background(), path, req)

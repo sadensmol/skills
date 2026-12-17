@@ -11,7 +11,9 @@ input="$(cat)"
 case "$(jq -r '.cwd // empty' <<<"$input")" in */.autopilot-runs/*) exit 0 ;; esac
 
 tops=()
-for e in "$HOME"/.claude/skills/* "$HOME"/.claude/commands/*.md "$HOME/.claude/agents" "$HOME/.claude/CLAUDE.md"; do
+# Claude Code links each skill; Antigravity reads the namespace links in ~/.agents/skills and GEMINI.md
+for e in "$HOME"/.claude/skills/* "$HOME"/.claude/commands/*.md "$HOME/.claude/agents" "$HOME/.claude/CLAUDE.md" \
+         "$HOME"/.agents/skills/* "$HOME/.gemini/GEMINI.md"; do
   [ -L "$e" ] || continue
   rp="$(realpath "$e" 2>/dev/null)" || continue
   [ -d "$rp" ] || rp="$(dirname "$rp")"
@@ -41,4 +43,4 @@ state="$HOME/.claude/.autopilot-skill-sync-asked"
 [ -n "${AGTERM_SESSION_ID:-}" ] || exit 0
 "$HOME/.local/bin/agtermctl" notify "${changed[*]}" --title "autopilot sync-skills" --target "$AGTERM_SESSION_ID" \
   >/dev/null 2>&1 || exit 0
-printf '%s' "$fp" > "$state"
+mkdir -p "$(dirname "$state")" && printf '%s' "$fp" > "$state"

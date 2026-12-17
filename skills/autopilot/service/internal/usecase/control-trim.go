@@ -16,7 +16,8 @@ const (
 	trimQuiet = 2 * time.Minute
 	// trimAgain is the pause between two compactions.
 	trimAgain = 10 * time.Minute
-	// openCodeCompact is the compaction command of OpenCode, which takes no text.
+	// openCodeCompact is the compaction command of OpenCode, which takes no text; agy's has the same name and is sent
+	// the same way, since agy documents no text for it.
 	openCodeCompact = "/compact"
 	claudeCompact   = "/compact Keep only what is still open: this session is the autopilot control room, its running " +
 		"background shells (the supervisor, the inbox waiter, a merge-fix), and each request or fault that is not finished. " +
@@ -25,13 +26,13 @@ const (
 
 // trimState is what the queue knows about the size of the control room's conversation.
 type trimState struct {
-	// session is the Claude Code session of the control room's waiter; empty in OpenCode.
+	// session is the Claude Code session or the agy conversation of the control room's waiter; empty in OpenCode.
 	session   string
 	idleSince time.Time
 	at        time.Time
 }
 
-// Attend records the Claude Code session that the control room's waiter runs in.
+// Attend records the Claude Code session or the agy conversation that the control room's waiter runs in.
 func (q *ControlQueue) Attend(session string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -58,9 +59,17 @@ func (q *ControlQueue) Trim(ctx context.Context) {
 	line := openCodeCompact
 	tokens, openCode := agterm.OpenCodeTokens(screen)
 	if !openCode {
-		line = claudeCompact
+		read := q.d.ClaudeTokens
+		if agterm.AntigravityScreen(screen) {
+			read = q.d.AntigravityTokens
+		} else {
+			line = claudeCompact
+		}
+		if read == nil {
+			return
+		}
 		var err error
-		if tokens, err = q.d.ClaudeTokens(q.trim.session); err != nil {
+		if tokens, err = read(q.trim.session); err != nil {
 			log.Warn().Ctx(ctx).Err(err).Msg("cannot read the context size of the control room")
 			return
 		}

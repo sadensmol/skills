@@ -7,8 +7,12 @@ worktree(s)", "task new <branch> --pair".
 work:
 
 ```bash
-bash <workspace-skill-dir>/scripts/new-task.sh <branch> [--base <branch> | --base <repo>:<branch>]... [--pair [--provider openai|google] | --single]
+bash <workspace-skill-dir>/scripts/new-task.sh <branch> [--base <branch> | --base <repo>:<branch>]... [--harness claude|antigravity] [--pair [--provider openai|google|google-opencode] | --single]
 ```
+
+**Harness.** The task session runs Claude Code or Antigravity (`agy`). `--harness` picks
+it. Without it, a re-opened pair keeps the writer it recorded, a caller inside `agy`
+(`ANTIGRAVITY_AGENT=1`) gets `agy`, and every other caller gets Claude Code.
 
 - **Branch does not exist** → cut a new branch and worktree(s), refresh deps per the
   workspace, open the session, seed `task plan` (per the workspace's auto-plan rule).
@@ -34,13 +38,18 @@ every later open reuses it without asking (`switch`, `new <existing>`, a re-run 
 closed session). `--single` is an explicit answer and never removes `.pair/`. Pair
 mechanics: `references/pair-mode.md`.
 
-**Pair provider.** A pair always runs one OpenCode agent. When the user chose Pair (or
+**Pair provider.** A Claude Code writer gets a reviewer of another kind. When the user chose Pair (or
 `--pair`) for a worktree whose `.pair/config.json` does not exist yet, and has not named
 a provider, ask the user once through `ask-user`: **pair with OpenAI** or **pair with
 Google**. Pass the answer as `--provider openai` or `--provider google` to `new-task.sh`
-with `--pair`; without `--pair` the script refuses it. A pair that already exists keeps its
-recorded provider: do not ask again. `pair.py init` checks the Google sign-in before the
-session opens; on a missing sign-in, show its one line to the user and stop.
+with `--pair`; without `--pair` the script refuses it. OpenAI runs the reviewer in
+OpenCode. Google runs it in Antigravity (`agy`), on the Antigravity quota of the Google
+plan. `--provider google-opencode` runs it in OpenCode on Google (`google-ai-plan`)
+instead: use it only when the user asks for exactly that. An Antigravity writer gets a
+Claude Code reviewer, so do not ask it. A pair that already exists keeps its
+recorded provider: do not ask again. `pair.py init` checks the OpenCode Google sign-in
+(`google-opencode`) before the session opens, and the launch line checks the `agy`
+sign-in; on a missing sign-in, show its one line to the user and stop.
 
 ## Terminal session
 
@@ -64,7 +73,10 @@ skill's `new-task.sh` names the color), and `pair.py respawn` carries the tint o
 ## Task autonomy
 
 Claude Code launches with `--dangerously-skip-permissions` and the appended task-flow
-prompt. OpenCode (`OPENCODE=1`, where the workspace supports it) launches through
+prompt. Antigravity launches with the line `pair.py agy-command` prints
+(`references/pair-mode.md` → *The agy start line*): `ensure-agy.sh --require-login`
+first, then `agy --dangerously-skip-permissions` on the stage model, with the first prompt
+and the task-flow prompt after it in `-i`. OpenCode (`OPENCODE=1`, where the workspace supports it) launches through
 `pair.py opencode-run --session <id> --prompt <first prompt>` (`task plan`, or a resume
 prompt), so it never sits on its start screen. `opencode-run` waits until the server lists
 the session's agent at its folder, sends the first prompt through the server (a `/name
@@ -74,6 +86,7 @@ terminal sends its own `--prompt` on the agent it picks itself (the first of its
 the folder still loads, `build`) and switches the session to it. The launch line carries the
 stage (`SKILL.md` → *Stages*): Claude Code the
 flags `pair.py claude-args` prints (`--session-id`/`--resume`, `--model`, `--effort`),
+Antigravity the `--model` and `--conversation <id>` in the `agy-command` line,
 OpenCode the `--session <id>` that `pair.py opencode-args` prints. OpenCode 2 has no start
 flag for the agent or the model, so `opencode-args` first creates the session on the
 stage profile (agent `planning` in PLAN, `main` in IMPL, with the stage model and

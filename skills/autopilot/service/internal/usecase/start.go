@@ -14,12 +14,14 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/sadensmol/autopilot/internal/agterm"
+	"github.com/sadensmol/autopilot/internal/antigravity"
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/git"
 	"github.com/sadensmol/autopilot/internal/linear"
 	"github.com/sadensmol/autopilot/internal/opencode"
 	"github.com/sadensmol/autopilot/internal/slackpost"
+	"github.com/sadensmol/autopilot/internal/transcript"
 )
 
 // ICheckLinear runs the Linear start checks.
@@ -75,8 +77,9 @@ func StartChecks(ctx context.Context, lin ICheckLinear, slack IChannels, registr
 
 // the harnesses that a session can run
 const (
-	harnessClaude   = "claude"
-	harnessOpenCode = "opencode"
+	harnessClaude      = domain.HarnessClaude
+	harnessOpenCode    = domain.HarnessOpenCode
+	harnessAntigravity = domain.HarnessAntigravity
 )
 
 const (
@@ -111,7 +114,9 @@ type IStartSlack interface {
 type IStartRuns interface {
 	SetSession(ctx context.Context, key domain.IssueKey, sessionID, worktreeBase string, now time.Time) error
 	SetAgentSession(ctx context.Context, key domain.IssueKey, agentSession string, now time.Time) error
+	SetHarness(ctx context.Context, key domain.IssueKey, harness string, now time.Time) error
 	SetProvider(ctx context.Context, key domain.IssueKey, provider string, now time.Time) error
+	SetModel(ctx context.Context, key domain.IssueKey, model string, now time.Time) error
 	SetIssueCreatedAt(ctx context.Context, key domain.IssueKey, createdAt, now time.Time) error
 	ListActive(ctx context.Context) ([]domain.Run, error)
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
@@ -181,10 +186,20 @@ type RunStarterData struct {
 	// ControlProvider is the OpenCode provider of the control room, which a run takes at its first OpenCode start;
 	// empty when the control room has none. Nil is empty.
 	ControlProvider func() (string, error)
+	// ControlModel is the OpenCode model (provider/model#variant) of the control room, which a new run takes at its
+	// first OpenCode start when present. Nil is empty.
+	ControlModel func() (string, error)
 	// SignedIn fails when OpenCode on this machine has no sign-in for a provider; nil is opencode.SignedIn.
 	SignedIn func(ctx context.Context, provider string) error
 	// Providers reads the per-role model table; nil is opencode.LoadProviders.
 	Providers func() (opencode.Providers, error)
+	// GoogleHarness is the harness of a run on the Google provider of OpenCode: antigravity, or opencode when the
+	// owner pinned it. Nil is antigravity.
+	GoogleHarness func() (string, error)
+	// AntigravityBrain is the folder of the agy conversations; a run session resumes only a conversation found there.
+	AntigravityBrain string
+	// EnsureAgy finds the script that installs, updates and checks agy; nil is antigravity.EnsureScript.
+	EnsureAgy func() (string, error)
 }
 
 // RunStarter makes a run's worktrees and starts its session.
@@ -205,6 +220,12 @@ func NewRunStarter(d RunStarterData) *RunStarter {
 	}
 	if d.Providers == nil {
 		d.Providers = opencode.LoadProviders
+	}
+	if d.GoogleHarness == nil {
+		d.GoogleHarness = func() (string, error) { return harnessAntigravity, nil }
+	}
+	if d.EnsureAgy == nil {
+		d.EnsureAgy = antigravity.EnsureScript
 	}
 	return &RunStarter{d: d}
 }
@@ -310,9 +331,17 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot find the OpenCode session of run %s: it starts with a new one", run.IssueKey)
 		}
 	}
+	if harness == harnessOpenCode {
+		if harness, err = s.recordProvider(ctx, &run, resumed != ""); err != nil {
+			return err
+		}
+		if harness == harnessAntigravity {
+			resumed = ""
+		}
+	}
 	var profile opencode.Profile
 	if harness == harnessOpenCode {
-		if profile, err = s.openCodeProfile(ctx, &run, resumed != ""); err != nil {
+		if profile, err = s.openCodeProfile(ctx, run); err != nil {
 			return err
 		}
 	}
@@ -321,6 +350,10 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 		command = opencode.ResumeLine(profile, resumed)
 	case harness == harnessOpenCode:
 		command = opencode.StartLine(profile, fmt.Sprintf("/autopilot run %s", run.IssueKey))
+	case harness == harnessAntigravity:
+		if agentSession, command, err = s.antigravityLine(ctx, run, base); err != nil {
+			return err
+		}
 	case s.hasTranscript(ctx, run.AgentSession):
 		agentSession = run.AgentSession
 		command = fmt.Sprintf("claude --dangerously-skip-permissions --resume %s '%s'", agentSession, fmt.Sprintf(restartLine, run.IssueKey))
@@ -343,6 +376,9 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	if err := s.d.Runs.SetAgentSession(ctx, run.IssueKey, agentSession, s.d.Now()); err != nil {
 		return fmt.Errorf("cannot store the agent session of the run: %w", err)
 	}
+	if err := s.d.Runs.SetHarness(ctx, run.IssueKey, harness, s.d.Now()); err != nil {
+		return fmt.Errorf("cannot store the harness of the run: %w", err)
+	}
 	if err := s.d.Sessions.SetContext(ctx, made.sessionID, issue.URL); err != nil {
 		return fmt.Errorf("cannot set the session context: %w", err)
 	}
@@ -354,37 +390,85 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 		}
 	}
 	s.wg.Add(1)
+	run.WorktreeBase = base
 	go s.watchSession(watch{run: run, sessionID: made.sessionID, harness: harness})
 	return nil
 }
 
-// openCodeProfile is the profile of the run's OpenCode session. A run takes the provider of the control room at its
-// first OpenCode start and keeps it: a resume or a revive never switches it. A run that has an OpenCode conversation
-// from before the provider record ran on the owner's config, openai, and keeps it, also in a later fresh session.
-func (s *RunStarter) openCodeProfile(ctx context.Context, run *domain.Run, resumes bool) (opencode.Profile, error) {
+// recordProvider records the OpenCode provider and model of the run, and returns the harness the run takes from an
+// OpenCode control room: OpenCode, or Antigravity for a run on the Google provider unless the owner pinned OpenCode
+// for it. A run takes the provider of the control room at its first OpenCode start and keeps it: a resume or a revive
+// never switches it. A run that has an OpenCode conversation from before the provider record ran on the owner's
+// config, openai, and keeps it, also in a later fresh session.
+func (s *RunStarter) recordProvider(ctx context.Context, run *domain.Run, resumes bool) (string, error) {
 	if run.Provider == "" {
 		provider := opencode.ProviderOpenAI
 		if !resumes {
 			var err error
 			if provider, err = s.d.ControlProvider(); err != nil {
-				return opencode.Profile{}, fmt.Errorf("cannot read the OpenCode provider of the control room: %w", err)
+				return "", fmt.Errorf("cannot read the OpenCode provider of the control room: %w", err)
 			}
 			if provider == "" {
 				provider = opencode.ProviderOpenAI
 			}
 		}
-		providers, err := s.providers(provider)
+		harness, err := s.providerHarness(provider)
 		if err != nil {
-			return opencode.Profile{}, err
+			return "", err
 		}
-		if err := providers.Check(provider); err != nil {
-			return opencode.Profile{}, err
+		// a run on agy reads no OpenCode model table
+		if harness == harnessOpenCode {
+			providers, err := s.providers(provider)
+			if err != nil {
+				return "", err
+			}
+			if err := providers.Check(provider); err != nil {
+				return "", err
+			}
 		}
 		if err := s.d.Runs.SetProvider(ctx, run.IssueKey, provider, s.d.Now()); err != nil {
-			return opencode.Profile{}, fmt.Errorf("cannot store the OpenCode provider of run %s: %w", run.IssueKey, err)
+			return "", fmt.Errorf("cannot store the OpenCode provider of run %s: %w", run.IssueKey, err)
 		}
 		run.Provider = provider
 	}
+	if run.Model == "" && !resumes && s.d.ControlModel != nil {
+		model, err := s.d.ControlModel()
+		if err != nil {
+			return "", fmt.Errorf("cannot read the OpenCode model of the control room: %w", err)
+		}
+		if model != "" && strings.HasPrefix(model, fmt.Sprintf("%s/", run.Provider)) {
+			if err := s.d.Runs.SetModel(ctx, run.IssueKey, model, s.d.Now()); err != nil {
+				return "", fmt.Errorf("cannot store the OpenCode model of run %s: %w", run.IssueKey, err)
+			}
+			run.Model = model
+		}
+	}
+	return s.providerHarness(run.Provider)
+}
+
+// providerHarness is the harness of a run on an OpenCode provider: Antigravity runs the Google provider unless the
+// owner pinned OpenCode for it.
+func (s *RunStarter) providerHarness(provider string) (string, error) {
+	if provider != opencode.ProviderGoogle {
+		return harnessOpenCode, nil
+	}
+	harness, err := s.d.GoogleHarness()
+	if err != nil {
+		return "", fmt.Errorf("cannot read the harness of the Google provider: %w", err)
+	}
+	return harness, nil
+}
+
+// runHarness is the harness that a run belongs in, beside a control room that runs control.
+func (s *RunStarter) runHarness(control string, run domain.Run) (string, error) {
+	if control != harnessOpenCode {
+		return control, nil
+	}
+	return s.providerHarness(run.Provider)
+}
+
+// openCodeProfile is the profile of the run's OpenCode session, on the provider and model that recordProvider kept.
+func (s *RunStarter) openCodeProfile(ctx context.Context, run domain.Run) (opencode.Profile, error) {
 	providers, err := s.providers(run.Provider)
 	if err != nil {
 		return opencode.Profile{}, err
@@ -393,12 +477,64 @@ func (s *RunStarter) openCodeProfile(ctx context.Context, run *domain.Run, resum
 	if err != nil {
 		return opencode.Profile{}, err
 	}
+	if run.Model != "" {
+		profile.Model = run.Model
+	}
 	if profile.Provider != "" {
 		if err := s.d.SignedIn(ctx, profile.Provider); err != nil {
 			return opencode.Profile{}, err
 		}
 	}
 	return profile, nil
+}
+
+// antigravityLine is the agy line of the run session and the conversation it resumes. agy cannot take a conversation
+// id up front: a new conversation is stored once the hook wrote it to the session file. A run resumes its conversation
+// when agy still has it. The run folder is trusted for the session, so agy asks nothing at its start.
+func (s *RunStarter) antigravityLine(ctx context.Context, run domain.Run, base string) (string, string, error) {
+	ensure, err := s.d.EnsureAgy()
+	if err != nil {
+		return "", "", fmt.Errorf("cannot find the agy setup script: %w", err)
+	}
+	file := domain.AntigravitySessionPath(base)
+	conversation := ""
+	if run.NativeHarness() == harnessAntigravity {
+		conversation = run.AgentSession
+	}
+	if conversation == "" {
+		if conversation, err = transcript.ReadAntigravitySessionFile(file); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the agy conversation of run %s: it starts with a new one", run.IssueKey)
+		}
+	}
+	if conversation != "" && !s.hasAntigravityTranscript(ctx, conversation) {
+		conversation = ""
+	}
+	// the hook of the new session writes the file again: an old id there would be taken for the new conversation
+	if err := os.Remove(file); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", "", fmt.Errorf("cannot clear the agy session file of run %s: %w", run.IssueKey, err)
+	}
+	line := antigravity.LineData{
+		Ensure: ensure, SessionFile: file, Model: antigravity.Model(run.Model), Conversation: conversation, Trusted: antigravity.Trusted(base),
+	}
+	line.Prompt = fmt.Sprintf("/autopilot run %s", run.IssueKey)
+	if conversation != "" {
+		line.Prompt = fmt.Sprintf(restartLine, run.IssueKey)
+	}
+	command, err := antigravity.Line(line)
+	if err != nil {
+		return "", "", err
+	}
+	return conversation, command, nil
+}
+
+// hasAntigravityTranscript reports whether agy stored the conversation, so that it can be resumed.
+func (s *RunStarter) hasAntigravityTranscript(ctx context.Context, conversation string) bool {
+	found, err := transcript.HasAntigravityConversation(s.d.AntigravityBrain, conversation)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot look for the agy conversation %s", conversation)
+		return false
+	}
+	return found
 }
 
 // providers is the per-role model table for a run on provider. OpenAI and a run from before the provider record
@@ -436,12 +572,12 @@ func (s *RunStarter) wake(ctx context.Context, run domain.Run) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("cannot detect the harness of run %s: %w", run.IssueKey, err)
 	}
-	if harness == harnessClaude {
+	if harness == harnessClaude || harness == harnessAntigravity {
 		text, err := s.d.Sessions.Text(ctx, run.SessionID)
 		if err != nil {
 			return false, fmt.Errorf("cannot read session %s of run %s: %w", run.SessionID, run.IssueKey, err)
 		}
-		if !agterm.Ready(text) {
+		if !promptReady(harness, text) {
 			return false, nil
 		}
 	}
@@ -584,8 +720,9 @@ func (s *RunStarter) ReviveStuck(ctx context.Context, products map[string]config
 	}()
 }
 
-// closeForeign closes the run sessions that run another harness than the control room, so each run goes on in the
-// harness of the control room: a working run at once, another run when a line arrives for it.
+// closeForeign closes the run sessions that run another harness than the one their run belongs in beside the control
+// room, so each run goes on in that harness: a working run at once, another run when a line arrives for it. A run on
+// the Google provider belongs in Antigravity beside an OpenCode control room.
 func (s *RunStarter) closeForeign(ctx context.Context, runs []domain.Run) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -594,13 +731,18 @@ func (s *RunStarter) closeForeign(ctx context.Context, runs []domain.Run) {
 		log.Warn().Ctx(ctx).Err(err).Msg("cannot find the control room to compare the harness of the runs")
 		return
 	}
-	want, err := s.d.Sessions.Harness(ctx, control)
+	room, err := s.d.Sessions.Harness(ctx, control)
 	if err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msg("cannot detect the harness of the control room")
 		return
 	}
 	for _, run := range runs {
 		if run.SessionID == "" {
+			continue
+		}
+		want, err := s.runHarness(room, run)
+		if err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot select the harness of run %s", run.IssueKey)
 			continue
 		}
 		have, err := s.d.Sessions.Harness(ctx, run.SessionID)
@@ -611,7 +753,7 @@ func (s *RunStarter) closeForeign(ctx context.Context, runs []domain.Run) {
 			log.Error().Ctx(ctx).Err(err).Msgf("cannot close the %s session of run %s", have, run.IssueKey)
 			continue
 		}
-		log.Info().Ctx(ctx).Msgf("closed the %s session of run %s: the control room runs %s", have, run.IssueKey, want)
+		log.Info().Ctx(ctx).Msgf("closed the %s session of run %s: it belongs in %s", have, run.IssueKey, want)
 	}
 }
 
@@ -622,7 +764,10 @@ func (s *RunStarter) watchSession(w watch) {
 	ctx := s.d.Background
 	realized, err := s.waitRealized(ctx, w)
 	if err == nil && realized && w.harness == harnessClaude {
-		err = s.answerDialog(ctx, w.sessionID)
+		err = s.answerDialog(ctx, w.sessionID, harnessClaude)
+	}
+	if err == nil && realized && w.harness == harnessAntigravity {
+		err = s.captureConversation(ctx, w)
 	}
 	if (err == nil && realized) || ctx.Err() != nil {
 		return
@@ -664,25 +809,74 @@ func (s *RunStarter) waitRealized(ctx context.Context, w watch) (bool, error) {
 	return false, nil
 }
 
+// promptReady reports whether the screen of a Claude Code or agy session shows its prompt past every start dialog.
+func promptReady(harness, screen string) bool {
+	if harness == harnessAntigravity {
+		return agterm.AntigravityReady(screen)
+	}
+	return agterm.Ready(screen)
+}
+
+// captureConversation answers agy's start dialog and stores the conversation id once the hook of the session wrote it
+// to the session file. An id that comes later is read from the file where it is needed.
+func (s *RunStarter) captureConversation(ctx context.Context, w watch) error {
+	file := domain.AntigravitySessionPath(w.run.WorktreeBase)
+	answered := map[agterm.Dialog]bool{}
+	for range s.d.DialogAttempts {
+		conversation, err := transcript.ReadAntigravitySessionFile(file)
+		if err != nil {
+			return err
+		}
+		if conversation != "" {
+			if err := s.d.Runs.SetAgentSession(ctx, w.run.IssueKey, conversation, s.d.Now()); err != nil {
+				return fmt.Errorf("cannot store the agy conversation of run %s: %w", w.run.IssueKey, err)
+			}
+			return nil
+		}
+		text, err := s.d.Sessions.Text(ctx, w.sessionID)
+		if err != nil {
+			return fmt.Errorf("cannot read the run session: %w", err)
+		}
+		if err := s.answerOnce(ctx, w.sessionID, text, answered); err != nil {
+			return err
+		}
+		if err := sleep(ctx, s.d.PollInterval); err != nil {
+			return err
+		}
+	}
+	log.Warn().Ctx(ctx).Msgf("the agy session of run %s has not reported its conversation in %s yet", w.run.IssueKey, file)
+	return nil
+}
+
+// answerOnce accepts the start dialog on the screen when it is a known one that is not answered yet.
+func (s *RunStarter) answerOnce(ctx context.Context, sessionID, screen string, answered map[agterm.Dialog]bool) error {
+	dialog, answer, ok := agterm.DialogAnswer(screen)
+	if !ok || answered[dialog] {
+		return nil
+	}
+	for _, keys := range answer {
+		if err := s.d.Sessions.Type(ctx, sessionID, keys); err != nil {
+			return fmt.Errorf("cannot answer the %s dialog: %w", dialog, err)
+		}
+	}
+	answered[dialog] = true
+	return nil
+}
+
 // answerDialog accepts each start dialog (folder trust, permission bypass) once when its exact text is on screen,
 // until the prompt is ready; it types nothing otherwise.
-func (s *RunStarter) answerDialog(ctx context.Context, sessionID string) error {
+func (s *RunStarter) answerDialog(ctx context.Context, sessionID, harness string) error {
 	answered := map[agterm.Dialog]bool{}
 	for range s.d.DialogAttempts {
 		text, err := s.d.Sessions.Text(ctx, sessionID)
 		if err != nil {
 			return fmt.Errorf("cannot read the run session: %w", err)
 		}
-		if agterm.Ready(text) {
+		if promptReady(harness, text) {
 			return nil
 		}
-		if dialog, answer, ok := agterm.DialogAnswer(text); ok && !answered[dialog] {
-			for _, keys := range answer {
-				if err := s.d.Sessions.Type(ctx, sessionID, keys); err != nil {
-					return fmt.Errorf("cannot answer the %s dialog: %w", dialog, err)
-				}
-			}
-			answered[dialog] = true
+		if err := s.answerOnce(ctx, sessionID, text, answered); err != nil {
+			return err
 		}
 		if err := sleep(ctx, s.d.PollInterval); err != nil {
 			return err

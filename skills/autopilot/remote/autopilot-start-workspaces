@@ -14,12 +14,12 @@ for dir in "$HOME"/workspaces/*/; do
   ws="$(jq -r '.agterm_workspace // empty' "$dir/.workspace/settings.json" 2>/dev/null || true)"
   [ -n "$ws" ] || ws="$(basename "$dir")"
   harness="$(cat "$dir/.workspace/autopilot/harness" 2>/dev/null || echo claude)"
-  provider="" flag="" record="$dir/.workspace/autopilot/provider"
+  provider="" model="" flag="" record="$dir/.workspace/autopilot/provider" model_record="$dir/.workspace/autopilot/model"
   case "$harness" in
     claude) command="AUTOPILOT_HARNESS=claude claude /autopilot" ;;
     # no permissions mode on a private server, as scripts/box-session.sh starts it (opencode.StartLine), on the
-    # provider of the control room (opencode.Providers.Profile): a missing record is the owner's config, openai; an
-    # empty or invalid one starts nothing, so a control room never falls back to the owner's config
+    # provider and model of the control room (opencode.Providers.Profile): a missing record is the owner's config,
+    # openai; an empty or invalid one starts nothing, so a control room never falls back to the owner's config
     opencode)
       if [ -e "$record" ]; then
         provider="$(cat "$record" 2>/dev/null || true)"
@@ -27,8 +27,30 @@ for dir in "$HOME"/workspaces/*/; do
           ""|*[!a-z0-9-]*) echo "$ws: invalid autopilot provider: the record is empty or invalid" >&2; failed=$((failed + 1)); continue ;;
         esac
       fi
+      if [ -e "$model_record" ]; then
+        model="$(cat "$model_record" 2>/dev/null || true)"
+        if ! [[ "$model" =~ ^[a-z0-9-]+/[^#[:space:]\'\"\\]+(#[^[:space:]\'\"\\]+)?$ ]]; then
+          echo "$ws: invalid autopilot model: the record is empty or invalid" >&2; failed=$((failed + 1)); continue
+        fi
+      fi
       case "$provider" in ""|openai) ;; *) flag=" --provider $provider" ;; esac
+      if [ -n "$model" ]; then
+        mw="$model"
+        case "$mw" in *[!A-Za-z0-9_./:@+,-]*) mw="'\\''$mw'\\''" ;; esac
+        flag="$flag --model $mw"
+      fi
       command="AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\''{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}'\'' autopilot opencode$flag --prompt /autopilot" ;;
+    # as scripts/box-session.sh starts it (agy_line): no permissions mode, and the conversation that
+    # harness/antigravity/hook.py recorded in AGY_SESSION_FILE resumes while agy still stores it
+    antigravity)
+      file="$dir/.workspace/autopilot/agy-session" conversation=""
+      case "$file" in *[!A-Za-z0-9_./-]*) echo "$ws: the folder has characters that a start line cannot hold" >&2; failed=$((failed + 1)); continue ;; esac
+      [ ! -f "$file" ] || conversation="$(head -n 1 "$file" | tr -d '[:space:]')"
+      case "$conversation" in *[!A-Za-z0-9-]*) conversation="" ;; esac
+      if [ -n "$conversation" ] && [ -f "$HOME/.gemini/antigravity-cli/conversations/$conversation.db" ]; then
+        flag=" --conversation $conversation"
+      fi
+      command="AUTOPILOT_HARNESS=antigravity AGY_SESSION_FILE=$file agy$flag --dangerously-skip-permissions --model gemini-4-neon-high -i /autopilot" ;;
     *) echo "$ws: invalid autopilot harness" >&2; failed=$((failed + 1)); continue ;;
   esac
   tree="$("$ctl" tree --json)"

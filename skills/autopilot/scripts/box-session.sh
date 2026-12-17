@@ -1,5 +1,5 @@
 #!/bin/bash
-# box-session.sh MODE WORKSPACE TOKEN [SIZE] [HARNESS] [OLD_MAIN] [PROVIDER] — the box side of `/autopilot remote`. remote.sh sends this file
+# box-session.sh MODE WORKSPACE TOKEN [SIZE] [HARNESS] [OLD_MAIN] [PROVIDER] [MODEL] — the box side of `/autopilot remote`. remote.sh sends this file
 # as the command of a new agterm-server session in the box, so it is never stored there, and the owner
 # watches and answers it in that session.
 #   1. Open the encrypted disk (the owner types the passphrase; SIZE for a new disk) and link the logins
@@ -9,17 +9,21 @@
 #      run the skills repo's harness settings installer,
 #      rewrite Mac paths, check the settings and the secret keys (names only), trust the folder.
 #   4. MODE main: run the harness in the workspace folder, in this session. MODE sync: end. MODE switch: stop
-#      the control room OLD_MAIN, which runs the other harness or provider, then go on as MODE main.
-# PROVIDER is the OpenCode provider of the caller; the box keeps it for the control room and every new run, and
-# keeps its stored one when PROVIDER is empty.
+#      the control room OLD_MAIN, which runs the other harness, provider or model, then go on as MODE main.
+# HARNESS is claude, opencode or antigravity (the `agy` CLI).
+# PROVIDER and MODEL are the OpenCode provider and model of the caller; the box keeps them for the control room and
+# every new run, and keeps its stored ones when empty.
 # ~/.autopilot-remote-TOKEN (outside the disk, so it works before the disk opens) tells the Mac the stage:
 # connected, done or failed. On a failure the session keeps a shell open, so the owner reads what is NOT READY.
 set -uo pipefail
 
 mode="${1:?mode}" ws="${2:?workspace}" token="${3:?token}" size="${4:-}" harness="${5:-claude}" old_main="${6:-}"  # pragma: allowlist secret
-run_provider="${7:-}"
-case "$harness" in claude|opencode) ;; *) echo "box: invalid harness" >&2; exit 1 ;; esac
+run_provider="${7:-}" run_model="${8:-}"
+case "$harness" in claude|opencode|antigravity) ;; *) echo "box: invalid harness" >&2; exit 1 ;; esac
 case "$run_provider" in *[!a-z0-9-]*) echo "box: invalid provider" >&2; exit 1 ;; esac
+if [ -n "$run_model" ] && ! [[ "$run_model" =~ ^[a-z0-9-]+/[^#[:space:]\'\"\\]+(#[^[:space:]\'\"\\]+)?$ ]]; then
+  echo "box: invalid model" >&2; exit 1
+fi
 export AUTOPILOT_HARNESS="$harness"
 dest="$HOME/workspaces/$ws"
 status="$HOME/.autopilot-remote-$token"
@@ -98,17 +102,22 @@ quote_question_ready() { plugin_ready quote-question "$@"; }
 provider_follow_needed() {
   case "${1:-}" in ""|openai) return 1 ;; *) return 0 ;; esac
 }
-# control_room_line PROVIDER: the shell line of the OpenCode control room, as opencode.StartLine builds it: no
-# permissions mode on a private server, on the models of PROVIDER; openai keeps the owner's config, the one provider
-# that inherits it (the Go table loader refuses any other)
+# control_room_line [PROVIDER] [MODEL]: the shell line of the OpenCode control room, as opencode.StartLine builds it:
+# no permissions mode on a private server, on PROVIDER and MODEL; openai keeps the owner's config when MODEL is empty.
 control_room_line() {
-  local flag=""
+  local pflag="" mflag="" w
   case "${1:-}" in
     ""|openai) ;;
     *[!a-z0-9-]*) echo "box: invalid provider" >&2; return 1 ;;
-    *) flag=" --provider $1" ;;
+    *) pflag=" --provider $1" ;;
   esac
-  printf '%s' "AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}' autopilot opencode$flag --prompt /autopilot"
+  if [ -n "${2:-}" ]; then
+    [[ "$2" =~ ^[a-z0-9-]+/[^#[:space:]\'\"\\]+(#[^[:space:]\'\"\\]+)?$ ]] || { echo "box: invalid model" >&2; return 1; }
+    w="$2"
+    case "$w" in *[!A-Za-z0-9_./:@+,-]*) w="'$w'" ;; esac
+    mflag=" --model $w"
+  fi
+  printf '%s' "AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}' autopilot opencode$pflag$mflag --prompt /autopilot"
 }
 # provider_record FILE: the provider of the control room; nothing when FILE is missing (a control room from before
 # the record, on the owner's config). An empty or invalid record fails: it never falls back to the owner's config.
@@ -121,7 +130,18 @@ provider_record() {
   esac
   printf '%s\n' "$p"
 }
-# write_provider_record FILE PROVIDER: replaces the record at once, so no reader sees it half written
+# model_record FILE: the model of the control room; nothing when FILE is missing.
+model_record() {
+  [ -e "$1" ] || return 0
+  local m
+  m="$(cat "$1")" || return 1
+  [[ "$m" =~ ^[a-z0-9-]+/[^#[:space:]\'\"\\]+(#[^[:space:]\'\"\\]+)?$ ]] || {
+    echo "the model record $1 is empty or invalid: run /autopilot remote from OpenCode again" >&2
+    return 1
+  }
+  printf '%s\n' "$m"
+}
+# write_provider_record FILE VALUE: replaces the record at once, so no reader sees it half written
 write_provider_record() {
   printf '%s\n' "$2" > "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"
 }
@@ -136,6 +156,50 @@ signin_provider() {
 }
 # --- end of the OpenCode 2 helpers ---
 
+# --- Antigravity helpers (box-session.test.sh sources this block) ---
+# the model of an Antigravity control room (`agy models`)
+agy_control_model=gemini-4-neon-high
+# agy_bin: the agy binary; Google's installer puts it in ~/.local/bin
+agy_bin() { command -v agy 2>/dev/null || printf '%s' "$HOME/.local/bin/agy"; }
+# ensure_agy SCRIPT: SCRIPT (skills/antigravity/scripts/ensure-agy.sh of the skills repo) installs agy when it is
+# missing and updates it once a day. Not signed in (exit 3): the owner signs in here with a code, since a browser on
+# the Mac cannot reach the box.
+ensure_agy() {
+  local rc=0
+  [ -f "$1" ] || die "the Antigravity CLI script $1 is not in the box (is it pushed?)"
+  sh "$1" --require-login >/dev/null || rc=$?
+  case "$rc" in
+    0) ;;
+    3)
+      echo "   Antigravity: agy login --no-browser below: open the link it prints on your Mac, then paste the code here"
+      "$(agy_bin)" login --no-browser || die "the Antigravity sign-in did not finish"
+      sh "$1" --no-update --require-login >/dev/null || die "agy is still not signed in: run agy login --no-browser" ;;
+    *) die "the Antigravity CLI is missing and its install failed (exit $rc)" ;;
+  esac
+}
+# agy_trust SETTINGS DIR...: agy asks before it works in a folder that is not in trustedWorkspaces of its settings
+# (an exact path; agy names the folder by $PWD, so the caller gives the link and its target)
+agy_trust() {
+  local f="$1" tmp; shift
+  mkdir -p "$(dirname "$f")"
+  [ -s "$f" ] || echo '{}' > "$f"
+  tmp="$(mktemp "$f.XXXXXX")"
+  jq '.trustedWorkspaces = ((.trustedWorkspaces // []) as $t | $t + ($ARGS.positional - $t))' --args "$@" < "$f" > "$tmp" \
+    && chmod 600 "$tmp" && mv "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+}
+# agy_line DIR: the shell line of the Antigravity control room of the workspace folder DIR, in no permissions mode.
+# harness/antigravity/hook.py writes the conversation id to AGY_SESSION_FILE; a later start resumes that conversation
+# while agy still stores it.
+agy_line() {
+  local file="$1/.workspace/autopilot/agy-session" id="" resume=""
+  case "$file" in *[!A-Za-z0-9_./-]*) echo "box: invalid folder $1" >&2; return 1 ;; esac
+  [ ! -f "$file" ] || id="$(head -n 1 "$file" | tr -d '[:space:]')"
+  case "$id" in *[!A-Za-z0-9-]*) id="" ;; esac
+  if [ -n "$id" ] && [ -f "$HOME/.gemini/antigravity-cli/conversations/$id.db" ]; then resume=" --conversation $id"; fi
+  printf '%s' "AUTOPILOT_HARNESS=antigravity AGY_SESSION_FILE=$file agy$resume --dangerously-skip-permissions --model $agy_control_model -i /autopilot"
+}
+# --- end of the Antigravity helpers ---
+
 echo "== disk"
 if [ "$(sudo -n /usr/local/sbin/autopilot-disk status 2>/dev/null)" != open ]; then
   sudo -n /usr/local/sbin/autopilot-disk open "$size" || die "the disk did not open"
@@ -147,11 +211,13 @@ link_into_disk() {
   ln -sfn "$2" "$1"
 }
 mkdir -p "$HOME/.config" "$HOME/.local/share" /secure/home/.claude /secure/home/.config/gh /secure/home/workspaces \
-  /secure/home/.config/opencode /secure/home/.local/share/opencode /secure/home/.agents/skills  # pragma: allowlist secret
+  /secure/home/.config/opencode /secure/home/.local/share/opencode /secure/home/.agents/skills /secure/home/.gemini  # pragma: allowlist secret
 if [ "$harness" = claude ]; then link_into_disk "$HOME/.claude" /secure/home/.claude; fi
 link_into_disk "$HOME/.config/gh" /secure/home/.config/gh  # pragma: allowlist secret
 link_into_disk "$HOME/.config/opencode" /secure/home/.config/opencode
 link_into_disk "$HOME/.local/share/opencode" /secure/home/.local/share/opencode
+# agy keeps its settings and conversations in ~/.gemini
+link_into_disk "$HOME/.gemini" /secure/home/.gemini
 link_into_disk "$HOME/.agents" /secure/home/.agents
 link_into_disk "$HOME/workspaces" /secure/home/workspaces
 # the box's own ssh keys and known hosts live on its disk; the Mac never sends any
@@ -174,9 +240,11 @@ if ! gh auth status >/dev/null 2>&1; then
 fi
 gh auth setup-git >/dev/null
 if [ "$harness" = claude ]; then echo "   Claude and GitHub signed in"; else echo "   GitHub signed in"; fi
+# agy signs in after the repos: its CLI script comes with the skills repo
 
 agent_home="$HOME/.claude"
 [ "$harness" != opencode ] || agent_home="$HOME/.config/opencode"
+[ "$harness" != antigravity ] || agent_home="$HOME/.gemini"
 inc="$agent_home/.autopilot-incoming/$token"
 mkdir -p "$inc" && chmod 700 "$agent_home/.autopilot-incoming" "$inc"
 echo connected > "$status"
@@ -260,6 +328,14 @@ while IFS=$'\t' read -r kind a b c; do
   esac
 done <<<"$manifest"
 
+# agy installs and updates itself from the skills repo's CLI script, which the mirrors now hold
+if [ "$harness" = antigravity ]; then
+  echo "== Antigravity CLI"
+  [ -n "$(field ensure_agy)" ] || die "the Mac sent no path of skills/antigravity/scripts/ensure-agy.sh: is the skills repo mirrored?"
+  ensure_agy "$(field ensure_agy)"
+  echo "   $("$(agy_bin)" --version 2>/dev/null | head -n 1) signed in"
+fi
+
 # file by file: ~/.claude is a link onto the disk, which a recursive copy would not enter
 if [ -d "$inc/home" ]; then
   (cd "$inc/home" && find . -type f) | while read -r f; do
@@ -295,7 +371,7 @@ for _ in $(seq 2400); do [ -f "$inc/skills-sent" ] && break; sleep 1; done
 
 echo "== skills"
 skills="$HOME/.claude/skills"
-[ "$harness" != opencode ] || skills="$HOME/.agents/skills"
+[ "$harness" = claude ] || skills="$HOME/.agents/skills"
 mkdir -p "$skills" "$inc/copies"
 [ ! -f "$inc/copies.tar" ] || tar -C "$inc/copies" -xf "$inc/copies.tar" --warning=no-unknown-keyword --no-same-owner
 want=" " want_commands=" "
@@ -303,8 +379,8 @@ while IFS=$'\t' read -r kind a b c; do
   case "$kind" in
     skill)
       want+="$a "
-      # an OpenCode entry can be a namespace folder: its skills are one level down
-      [ -f "$b/SKILL.md" ] || { [ "$harness" = opencode ] && ls "$b"/*/SKILL.md >/dev/null 2>&1; } \
+      # an OpenCode or Antigravity entry can be a namespace folder: its skills are one level down
+      [ -f "$b/SKILL.md" ] || { [ "$harness" != claude ] && ls "$b"/*/SKILL.md >/dev/null 2>&1; } \
         || { bad "skill $a: $b/SKILL.md is not in the box (is it pushed?)"; continue; }
       if [ "$(readlink "$skills/$a" 2>/dev/null)" != "$b" ]; then rm -rf "${skills:?}/$a"; ln -s "$b" "$skills/$a"; fi ;;
     copy)
@@ -362,7 +438,8 @@ done
 fi
 
 echo "== $harness settings"
-# the skills repo's own installer sets the Claude Code settings it owns, from the updated mirror
+# the skills repo's own installer sets the harness settings it owns, from the updated mirror; the Antigravity one also
+# registers the skill folders and writes the commands, the agents and GEMINI.md
 while IFS=$'\t' read -r kind a b c; do
   [ "$kind" = harness ] || continue
   [ -x "$a" ] || { bad "the settings installer $a is not in the box (is it pushed?)"; continue; }
@@ -443,12 +520,17 @@ if [ "$(jq -r --arg d "$dir" '.projects[$d].hasTrustDialogAccepted // false' "$c
 fi
 echo "   $dir is trusted"
 fi
+if [ "$harness" = antigravity ]; then
+  agy_trust "$HOME/.gemini/antigravity-cli/settings.json" "$dest" "$(readlink -f "$dest")" \
+    && echo "   $dest is trusted" || bad "cannot record the folder trust of $dest for agy"
+fi
 
 rm -rf "$inc/copies" "$inc/copies.tar" "$inc/home"
 [ "$problems" = 0 ] || hold
 harness_file="$dest/.workspace/autopilot/harness"
 old_harness="$(cat "$harness_file" 2>/dev/null || echo claude)"
 provider_file="$dest/.workspace/autopilot/provider"
+model_file="$dest/.workspace/autopilot/model"
 # a caller that gives its provider repairs a broken record; without one, a broken record stops an OpenCode control
 # room. Claude Code does not read the record.
 old_provider=""
@@ -456,17 +538,34 @@ if [ "$harness" = opencode ] && ! old_provider="$(provider_record "$provider_fil
   [ -n "$run_provider" ] || die "cannot read the provider of the control room"
   old_provider=broken
 fi
+old_model=""
+if [ "$harness" = opencode ] && ! old_model="$(model_record "$model_file")"; then
+  [ -n "$run_model" ] || old_model=""
+fi
 new_provider="${run_provider:-$old_provider}"
+if [ -n "$run_model" ]; then
+  new_model="$run_model"
+elif [ "$harness" = opencode ] && provider_switches "$old_provider" "$new_provider"; then
+  new_model=""
+else
+  new_model="$old_model"
+fi
 if [ "$harness" = opencode ] && provider_follow_needed "$new_provider" \
   && ! plugin_ready provider-follow "$dest" "$agent_home"/opencode.jsonc "$agent_home"/opencode.json; then
   die "the OpenCode plugin provider-follow is not loaded in the box, so the subagents of a $new_provider control room would run on another provider: the skill edits of this Mac did not reach it"
 fi
 provider_changed=0
 if [ "$harness" = opencode ] && provider_switches "$old_provider" "$new_provider"; then provider_changed=1; fi
-rm -f "$provider_file.before"
+rm -f "$provider_file.before" "$model_file.before"
 [ ! -e "$provider_file" ] || cp -p "$provider_file" "$provider_file.before"
+[ ! -e "$model_file" ] || cp -p "$model_file" "$model_file.before"
 if [ "$harness" = opencode ] && [ -n "$run_provider" ]; then
   write_provider_record "$provider_file" "$run_provider" || die "cannot write the provider of the control room"
+fi
+if [ "$harness" = opencode ] && [ -n "$new_model" ]; then
+  write_provider_record "$model_file" "$new_model" || die "cannot write the model of the control room"
+elif [ "$harness" = opencode ] && [ "$provider_changed" = 1 ]; then
+  rm -f "$model_file"
 fi
 if [ "$mode" != sync ] && { [ "$old_harness" != "$harness" ] || [ "$provider_changed" = 1 ]; }; then
   echo "== stopping the service that runs on the other harness or provider"
@@ -481,11 +580,12 @@ if [ "$mode" != sync ] && { [ "$old_harness" != "$harness" ] || [ "$provider_cha
     if runs_supervisor; then
       printf '%s\n' "$old_harness" > "$harness_file"
       if [ -e "$provider_file.before" ]; then mv -f "$provider_file.before" "$provider_file"; else rm -f "$provider_file"; fi
+      if [ -e "$model_file.before" ]; then mv -f "$model_file.before" "$model_file"; else rm -f "$model_file"; fi
       die "the service of the old control room did not stop"
     fi
   fi
 fi
-rm -f "$provider_file.before"
+rm -f "$provider_file.before" "$model_file.before"
 if [ "$mode" = switch ]; then
   ctl="$HOME/.local/bin/agtermctl"
   "$ctl" session close --target "$old_main" >/dev/null || die "cannot close the old control room $old_main"
@@ -500,13 +600,27 @@ if [ "$mode" = main ]; then
   watch="$(dirname "$src")/scripts/watch.sh"
   if [ -f "$watch" ]; then bash "$watch" install || echo "   the watchdog did not start: $watch"; fi
   if [ "$harness" = opencode ]; then
-    # `autopilot opencode` starts the control room, before the control room builds the binary: build it now when
-    # the box has none, or one that predates the verb or its --provider
-    zsh -lc 'autopilot opencode 2>&1 | grep -q "usage: autopilot opencode \[--provider" || { make -C "$1" build >/dev/null \
-      && mkdir -p "$HOME/.local/bin" && ln -sf "$1/bin/autopilot" "$HOME/.local/bin/autopilot"; }' zsh "$src" \
+    # `autopilot opencode` starts the control room, before the control room builds the binary: rebuild when
+    # the box lacks one, or its commit/dirty state differs from the synced source
+    zsh -lc '
+      src="$1"
+      head="$(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo none)"
+      have="$(autopilot version 2>/dev/null || echo missing)"
+      dirty="$(git -C "$src" status --porcelain -- . 2>/dev/null | wc -l | tr -d " ")"
+      if [ "$have" = missing ] || [ "$have" = dev ] || [ "$have" != "$head" ] || [ "$dirty" != 0 ]; then
+        make -C "$src" build >/dev/null \
+          && mkdir -p "$HOME/.local/bin" && ln -sf "$src/bin/autopilot" "$HOME/.local/bin/autopilot"
+      fi
+    ' zsh "$src" \
       || die "cannot build the autopilot binary in $src"
     # no permissions mode, by the owner's decision: autopilot runs unattended, on a private server with its overlay
-    line="$(control_room_line "$new_provider")" || die "cannot start the control room on $new_provider"
+    line="$(control_room_line "$new_provider" "$new_model")" || die "cannot start the control room on $new_provider"
+    cd "$dest" && exec zsh -lc "$line"
+  fi
+  if [ "$harness" = antigravity ]; then
+    # a control room that ran another harness leaves no agy conversation to resume
+    [ "$old_harness" = antigravity ] || rm -f "$dest/.workspace/autopilot/agy-session"
+    line="$(agy_line "$dest")" || die "cannot start the Antigravity control room"
     cd "$dest" && exec zsh -lc "$line"
   fi
   cd "$dest" && exec zsh -lc 'claude /autopilot'

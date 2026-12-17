@@ -45,12 +45,12 @@ Always send with `pair.py`:
   `QUESTION:`, `ANSWER:`, `STOP:` or `FYI:` (see *The decision loop*). A writer message
   of any kind except `FYI:`, `ANSWER:` and `AGREE:` waits for a reviewer reply:
   `pair.py` tracks it (*Reviewer health*).
-- **Landed code is announced for you.** With a Claude Code writer, the `guard` hook holds
+- **Landed code is announced for you.** With a Claude Code or Antigravity writer, the `guard` hook holds
   `LANDED: <file>` for the reviewer after every edit of the writer or its subagents. Do
   not send an `FYI:` that only says what you changed. Send an `FYI:` only for what the
   diff does not show (the intent of a change, a test result, a surprise you are typing
   around). An OpenCode writer has no hook: it sends `LANDED: <file>, <file>` itself.
-- `"queued": true` means the peer (a Claude Code agent) is handling its previous batch;
+- `"queued": true` means the peer (a Claude Code or Antigravity agent) is handling its previous batch;
   the message arrives with its next wait. Nothing to do.
 - `"held": true` means an `FYI:` (or `LANDED:`) waits in the bus state. It goes out with
   your next other message to that peer, with a forwarded user message, with `idle` or
@@ -60,7 +60,7 @@ Always send with `pair.py`:
   decision is a `DECISION:`, a reviewer's objection to landed code is a `STOP:`.
 - Never send an ack. An `FYI:` and a forwarded user message get no reply of their own:
   answer only when you have a `VIEW:`, a `STOP:`, a `DECISION:` or a `QUESTION:` to send.
-- Exit 3 means the peer (a Claude Code agent) is not listening. The message is queued
+- Exit 3 means the peer (a Claude Code or Antigravity agent) is not listening. The message is queued
   and its pane is marked blocked for the user. See *Peer not reachable*.
 - **A dead reviewer is never pinged.** When the OpenCode server is down or the
   reviewer's session is not bound, `send` restarts it at once (`restart-reviewer`), delivers
@@ -77,7 +77,7 @@ Always send with `pair.py`:
 
 ## Receiving
 
-- **Claude Code**: the waiter wakes on each append to the journal (kqueue), with no
+- **Claude Code and Antigravity (`agy`)**: the waiter wakes on each append to the journal (kqueue), with no
   polling delay. At start, run `python3 <pair.py> wait --base <base> --role <your role>`
   as a background shell (`run-background-shell` in your harness runtime file). It has no
   timeout: it exits only when a batch of messages arrives, and the reviewer's `IDLE:` and
@@ -96,7 +96,7 @@ Always send with `pair.py`:
   delivery comes in ONE prompt, one line per message.
 - **Catch-up**: `python3 <pair.py> log --base <base> [--ch main|t3] [--last N]` prints
   the journal. Read it only for a topic that `.pair/decisions.md` does not cover.
-- **After `/clear` (`/new`, `/reset`)** a Claude Code agent keeps its process and its
+- **After `/clear` (`/new`, `/reset`)** a Claude Code or Antigravity agent keeps its process and its
   old waiter. The pair `SessionStart` hook (`pair.py session-start`) stops that waiter,
   and tells you to catch up and
   start the wait again (not while idle: it says so). A new `wait` also stops the old waiter of its role, which then
@@ -111,7 +111,7 @@ Always send with `pair.py`:
   itself (*Reviewer health*). A message that starts with `Message from the user:` is
   from the user.
 
-## Idle — no work, no waiter (Claude Code)
+## Idle — no work, no waiter (Claude Code, Antigravity)
 
 You are idle when the task is finished or the user's last request is fully answered, no
 liaison thread is open, no branch you started still runs, and you wait for no reply
@@ -233,13 +233,13 @@ content, the code, the review findings) still go through the loop.
 
 ## Liaison — one decision, out of the writer's context (OpenCode reviewer)
 
-With an OpenCode reviewer, a Claude Code writer never runs the message exchange of a
+With an OpenCode reviewer, a Claude Code or Antigravity writer never runs the message exchange of a
 decision itself. A **liaison** subagent runs it in a pair **thread**: a reviewer subagent
 (an archived session beside the pair reviewer, on its agent and model) discusses that
 one decision. One liaison per
 session runs the decisions one after another. The writer's context gets only the result.
 The main reviewer session still gets `FYI:`, `STOP:` and the code review. With a Claude Code
-reviewer, use `send` and the decision loop.
+or Antigravity reviewer, use `send` and the decision loop.
 
 **Writer, for each hard decision (see *Decision weight*), and each hard opinion
 question or request of the user:**
@@ -339,7 +339,9 @@ through a liaison.
 ## User requests — clear alone, hard through the pair (MUST FOLLOW)
 
 - **User messages reach the reviewer only through the pair.** A Claude Code agent in pair
-  mode starts with `--settings <base>/.pair/claude-<role>-settings.json`. Its
+  mode starts with `--settings <base>/.pair/claude-<role>-settings.json`. An Antigravity
+  agent starts with `PAIR_BASE` and `PAIR_ROLE` in its environment, and the Antigravity
+  hook runs the same pair hooks for it. Its
   `UserPromptSubmit` hook (`pair.py user-prompt`) puts the rules below into the agent's
   context. It forwards a message typed in the reviewer's pane to the writer, verbatim, as
   `The user said to the reviewer: …`. It never forwards the writer's messages to the
@@ -471,7 +473,7 @@ OpenCode server reports it as an event: the reviewer's session ended its turn wi
 reply (`session.execution.succeeded` or `…interrupted`), it failed
 (`session.execution.failed`), or the server is gone.
 
-**OpenCode reviewer (Claude Code writer).** No timer and no ping:
+**OpenCode reviewer (Claude Code or Antigravity writer).** No timer and no ping:
 
 1. **Main channel.** Your waiter watches the reviewer's events while a message of yours
    waits for a reply (`status` shows it as `pending`). It wakes you with a note from
@@ -507,7 +509,7 @@ reply (`session.execution.succeeded` or `…interrupted`), it failed
      **"writer-only decision — the reviewer did not answer"**;
    - send `FYI: decided without the reviewer: …` (see above).
 
-**Claude Code reviewer (OpenCode writer).** It has no event stream. Start a timer when you
+**Claude Code or Antigravity reviewer.** It has no event stream. Start a timer when you
 send a message that needs a reply: `sleep 120` in the background. Timer fired with no
 reply: run `status`; not reachable → step 3; reachable → send one `QUESTION:` with what
 you wait for and start the timer again. A second timer with no reply, or 10 minutes since

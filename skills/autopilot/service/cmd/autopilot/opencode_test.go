@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
+	_ "modernc.org/sqlite"
 	"github.com/stretchr/testify/require"
 
 	"github.com/sadensmol/autopilot/internal/opencode"
@@ -127,4 +129,64 @@ func TestOpenCode_PassesTheProviderToTheLaunch(t *testing.T) {
 
 	require.Equal(t, exitError, code)
 	require.Equal(t, []string{"google-ai-plan"}, signedIn)
+}
+
+func TestControlModel_PrefersLiveControlSessionThenModelFile(t *testing.T) {
+	t.Setenv(opencode.ProvidersEnv, repoTable)
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "provider"), []byte("openai\n"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "model"), []byte("openai/gpt-6.1-sol#high\n"), 0o600))
+
+	gotModel, err := controlModel(dir)
+	require.NoError(t, err)
+	require.Equal(t, "openai/gpt-6.1-sol#high", gotModel)
+
+	dbPath := filepath.Join(t.TempDir(), "opencode.db")
+	db, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+	_, err = db.Exec(`CREATE TABLE session_v2 (id TEXT PRIMARY KEY, model TEXT); INSERT INTO session_v2 (id, model) VALUES ('ses_main', '{"providerID":"google-ai-plan","id":"gemini-4-hydrogen","variant":"high"}');`)
+	require.NoError(t, err)
+	savedDB := openCodeDBPath
+	t.Cleanup(func() { openCodeDBPath = savedDB })
+	openCodeDBPath = func() (string, error) { return dbPath, nil }
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "control-session"), []byte("ses_main\n"), 0o600))
+
+	gotProvider, err := controlProvider(dir)
+	require.NoError(t, err)
+	require.Equal(t, "google-ai-plan", gotProvider)
+	gotModel, err = controlModel(dir)
+	require.NoError(t, err)
+	require.Equal(t, "google-ai-plan/gemini-4-hydrogen#high", gotModel)
+}
+
+func TestGoogleHarness(t *testing.T) {
+	cases := map[string]struct {
+		record  string
+		missing bool
+		want    string
+		err     string
+	}{
+		"no record":       {missing: true, want: "antigravity"},
+		"antigravity":     {record: "antigravity\n", want: "antigravity"},
+		"opencode pinned": {record: "opencode\n", want: "opencode"},
+		"unknown harness": {record: "claude\n", err: `holds "claude"`},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if !c.missing {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, googleHarnessFile), []byte(c.record), 0o644))
+			}
+
+			got, err := googleHarness(dir)
+
+			if c.err != "" {
+				require.ErrorContains(t, err, c.err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, c.want, got)
+		})
+	}
 }

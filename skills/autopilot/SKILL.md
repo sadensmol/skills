@@ -1,32 +1,40 @@
 ---
 name: sadensmol-autopilot
-description: "Autopilot: unattended agent runs in agterm using Claude Code or OpenCode, with Slack intake, Linear issues, QA, review and pull requests. Use for /autopilot, its status, runs, logs, stop, restart, cancel and resume verbs, remote setup, migration and skill sync, the auto main control room, service-issued run missions, PR feedback, resume messages and owner messages. Local and remote runs keep the caller's harness. This workflow never uses the task flow."
+description: "Autopilot: unattended agent runs in agterm using Claude Code, OpenCode or Antigravity (agy), with Slack intake, Linear issues, QA, review and pull requests. Use for /autopilot, its status, runs, logs, stop, restart, cancel and resume verbs, remote setup, migration and skill sync, the auto main control room, service-issued run missions, PR feedback, resume messages and owner messages. Local and remote runs keep the caller's harness. This workflow never uses the task flow."
 ---
 
 # Autopilot
 
 Autopilot turns an owner's request into a reviewed pull request with no human step before
 the PR. The `autopilot` service (Go) owns Slack, Linear, the run state, the red proof and
-the hard gate. This skill tells a Claude Code or OpenCode session what to do in each mode.
+the hard gate. This skill tells a Claude Code, OpenCode or Antigravity session what to do in each mode.
 
 **Keep the caller's harness (MUST FOLLOW).** Autopilot started in OpenCode uses OpenCode
 for its control room and its runs, here and in the remote box. Claude Code starts
-Claude Code. Read the calling session, never the GUI-selected session. The service reads
+Claude Code. Antigravity (the `agy` CLI) starts Antigravity. Read the calling session, never
+the GUI-selected session. The service reads
 `auto main`: at its start it closes each run session that runs another harness, and the run
-goes on in the harness of `auto main`. `remote --harness opencode` (or `claude`) picks the
-harness of the box from either caller; a box on OpenCode stays there until `--harness claude`.
-`scripts/harness.sh` detects the caller's pane. Remote startup transports that result as
-`AUTOPILOT_HARNESS`, because agterm-server may omit foreground argv. An older server
+goes on in the harness of `auto main`. `remote --harness opencode` (or `claude`, or `antigravity`)
+picks the harness of the box from any caller; a box on OpenCode or Antigravity stays there until
+another `--harness` moves it.
+`scripts/harness.sh` detects the caller's pane (`agy` is Antigravity). A pane that shows no program
+takes `AUTOPILOT_HARNESS`, else Antigravity when `ANTIGRAVITY_AGENT=1`. Remote startup transports
+that result as `AUTOPILOT_HARNESS`, because agterm-server may omit foreground argv. An older server
 without that marker keeps the existing Claude Code default. An unsupported program fails.
 
-**Keep the caller's provider (MUST FOLLOW).** In OpenCode, autopilot also keeps the provider of the
-caller's model (`scripts/provider.sh`), here and in the box: the control room records it, and each run
-takes it at its first start and keeps it through every resume, restart and revive. Each session of the
-run starts on that provider's session and small model, and each subagent follows the provider of its
-parent session. The models of each role live in one table for every mode,
-`harness/opencode/provider-models.json` of this repository; the `openai` provider keeps the models of the
-owner's OpenCode config, and needs no table. A run on another provider checks its sign-in where it runs,
-and that the OpenCode server there lists the `provider-follow` plugin, and never falls back to another provider.
+**The Google provider runs on Antigravity (MUST FOLLOW).** A caller on the Google provider
+(`google-ai-plan` in OpenCode), or one that asks for Google, gets an Antigravity box or run.
+OpenCode on `google-ai-plan` stays only when the owner asks for OpenCode: `remote --harness opencode`.
+
+**Keep the caller's provider and model (MUST FOLLOW).** In OpenCode, autopilot also keeps the provider and model
+of the caller's / `auto main`'s session (`scripts/provider.sh`), here and in the box: the control room records them,
+and each new run takes `auto main`'s provider and model at its first start and keeps them through every resume,
+restart and revive. Each session of the run starts on that provider's small model and that session model (falling back
+to the provider table when no explicit model is recorded), and each subagent follows the provider of its parent session.
+The models of each role live in one table for every mode, `harness/opencode/provider-models.json` of this repository;
+the `openai` provider keeps the models of the owner's OpenCode config when no explicit model is recorded, and needs no
+table. A run on another provider checks its sign-in where it runs, and that the OpenCode server there lists the
+`provider-follow` plugin, and never falls back to another provider.
 
 **Autopilot is not the task flow (MUST FOLLOW).** Never load `sadensmol-task` or a
 `<workspace>-task` skill, never run their scripts or gates, and never use `.worktrees/`.
@@ -61,7 +69,7 @@ test card never extends that deadline. See `references/control-room.md` → *Tes
 
 ## Planning stays active (MUST FOLLOW)
 
-Never pause model-only planning in Claude Code or OpenCode for ordinary local memory or CPU pressure.
+Never pause model-only planning in Claude Code, OpenCode or Antigravity for ordinary local memory or CPU pressure.
 Reserve no QA memory for it. Never queue it behind local builds, tests, proofs, or owner tests.
 Only a verified critical device emergency, such as imminent out-of-memory failure, permits a temporary planning pause.
 Record that emergency and resume planning when the critical condition clears.
@@ -98,7 +106,7 @@ Every ten minutes, its completion wakes this session with `AUTOPILOT_CONTROL_ROO
 Restart the reminder first. Then look for a stuck run or a cleared handoff, and recover it.
 When nothing is stuck, end the turn with no other work: each wake-up costs the whole context.
 Never add a faster timer. The service watches every run each minute without the model.
-Follow `references/control-room.md` → *Ten-minute stuck check* in both Claude Code and OpenCode.
+Follow `references/control-room.md` → *Ten-minute stuck check* in Claude Code, OpenCode and Antigravity.
 
 ## Clean the context after each request (MUST FOLLOW)
 
@@ -126,7 +134,7 @@ The same run-worktree restriction applies to `manual-policy-refresh`.
 | `manual-policy-refresh …` | control room: audited obligation-text correction | `references/testing.md` → *Source-bound obligation-text correction* |
 | `channel-post <project> --thread <ts> --file <path>` | control room: deliver a thread follow-up, including after run closure | `references/control-room.md` → *Deliver after a run ends* |
 | `local-review …`, `local-review-status …`, `local-review-check …`, `merge …`, `post-deploy`, `post-deploy-done …` | local review, approved publication, and durable follow-ups | `references/control-room.md` → *Local document review before GitHub* |
-| `remote [--harness claude\|opencode] [--size SIZE]`, or "start the remote on OpenCode" | remote box: check every step, fix what is missing, show `auto main` | `references/remote.md` → *Remote* |
+| `remote [--harness claude\|opencode\|antigravity] [--size SIZE]`, or "start the remote on OpenCode" (or "on Antigravity", "on Google") | remote box: check every step, fix what is missing, show `auto main` | `references/remote.md` → *Remote* |
 | `remote setup <ssh-host> [--port N] [--alias NAME]` | remote box: install or upgrade | `references/remote.md` → *Setup* |
 | `remote migrate [--force]` | remote box: move `.workspace/` in again | `references/remote.md` → *Migrate* |
 | `remote sync-skills [--to-box]`, or "update / sync the remote skills" | remote box: sync the git skill repos both ways (box -> Mac uncommitted, then Mac -> box) | `references/remote.md` → *Sync skills* |

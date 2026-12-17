@@ -29,6 +29,16 @@ claude mcp add --scope user playwright-<name> -- \
   npx @playwright/mcp@latest --user-data-dir "$HOME/.playwright-profiles/<name>"
 ```
 
+Antigravity keeps MCP servers in one global file. Add the browser server and the Linear server
+there, each with this workspace's own profile or auth store:
+
+```bash
+agy mcp add playwright-<name> -- \
+  npx @playwright/mcp@latest --user-data-dir "$HOME/.playwright-profiles/<name>"
+agy mcp add -e MCP_REMOTE_CONFIG_DIR="$HOME/.mcp-auth/<name>" linear-<name> -- \
+  npx -y mcp-remote https://mcp.linear.app/mcp --auth-timeout 600
+```
+
 ## 3. agterm
 
 Create the agterm workspace `<name>` with a session in `<folder>`:

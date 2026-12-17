@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Detect the caller's harness from its own pane, never from the selected GUI session.
+# Detect the caller's harness from its own pane, never from the selected GUI session: claude, opencode or
+# antigravity (the `agy` CLI). A pane that shows no program takes AUTOPILOT_HARNESS, else antigravity inside agy
+# (ANTIGRAVITY_AGENT=1: an agy started from a Claude Code shell keeps its CLAUDE_* variables, so agy's own come first).
 set -euo pipefail
 ctl="${AGTERMCTL:-agtermctl}"
 socket=()
@@ -13,7 +15,9 @@ program="$("$ctl" tree --json "${socket[@]}" | jq -r --arg id "${AGTERM_SESSION_
     then .[1] // "" else .[0] // "" end
   | if endswith("/@anthropic-ai/claude-code/cli.js") then "claude" else split("/") | last // "" end')"
 if [ -z "$program" ]; then program="${AUTOPILOT_HARNESS:-}"; fi
+if [ -z "$program" ] && [ "${ANTIGRAVITY_AGENT:-}" = 1 ]; then program=antigravity; fi
 case "$program" in
-  claude|opencode) printf '%s\n' "$program" ;;
-  *) echo "autopilot: cannot detect Claude Code or OpenCode in the calling session" >&2; exit 1 ;;
+  claude|opencode|antigravity) printf '%s\n' "$program" ;;
+  agy) echo antigravity ;;
+  *) echo "autopilot: cannot detect Claude Code, OpenCode or Antigravity in the calling session" >&2; exit 1 ;;
 esac

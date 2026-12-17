@@ -6,23 +6,27 @@ the calling one, attached to agterm-server in the box. The box image is
 built from `remote/` in this skill; it holds no secret. Logins, workspaces and the box's own Docker data
 live on an encrypted disk inside the box, opened with a passphrase that only the owner types.
 
-**The harness of the box.** `remote --harness opencode` starts the box on OpenCode, and
-`--harness claude` on Claude Code, from either caller. Without the option, an OpenCode caller
-starts OpenCode, a box that uses OpenCode stays on it, and everything else is Claude Code. The
-owner's words ("start the remote on OpenCode") mean the option. The image includes both
-harnesses; a box without OpenCode 2 installs it (`@opencode/cli`), and a box with OpenCode 1 upgrades it, but only when no run is active; during a run the setup stops with a message. When `auto main` runs the other harness, `remote`
+**The harness of the box.** `remote --harness opencode` starts the box on OpenCode,
+`--harness antigravity` on Antigravity (the `agy` CLI), and `--harness claude` on Claude Code, from any caller.
+Without the option, a box that uses OpenCode or Antigravity stays on it; else an OpenCode caller starts
+OpenCode, an `agy` caller starts Antigravity, and everything else is Claude Code. The Google provider runs on
+Antigravity: an OpenCode caller on `google-ai-plan` starts Antigravity, unless it gives `--harness opencode`. The
+owner's words ("start the remote on OpenCode", "on Antigravity", "on Google") mean the option. The image includes
+all three harnesses; a box without OpenCode 2 installs it (`@opencode/cli`), and a box with OpenCode 1 upgrades it, but only when no run is active; during a run the setup stops with a message. When `auto main` runs another harness, `remote`
 moves it: a box session `autopilot switch` prepares and checks everything first, then stops the
 old control room and becomes `auto main`. The old one keeps running when a check fails. The new
 service moves every run to the new harness: a working run at once, from its run log; a run that
 waits for a person when a line arrives for it. The box records its choice in
 `.workspace/autopilot/harness`, and `remote.yaml` records it for this Mac.
 
-**The provider of the box.** An OpenCode caller gives an OpenCode box the provider of its own model
-(`scripts/provider.sh`, the caller's session): the box records it in `.workspace/autopilot/provider`,
-starts `auto main` on it, and every new run there takes it. Another caller keeps the box's provider. A new
-provider moves `auto main` as a new harness does (`autopilot switch`); a run keeps the provider it started on.
-Before it starts a control room on a provider other than the owner's config, the box checks that provider's sign-in,
-and that its OpenCode server lists the `provider-follow` plugin at the workspace: without it, it stops with one line.
+**The provider and model of the box.** These records are for OpenCode; an Antigravity box leaves them as they are.
+An OpenCode caller gives an OpenCode box the provider and model of its own
+session (`scripts/provider.sh`, the caller's session): the box records them in `.workspace/autopilot/provider` and
+`.workspace/autopilot/model`, starts `auto main` on them, and every new run there takes them (or `auto main`'s live
+session model if switched in OpenCode). Another caller keeps the box's provider and model. A new
+provider or model moves `auto main` as a new harness does (`autopilot switch`); a run keeps the provider and model it
+started on. Before it starts a control room on a provider other than the owner's config, the box checks that provider's
+sign-in, and that its OpenCode server lists the `provider-follow` plugin at the workspace: without it, it stops with one line.
 
 For OpenCode, the transfer uses `~/.agents/skills` and `~/.config/opencode`, including
 commands, agents, config, and standing instructions. It runs `harness/opencode/install.sh`
@@ -33,6 +37,18 @@ the session in `opencode --auto`. This holds for the control room of the box, an
 the box. It overrides the permission rules of the owner's OpenCode config. The private server ends with its pane. The box accepts a stored OpenCode 2 sign-in (`opencode auth list --format json`) for the provider of the default model, OpenAI or `google-ai-plan`; without one the owner signs in inside the box, with a headless (device
 code) method: a browser on the Mac cannot reach the box. OpenCode config and provider
 credentials stay on the encrypted disk. The Mac does not copy its provider auth store.
+For Antigravity, the transfer uses `~/.agents/skills` (the namespace links) and runs `harness/antigravity/install.sh`
+of the mirrored skills repo, which registers the skill folders and writes the commands, the agents, the hooks and
+`~/.gemini/GEMINI.md`. Nothing else of `~/.gemini` goes to the box, so the Mac's MCP servers stay on the Mac. The box
+installs agy with Google's installer in the image, and each box session runs `skills/antigravity/scripts/ensure-agy.sh`
+of the mirrored skills repo: it installs agy when it is missing and updates it at most once a day. agy keeps its
+settings and conversations in `~/.gemini`, on the encrypted disk. Without a sign-in, the owner signs in inside
+the box with `agy login --no-browser`: open the link it prints on the Mac, then paste the code in the box session.
+In autopilot, the Antigravity control room runs in no permissions mode:
+`agy --dangerously-skip-permissions --model gemini-4-neon-high -i /autopilot`, in the workspace folder, which the box
+adds to `trustedWorkspaces` of `~/.gemini/antigravity-cli/settings.json`. `AGY_SESSION_FILE` names
+`.workspace/autopilot/agy-session`, where `harness/antigravity/hook.py` writes the conversation id; a later start
+resumes that conversation (`agy --conversation <id>`) while agy still stores it.
 The remaining references to Claude files and plugins below apply to Claude Code callers.
 
 These verbs run in a Mac session inside agterm (`sadensmol-agterm` for every `agtermctl` call).
@@ -41,7 +57,7 @@ These verbs run in a Mac session inside agterm (`sadensmol-agterm` for every `ag
 in the box's agterm-server, attaches it here as a NEW session with `agtermctl zmx attach`, and moves it right
 after the calling session (`session move --after`). Every box step runs in that session, from
 `scripts/box-session.sh` of this skill, sent as the session's command: nothing of it is stored in the box.
-The owner types the passphrase and the sign-ins there, and Claude starts there at the end. Never run a box
+The owner types the passphrase and the sign-ins there, and the selected harness starts there at the end. Never run a box
 step over a plain `ssh -t`, never copy a script into the box, never open an overlay on an existing session,
 and never open a remote window (`window remote open`) or any other window: the calling Claude session stays
 as it is. Plain ssh carries only data the box cannot read from the Mac, and the script's status reads.
@@ -69,7 +85,7 @@ A box session marked `"ended": true` is gone: it never counts as the running `au
 
 ## Remote
 
-`remote [--harness claude|opencode] [--size SIZE]` is the one verb the owner needs, the first time and every time after. Run it from a
+`remote [--harness claude|opencode|antigravity] [--size SIZE]` is the one verb the owner needs, the first time and every time after. Run it from a
 Mac session whose cwd is inside the workspace folder.
 
 **A workspace has one remote, so `remote` takes no host (MUST FOLLOW).** Never ask for one and never pass
@@ -111,7 +127,8 @@ What one run does:
    from GitHub, so it gets only what is pushed.
 3. In the box session (`scripts/box-session.sh`), named `auto main` in the box workspace named like this
    one: open the disk (the owner types the passphrase; a new disk asks a new one twice, and losing it loses
-   the disk) and link the logins and the workspaces into it; sign in to Claude and GitHub when signed out.
+   the disk) and link the logins and the workspaces into it; sign in to Claude and GitHub when signed out
+   (Antigravity signs in after the repos, since its CLI script comes with the skills repo).
    Then it takes the Mac's data, moves `.workspace/` in when the box lacks it, clones or updates every
    mirror (reset to origin's copy of the Mac's branch) and clones missing project and chosen repos, makes
    `~/.claude/skills` exactly the Mac's set, adds the marketplaces and plugins, runs the skills repo's
@@ -131,12 +148,12 @@ Run it like this:
 2. Run the script as a `run-background-shell` and wait for its exit; it waits for the owner in the session:
 
    ```bash
-   bash <this-skill-dir>/scripts/remote.sh [--harness claude|opencode] [--size SIZE] [--force] [--alias NAME]
+   bash <this-skill-dir>/scripts/remote.sh [--harness claude|opencode|antigravity] [--size SIZE] [--force] [--alias NAME]
    ```
 
 3. **When the output shows the box session, tell the owner in one line:** the session `auto main` (or
    `autopilot sync`, `autopilot switch`) is open right after this one; type the disk passphrase there when it asks, then
-   follow the sign-ins (Claude or OpenCode, and GitHub).
+   follow the sign-ins (Claude, OpenCode or Antigravity, and GitHub).
 4. A failure prints `remote: <reason>` (or a `remote-setup:` line). Show it and stop. When it refuses
    because autopilot runs for this workspace on the Mac, ask the user before you stop that service.
 5. **Report** in two lines: `auto main` runs in the box, shown here as the session of the last line
@@ -210,8 +227,9 @@ bash <this-skill-dir>/scripts/sync-skills.sh
    (uncommitted and unpushed work too) go into the box's working tree, and the files the Mac removed go
    away there. The box records that state as synced, so its Stop hook does not offer it back. Then the box
    links the Mac's git-backed skills and commands (a new skill appears, a removed one goes), runs the skills
-   repo's `harness/claude-code/install.sh` (status lines, recap), and refreshes the plugins of each directory
-   marketplace that got files. A repo whose box edits are not synced yet is skipped.
+   repo's installer of the box's harness (`harness/claude-code/install.sh`: status lines, recap;
+   `harness/opencode/install.sh`; `harness/antigravity/install.sh`), and, on Claude Code, refreshes the plugins of
+   each directory marketplace that got files. A repo whose box edits are not synced yet is skipped.
 
 - Per repo it prints the files `applied`, `already here`, `CONFLICT` or `no new box edits` (box -> Mac), then
   `sent` with the files, or `the box has this Mac's files` (Mac -> box). A file in conflict stays as it is,
@@ -242,7 +260,7 @@ Every session in the box has a parent: the Mac session that ran `/autopilot remo
 browser, MCP servers and GitHub access. The box has none of them.
 
 **Browser QA stays in the box.** Run automated app checks, screenshots and visual
-verification headlessly in the remote run environment, in both Claude Code and OpenCode.
+verification headlessly in the remote run environment, in Claude Code, OpenCode and Antigravity.
 Use the project's test tooling and an isolated test context. Do not request or open a
 host session for browser testing. Preserve required human checks without claiming that
 a headless run verified the owner's physical device. Keep owner-closed pages closed.
@@ -276,7 +294,7 @@ The image holds only what needs root or a system service; every step of the owne
   supervisor and the service (`control-room.md` → *Watchdog*).
 - `autopilot-oom-guard` (root, a system service) — **out of memory, the kernel ends a task, never a control
   room (MUST FOLLOW).** It keeps every `auto main` harness (`claude /autopilot`; `autopilot opencode --prompt /autopilot`,
-  its OpenCode terminal and private server)
+  its OpenCode terminal and private server; `agy … -i /autopilot`)
   and the service (`autopilot supervise`, `autopilot serve`) at `oom_score_adj` -1000, and gives each of their
   other descendants (git, gates, tunnels, test apps) the value of its nearest unprotected ancestor again.
   `/etc/systemd/user.conf.d/autopilot-oom.conf` sets `DefaultOOMPolicy=continue`, so a killed process takes

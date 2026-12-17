@@ -47,7 +47,7 @@ type StallWatchData struct {
 	Asks         IStallAsks
 	Inbox        IRunLines
 	Control      IControlRoom
-	Progress     func(context.Context, string, string) (transcript.Progress, error)
+	Progress     func(context.Context, domain.Run) (transcript.Progress, error)
 	Waiting      func(domain.Run) (bool, error)
 	Tick         time.Duration
 	Quiet        time.Duration
@@ -214,7 +214,7 @@ func (w *StallWatch) look(ctx context.Context, run domain.Run, last *stallState,
 	}
 	var progress transcript.Progress
 	if w.d.Progress != nil {
-		progress, err = w.d.Progress(ctx, run.WorktreeBase, run.AgentSession)
+		progress, err = w.d.Progress(ctx, run)
 		if err != nil && last.initialized && files == last.files && !reportChanged {
 			return fmt.Errorf("cannot read worker activity of run %s: %w", run.IssueKey, err)
 		}

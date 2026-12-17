@@ -43,6 +43,7 @@ How to fan out is harness-specific, and the mechanics are not restated here:
 
 - Claude Code → `references/dispatch-claude-code.md`
 - OpenCode → `references/dispatch-opencode.md`
+- Antigravity → `references/dispatch-antigravity.md`
 
 Read the one for the harness you are in, which the injected runtime file names. Everything
 else on this page — what each reviewer looks for, what counts as P0, how the report is
@@ -304,8 +305,8 @@ again, which is the exact failure this section exists to prevent.
 
 ## The review workflow
 
-The explicit full fan-out is harness-specific: use `references/dispatch-claude-code.md` or
-`references/dispatch-opencode.md`. Both produce the same thing — one set of findings per
+The explicit full fan-out is harness-specific: use `references/dispatch-claude-code.md`,
+`references/dispatch-opencode.md` or `references/dispatch-antigravity.md`. All produce the same thing — one set of findings per
 area, built from the same briefs — and the sections below format the result identically.
 
 ## PR review
@@ -322,6 +323,7 @@ you write, review or answer. The summary in this skill is not the full rule.
 | A normal review starts | `references/compact.md` |
 | A full multi-agent review runs in Claude Code | `references/dispatch-claude-code.md` |
 | A full multi-agent review runs in OpenCode | `references/dispatch-opencode.md` |
+| A full multi-agent review runs in Antigravity | `references/dispatch-antigravity.md` |
 | You judge, decline or file a comment finding | `references/comments.md` |
 | A PR is attached (Local step 1b) or you are in PR mode | `references/pr-conventions.md` |
 | The user chose **PR** in step 0 | `references/pr-review.md` |

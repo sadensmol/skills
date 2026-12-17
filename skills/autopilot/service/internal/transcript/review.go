@@ -57,8 +57,7 @@ func (a Activity) VerifyReview(ctx context.Context, d ReviewData) (domain.Native
 		}
 	}
 	input := nativeAuditData{run:d.Run, role:"autopilot-reviewer", report:d.Report, body:body, outcome:d.Verdict, repo:d.Repo, sha:d.SHA}
-	if d.Run.AgentSession != "" { return a.claudeAudit(ctx, input) }
-	return a.openCodeAudit(ctx, input)
+	return a.nativeAudit(ctx, input)
 }
 
 func nativeAuditVerdict(text string, d nativeAuditData, marker string) bool {

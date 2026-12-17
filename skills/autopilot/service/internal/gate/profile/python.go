@@ -19,6 +19,7 @@ import (
 const (
 	pytestVersion    = "9.2.0"
 	pytestCovVersion = "7.1.0"
+	pytestXdistVersion = "3.8.0"
 	mutmutVersion    = "3.8.1"
 )
 
@@ -27,7 +28,7 @@ const mutmutNoMutants = "Filtered for specific mutants, but nothing matches"
 
 func pythonProfile(dir string) Profile {
 	uvRun := pythonRun(dir)
-	pytest := fmt.Sprintf("%s --with pytest==%s --with pytest-cov==%s pytest", uvRun, pytestVersion, pytestCovVersion)
+	pytest := fmt.Sprintf("%s --with pytest==%s --with pytest-xdist==%s", uvRun, pytestVersion, pytestXdistVersion)
 	mutmut := fmt.Sprintf("%s --with pytest==%s --with mutmut==%s mutmut", uvRun, pytestVersion, mutmutVersion)
 	return Profile{
 		Language: LanguagePython,
@@ -40,10 +41,11 @@ func pythonProfile(dir string) Profile {
 		},
 		runtime: []string{"uv"},
 		probes: []probe{
-			{tool: fmt.Sprintf("pytest %s with pytest-cov %s", pytestVersion, pytestCovVersion), command: fmt.Sprintf("%s --version", pytest)},
+			{tool: fmt.Sprintf("pytest %s with pytest-cov %s and pytest-xdist %s", pytestVersion, pytestCovVersion, pytestXdistVersion), command: fmt.Sprintf("%s --with pytest-cov==%s pytest --version", pytest, pytestCovVersion)},
 			{tool: fmt.Sprintf("mutmut %s", mutmutVersion), command: fmt.Sprintf("%s --with mutmut==%s python -c 'import mutmut'", uvRun, mutmutVersion)},
 		},
-		test:        fmt.Sprintf("%s --junitxml={junit} --cov=. --cov-report=xml:{coverage}", pytest),
+		test:        fmt.Sprintf("%s --with pytest-cov==%s pytest -n 4 --junitxml={junit} --cov=. --cov-report=xml:{coverage}", pytest, pytestCovVersion),
+		count:       fmt.Sprintf("%s pytest -n 4 --junitxml={junit}", pytest),
 		rawCoverage: "coverage.xml",
 		mutateCommand: func(ctx context.Context, d Dirs, files []string) (string, error) {
 			if d.Base == "" {

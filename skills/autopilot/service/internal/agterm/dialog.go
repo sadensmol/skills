@@ -7,12 +7,14 @@ import (
 	"strings"
 )
 
-// Dialog is a Claude Code start dialog that the service answers.
+// Dialog is a Claude Code or Antigravity start dialog that the service answers.
 type Dialog string
 
 const (
 	DialogBypass Dialog = "bypass"
 	DialogTrust  Dialog = "trust"
+	// DialogAntigravityTrust is the folder trust dialog of agy, which every new run folder shows.
+	DialogAntigravityTrust Dialog = "antigravity-trust"
 )
 
 const (
@@ -24,7 +26,17 @@ const (
 	readyMarker = "bypass permissions on"
 	keyDown     = "\x1b[B"
 	keyEnter    = "\r"
+	// agy's trust dialog shows "Yes" first and marks the selected row with ">"
+	agyTrustHead = "Do you trust the contents of this project?"
+	agyTrustYes  = "> Yes, I trust this folder"
+	// agyReadyFoot starts the footer of agy while its input box is empty and no turn runs
+	agyReadyFoot = "? for shortcuts"
+	agyInputMark = ">"
 )
+
+// agyFooter is the end of agy's footer: mode, model and effort, then the background tasks when there are some, such
+// as `auto · Gemini 4 Neon · high · 1 task(s) · /tasks`.
+var agyFooter = regexp.MustCompile(` · [^·]+ · (?:none|minimal|low|medium|high|xhigh|max)(?: · \d+ task\(s\) · /tasks)?$`)
 
 // DialogAnswer returns the dialog on the screen and the bytes that accept it, and false for any other text.
 // Only the exact text of a known dialog is answered, so a session that waits for anything else stays blocked for a person.
@@ -35,6 +47,10 @@ func DialogAnswer(screen string) (Dialog, []string, bool) {
 		return DialogBypass, []string{keyDown, keyEnter}, true
 	case strings.Contains(screen, trustDialogHead) && strings.Contains(screen, trustDialogYes):
 		return DialogTrust, []string{keyDown, keyEnter}, true
+	case strings.Contains(screen, agyTrustHead) && slices.ContainsFunc(strings.Split(screen, "\n"), func(line string) bool {
+		return strings.TrimSpace(line) == agyTrustYes
+	}):
+		return DialogAntigravityTrust, []string{keyEnter}, true
 	}
 	return "", nil, false
 }
@@ -42,6 +58,33 @@ func DialogAnswer(screen string) (Dialog, []string, bool) {
 // Ready reports whether the screen shows the Claude Code prompt in bypass mode, past every start dialog.
 func Ready(screen string) bool {
 	return strings.Contains(screen, readyMarker)
+}
+
+// AntigravityReady reports whether the screen shows agy's empty input box with no turn, dialog or popup open: its
+// footer then starts with the shortcuts hint, which a draft, a running turn and a popup all replace.
+func AntigravityReady(screen string) bool {
+	foot, ok := agyFoot(screen)
+	if !ok {
+		return false
+	}
+	_, boxed := agyBox(screen)
+	return boxed && strings.HasPrefix(foot, agyReadyFoot)
+}
+
+// AntigravityScreen reports whether the screen is agy's.
+func AntigravityScreen(screen string) bool {
+	_, ok := agyFoot(screen)
+	return ok
+}
+
+// agyFoot is the last line of an agy screen; false for another screen.
+func agyFoot(screen string) (string, bool) {
+	if strings.Contains(screen, openCodeFoot) {
+		return "", false
+	}
+	lines := strings.Split(strings.TrimRight(screen, " \n"), "\n")
+	foot := strings.TrimSpace(lines[len(lines)-1])
+	return foot, agyFooter.MatchString(foot)
 }
 
 const (
@@ -76,6 +119,9 @@ func Idle(screen string) bool {
 	if _, _, dialog := DialogAnswer(screen); dialog {
 		return false
 	}
+	if _, agy := agyFoot(screen); agy {
+		return AntigravityReady(screen)
+	}
 	text, found := inputBox(screen)
 	if !found || text != "" || slices.ContainsFunc(blockedInputMarkers, func(m string) bool { return strings.Contains(strings.ToLower(screen), m) }) {
 		return false
@@ -106,26 +152,53 @@ func inputBox(screen string) (string, bool) {
 		text, _, found := openCodeBox(screen)
 		return text, found
 	}
+	if _, agy := agyFoot(screen); agy {
+		text, found := agyBox(screen)
+		// an empty box of agy shows a hint as its text: the footer tells it from a draft
+		if AntigravityReady(screen) {
+			text = ""
+		}
+		return text, found
+	}
 	return claudeBox(screen)
 }
 
 // claudeBox finds the last prompt line right below a rule, up to the next rule; an earlier prompt in the history has
 // no rule above it.
 func claudeBox(screen string) (string, bool) {
+	text, _, closed := markedBox(strings.Split(screen, "\n"), inputMark)
+	return text, closed
+}
+
+// agyBox finds agy's input box: the last prompt line right below a rule that a rule closes. A popup under the box
+// marks its selected row with the same ">", but no rule closes it.
+func agyBox(screen string) (string, bool) {
 	lines := strings.Split(screen, "\n")
+	for {
+		text, start, closed := markedBox(lines, agyInputMark)
+		if start < 0 || closed {
+			return text, closed
+		}
+		lines = lines[:start]
+	}
+}
+
+// markedBox finds the last line that starts with mark right below a rule, and reads it up to the next rule; start is
+// -1 when there is none, and closed is false when no rule follows it.
+func markedBox(lines []string, mark string) (string, int, bool) {
 	isRule := func(line string) bool {
 		line = strings.TrimSpace(line)
 		return line != "" && strings.Trim(line, inputRule) == ""
 	}
 	start := -1
 	for i := len(lines) - 1; i > 0; i-- {
-		if strings.HasPrefix(strings.TrimSpace(lines[i]), inputMark) && isRule(lines[i-1]) {
+		if strings.HasPrefix(strings.TrimSpace(lines[i]), mark) && isRule(lines[i-1]) {
 			start = i
 			break
 		}
 	}
 	if start < 0 {
-		return "", false
+		return "", -1, false
 	}
 	var draft []string
 	closed := false
@@ -136,12 +209,8 @@ func claudeBox(screen string) (string, bool) {
 		}
 		draft = append(draft, line)
 	}
-	text := strings.TrimPrefix(strings.TrimSpace(strings.Join(draft, "\n")), inputMark)
-	text = strings.TrimSpace(strings.ReplaceAll(text, "\u00a0", " "))
-	if !closed {
-		return text, false
-	}
-	return text, true
+	text := strings.TrimPrefix(strings.TrimSpace(strings.Join(draft, "\n")), mark)
+	return strings.TrimSpace(strings.ReplaceAll(text, "\u00a0", " ")), start, closed
 }
 
 // a blank bar separates input from the native footer; footer-like text above it remains a draft.

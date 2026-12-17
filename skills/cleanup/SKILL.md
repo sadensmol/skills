@@ -1,17 +1,17 @@
 ---
 name: sadensmol-cleanup
-description: "Use when the user asks to clean up, purge, prune or free disk space from old Claude Code, Claude Desktop, Codex chat or OpenCode data or unused Docker images — sessions, transcripts, subagent and tool output, file history, todos, shell snapshots, caches, logs, artifacts, stale locks, old plugin versions or config backups — older than a month or another age."
+description: "Use when the user asks to clean up, purge, prune or free disk space from old Claude Code, Claude Desktop, Codex chat, OpenCode or Antigravity data or unused Docker images — sessions, transcripts, subagent and tool output, file history, todos, shell snapshots, caches, logs, artifacts, stale locks, old plugin versions or config backups — older than a month or another age."
 ---
 
 # Cleanup
 
 Remove agent data older than N days (default 30) from the Claude Code, Claude Desktop, Codex
-chat and OpenCode folders, and Docker images unused for N days. No other file is ever a
+chat, OpenCode and Antigravity folders, and Docker images unused for N days. No other file is ever a
 target: not Downloads, not Documents, not a project checkout, not the session scratch
 directory. Docker containers, volumes and build cache are not targets either.
 
 **Every deletion goes through `scripts/cleanup.sh` and a manifest the user approved.**
-Never delete with `rm`, `find -delete`, SQL or the OpenCode CLI by hand, even for one item.
+Never delete with `rm`, `find -delete`, SQL, the OpenCode CLI or `agy conversations clean` by hand, even for one item.
 
 ## Workflow
 
@@ -36,7 +36,8 @@ Never delete with `rm`, `find -delete`, SQL or the OpenCode CLI by hand, even fo
      column), print it again with `cleanup.sh table --manifest <file>`, and ask again.
      Removing lines is the only edit a manifest may get.
    - **Cancel:** stop. Leave the manifest in place.
-5. **Delete** in the background; OpenCode sessions go through its CLI one at a time, so
+5. **Delete** in the background; OpenCode sessions and Antigravity conversations go through
+   their CLIs one at a time, so
    hundreds take minutes:
 
    ```bash
@@ -53,11 +54,13 @@ Never delete with `rm`, `find -delete`, SQL or the OpenCode CLI by hand, even fo
 | Claude Desktop | agent-mode and code sessions, scratch workspaces, older bundled Claude Code versions, browser caches (only while the app is closed) |
 | Codex | projectless chat folders (`<root>/<date>/<chat>`), only when `desktop.projectlessWorkspaceRoot` in its `config.toml` points inside `CODEX_HOME`; the default `~/Documents/Codex` is never touched |
 | Docker | images in the current context that no container (running or stopped) uses and that were neither built nor tagged/pulled within N days; removed by tag without force, sizes are unique sizes. Never start Docker or switch its context for a scan |
+| Antigravity | conversations (`agy conversations clean`, which also drops them from its index) when neither the database nor the `brain/` folder changed within N days, their `brain/` folders, logs, crash reports |
 | OpenCode | whole session trees (root and every child old), snapshots, tool output, logs, config backups, stale locks; the database is compacted afterwards when no OpenCode terminal session is open (the background server is stopped for it and starts again with the next command) |
 
 It never lists memory folders, settings, `CLAUDE.md`/`AGENTS.md`, prompt history, skills,
 agents, commands, installed or newest plugin versions, credentials, the OpenCode database
-file, its `cli.json`, `service.json` or the Desktop VM bundle. `delete` refuses any manifest line outside those folders, on a
+file, its `cli.json`, `service.json`, Antigravity's `settings.json`, conversation index and
+installation id, or the Desktop VM bundle. `delete` refuses any manifest line outside those folders, on a
 protected path, or changed since the scan.
 
 ## When the user asks for more

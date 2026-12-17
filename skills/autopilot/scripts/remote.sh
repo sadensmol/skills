@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# remote.sh [--harness claude|opencode] [--size SIZE] [--force] [--alias NAME] — `/autopilot remote` on the Mac: bring this workspace's
+# remote.sh [--harness claude|opencode|antigravity] [--size SIZE] [--force] [--alias NAME] — `/autopilot remote` on the Mac: bring this workspace's
 # autopilot up in its remote box, in ONE agterm-server session of the box that is attached here, right
 # after the calling session. The calling session is never touched and no window opens.
 #   1. The box answers over ssh, else remote-setup.sh installs it; agterm-server runs in it.
@@ -13,7 +13,9 @@
 #      commands that are not in a git repo, the router routes files) once the session reports `connected`.
 # A workspace has one remote, so it takes no host: the box comes from .workspace/autopilot/remote.yaml, else
 # from --alias, else from the one `# autopilot-remote` block of ~/.ssh/config, which remote setup writes.
-# The harness is --harness, else OpenCode when the caller is OpenCode or the box already uses it, else Claude Code.
+# The harness is --harness, else the one the box already uses (OpenCode or Antigravity), else the caller's own.
+# The Google provider runs on Antigravity: an OpenCode caller on google-ai-plan gets an Antigravity box, unless it
+# asks for OpenCode with --harness opencode. An `agy` caller gets an Antigravity box.
 # An OpenCode caller of an OpenCode box gives the box its provider (provider.sh); another caller keeps the box's.
 # --force moves .workspace/ in again (the box keeps a backup). Last line: `AUTO_MAIN=<local session id>`.
 set -euo pipefail
@@ -34,7 +36,9 @@ done
 [ -z "$size" ] || [[ "$size" =~ ^[0-9]+[MGT]$ ]] || die "the size must look like 100G"
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-case "$harness" in ""|claude|opencode) ;; *) die "--harness must be claude or opencode" ;; esac
+case "$harness" in ""|claude|opencode|antigravity) ;; *) die "--harness must be claude, opencode or antigravity" ;; esac
+# only --harness opencode keeps an OpenCode box on the Google provider; every other way there goes to Antigravity
+asked="$harness"
 ctl="${AGTERMCTL:-agtermctl}"
 command -v "$ctl" >/dev/null || die "agtermctl is not on PATH"
 [ -n "${AGTERM_SESSION_ID:-}" ] && [ -n "${AGTERM_WINDOW_ID:-}" ] || die "run it in an agterm session"
@@ -62,18 +66,27 @@ if [ -f "$remote_file" ]; then
   [ -z "$alias" ] || [ "$alias" = "$had" ] || die "this workspace already has the remote $had: remove $remote_file to move it"
   alias="$had"
   host="$(yaml_value ssh_host)"
-  # a box on OpenCode stays there, whichever harness asks for it
-  if [ -z "$harness" ] && [ "$(yaml_value harness)" = opencode ]; then harness=opencode; fi
+  # a box on OpenCode or Antigravity stays there, whichever harness asks for it
+  case "$(yaml_value harness)" in opencode|antigravity) [ -n "$harness" ] || harness="$(yaml_value harness)" ;; esac
 fi
 [ -n "$harness" ] || harness="$(bash "$here/harness.sh")" || exit 1
-provider=""
+provider="" model=""
 if [ "$harness" = opencode ] && [ -n "${OPENCODE_SESSION_ID:-}" ]; then
   provider="$(bash "$here/provider.sh")" || exit 1
+  model="$(bash "$here/provider.sh" --model)" || exit 1
+fi
+# the Google provider runs on Antigravity by default: OpenCode keeps it only when --harness opencode asked for it
+if [ "$harness" = opencode ] && [ "$provider" = google-ai-plan ] && [ "$asked" != opencode ]; then
+  echo "== the caller runs on the Google provider: the box runs Antigravity (--harness opencode keeps OpenCode)"
+  harness=antigravity provider="" model=""
 fi
 agent_home="$HOME/.claude" skills_source="$HOME/.claude/skills"
-if [ "$harness" = opencode ]; then
-  agent_home="$HOME/.config/opencode" skills_source="$HOME/.agents/skills"
-fi
+case "$harness" in
+  opencode) agent_home="$HOME/.config/opencode" skills_source="$HOME/.agents/skills" ;;
+  # harness/antigravity/install.sh registers the namespace folders of ~/.agents/skills and writes the commands,
+  # agents and GEMINI.md itself, so the box needs only the skill links and that installer
+  antigravity) agent_home="$HOME/.gemini" skills_source="$HOME/.agents/skills" ;;
+esac
 [ -d "$skills_source" ] || die "there are no skills for $harness on this Mac: $skills_source is missing"
 if [ -z "$alias" ]; then
   blocks="$(sed -n 's/^# autopilot-remote \(.*\) begin$/\1/p' "$HOME/.ssh/config" 2>/dev/null || true)"
@@ -188,13 +201,14 @@ for entry in "$skills_source"/*; do
   name="$(basename "$entry")"
   rp="$(realpath_of "$entry")"
   [ -d "$rp" ] || continue
-  [ -f "$rp/SKILL.md" ] || { [ "$harness" = opencode ] && [ -n "$(find "$rp" -name SKILL.md -print -quit)" ]; } || continue
+  [ -f "$rp/SKILL.md" ] || { [ "$harness" != claude ] && [ -n "$(find "$rp" -name SKILL.md -print -quit)" ]; } || continue
   top="$(git_top "$rp" || true)"
   if [ -n "$top" ] && add_mirror "$top"; then put skill "$name" "$(box_path "$top")${rp#"$top"}"
   else copies+=("$name"); put copy "$name"; fi
 done
 for entry in "$agent_home"/commands/*.md "$agent_home"/command/*.md; do
   [ -e "$entry" ] || continue
+  [ "$harness" != antigravity ] || break
   name="$(basename "$entry")"
   rp="$(realpath_of "$entry")"
   top="$(git_top "$(dirname "$rp")" || true)"
@@ -207,7 +221,8 @@ for entry in "$agent_home"/commands/*.md "$agent_home"/command/*.md; do
 done
 links=(agents CLAUDE.md)
 [ "$harness" != opencode ] || links=(agents agent AGENTS.md skills plugins plugin)
-for rel in "${links[@]}"; do
+[ "$harness" != antigravity ] || links=()
+for rel in ${links[@]+"${links[@]}"}; do
   p="$agent_home/$rel"
   [ -L "$p" ] || continue
   rp="$(realpath_of "$p")"; d="$rp"; [ -d "$d" ] || d="$(dirname "$rp")"
@@ -255,9 +270,12 @@ add_mirror "$src_top" || warn "the autopilot source $src_top has no github.com o
 # each harness installs its own wiring from the same mirrored skills repo
 skills_top="$(git_top "$here" || true)"
 installer=claude-code
-[ "$harness" != opencode ] || installer=opencode
+[ "$harness" = claude ] || installer="$harness"
 if [ -n "$skills_top" ] && [ -x "$skills_top/harness/$installer/install.sh" ]; then
-  if add_mirror "$skills_top"; then put harness "$(box_path "$skills_top")/harness/$installer/install.sh"
+  if add_mirror "$skills_top"; then
+    put harness "$(box_path "$skills_top")/harness/$installer/install.sh"
+    # the box installs and updates agy, and checks its sign-in, with the CLI script of the same repo
+    [ "$harness" != antigravity ] || put ensure_agy "$(box_path "$skills_top")/skills/antigravity/scripts/ensure-agy.sh"
   else warn "the skills repo $skills_top has no github.com origin: the box cannot set its $harness settings"; fi
 fi
 projects=0 project_rels=" "
@@ -359,23 +377,28 @@ main_id="$(box_session_id "auto main")"
 # empty record is a failed detection: a caller with a provider replaces it, and box-session.sh refuses it otherwise.
 box_provider="$(B "cat '$dest/.workspace/autopilot/provider' 2>/dev/null || echo missing")"
 case "$box_provider" in missing) box_provider=openai ;; "") box_provider=broken ;; esac
+box_model="$(B "cat '$dest/.workspace/autopilot/model' 2>/dev/null || echo missing")"
+case "$box_model" in missing) box_model="" ;; "") box_model=broken ;; esac
 same_provider=1
 [ "$harness" != opencode ] || [ -z "$provider" ] || [ "$box_provider" = "$provider" ] || same_provider=0
+same_model=1
+[ "$harness" != opencode ] || [ -z "$model" ] || [ "$box_model" = "$model" ] || same_model=0
 if [ -z "$main_id" ]; then
   mode=main name="auto main"
-elif [ "$(B "cat '$dest/.workspace/autopilot/harness' 2>/dev/null || echo claude")" = "$harness" ] && [ "$same_provider" = 1 ]; then
+elif [ "$(B "cat '$dest/.workspace/autopilot/harness' 2>/dev/null || echo claude")" = "$harness" ] && [ "$same_provider" = 1 ] && [ "$same_model" = 1 ]; then
   mode=sync name="autopilot sync"
 else
   mode=switch name="autopilot switch"
-  echo "   auto main moves to $harness${provider:+ on $provider}"
+  dest_label="${model:-$provider}"
+  echo "   auto main moves to $harness${dest_label:+ on $dest_label}"
 fi
 token="$(openssl rand -hex 8)"  # pragma: allowlist secret
 b64="$(base64 < "$here/box-session.sh" | tr -d '\n')"
 echo "== box session \"$name\": the owner answers its prompts (disk passphrase, sign-ins) there"
 # shellcheck disable=SC2016
-rid="$(B "bash -s -- $(printf '%q ' "$b64" "$ws" "$name" "$mode" "$token" "$size" "$harness" "$main_id" "$provider")" <<'EOS' | jq -r '.result.id'
-b64="$1" ws="$2" name="$3" mode="$4" token="$5" size="${6:-}" harness="$7" old_main="${8:-}" provider="${9:-}"
-cmd="bash -c \"\$(printf %s $b64 | base64 -d)\" box-session $(printf '%q ' "$mode" "$ws" "$token" "$size" "$harness" "$old_main" "$provider")"
+rid="$(B "bash -s -- $(printf '%q ' "$b64" "$ws" "$name" "$mode" "$token" "$size" "$harness" "$main_id" "$provider" "$model")" <<'EOS' | jq -r '.result.id'
+b64="$1" ws="$2" name="$3" mode="$4" token="$5" size="${6:-}" harness="$7" old_main="${8:-}" provider="${9:-}" model="${10:-}"
+cmd="bash -c \"\$(printf %s $b64 | base64 -d)\" box-session $(printf '%q ' "$mode" "$ws" "$token" "$size" "$harness" "$old_main" "$provider" "$model")"
 "$HOME/.local/bin/agtermctl" session new --workspace-name "$ws" --create-workspace --cwd "$HOME" --name "$name" \
   --no-select --json --command "zsh -lc $(printf %q "$cmd")"
 EOS
@@ -393,6 +416,7 @@ record_main() {
 
 box_agent_home="\$HOME/.claude"
 [ "$harness" != opencode ] || box_agent_home="\$HOME/.config/opencode"
+[ "$harness" != antigravity ] || box_agent_home="\$HOME/.gemini"
 inc="$box_agent_home/.autopilot-incoming/$token"
 if [ ! -f "$remote_file" ]; then
   (umask 077; printf 'ssh_host: "%s"\nbox_alias: "%s"\nbox_folder: "%s"\nharness: "%s"\n' "$host" "$alias" "$dest" "$harness" > "$remote_file")

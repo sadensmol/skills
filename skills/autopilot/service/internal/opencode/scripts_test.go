@@ -161,6 +161,57 @@ func boxSessionLine(t *testing.T, provider string) (string, error) {
 	return string(out), err
 }
 
+func TestControlRoomScripts_CarryRecordedModel(t *testing.T) {
+	providers, err := opencode.ReadProviders(repoTable)
+	require.NoError(t, err)
+	const explicitModel = "google-ai-plan/gemini-4-hydrogen#high"
+	profile, err := providers.Profile(google)
+	require.NoError(t, err)
+	profile.Model = explicitModel
+	want := opencode.StartLine(profile, "/autopilot")
+
+	t.Run("watch.sh", func(t *testing.T) {
+		home := t.TempDir()
+		out := filepath.Join(home, "line")
+		writeExecutable(t, filepath.Join(home, ".local", "bin", "agtermctl"), fakeAgtermctl)
+		dir := filepath.Join(home, "acme")
+		settings := filepath.Join(dir, ".workspace", "autopilot")
+		writeProvider(t, settings, google)
+		require.NoError(t, os.WriteFile(filepath.Join(settings, "model"), []byte(explicitModel+"\n"), 0o600))
+		script := `. "$1" source 2>/dev/null; tree='{}'; start_session "$2" acme opencode`
+		cmd := exec.Command("bash", "-c", script, "bash", filepath.Join(skillDir, "scripts", "watch.sh"), dir)
+		cmd.Env = append(os.Environ(), "OUT="+out, "HOME="+home, "AUTOPILOT_WATCH_ROOT="+home)
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(output))
+		require.Equal(t, want, readLine(t, out))
+	})
+
+	t.Run("autopilot-start-workspaces", func(t *testing.T) {
+		home := t.TempDir()
+		out := filepath.Join(home, "line")
+		writeExecutable(t, filepath.Join(home, ".local", "bin", "agtermctl"), fakeAgtermctl)
+		writeExecutable(t, filepath.Join(home, "bin", "mountpoint"), "#!/bin/sh\nexit 0\n")
+		settings := filepath.Join(home, "workspaces", "acme", ".workspace", "autopilot")
+		writeProvider(t, settings, google)
+		require.NoError(t, os.WriteFile(filepath.Join(settings, "model"), []byte(explicitModel+"\n"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(settings, "config.yaml"), nil, 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(settings, "harness"), []byte("opencode\n"), 0o600))
+		cmd := exec.Command("bash", filepath.Join(skillDir, "remote", "autopilot-start-workspaces"))
+		cmd.Env = append(os.Environ(), "OUT="+out, "HOME="+home,
+			"PATH="+filepath.Join(home, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, string(output))
+		require.Equal(t, want, readLine(t, out))
+	})
+
+	t.Run("box-session.sh", func(t *testing.T) {
+		script := `eval "$(sed -n '/^# --- OpenCode 2 helpers/,/^# --- end of the OpenCode 2 helpers/p' "$1")"; control_room_line "$2" "$3"`
+		out, err := exec.Command("bash", "-c", script, "bash", filepath.Join(skillDir, "scripts", "box-session.sh"), google, explicitModel).Output()
+		require.NoError(t, err)
+		require.Equal(t, want, string(out))
+	})
+}
+
 // emptyRecord stands for a provider file with no content.
 const emptyRecord = "(empty record)"
 

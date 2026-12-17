@@ -16,7 +16,7 @@ import (
 	"github.com/sadensmol/autopilot/tests"
 )
 
-const migrationsCount = 23
+const migrationsCount = 25
 
 type StoreTestSuite struct {
 	tests.Suite

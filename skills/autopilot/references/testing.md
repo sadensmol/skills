@@ -262,7 +262,7 @@ No other unquoted text is allowed before or after the marker. A marker only insi
 Mixed or contradictory unquoted text still fails; matching a hash somewhere in a response is insufficient.
 The service checks the actual successful report write and native completion, not the report label.
 An asynchronous launch receipt alone is insufficient. Never launch replacement auditors to bypass missing provenance.
-OpenCode continues the same child (*spawn-subagent* in the harness file), retaining its original parent and role. Its result is always the background notice that section names.
+OpenCode and Antigravity continue the same child (*spawn-subagent* in the harness file), retaining its original parent and role. Its result is always the background notice that section names.
 In Claude Code, foreground completion retains its strict invocation-return timing checks.
 An explicit background launch needs matching native background/job metadata and the current continuation's authenticated completion.
 The service binds its original typed launch, coordinator messages, report write, and native child final to the existing synthetic completion.
@@ -296,14 +296,14 @@ Both must pass without skips, with identical testcase identity multisets, includ
 It archives both JUnit hashes, the reports, native provenance, ownership, revisions, and a service-issued receipt.
 The checkpoint cannot replace an ordinary proof, refresh onto another revision, or switch proof modes.
 Use the explicit generation lifecycle below when a completed normal full review rejects an accepted fixture migration.
-The normal exact-HEAD gate still runs, including its two head suites, counts, coverage, and mutation checks.
+The normal exact-HEAD gate still runs, including its two full head suites, counts, coverage, and mutation checks.
 Its `red-green` result explicitly names fixture acceptance and claims no assertion-red proof.
 Changed files, ownership, criteria, report bytes, native completion evidence, or testcase identities invalidate acceptance.
 Keep the normal final review, PR, owner approval, and actual default-branch merge obligations.
 
 #### Replace a rejected fixture generation
 
-Keep the same run, checkout, coordinator, QA child, and reviewer child in both harnesses.
+Keep the same run, checkout, coordinator, QA child, and reviewer child in every harness.
 Keep the rejected branch, commit, receipt, audits, suite reports, and full-review report unchanged.
 Use this path only for QA-owned blocking findings after the rejected commit's gate PASS.
 Product findings use the ordinary fix path. An equivalence audit is not a normal full review.
@@ -361,7 +361,7 @@ Product findings use the ordinary fix path. An equivalence audit is not a normal
 
 ### Source-bound obligation-text correction
 
-Use this control-room-only protocol in Claude Code and OpenCode for a documented scope clarification.
+Use this control-room-only protocol in Claude Code, OpenCode and Antigravity for a documented scope clarification.
 It supports ordinary mixed proofs; fixture generations retain their separate lifecycle.
 An existing answered native Ask must belong to the same issue.
 Its presence records the source, not a selected policy outcome or an automatic waiver.
@@ -537,12 +537,12 @@ line per red re-proof. The checks:
 
 | Check | Passes when |
 |---|---|
-| `tests-pass` | every test passes on the head in two fresh runs of the test command (Go runs with `-count=1`, so no result comes from the cache). A test that fails only in the second run is flaky: the detail is `flaky: <test ids> failed in one of two runs`. Fix the race in the test or the code; never retry the gate to get past it |
+| `tests-pass` | every test passes in a full fresh head suite. Default Python uses four pytest-xdist workers with merged coverage, then repeats criterion test files without coverage; every automated criterion must pass again. Empty selections fall back to the full suite. Fixture acceptance, custom commands, and other languages keep two full head suites. Go uses `-count=1`. A failure in the second run is flaky and fails the gate; never retry to get past it |
 | `red-green` | every test proven red now passes, and no QA test file changed against the stored proof; explicit fixture acceptance checks its separate frozen checkpoint; `n/a` for a valid all-manual checkpoint |
 | `criteria` | the table is valid and QA-owned, every red/retained reference passed, retained files match their verified baseline, manual cases remain visible, and no required integration or new proof is pending |
 | `diff-coverage` | the changed code lines are covered at least to the floor. Test files and tool config files (`*.config.*`, such as `vite.config.ts`) are no code lines |
 | `mutation` | the mutation score of the changed lines (Go, Python) or the changed files reaches the floor; `n/a` in a manual-QA repo |
-| `test-count` | the test count is not below the merge base with the default branch, and no new skip marker exists. The merge base runs without coverage, so a coverage tool that the change adds is not needed there |
+| `test-count` | the full test count is not below the merge base with the default branch, and no new skip marker exists. The merge base runs without coverage; default Python keeps four workers. No cached baseline or QA report substitutes for this run |
 
 A check is `pass`, `fail`, `n/a` (nothing to measure) or `could-not-run`.
 
