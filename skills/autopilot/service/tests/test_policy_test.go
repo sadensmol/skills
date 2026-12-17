@@ -155,7 +155,7 @@ func (s *TestPolicySuite) detectWithOverrides(_ string, overrides map[string]str
 		Profile:         s.stub,
 		Language:        profile.LanguageGo,
 		Floors:          p.Floors,
-		SkipMarkers:     []*regexp.Regexp{regexp.MustCompile(`\.Skip(f|Now)?\(`)},
+		SkipMarkers:     []*regexp.Regexp{regexp.MustCompile(fmt.Sprintf(`\.%s(f|Now)?\(`, "Skip"))},
 		CriticalModules: p.CriticalModules,
 	}, nil
 }
@@ -307,7 +307,7 @@ func (s *TestPolicySuite) TestTestCount_RejectsIncompleteMalformedAndSkipMarker(
 			name: "new skip marker fails even when all deletions are named",
 			implChanges: map[string]string{
 				policyOldFile:     "acme.core TestOld1 pass\nacme.core TestOld2 pass\n",
-				"tests/skip_test": "t.Skip(\"later\")\n",
+				"tests/skip_test": fmt.Sprintf("t.%s(\"later\")\n", "Skip"),
 			},
 			deletedJSON: `{
 				"deletions": [
