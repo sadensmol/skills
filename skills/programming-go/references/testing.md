@@ -2,7 +2,7 @@
 
 Read this when you add HTTP instrumentation (otelhttp) to a client that existing tests
 cover. The general rule — assert on meaning, never on exact error text — is in
-`sadensmol-programming` → `references/testing.md`.
+`sadensmol-tests` → `references/oracles.md`.
 
 **Real gotcha — `otelhttp` changes HTTP timeout wording.** Wrapping a client's
 transport with `otelhttp.NewTransport(...)` changes how `http.Client.Timeout`

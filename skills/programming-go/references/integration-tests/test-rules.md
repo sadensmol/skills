@@ -7,12 +7,12 @@ unclear, or you are about to break one. This is the full text of those sections.
 
 General test principles (check existing tests and follow their pattern, never touch the
 code while writing tests, independent oracle, black-box, assert on meaning, no comments)
-are in `sadensmol-programming` → *Testing* — load it with this skill. Go integration
+are in `sadensmol-tests` — load it with this skill. Go integration
 specifics:
 
-1. **Check existing tests first** — see `sadensmol-programming` → *Testing*.
-2. **Follow the same pattern** — see `sadensmol-programming` → *Testing*.
-3. **NEVER touch the code when writing tests** — see `sadensmol-programming` → *Testing*.
+1. **Check existing tests first** — see `sadensmol-tests`.
+2. **Follow the same pattern** — see `sadensmol-tests`.
+3. **NEVER touch the code when writing tests** — see `sadensmol-tests`.
 4. **Use testify/suite** - All integration tests use testify/suite framework
 5. **Fixtures for read-only tests ONLY** - If test modifies data, use dynamic data with defer cleanup
 6. **Prefer `require.Eventually` over `time.Sleep`** for async operations — poll for the expected state rather than sleeping a fixed time. The ONLY exception is proving a background action did NOT happen (a negative/stability assertion), which `Eventually` cannot express: there you must let a fixed number of worker cycles pass with `time.Sleep` and then assert nothing changed. See `common-patterns.md` → *Proving "it did NOT happen"*.
@@ -55,4 +55,4 @@ propagation is the behavior under test.
 
 ## The expected-value oracle must be an INDEPENDENT implementation
 
-See `sadensmol-programming` → `references/testing.md`.
+See `sadensmol-tests` → `references/oracles.md`.

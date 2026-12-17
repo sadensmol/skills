@@ -128,7 +128,7 @@ describe('UserService', () => {
 ### See [references/testing.md](references/testing.md) for:
 - Mocking patterns (functions, modules, timers)
 - Async testing
-- Snapshot testing
+- Inline snapshots (broad snapshots are banned)
 - Test organization
 
 ## Project Setup

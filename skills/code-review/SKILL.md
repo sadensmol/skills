@@ -69,7 +69,7 @@ replaces each agent re-deriving it on its own.
    naming; error handling; mappers) decide whether a finding is valid at all.
 2. **Add the routing pass** — `sadensmol-router`, plus any workspace router whose cwd
    matches (`<workspace>-router`), for workspace-specific conventions.
-3. **Add concern-specific skills** — the testing reviewer also needs the stack's testing
+3. **Add concern-specific skills** — the testing reviewer also needs `sadensmol-tests` and the stack's testing
    reference (for Go, `sadensmol-programming-go` → `references/integration-tests.md`); the script appends it for that
    reviewer only.
 

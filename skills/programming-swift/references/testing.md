@@ -17,4 +17,4 @@ Read this when you write or change tests.
   }
   ```
 - Test async code directly with `async` test functions and `await`; use `#expect(throws:)` / `#require` for error paths.
-- Inject dependencies (clock, network, storage) via protocols. Test principles: `sadensmol-programming` → *Testing*.
+- Inject dependencies (clock, network, storage) via protocols. Test principles: `sadensmol-tests`.

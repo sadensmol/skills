@@ -23,17 +23,33 @@ language → `sadensmol-programming` too. Then
 also invoke `sadensmol-router` and any workspace router whose cwd matches
 (`<workspace>-router`). Skip skills already loaded.
 
-Because you review tests, you also need the stack's testing skill — for Go,
+Because you review tests, load `sadensmol-tests` first: it decides which tests are
+worth having and which are bloat. You also need the stack's testing skill — for Go,
 `sadensmol-programming-go` → `references/integration-tests.md`. Read it and use it to judge suite structure, fixtures, mocking, and
 assertion patterns.
 
 
 ## Test Existence and Coverage
 
-1. Missing tests - new code paths without corresponding tests
-2. Untested error paths - error conditions not verified
-3. Coverage gaps - functions or branches without test coverage
-4. Integration test needs - system boundaries requiring integration tests
+1. Missing tests - a changed rule with a nameable defect and no test on its owner layer
+2. Untested error paths - error conditions that change behaviour and are not verified
+3. Integration test needs - system boundaries requiring integration tests
+
+Never report a coverage gap alone. Each missing-test finding names the defect the test
+would catch (`sadensmol-tests` → *Before you write a test*).
+
+## Test Bloat (report as findings, with the deletion or merge)
+
+Use `sadensmol-tests` → `references/pruning.md` → *The pass*, step 2, on the added and
+changed tests:
+
+1. A test that catches no named defect, or stays green when its rule is inverted
+2. A new per-ticket, per-task or per-QA-round test file next to the feature's test file
+3. Markup, selector, raw-HTML or snapshot checks instead of user-visible behaviour
+4. Tests that read source, config, CI or docs text
+5. The same test copied into several modules instead of one table
+6. A case that a lower layer already owns, repeated on integration or e2e
+7. Copy-paste variations of one test body instead of a table
 
 ## Test Quality
 

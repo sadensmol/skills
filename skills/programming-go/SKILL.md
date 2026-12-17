@@ -140,7 +140,7 @@ Read `references/architecture.md` when you write a mapper between API/domain/DB 
 ## Testing
 
 Test principles (test-first for bug fixes only, independent oracle, black-box, assert
-on meaning) are in `sadensmol-programming` → *Testing*.
+on meaning) are in `sadensmol-tests`.
 
 ### Mocking with moq
 

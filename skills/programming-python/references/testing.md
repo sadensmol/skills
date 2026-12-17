@@ -2,7 +2,7 @@
 
 Read this when you write or change tests.
 
-Principles are in `sadensmol-programming` → *Testing*. This file is the pytest mechanics.
+Principles are in `sadensmol-tests`. This file is the pytest mechanics.
 
 ## Layout and naming
 

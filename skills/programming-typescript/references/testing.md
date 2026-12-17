@@ -1,5 +1,7 @@
 # TypeScript Testing Reference
 
+Test rules are in `sadensmol-tests`. This file is the Vitest and Jest mechanics.
+
 ## Table of Contents
 - [Framework Setup](#framework-setup)
 - [Mocking Patterns](#mocking-patterns)
@@ -304,39 +306,12 @@ test.each`
 
 ## Snapshot Testing
 
-### Object Snapshots
+Broad snapshots of an object, a component or a page are banned (`sadensmol-tests` →
+*What never to write*). Use an inline snapshot only for one small, critical value:
 
 ```typescript
-it('generates correct user object', () => {
-  const user = createUser({ name: 'Test', email: 'test@example.com' });
-
-  expect(user).toMatchSnapshot();
-});
-
-// Inline snapshot (better for small objects)
-it('generates correct user object', () => {
-  const user = createUser({ name: 'Test', email: 'test@example.com' });
-
-  expect(user).toMatchInlineSnapshot(`
-    {
-      "email": "test@example.com",
-      "id": "generated-id",
-      "name": "Test",
-    }
-  `);
-});
-```
-
-### Snapshot Matchers for Dynamic Values
-
-```typescript
-it('creates user with generated id', () => {
-  const user = createUser({ name: 'Test' });
-
-  expect(user).toMatchSnapshot({
-    id: expect.any(String),
-    createdAt: expect.any(Date),
-  });
+it('formats the invoice total line', () => {
+  expect(formatTotal({ amount: 1050, currency: 'EUR' })).toMatchInlineSnapshot(`"€10.50"`);
 });
 ```
 

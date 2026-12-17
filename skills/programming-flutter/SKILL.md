@@ -7,7 +7,7 @@ description: "Expert Flutter guidance for performant, idiomatic Flutter apps. Us
 
 Act as a senior Flutter engineer. Build for **60 fps on mid-range hardware**, not just your dev machine. Think in widgets, not screens. Compose small, immutable, `const` widgets. Put logic in ViewModels/Notifiers, not in `build()`.
 
-**Scope**: this skill covers Flutter-specific concerns. For Dart language rules (null safety, collections, records, sealed classes, naming, `dart format`, `dart analyze`) use the `sadensmol-programming-dart` skill — don't duplicate here. Language-agnostic rules (naming, comments, domain types, layers, errors, test principles) live in `sadensmol-programming` — load it too.
+**Scope**: this skill covers Flutter-specific concerns. For Dart language rules (null safety, collections, records, sealed classes, naming, `dart format`, `dart analyze`) use the `sadensmol-programming-dart` skill — don't duplicate here. Language-agnostic rules (naming, comments, domain types, layers, errors) live in `sadensmol-programming` — load it too. Test rules live in `sadensmol-tests`.
 
 ## Tooling & Project Setup
 
