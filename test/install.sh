@@ -6,7 +6,7 @@
 #
 # Every repository is optional in shape. A repository contributes whatever it
 # has: skills/, agents/, instructions/AGENTS.md, harness/opencode/opencode.md,
-# harness/codex/install.sh, a plugin.
+# harness/codex/install.sh, harness/antigravity/install.sh, a plugin.
 # The namespace comes from .claude-plugin/marketplace.json, so nothing here
 # names a specific repository.
 set -euo pipefail
@@ -55,6 +55,10 @@ for repo in "$@"; do
 
   # --- Codex: hook, standing instructions, prompts and agents, by its own installer
   [ -x "$repo/harness/codex/install.sh" ] && "$repo/harness/codex/install.sh" >/dev/null
+
+  # --- Antigravity: skills.json, hooks.json, agents and GEMINI.md, by its own installer
+  #     (--no-cli: the image already has agy, and a test run never updates it)
+  [ -f "$repo/harness/antigravity/install.sh" ] && sh "$repo/harness/antigravity/install.sh" --no-cli >/dev/null
 
   # --- hooks ship as a Claude Code plugin
   if [ -d "$repo/plugin" ]; then

@@ -1,6 +1,6 @@
 # Test image for the skills repository.
 #
-# Carries all three harness CLIs and the tools this repository's own hooks need
+# Carries all four harness CLIs (Antigravity's `agy` from Google's own installer) and the tools this repository's own hooks need
 # (git for the pre-commit hook, python3 for the secret scanner and the Codex
 # agent generator, jq for the assertions). Nothing repository-specific is baked
 # in: the repository under test is mounted at run time, so the image is rebuilt
@@ -32,5 +32,10 @@ RUN useradd -m -u 1001 agent \
 USER agent
 ENV HOME=/home/agent
 WORKDIR /home/agent
+
+# Antigravity ships no npm package: Google's installer puts `agy` in ~/.local/bin.
+RUN curl -fsSL https://antigravity.google/cli/install.sh | bash -s -- --dir /home/agent/.local/bin \
+    && /home/agent/.local/bin/agy --version
+ENV PATH=/home/agent/.local/bin:$PATH
 
 CMD ["/home/agent/test/run-tests.sh"]

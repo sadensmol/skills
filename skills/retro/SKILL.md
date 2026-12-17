@@ -1,6 +1,6 @@
 ---
 name: sadensmol-retro
-description: "Run a weekly Scrum retrospective of the current workspace over the current calendar week. Use when the user asks for a retro, retrospective, weekly review, or analysis of agent mistakes, rework, repeated corrections, or user frustration in Claude Code and OpenCode sessions."
+description: "Run a weekly Scrum retrospective of the current workspace over the current calendar week. Use when the user asks for a retro, retrospective, weekly review, or analysis of agent mistakes, rework, repeated corrections, or user frustration in Claude Code, OpenCode and Antigravity sessions."
 ---
 
 # Retro
@@ -21,7 +21,8 @@ and a session outside the workspace does not load them.
 3. The cwd of this session is outside that base directory: say so in one line, name the
    workspace, and stop. Do not collect sessions.
 4. Review only the sessions whose working directory is inside the base directory. Claude Code:
-   the `cwd` of the session's records. OpenCode: the session's `directory`. A session of
+   the `cwd` of the session's records. OpenCode: the session's `directory`. Antigravity: the
+   conversation's `workspace_uris`. A session of
    another workspace is out of scope, also in the same week.
 
 ### Time window
@@ -39,27 +40,28 @@ State the exact start and end timestamps before analysis. Do not include older s
 
 ### 1. Collect sessions
 
-Collect the sessions of **both runtimes, Claude Code and OpenCode, on every machine of the workspace**
-(MUST FOLLOW). A retro of one runtime only is not a retro: never skip OpenCode because the current session
-runs in Claude Code, or the other way round.
+Collect the sessions of **every runtime, Claude Code, OpenCode and Antigravity, on every machine of the
+workspace** (MUST FOLLOW). A retro of one runtime only is not a retro: never skip a runtime because the
+current session runs in another one.
 
-| Where | Claude Code | OpenCode |
-|---|---|---|
-| This machine | the transcripts in `~/.claude/projects/*/*.jsonl` whose records have a `cwd` inside the base directory | `sqlite3 -readonly "$(opencode debug paths db)" "<query>"` on the `session_v2` table: root sessions (`parent_id` null) whose `directory` is the base directory or inside it and whose `time_updated` (milliseconds) is in the window; read each with `opencode session export <id>` |
-| The autopilot box | the same, over `ssh <box_alias>`, inside `box_folder` | the same, over `ssh <box_alias>`, inside `box_folder` |
+| Where | Claude Code | OpenCode | Antigravity |
+|---|---|---|---|
+| This machine | the transcripts in `~/.claude/projects/*/*.jsonl` whose records have a `cwd` inside the base directory | `sqlite3 -readonly "$(opencode debug paths db)" "<query>"` on the `session_v2` table: root sessions (`parent_id` null) whose `directory` is the base directory or inside it and whose `time_updated` (milliseconds) is in the window; read each with `opencode session export <id>` | `sqlite3 -readonly ~/.gemini/antigravity-cli/conversation_summaries.db "<query>"` on the `conversation_summaries` table: root conversations (`parent_conversation_id` empty) whose `workspace_uris` holds a `file://` URI of the base directory or a folder inside it and whose `last_modified_time` (UTC) is in the window; read each from `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` (one JSON per step: `type` `USER_INPUT` / `PLANNER_RESPONSE` / tool steps, `content`, `tool_calls`, `created_at`) |
+| The autopilot box | the same, over `ssh <box_alias>`, inside `box_folder` | the same, over `ssh <box_alias>`, inside `box_folder` | the same, over `ssh <box_alias>`, inside `box_folder` |
 
 - The box row applies when `<base>/.workspace/autopilot/remote.yaml` exists (`box_alias`, `box_folder`). Match
   `box_folder` and its real path (`readlink -f`): the sessions there record either one.
 - Never use `opencode session list` to find sessions: it shows one project only and stops at 100.
-- A subagent session (Claude Code `isSidechain`, OpenCode `parent_id`) belongs to its root session.
+- A subagent session (Claude Code `isSidechain`, OpenCode `parent_id`, Antigravity
+  `parent_conversation_id`) belongs to its root session.
 - Keep the session identifier, machine, project context, timestamps, and complete message order.
 - Respect each runtime's access boundary. Use its native reader or an authorized local export; never inspect another harness's configuration or credential tree.
 - Zero sessions for a runtime or a machine is a finding to prove, not to assume: show the query that returned none.
 
 If either runtime cannot enumerate or load its sessions, ask the user for access before analysis.
 Do not bypass a permission boundary. The user may grant access, provide session identifiers,
-or provide exported transcripts. If only one runtime remains available, stop until the user
-chooses whether to continue without the other runtime. Do not analyze the current conversation
+or provide exported transcripts. If a runtime stays unavailable, stop until the user
+chooses whether to continue without it. Do not analyze the current conversation
 as a substitute for missing history.
 
 Before delegation, create a sanitized review set:
@@ -73,7 +75,7 @@ Before delegation, create a sanitized review set:
   lower case and digits, outside paths), quoted shell assignments such as `T='…'`, and UUIDs
   that follow a key word, also across a line break (`prod api key:\n<uuid>`).
 - Keep timestamps and turn boundaries so reviewers can cite evidence.
-- Pass the same bounded, sanitized review set from both runtimes to exactly eleven reviewers.
+- Pass the same bounded, sanitized review set from every runtime to exactly eleven reviewers.
 
 ### 2. Fan out eleven reviewers
 
@@ -152,12 +154,12 @@ decide them with the user in step 7.
 **Mandatory completion gate:** Applying changes and running validation are
 intermediate steps, not the final deliverable. Do not stop after step 5. Before
 the final response, verify that it contains the reviewed time window, separate
-Claude Code and OpenCode counts per machine, and the complete table below. If no incidents
+Claude Code, OpenCode and Antigravity counts per machine, and the complete table below. If no incidents
 remain, include a table row stating that no supported incidents were found.
 
 Finish with a concise Markdown table. Use one row per consolidated incident and
 these columns. Put the runtime and incident date in the `Problem` cell using
-this format: `<problem> (`YYYY-MM-DD`, Claude Code|OpenCode|Both)`. Use the
+this format: `<problem> (`YYYY-MM-DD`, Claude Code|OpenCode|Antigravity|several)`. Use the
 runtime's local timezone for the date.
 
 | Problem | Why it happened | What changed | Improve next time or operator suggestion |
@@ -166,8 +168,8 @@ runtime's local timezone for the date.
 Below it, add every table that a workspace retro skill asks for in step 4.
 
 Link each changed file or configuration path. Mark unresolved incidents as `needs user decision`.
-Include the workspace, the reviewed time window and separate Claude Code and OpenCode session
-counts, per machine (this machine, the autopilot box), above the table.
+Include the workspace, the reviewed time window and separate Claude Code, OpenCode and Antigravity
+session counts, per machine (this machine, the autopilot box), above the table.
 The workflow is incomplete until this table appears in the same final response as the retro result.
 Below the table, list the open decisions, numbered in the order of step 7, one line each.
 

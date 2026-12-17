@@ -231,6 +231,10 @@ No workspace fact is written in this skill. Two local files of the workspace fol
   (`opencode mcp add <server> --global --url https://mcp.linear.app/mcp`, then sign in via
   `/mcps`). Do not route OpenCode Linear through a shared `linear` server (`workspace-mcp.py`):
   the shared `opencode serve --service` daemon pins `AGTERM_WORKSPACE_ID` to one workspace.
+  Antigravity reads MCP servers from its global `~/.gemini/config/mcp_config.json` only: add the
+  same named server with the workspace's own auth store, `agy mcp add -e
+  MCP_REMOTE_CONFIG_DIR="$HOME/.mcp-auth/<workspace>" <server> -- npx -y mcp-remote
+  https://mcp.linear.app/mcp --auth-timeout 600`, and call its tools through `call_mcp_tool`.
 - the registry (`sadensmol-project` → *Registry*). `.workspace/settings.json` holds the Linear
   workspace (`linear.workspace`), the statuses (`linear.statuses`), the default type label
   (`linear.default_label`); `.workspace/projects/<project>.json` holds each project (Slack channel → team, Linear project,

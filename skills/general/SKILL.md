@@ -28,7 +28,8 @@ Argument string: $ARGUMENTS (the text after `/sadensmol` in the user's message).
   `list-commands.py sadensmol <command>`. It prints the skill id `sadensmol-<command>`, or fails.
   - On success, ensure that skill is loaded. If its full instructions are already in the
     current context, do not invoke it again. Otherwise invoke it now: your harness runtime
-    file answers `load-skill`, and reading the `SKILL.md` file is not a substitute. When
+    file answers `load-skill`, and reading the `SKILL.md` file is not a substitute (except in
+    Antigravity, where reading it is how a skill loads). When
     the skill says to load a `sadensmol-` base first, load the base first. Then forward
     the remaining arguments to it verbatim.
   - On failure, say in one line that `/sadensmol <command>` does not exist, then show the list.

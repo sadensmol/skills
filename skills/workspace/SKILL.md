@@ -64,6 +64,7 @@ Start at the first `missing` item.
    - **Own browser profile (recommended):** logins of this workspace stay apart from the
      others. Add it at user scope:
      `claude mcp add --scope user playwright-<name> -- npx @playwright/mcp@latest --user-data-dir "$HOME/.playwright-profiles/<name>"`.
+     Antigravity: `agy mcp add playwright-<name> -- npx @playwright/mcp@latest --user-data-dir "$HOME/.playwright-profiles/<name>"`.
      In another harness, add the same server to its MCP config.
    - **An existing server:** list the user-scope browser servers, let the user pick one, then
      `workspace.py set --folder <folder> --file workspace browser.server <server>`.
