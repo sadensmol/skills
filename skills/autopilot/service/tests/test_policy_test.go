@@ -43,16 +43,18 @@ const (
 
 type TestPolicySuite struct {
 	Suite
-	stub     *StubProfile
-	runs     *repository.Run
-	verdicts *repository.Verdict
-	base     string
-	checkout string
-	goModDir string
-	root     string
-	mainSHA  string
-	registry config.Registry
-	uc       *usecase.Gate
+	stub       *StubProfile
+	runs       *repository.Run
+	verdicts   *repository.Verdict
+	parentRoot string
+	caseSeq    int
+	base       string
+	checkout   string
+	goModDir   string
+	root       string
+	mainSHA    string
+	registry   config.Registry
+	uc         *usecase.Gate
 }
 
 func TestTestPolicySuite(t *testing.T) {
@@ -61,7 +63,14 @@ func TestTestPolicySuite(t *testing.T) {
 
 func (s *TestPolicySuite) SetupTest() {
 	s.Suite.SetupTest()
-	s.root = s.T().TempDir()
+	s.parentRoot = s.T().TempDir()
+	s.caseSeq = 0
+	s.initFixture()
+}
+
+func (s *TestPolicySuite) initFixture() {
+	s.root = filepath.Join(s.parentRoot, fmt.Sprintf("case-%d", s.caseSeq))
+	s.caseSeq++
 	s.goModDir = filepath.Join(s.root, "go-profile")
 	s.Require().NoError(os.MkdirAll(s.goModDir, 0o755))
 	s.Require().NoError(os.WriteFile(filepath.Join(s.goModDir, "go.mod"), []byte("module example.test/policy\n\ngo 1.27\n"), 0o644))
@@ -127,8 +136,14 @@ func (s *TestPolicySuite) TearDownTest() {
 }
 
 func (s *TestPolicySuite) resetFixture() {
-	s.TearDownTest()
-	s.SetupTest()
+	s.Equal(1, s.worktreeCount(), "the gate left a temporary worktree behind")
+	s.Require().NoError(s.DB.Close())
+	s.Clock = &Clock{now: StartTime}
+	s.DBPath = filepath.Join(s.parentRoot, fmt.Sprintf("db-%d-%s", s.caseSeq, repository.DBFileName))
+	db, err := repository.Open(s.Ctx, s.DBPath)
+	s.Require().NoError(err)
+	s.DB = db
+	s.initFixture()
 }
 
 func (s *TestPolicySuite) detectWithOverrides(_ string, overrides map[string]string) (gate.Detected, error) {
@@ -1152,6 +1167,14 @@ type policyStabilityProfile struct {
 	files    []string
 	fullRuns []string
 	flaky    bool
+	nodeIDs  bool
+}
+
+func (p *policyStabilityProfile) TestID(repoDir string, c profile.JUnitCase) string {
+	if p.nodeIDs {
+		return fmt.Sprintf("%s > %s > %s", policyAddFile, c.Classname, c.Name)
+	}
+	return p.StubProfile.TestID(repoDir, c)
 }
 
 func (p *policyStabilityProfile) Tests(ctx context.Context, d profile.Dirs) (profile.TestRun, error) {
@@ -1172,21 +1195,48 @@ func (p *policyStabilityProfile) StabilityTests(ctx context.Context, d profile.D
 	return run, nil
 }
 
+func (s *TestPolicySuite) configureStabilityLang(lang profile.Language, flaky bool) (*policyStabilityProfile, string) {
+	isNode := lang == profile.LanguageNode
+	addID := policyTestAdd
+	negID := policyTestAddNeg
+	if isNode {
+		addID = fmt.Sprintf("%s > acme.add > TestAdd", policyAddFile)
+		negID = fmt.Sprintf("%s > acme.add > TestAddRejectsNegative", policyAddFile)
+		s.writeCriteria(engine.Criteria{
+			Criteria: []engine.Criterion{
+				{
+					ID:        "AC1",
+					Text:      "adds two numbers",
+					HasInputs: true,
+					Tests: []engine.TestRef{
+						{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: policyAddFile, JUnitName: addID},
+						{ID: "T2", Level: engine.LevelUnit, Kind: engine.KindNegative, File: policyAddFile, JUnitName: negID},
+					},
+				},
+			},
+		})
+	}
+	sp := &policyStabilityProfile{StubProfile: s.stub, flaky: flaky, nodeIDs: isNode}
+	s.uc = s.newPolicyGate(func(dir string, overrides map[string]string) (gate.Detected, error) {
+		det, err := s.detectWithOverrides(dir, overrides)
+		if err != nil {
+			return gate.Detected{}, err
+		}
+		det.Language = lang
+		det.Profile = sp
+		return det, nil
+	})
+	return sp, addID
+}
+
 func (s *TestPolicySuite) TestStabilityGate_RepeatsScopedFilesForGoAndNode() {
 	for _, lang := range []profile.Language{profile.LanguageGo, profile.LanguageNode} {
 		s.Run(string(lang), func() {
 			s.resetFixture()
+			sp, _ := s.configureStabilityLang(lang, false)
 			head := s.proveStandardRed(nil)
-			sp := &policyStabilityProfile{StubProfile: s.stub}
-			s.uc = s.newPolicyGate(func(dir string, overrides map[string]string) (gate.Detected, error) {
-				det, err := s.detectWithOverrides(dir, overrides)
-				if err != nil {
-					return gate.Detected{}, err
-				}
-				det.Language = lang
-				det.Profile = sp
-				return det, nil
-			})
+			sp.files = nil
+			sp.fullRuns = nil
 
 			verdict, err := s.uc.Run(s.Ctx, policyKey, policyRepo, head)
 
@@ -1203,17 +1253,10 @@ func (s *TestPolicySuite) TestStabilityGate_GoAndNodeFlakyAndCustomOverrideFallb
 	for _, lang := range []profile.Language{profile.LanguageGo, profile.LanguageNode} {
 		s.Run(fmt.Sprintf("%s flaky", lang), func() {
 			s.resetFixture()
+			sp, addID := s.configureStabilityLang(lang, true)
 			head := s.proveStandardRed(nil)
-			sp := &policyStabilityProfile{StubProfile: s.stub, flaky: true}
-			s.uc = s.newPolicyGate(func(dir string, overrides map[string]string) (gate.Detected, error) {
-				det, err := s.detectWithOverrides(dir, overrides)
-				if err != nil {
-					return gate.Detected{}, err
-				}
-				det.Language = lang
-				det.Profile = sp
-				return det, nil
-			})
+			sp.files = nil
+			sp.fullRuns = nil
 
 			verdict, err := s.uc.Run(s.Ctx, policyKey, policyRepo, head)
 
@@ -1222,14 +1265,16 @@ func (s *TestPolicySuite) TestStabilityGate_GoAndNodeFlakyAndCustomOverrideFallb
 			s.Equal([]string{"head"}, sp.fullRuns)
 			check := policyCheckOf(verdict, gate.CheckTestsPass)
 			s.Equal(domain.CheckFail, check.Status)
-			s.Contains(check.Detail, "flaky: acme.add.TestAdd")
+			s.Contains(check.Detail, fmt.Sprintf("flaky: %s", addID))
 		})
 
 		s.Run(fmt.Sprintf("%s custom test override falls back to full suite", lang), func() {
 			s.resetFixture()
+			sp, _ := s.configureStabilityLang(lang, false)
 			head := s.proveStandardRed(nil)
 			s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"test": "custom suite"}
-			sp := &policyStabilityProfile{StubProfile: s.stub}
+			sp.files = nil
+			sp.fullRuns = nil
 			s.uc = s.newPolicyGate(func(dir string, overrides map[string]string) (gate.Detected, error) {
 				det, err := s.detectWithOverrides(dir, overrides)
 				if err != nil {
