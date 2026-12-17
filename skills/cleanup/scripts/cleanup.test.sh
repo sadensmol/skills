@@ -269,7 +269,37 @@ run "$h" scan --out "$M" > "$h/scan.out" 2>&1
 lacks "$M" "docker-image"                              "no images listed while Docker is down"
 has   "$h/scan.out" "Docker images skipped"            "the skip is reported"
 
-# --- 7. argument checks --------------------------------------------------------
+# --- 7. Antigravity: whole conversations go through the agy CLI ---------------
+h="$(new_home)"; M="$h/manifest.tsv"; A="$h/.gemini/antigravity-cli"
+OLDC=aaaaaaaa-0000-0000-0000-000000000001 NEWC=bbbbbbbb-0000-0000-0000-000000000002 BUSY=cccccccc-0000-0000-0000-000000000003
+for c in $OLDC $NEWC $BUSY; do mk "$A/conversations/$c.db"; mk "$A/brain/$c/.system_generated/logs/transcript_full.jsonl"; done
+mk "$A/log/cli-old.log"; mk "$A/settings.json"; mk "$A/conversation_summaries.db"; mk "$A/installation_id"
+old "$A"; touch "$A/conversations/$NEWC.db" "$A/brain/$BUSY/.system_generated/logs/transcript_full.jsonl"
+cat > "$h/bin/agy" <<EOF
+#!/usr/bin/env bash
+[ "\$1 \$2 \$3" = "conversations clean --yes" ] && rm -f "$A/conversations/\$4.db" && echo "\$4" >> "$h/agy.log"
+EOF
+chmod +x "$h/bin/agy"
+run "$h" scan --out "$M" > "$h/scan.out" 2>&1
+grep -q $'^agy-conversation\tAntigravity|conversations\t[0-9]*\t'"$OLDC"'$' "$M" && ok "old conversation listed" || bad "old conversation listed" "$(cat "$M")"
+lacks "$M" "$NEWC"                                     "fresh conversation not listed"
+lacks "$M" "$BUSY"                                     "conversation with a fresh brain folder not listed"
+has   "$M" "brain/$OLDC"                               "old conversation folder listed"
+has   "$M" "log/cli-old.log"                           "old log listed"
+lacks "$M" "$A/settings.json"                          "settings not listed"
+has   "$h/scan.out" "| Antigravity | conversations | \`~/.gemini/antigravity-cli/conversations\` |" "conversations row points at their folder"
+printf 'path\tX|protected\t1\t%s\n' "$A/conversation_summaries.db" "$A/installation_id" >> "$M"
+printf 'agy-conversation\tX|bad id\t1\t%s\n' '../../x' >> "$M"
+run "$h" delete --manifest "$M" > "$h/delete.out" 2>&1
+[ "$(cat "$h/agy.log")" = "$OLDC" ] && ok "only the old conversation went through agy" || bad "agy clean calls" "$(cat "$h/agy.log" 2>/dev/null)"
+gone   "$A/conversations/$OLDC.db"                     "old conversation deleted"
+gone   "$A/brain/$OLDC"                                "old conversation folder deleted"
+exists "$A/conversations/$NEWC.db"                     "fresh conversation kept"
+exists "$A/conversation_summaries.db"                  "conversation index kept"
+exists "$A/installation_id"                            "installation id kept"
+has "$h/delete.out" "skipped: not a conversation id: 1" "a bad conversation id is refused"
+
+# --- 8. argument checks --------------------------------------------------------
 h="$(new_home)"
 run "$h" scan --days 0 --out "$h/m" > /dev/null 2>&1; [ $? = 2 ] && ok "--days 0 refused" || bad "--days 0 refused"
 run "$h" scan > /dev/null 2>&1;                        [ $? = 2 ] && ok "missing --out refused" || bad "missing --out refused"

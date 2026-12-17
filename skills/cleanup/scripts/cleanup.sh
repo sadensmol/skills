@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Finds Claude Code, Claude Desktop, Codex chat and OpenCode data, and Docker images,
+# Finds Claude Code, Claude Desktop, Codex chat, OpenCode and Antigravity data, and Docker images,
 # older than N days, and deletes exactly what a reviewed manifest lists — no file
 # outside those tools' folders.
 #
@@ -15,8 +15,9 @@
 #   kind  category  size-in-KB  target
 # kind is `path` (a file or folder), `app-cache` (a path inside Claude Desktop's
 # caches, deleted only while the app is closed), `opencode-session` (a session
-# id, deleted through the OpenCode CLI so the database cascades it) or
-# `docker-image` (an image id in the current Docker context, removed without force).
+# id, deleted through the OpenCode CLI so the database cascades it),
+# `agy-conversation` (an Antigravity conversation id, deleted through `agy
+# conversations clean` so its index forgets it too) or `docker-image` (an image id in the current Docker context, removed without force).
 set -uo pipefail
 shopt -s nullglob
 
@@ -34,10 +35,11 @@ OC_CONFIG="${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
 OC_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/opencode"
 OC_DB="$OC_DATA/opencode.db"
 CODEX="${CODEX_HOME:-$HOME/.codex}"
+AGY_DATA="${AGY_HOME:-$HOME/.gemini}/antigravity-cli"
 # The Codex app's folder for chats outside a project (desktop.projectlessWorkspaceRoot).
 # It is a root only when it sits inside CODEX_HOME; its default is ~/Documents/Codex.
 CODEX_CHATS="$(sed -n '/^\[desktop\]/,/^\[/s/^projectlessWorkspaceRoot *= *"\(.*\)" *$/\1/p' "$CODEX/config.toml" 2>/dev/null | head -1)"
-ROOTS=("$CC" "$CC_CACHE" "$DESKTOP" "$OC_DATA" "$OC_CONFIG" "$OC_STATE")
+ROOTS=("$CC" "$CC_CACHE" "$DESKTOP" "$OC_DATA" "$OC_CONFIG" "$OC_STATE" "$AGY_DATA")
 case "$CODEX_CHATS" in *'/..'*|*'/./'*) CODEX_CHATS="(a path with . or ..)" ;; esac
 case "$CODEX_CHATS" in "$CODEX"/?*) ROOTS+=("$CODEX_CHATS") ;; esac
 # Chromium caches of the Desktop app; the app owns their index while it runs.
@@ -219,10 +221,32 @@ scan_opencode() {
   old_entries "OpenCode|stale locks" "$OC_STATE/locks"
 }
 
+# A conversation is conversations/<id>.db plus its brain/<id>/ folder (transcript,
+# artifacts). The CLI deletes the database and its index entry; the folder it
+# leaves is an ordinary path item.
+scan_antigravity() {
+  [ -d "$AGY_DATA" ] || return 0
+  local p id kb
+  for p in "$AGY_DATA"/conversations/*.db; do
+    id="$(basename "$p" .db)"
+    fresh "$p" && continue
+    [ -d "$AGY_DATA/brain/$id" ] && fresh "$AGY_DATA/brain/$id" && continue
+    kb="$(du -sk "$p" 2>/dev/null | cut -f1)"
+    printf 'agy-conversation\tAntigravity|conversations\t%s\t%s\n' "${kb:-0}" "$id" >> "$ROWS"
+  done
+  for p in "$AGY_DATA"/brain/*/; do                            # a folder whose conversation is in use stays
+    p="${p%/}"; id="$(basename "$p")"
+    [ -f "$AGY_DATA/conversations/$id.db" ] && fresh "$AGY_DATA/conversations/$id.db" && continue
+    fresh "$p" || add path "Antigravity|conversation folders" "$p"
+  done
+  old_entries "Antigravity|logs" "$AGY_DATA/log"
+  old_entries "Antigravity|crash reports" "$AGY_DATA/crashes"
+}
+
 # The Where column is the deepest folder that holds every item of a row.
 print_table() {
   local ctx=""; command -v docker >/dev/null 2>&1 && ctx="$(docker context show 2>/dev/null)"
-  awk -F'\t' -v home="$HOME" -v db="$OC_DB" -v ctx="${ctx:-default}" '
+  awk -F'\t' -v home="$HOME" -v db="$OC_DB" -v agy="$AGY_DATA/conversations" -v ctx="${ctx:-default}" '
     function h(x) { if (x >= 1048576) return sprintf("%.1f GB", x / 1048576)
                     if (x >= 1024) return sprintf("%.1f MB", x / 1024); return sprintf("%d KB", x) }
     function parent(p) { sub(/\/[^\/]*$/, "", p); return p }
@@ -236,7 +260,7 @@ print_table() {
     }
     function tilde(p) { return index(p, home "/") == 1 ? "~" substr(p, length(home) + 1) : p }
     /^#/ { next }
-    { d = $1 == "opencode-session" ? db : $1 == "docker-image" ? "docker context " ctx : parent($4)
+    { d = $1 == "opencode-session" ? db : $1 == "agy-conversation" ? agy : $1 == "docker-image" ? "docker context " ctx : parent($4)
       if (!($2 in n)) { order[++k] = $2; where[$2] = d } else where[$2] = common(where[$2], d)
       n[$2]++; kb[$2] += $3; tn++; tk += $3 }
     END {
@@ -262,7 +286,7 @@ cmd_scan() {
   local tmp; tmp="$(mktemp -d)"
   CAND="$tmp/cand"; ROWS="$tmp/rows"; NOTES="$tmp/notes"; : > "$CAND"; : > "$ROWS"; : > "$NOTES"
 
-  scan_claude_code; scan_desktop; scan_codex; scan_opencode; scan_docker
+  scan_claude_code; scan_desktop; scan_codex; scan_opencode; scan_antigravity; scan_docker
 
   # Sizes for the path items, in one pass: du's output joined back by path.
   : > "$tmp/sizes"
@@ -302,6 +326,7 @@ protected() {
     */memory|*/memory/*|*/skills|*/skills/*|*/agents|*/agents/*|*/commands|*/commands/*|*/command|*/command/*) return 0 ;;
     */settings.json|*/settings.local.json|*/CLAUDE.md|*/AGENTS.md|*/history.jsonl|*/installed_plugins.json) return 0 ;;
     */opencode.db|*/opencode.db-*|*/auth.json|*/mcp-auth.json|*/opencode.json|*/opencode.jsonc|*/tui.json|*/cli.json|*/service.json) return 0 ;;
+    */conversation_summaries.db|*/conversation_summaries.db-*|*/installation_id) return 0 ;;
     /vm_bundles|/vm_bundles/*) return 0 ;;
   esac
   return 1
@@ -341,6 +366,15 @@ cmd_delete() {
           opencode session delete "$target" </dev/null >/dev/null 2>&1
           ran_oc=1
           [ -z "$(sqlite3 -readonly "$OC_DB" "SELECT 1 FROM session_v2 WHERE id = '$target'")" ] || res=failed
+        fi ;;
+      agy-conversation)
+        if [[ ! "$target" =~ ^[0-9a-f-]+$ ]]; then res="skipped: not a conversation id"
+        elif [ ! -f "$AGY_DATA/conversations/$target.db" ]; then res="skipped: already gone"
+        elif fresh "$AGY_DATA/conversations/$target.db"; then res="skipped: changed since the scan"
+        elif ! command -v agy >/dev/null 2>&1; then res="skipped: the agy CLI is not installed"
+        else
+          agy conversations clean --yes "$target" </dev/null >/dev/null 2>&1
+          [ ! -f "$AGY_DATA/conversations/$target.db" ] || res=failed
         fi ;;
       docker-image)
         if [[ ! "$target" =~ ^sha256:[0-9a-f]{64}$ ]]; then res="skipped: not an image id"
