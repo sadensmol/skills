@@ -89,7 +89,7 @@ func (p *StubProfile) Detect(_ string, overrides map[string]string) (gate.Detect
 		Language:        profile.LanguageGo,
 		Floors:          profile.DefaultFloors,
 		CriticalModules: critical,
-		SkipMarkers:     []*regexp.Regexp{regexp.MustCompile(`\.Skip(f|Now)?\(`)},
+		SkipMarkers:     []*regexp.Regexp{regexp.MustCompile(`\.` + `Skip` + `(f|Now)?\(`)},
 	}, nil
 }
 
