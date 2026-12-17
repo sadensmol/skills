@@ -94,10 +94,10 @@ started in a different folder. Read that file before you change a base skill.
 
 ## Harness parity (MUST FOLLOW)
 
-Maintain Claude Code and OpenCode support together in every skill change.
+Maintain Claude Code, OpenCode and Antigravity support together in every skill change.
 Keep shared instructions in one file. Put runtime-specific wiring in each harness's own files.
-Update and verify both harnesses in the same task, including their installers and checks when affected.
-Never finish a Claude Code change while its OpenCode equivalent remains missing, or the reverse.
+Update and verify every harness in the same task, including their installers and checks when affected.
+Never finish a change in one harness while its equivalent in another remains missing.
 Report a specific capability blocker when an equivalent cannot work.
 
 ## What a skill holds, and what `.workspace/` holds (MUST FOLLOW)

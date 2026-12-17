@@ -3,7 +3,7 @@
 # skills — repository rules
 
 **This repository is PUBLIC.** It is the source of truth for the skills used by
-Claude Code, Codex and OpenCode, and it also carries a Claude Code plugin
+Claude Code, Codex, OpenCode and Antigravity, and it also carries a Claude Code plugin
 (`plugin/`) for the hooks, which the other harnesses cannot install.
 Everything committed here is world-readable, forever, including git history.
 
@@ -15,7 +15,7 @@ Layout and install instructions are in `README.md`. Two rules follow from the
 layout and are easy to get wrong:
 
 - A skill's frontmatter `name` carries its namespace (`name: sadensmol-router` in
-  `skills/router/SKILL.md`), because Codex and OpenCode have one flat namespace.
+  `skills/router/SKILL.md`), because Codex, OpenCode and Antigravity have one flat namespace.
 - `plugin/` holds no `skills/` and no `agents/` directory. Anything there is copied
   into Claude Code's plugin cache at install time, so it goes stale; skills and agents
   are linked from this repository instead, and the plugin carries only hooks.

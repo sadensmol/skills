@@ -7,15 +7,15 @@
 
 ## Harness Parity (HARD RULE)
 
-- **Support Claude Code and OpenCode together.** Apply changes to skills, agents, runtime tools, configuration, and displays to both harnesses in the same task.
+- **Support Claude Code, OpenCode and Antigravity together.** Apply changes to skills, agents, runtime tools, configuration, and displays to every harness in the same task.
 - Keep shared rules in shared files. Use each harness's native mechanism for the same behavior.
-- Verify both harnesses before reporting completion. Report a specific blocker when one cannot support or verify the change.
+- Verify every harness before reporting completion. Report a specific blocker when one cannot support or verify the change.
 
 ## Quote the question (HARD RULE — EVERY REPLY, EVERY HARNESS, EVERY SKILL)
 
 - **Every chat reply to a user message starts with a quote of that message**, then the answer:
   `> <the user's words, verbatim; shorten a long one with "…">`. Questions, requests, corrections, short messages,
-  with or without a skill, in Claude Code, OpenCode and any other harness, in every session.
+  with or without a skill, in Claude Code, OpenCode, Antigravity and any other harness, in every session.
 - A reply to several questions quotes each one before its own answer.
 - A later report (a background agent, a task, a notification) quotes the user request it answers.
 - No skill, mode or brevity rule overrides this. Only an answer posted to Slack or another channel follows its own skill.

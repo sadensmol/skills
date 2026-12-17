@@ -18,3 +18,4 @@
 - Keep Go source compileable between atomic edits; update each file’s imports and dependent code together before concurrent workers run checks.
 - Ordinary project or issue priority may reorder admission and safe checkpoints, but must preserve tracked running red proofs and gates in both harnesses.
 - Every OpenCode subagent runs on its parent session's provider, with that provider's model for its role; never fall back to another provider.
+- Run work on the Google provider through the Antigravity CLI (`agy`) by default; keep OpenCode's Google provider in place, but never as the default.
