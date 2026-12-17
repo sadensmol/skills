@@ -170,6 +170,42 @@ def take_notes(p: dict) -> str:
     return text
 
 
+def last_user_step(p: dict) -> int | None:
+    """The step index of the newest USER_INPUT in the conversation's transcript."""
+    last = None
+    try:
+        with open(p.get("transcriptPath") or "", encoding="utf-8") as fh:
+            for line in fh:
+                if '"USER_INPUT"' not in line:
+                    continue
+                step = json.loads(line)
+                if step.get("type") == "USER_INPUT" and isinstance(step.get("step_index"), int):
+                    last = step["step_index"]
+    except (OSError, ValueError):
+        return None
+    return last
+
+
+def new_user_turn(p: dict) -> bool:
+    """A turn that starts with a user input, not a wake-up after a background task.
+
+    agy starts a new turn (invocationNum 0, the old lastUserInput) when a background
+    command or subagent finishes; that turn adds no USER_INPUT step to the transcript, which
+    agy writes before this hook runs. So a turn is the user's when its newest USER_INPUT is
+    one this hook has not handled yet."""
+    step = last_user_step(p)
+    if step is None:
+        return True
+    f = notes_file(p).with_suffix(".user")
+    try:
+        if f.read_text().strip() == str(step):
+            return False
+    except OSError:
+        pass
+    f.write_text(f"{step}\n")
+    return True
+
+
 # ------------------------------------------------------- claude adapters ----
 
 def claude_payload(p: dict, event: str, **extra) -> dict:
@@ -270,7 +306,7 @@ def on_session_start(p: dict) -> dict:
 def on_pre_invocation(p: dict) -> dict:
     remember_session(p)
     texts, cwd = [], p.get("cwd")
-    if p.get("invocationNum", 0) == 0 and is_main(p):
+    if p.get("invocationNum", 0) == 0 and is_main(p) and new_user_turn(p):
         prompt = p.get("lastUserInput") or ""
         texts.append(router_text(prompt))
         payload = claude_payload(p, "UserPromptSubmit", prompt=prompt)

@@ -300,7 +300,8 @@ def agy_popup_command(state_file: Path, topic: str, session_file: Path,
     first = (f"{popup_first(state_file, topic)}. Your instructions for this whole chat are "
              f"in {POPUP_PROMPT}: read that file now and follow it.")
     inner = (f"AGY=$(sh {shlex.quote(str(AGY_ENSURE))} --require-login) && exec env "
-             f"AGY_SESSION_FILE={shlex.quote(str(session_file))} \"$AGY\" "
+             + "".join(f"-u {k} " for k in AGENT_ENV if k != "AGY_SESSION_FILE")
+             + f"AGY_SESSION_FILE={shlex.quote(str(session_file))} \"$AGY\" "
              f"--settings {shlex.quote(str(settings_file))} -i {shlex.quote(first)}")
     return "exec zsh -lc " + shlex.quote(inner)
 
@@ -373,7 +374,7 @@ def cmd_open(args: argparse.Namespace) -> int:
     log = open(folder / f"{n}.log", "a")
     subprocess.Popen([sys.executable, str(HERE), "watch", "--state", str(state_file)],
                      stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                     start_new_session=True, cwd=str(Path.cwd()))
+                     start_new_session=True, cwd=str(Path.cwd()), env=side_env())
     print(f"discussion #{n} open in a popup over this session; state {state_file}")
     return 0
 
@@ -508,6 +509,18 @@ def summarize_claude(prompt: str) -> tuple[str, str]:
     return (result.stdout.strip() if result.returncode == 0 else ""), result.stderr.strip()
 
 
+# the environment that makes an agy a pair role or a launcher's session: the main agent's
+# commands inherit it, and harness/antigravity/hook.py would treat a headless summary or the
+# popup as that role (pair hooks, session file)
+AGENT_ENV = ("PAIR_BASE", "PAIR_ROLE", "AGY_SESSION_FILE", "ANTIGRAVITY_AGENT",
+             "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_ROOT_CONVERSATION_ID")
+
+
+def side_env() -> dict:
+    """This process's environment without the main agent's role variables."""
+    return {k: v for k, v in os.environ.items() if k not in AGENT_ENV}
+
+
 def summarize_agy(prompt: str) -> tuple[str, str]:
     """(the record, the error text) from a headless `agy -p`. Its answer may open with a
     quote of the prompt: the record starts at its first heading."""
@@ -519,7 +532,8 @@ def summarize_agy(prompt: str) -> tuple[str, str]:
     result = subprocess.run(
         [agy, "-p", prompt, "--output-format", "json", "--print-timeout", "5m",
          "--disable-slash-commands"],
-        capture_output=True, text=True, timeout=360, stdin=subprocess.DEVNULL, check=False)
+        capture_output=True, text=True, timeout=360, stdin=subprocess.DEVNULL, check=False,
+        env=side_env())
     try:
         response = str(json.loads(result.stdout).get("response") or "")
     except (json.JSONDecodeError, AttributeError):

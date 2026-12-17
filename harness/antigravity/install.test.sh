@@ -171,6 +171,17 @@ echo '{"conversationId":"p1","rootConversationId":"p1"}' | PE session-start > "$
 [ "$(cat "$T/h")" = "{}" ] && ok "the first SessionStart is no /clear" || bad "first session start"
 echo '{"conversationId":"p2","rootConversationId":"p2"}' | PE session-start > "$T/h"
 grep -q "RESUMED AFTER CLEAR" "$T/h" && ok "a new conversation in the same pane runs session-start" || bad "clear session start" "$(cat "$T/h")"
+# a background task's wake-up is a new turn with the old input and no new USER_INPUT step
+TR="$T/transcript.jsonl"; printf '{"step_index":0,"type":"USER_INPUT"}\n' > "$TR"
+turn() { printf '{"invocationNum":0,"lastUserInput":"go","conversationId":"w1","rootConversationId":"w1","transcriptPath":"%s"}' "$TR" | PE pre-invocation; }
+n0="$(grep -c '"user-prompt"' "$PB/calls")"
+turn | grep -q "name: $NS-router" && ok "a user turn gets the router" || bad "user turn router"
+printf '{"step_index":1,"type":"PLANNER_RESPONSE"}\n{"step_index":2,"type":"SYSTEM_MESSAGE"}\n' >> "$TR"
+[ "$(turn)" = "{}" ] && ok "a background wake-up gets no router" || bad "wake-up router"
+[ "$(grep -c '"user-prompt"' "$PB/calls")" = "$((n0 + 1))" ] && ok "a background wake-up is no user prompt for pair.py" || bad "wake-up user-prompt" "$(grep -c '"user-prompt"' "$PB/calls")"
+printf '{"step_index":3,"type":"USER_INPUT"}\n' >> "$TR"
+turn | grep -q "name: $NS-router" && ok "the next user input is a user turn again" || bad "next user turn"
+
 calls_before="$(wc -l < "$PB/calls")"
 echo '{"invocationNum":0,"lastUserInput":"x","conversationId":"q"}' | AGY_HOOK_PAIR_PY="$FP" H pre-invocation >/dev/null
 [ "$(wc -l < "$PB/calls")" = "$calls_before" ] && ok "no pair call without PAIR_BASE and PAIR_ROLE" || bad "pair without env"

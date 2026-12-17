@@ -5441,6 +5441,7 @@ class DiscussAntigravityTests(unittest.TestCase):
         self.assertIn(str(ENSURE_AGY), command)
         self.assertIn("--require-login", command)
         self.assertIn(f"AGY_SESSION_FILE={folder / '1.agy-session'}", command)
+        self.assertIn("-u PAIR_BASE -u PAIR_ROLE ", command)
         settings = folder / "1.agy-settings.json"
         self.assertIn(f"--settings {settings} -i ", command)
         self.assertEqual(json.loads(settings.read_text())["trustedWorkspaces"][0],
@@ -5451,6 +5452,7 @@ class DiscussAntigravityTests(unittest.TestCase):
     def test_the_wrap_up_runs_a_headless_agy_and_keeps_the_record_from_its_heading(self):
         fake = self.root / "agy-bin"
         fake.write_text("#!/bin/sh\nprintf '%s' \"$*\" > \"$(dirname \"$0\")/argv\"\n"
+                        "env | cut -d= -f1 > \"$(dirname \"$0\")/env\"\n"
                         "printf '{\"response\": \"> quoted prompt\\\\n\\\\n# Discussion #1 - x\\\\n\\\\n"
                         "## Action points\\\\nNone.\"}'\n")
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
@@ -5458,9 +5460,14 @@ class DiscussAntigravityTests(unittest.TestCase):
         ensure.write_text(f"#!/bin/sh\necho {fake}\n")
         actions = self.root / "1.md"
         state = {"n": 1, "actions": str(actions), "popup_harness": "antigravity"}
-        with unittest.mock.patch.object(self.discuss, "AGY_ENSURE", ensure):
+        # the main agy's commands carry its pair role; the summary must not run as that role
+        role_env = {"PAIR_BASE": "/b", "PAIR_ROLE": "writer", "AGY_SESSION_FILE": "/b/s",
+                    "ANTIGRAVITY_AGENT": "1", "ANTIGRAVITY_CONVERSATION_ID": "c"}
+        with unittest.mock.patch.object(self.discuss, "AGY_ENSURE", ensure), \
+                unittest.mock.patch.dict(os.environ, role_env):
             self.discuss.write_record(state, [("user", "keep it"), ("assistant", "ok")])
         self.assertEqual(actions.read_text(), "# Discussion #1 - x\n\n## Action points\nNone.\n")
+        self.assertFalse(set(role_env) & set((self.root / "env").read_text().split()))
         argv = (self.root / "argv").read_text()
         self.assertTrue(argv.startswith("-p Below is a side discussion"))
         self.assertTrue(argv.endswith("--output-format json --print-timeout 5m "
