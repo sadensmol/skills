@@ -431,3 +431,35 @@ func TestInboxHandler_AWaiterGetsTheLinesOfItsRun(t *testing.T) {
 	require.Equal(t, socket.CodeOK, resp.Code)
 	require.Equal(t, "control room: the gate is fixed; continue the run", resp.Output)
 }
+
+func TestRunInbox_AntigravityWakesOnlyAnIdlePrompt(t *testing.T) {
+	t.Parallel()
+	cases := map[string]struct {
+		screen string
+		woken  bool
+	}{
+		"idle prompt":   {screen: agyReadyScreen, woken: true},
+		"running turn":  {screen: "──────\n> \n──────\nesc to cancel        auto · Gemini 4 Neon · high\n"},
+		"owner's draft": {screen: "──────\n> keep my draft\n──────\n        auto · Gemini 4 Neon · high\n"},
+		"trust dialog":  {screen: agyTrustScreen},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := newRunInboxFixture(t)
+			f.room.harness = "antigravity"
+			f.room.screen = c.screen
+			require.NoError(t, f.inbox.Put(f.run, "pending message"))
+			f.now = f.now.Add(2 * time.Minute)
+
+			f.inbox.Pump(t.Context())
+
+			if c.woken {
+				require.Len(t, f.room.lines(), 1)
+				require.Contains(t, f.room.lines()[0], "autopilot inbox wait --run ACM-5")
+				return
+			}
+			require.Empty(t, f.room.lines())
+		})
+	}
+}

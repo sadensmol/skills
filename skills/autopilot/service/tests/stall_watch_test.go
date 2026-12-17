@@ -123,7 +123,7 @@ func newStallFixture(t *testing.T) *stallFixture {
 	}
 	f.data = usecase.StallWatchData{
 		Runs: f.fakes, Steps: f.fakes, Asks: f.fakes, Inbox: f.fakes, Control: f.fakes,
-		Progress: (transcript.Activity{ClaudeProjects: f.projects, OpenCodeDB: filepath.Join(t.TempDir(), "absent.db")}).Progress,
+		Progress: (transcript.Activity{ClaudeProjects: f.projects, OpenCodeDB: filepath.Join(t.TempDir(), "absent.db")}).RunProgress,
 		Tick: time.Minute, Quiet: stallQuiet, Recovery: 5 * time.Minute, MaxNudges: 2,
 		Now: func() time.Time { return f.now },
 	}
@@ -301,11 +301,11 @@ func TestStallWatch_TakenFaultWithoutProgressGetsBoundedReminders(t *testing.T) 
 			f.data.Control = queue.queue
 			switch kind {
 			case "unchanged busy shell":
-				f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+				f.data.Progress = func(context.Context, domain.Run) (transcript.Progress, error) {
 					return transcript.Progress{Busy: true}, nil
 				}
 			case "failed activity read":
-				f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+				f.data.Progress = func(context.Context, domain.Run) (transcript.Progress, error) {
 					return transcript.Progress{}, errors.New("native store unavailable")
 				}
 			case "failed wait read":
@@ -359,7 +359,7 @@ func TestStallWatch_ProgressOrValidWaitResolvesAnEscalatedFault(t *testing.T) {
 			f := newStallFixture(t)
 			var activity time.Time
 			waiting := false
-			f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+			f.data.Progress = func(context.Context, domain.Run) (transcript.Progress, error) {
 				return transcript.Progress{At: activity}, nil
 			}
 			f.data.Waiting = func(domain.Run) (bool, error) { return waiting, nil }
@@ -416,7 +416,7 @@ func TestStallWatch_HealthyReadsWithoutProgressDoNotResolveAFault(t *testing.T) 
 			t.Parallel()
 			f := newStallFixture(t)
 			failed := true
-			f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+			f.data.Progress = func(context.Context, domain.Run) (transcript.Progress, error) {
 				if failed && kind == "activity" {
 					return transcript.Progress{}, errors.New("activity unavailable")
 				}
@@ -453,11 +453,11 @@ func TestStallWatch_FailedReminderRetriesAtRecoveryAndSuccessRestartsBackoff(t *
 			f := newStallFixture(t)
 			switch kind {
 			case "unchanged busy shell":
-				f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+				f.data.Progress = func(context.Context, domain.Run) (transcript.Progress, error) {
 					return transcript.Progress{Busy: true}, nil
 				}
 			case "failed activity read":
-				f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+				f.data.Progress = func(context.Context, domain.Run) (transcript.Progress, error) {
 					return transcript.Progress{}, errors.New("activity unavailable")
 				}
 			}
@@ -491,7 +491,7 @@ func TestStallWatch_RemindersRespectLongerRecoveryCooldown(t *testing.T) {
 	t.Parallel()
 	f := newStallFixture(t)
 	f.data.Recovery = time.Hour
-	f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+	f.data.Progress = func(context.Context, domain.Run) (transcript.Progress, error) {
 		return transcript.Progress{Busy: true}, nil
 	}
 	f.watch = usecase.NewStallWatch(f.data)
@@ -547,8 +547,8 @@ func TestStallWatch_OneTimedOutWorkerCheckDoesNotHoldOtherRuns(t *testing.T) {
 	other.WorktreeBase = t.TempDir()
 	f.fakes.runs = append(f.fakes.runs, other)
 	f.data.CheckTimeout = 50 * time.Millisecond
-	f.data.Progress = func(ctx context.Context, dir, _ string) (transcript.Progress, error) {
-		if dir == f.base {
+	f.data.Progress = func(ctx context.Context, run domain.Run) (transcript.Progress, error) {
+		if run.WorktreeBase == f.base {
 			<-ctx.Done()
 			return transcript.Progress{}, ctx.Err()
 		}
@@ -599,7 +599,7 @@ func TestStallWatch_NativeInboxWakesTheParentInBothHarnessesButReceiptIsNotRecov
 func TestStallWatch_NativeBusyMetadataGetsAnAuditWithoutInterruptingTests(t *testing.T) {
 	t.Parallel()
 	f := newStallFixture(t)
-	f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+	f.data.Progress = func(context.Context, domain.Run) (transcript.Progress, error) {
 		return transcript.Progress{Busy: true}, nil
 	}
 	f.watch = usecase.NewStallWatch(f.data)
@@ -615,7 +615,7 @@ func TestStallWatch_NativeBusyMetadataGetsAnAuditWithoutInterruptingTests(t *tes
 func TestStallWatch_ProductWorkPreventsEscalationDuringNativeStoreFailure(t *testing.T) {
 	t.Parallel()
 	f := newStallFixture(t)
-	f.data.Progress = func(context.Context, string, string) (transcript.Progress, error) {
+	f.data.Progress = func(context.Context, domain.Run) (transcript.Progress, error) {
 		return transcript.Progress{}, errors.New("store unavailable")
 	}
 	f.watch = usecase.NewStallWatch(f.data)
@@ -672,7 +672,7 @@ func TestStallWatch_UnchangedNativeShellRecordsRequireBoundedLivenessAudit(t *te
 					AddOpenCodeV2Session(t, db, OpenCodeV2Session{ID: "child", Parent: "parent", Directory: f.base, Created: 2})
 					AddOpenCodeV2Part(t, db, OpenCodeV2Part{Message: "long-test-message", Session: "child", Created: at.UnixMilli(), Data: OpenCodeV2Tool(OpenCodeV2ToolData{ID: "long-test", Name: "shell", Status: "running", Input: map[string]any{"command": testFile}, Created: at.UnixMilli()})})
 					f.fakes.runs[0].AgentSession = ""
-					f.data.Progress = (transcript.Activity{OpenCodeDB: dbPath}).Progress
+					f.data.Progress = (transcript.Activity{OpenCodeDB: dbPath}).RunProgress
 				}
 				f.watch = usecase.NewStallWatch(f.data)
 

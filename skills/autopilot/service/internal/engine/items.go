@@ -50,7 +50,8 @@ type Item struct {
 	State ItemState `json:"state"`
 	// RowID is the agterm session of the row.
 	RowID string `json:"row_id,omitempty"`
-	// ClaudeSession is the Claude Code session whose subagents do the work; it is empty in another harness.
+	// ClaudeSession is the Claude Code session whose subagents do the work; it is empty in another harness, also in
+	// Antigravity, whose subagents the item view does not read.
 	ClaudeSession string     `json:"claude_session,omitempty"`
 	Spans         []ItemSpan `json:"spans,omitempty"`
 }

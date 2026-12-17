@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -176,18 +177,23 @@ func (c *Client) State(ctx context.Context, sessionID string) (SessionState, err
 	return state, nil
 }
 
+// Harness is the harness that runs in the session: claude, opencode or antigravity. The caller's own session takes
+// AUTOPILOT_HARNESS, or antigravity inside agy; another session takes its foreground program; a session that shows
+// none takes the harness of the caller's environment.
 func (c *Client) Harness(ctx context.Context, sessionID string) (string, error) {
 	state, err := c.State(ctx, sessionID)
 	if err != nil {
 		return "", fmt.Errorf("cannot detect the harness of session %s: %w", sessionID, err)
 	}
 	if sessionID == os.Getenv("AUTOPILOT_CALLER_SESSION") {
-		switch harness := os.Getenv("AUTOPILOT_HARNESS"); harness {
-		case "claude", "opencode":
-			return harness, nil
-		default:
-			return "", errors.New("AUTOPILOT_HARNESS must be claude or opencode")
+		harness := os.Getenv("AUTOPILOT_HARNESS")
+		if harness == "" && insideAntigravity() {
+			return harnessAntigravity, nil
 		}
+		if !slices.Contains(harnesses, harness) {
+			return "", errors.New(harnessEnvError)
+		}
+		return harness, nil
 	}
 	if len(state.Foreground) > 0 {
 		program := filepath.Base(state.Foreground[0])
@@ -200,18 +206,35 @@ func (c *Client) Harness(ctx context.Context, sessionID string) (string, error) 
 		switch program {
 		case "opencode", "claude":
 			return program, nil
+		case "agy":
+			return harnessAntigravity, nil
 		default:
-			return "", fmt.Errorf("session %s runs neither Claude Code nor OpenCode", sessionID)
+			return "", fmt.Errorf("session %s runs neither Claude Code, OpenCode nor Antigravity", sessionID)
 		}
 	}
-	switch harness := os.Getenv("AUTOPILOT_HARNESS"); harness {
-	case "opencode", "claude":
+	switch harness := os.Getenv("AUTOPILOT_HARNESS"); {
+	case slices.Contains(harnesses, harness):
 		return harness, nil
-	case "":
-		return "claude", nil
+	case harness != "":
+		return "", errors.New(harnessEnvError)
+	// an agy started from a Claude Code shell inherits its CLAUDE_* variables, so agy's own variables come first
+	case insideAntigravity():
+		return harnessAntigravity, nil
 	default:
-		return "", errors.New("AUTOPILOT_HARNESS must be claude or opencode")
+		return "claude", nil
 	}
+}
+
+const (
+	harnessAntigravity = "antigravity"
+	harnessEnvError    = "AUTOPILOT_HARNESS must be claude, opencode or antigravity"
+)
+
+var harnesses = []string{"claude", "opencode", harnessAntigravity}
+
+// insideAntigravity reports whether the process runs inside an agy session: agy sets these for every command it runs.
+func insideAntigravity() bool {
+	return os.Getenv("ANTIGRAVITY_AGENT") != "" || os.Getenv("ANTIGRAVITY_CONVERSATION_ID") != ""
 }
 
 // hasLivePane reports a surface with a pane id: agterm-server never sets realized, and names the pane of a live

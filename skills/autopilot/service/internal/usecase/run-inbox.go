@@ -150,7 +150,8 @@ func (b *RunInbox) wake(ctx context.Context, run domain.Run) error {
 	if err != nil {
 		return err
 	}
-	if (harness == harnessClaude && !agterm.Ready(screen)) || (harness == harnessOpenCode && !agterm.Idle(screen)) {
+	if (harness == harnessClaude && !agterm.Ready(screen)) || (harness == harnessOpenCode && !agterm.Idle(screen)) ||
+		(harness == harnessAntigravity && !agterm.AntigravityReady(screen)) {
 		return nil
 	}
 	woke, err := typeLine(ctx, b.d.Sessions, run.SessionID, fmt.Sprintf(runWakeLine, run.IssueKey))

@@ -174,10 +174,20 @@ Build the program with `make build` (output in `bin/`). Then:
 
 When a request comes in, the service checks the Linear team, the Linear project (when the project names one) and the repo folders of the project first. When a part is missing, it creates no issue and posts one reply in the request thread that names the missing part.
 
-Then, in Claude Code or OpenCode inside agterm, run `/autopilot` for the run skill.
+Then, in Claude Code, OpenCode or Antigravity (`agy`) inside agterm, run `/autopilot` for the run skill.
 The caller's harness also runs the subagents and the remote control room. OpenCode needs the
 shared commands and `agents/autopilot/` installed in its config directories, plus its
 own provider login in the remote box. The remote image includes both CLIs.
+
+Antigravity runs:
+
+- A run on the Google provider runs in `agy`, also beside an OpenCode control room on that provider. To keep such
+  runs in OpenCode, write `opencode` into `<settings>/google-harness`; a missing file, or `antigravity`, means `agy`.
+- A run pane starts `agy` in the run folder, after `sh skills/antigravity/scripts/ensure-agy.sh --require-login`. The
+  service finds that script in the skills repository that holds its program; set `AUTOPILOT_ENSURE_AGY` to its path
+  when the program lives elsewhere. The model is the run's recorded model, else `gemini-4-neon-high`.
+- `agy` names a conversation only after it starts. The pane sets `AGY_SESSION_FILE=<run folder>/run/agy-session`, the
+  Antigravity hook writes the conversation id there, and the service stores it to resume the run later.
 
 ## 10. Troubleshooting
 
@@ -191,6 +201,8 @@ own provider login in the remote box. The remote image includes both CLIs.
 - **`check-products` reports `the bot is not a member`.** Type `/invite @autopilot` in that channel.
 - **`check-products` reports `is not a git checkout`.** Clone the repo to that folder, or set its folder in `repo_paths`.
 - **The agterm socket is missing.** Pass `--agterm-socket` or set `AGTERM_SOCKET`.
+- **`no folder above ... holds skills/antigravity/scripts/ensure-agy.sh`.** Set `AUTOPILOT_ENSURE_AGY` to the script.
+- **An `agy` run pane exits at once.** `agy` is not signed in: run `agy login` (`agy login --no-browser` on a remote box).
 - **`Voice answer failed: ... missing_scope`.** Add `files:write` to the bot and reinstall the app (section 4a).
 - **`Could not transcribe the voice message`.** The line carries the end of the command's error output. Run the
   command of section 4a by hand on the device.

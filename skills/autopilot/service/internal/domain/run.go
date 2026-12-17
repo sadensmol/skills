@@ -3,11 +3,19 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"time"
 )
 
 // RunsFolder is the folder of the workspace folder that holds the worktrees of the runs.
 const RunsFolder = ".autopilot-runs"
+
+// the harnesses that a run session can run in
+const (
+	HarnessClaude      = "claude"
+	HarnessOpenCode    = "opencode"
+	HarnessAntigravity = "antigravity"
+)
 
 type IssueKey string
 
@@ -32,8 +40,11 @@ type Run struct {
 	ThreadTS      string
 	CardTS        string
 	SessionID     string
-	// AgentSession is the Claude Code session of the run session, which a new run session resumes; empty in OpenCode.
+	// AgentSession is the native session of the run session, which a new run session resumes: the Claude Code session,
+	// or the Antigravity conversation once its hook reported it; empty in OpenCode.
 	AgentSession  string
+	// Harness is the harness of the newest run session; empty for a run from before the record.
+	Harness string
 	// Provider is the OpenCode provider whose per-role models the run uses, kept from its first OpenCode start;
 	// empty before that and in Claude Code.
 	Provider      string
@@ -53,6 +64,28 @@ type Run struct {
 	PausedPIDs []int
 	// Priority is the Linear priority of the issue: a run with a higher one gets the QA lane first.
 	Priority Priority
+}
+
+// AntigravitySessionFile is the file of the run folder that the hook of an agy run session writes the conversation id
+// to; the launcher names it in AGY_SESSION_FILE, since agy cannot take a conversation id chosen up front.
+const AntigravitySessionFile = "agy-session"
+
+// AntigravitySessionPath is the agy session file of the run whose worktrees are in base.
+func AntigravitySessionPath(base string) string {
+	return filepath.Join(base, "run", AntigravitySessionFile)
+}
+
+// NativeHarness is the harness whose transcripts hold the run's work. A run from before the harness record ran in
+// Claude Code when it has an agent session, else in OpenCode.
+func (r Run) NativeHarness() string {
+	switch {
+	case r.Harness != "":
+		return r.Harness
+	case r.AgentSession != "":
+		return HarnessClaude
+	default:
+		return HarnessOpenCode
+	}
 }
 
 // Priority is a Linear issue priority, with Linear's numbers: 0 none, 1 urgent, 2 high, 3 medium, 4 low.

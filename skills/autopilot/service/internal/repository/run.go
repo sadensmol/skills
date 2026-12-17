@@ -12,7 +12,7 @@ import (
 )
 
 const runColumns = `issue_key, product, channel_id, request_ts, thread_ts, card_ts, session_id, agent_session, worktree_base,
-phase, previous_phase, last_post_at, ended_at, created_at, pause, pause_hit, paused_pids, priority, issue_created_at, provider, model`
+phase, previous_phase, last_post_at, ended_at, created_at, pause, pause_hit, paused_pids, priority, issue_created_at, provider, model, harness`
 
 type Run struct {
 	db *sql.DB
@@ -109,6 +109,11 @@ func (r *Run) SetAgentSession(ctx context.Context, key domain.IssueKey, agentSes
 // SetProvider stores the OpenCode provider of the run.
 func (r *Run) SetProvider(ctx context.Context, key domain.IssueKey, provider string, now time.Time) error {
 	return r.exec(ctx, key, `UPDATE run SET provider = ?, updated_at = ? WHERE issue_key = ?`, provider, formatTime(now), key)
+}
+
+// SetHarness stores the harness of the newest run session.
+func (r *Run) SetHarness(ctx context.Context, key domain.IssueKey, harness string, now time.Time) error {
+	return r.exec(ctx, key, `UPDATE run SET harness = ?, updated_at = ? WHERE issue_key = ?`, harness, formatTime(now), key)
 }
 
 // SetModel stores the OpenCode model of the run.
@@ -507,7 +512,7 @@ func scanRun(row rowScanner) (domain.Run, error) {
 	var createdAt, pausedPIDs string
 	err := row.Scan(&run.IssueKey, &run.Product, &run.ChannelID, &run.RequestTS, &run.ThreadTS, &run.CardTS, &run.SessionID,
 		&run.AgentSession, &run.WorktreeBase,&run.Phase, &run.PreviousPhase, &lastPostAt, &endedAt, &createdAt,
-		&run.Pause, &run.PauseHit, &pausedPIDs, &run.Priority, &issueCreatedAt, &run.Provider, &run.Model)
+		&run.Pause, &run.PauseHit, &pausedPIDs, &run.Priority, &issueCreatedAt, &run.Provider, &run.Model, &run.Harness)
 	if err != nil {
 		return domain.Run{}, err
 	}

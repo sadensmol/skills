@@ -1,0 +1,23 @@
+      ▄▀▀▄        Antigravity CLI 1.5.32
+     ▀▀▀▀▀▀       you@example.com (Google AI Ultra)
+    ▀▀▀▀▀▀▀▀      Gemini 4 Hydrogen (Low)
+   ▄▀▀    ▀▀▄     /work/acme/.autopilot-runs/ACM-7
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────
+> Reply with the single word ok. Do not use tools.
+
+  ok
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> /
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> /add-dir                              Add a directory to the workspace
+  /agents                               List available custom agents
+  /artifact                             View and review artifacts
+  /btw                                  Ask a side question without interrupting the current task
+  /changelog                            Show release notes and changes
+   ↓ 132 more
+
+  ↑/↓ Navigate · enter Select · tab Complete
+esc to cancel                                                                                                                                                    auto · Gemini 4 Hydrogen · low

@@ -159,3 +159,34 @@ func TestControlModel_PrefersLiveControlSessionThenModelFile(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "google-ai-plan/gemini-4-hydrogen#high", gotModel)
 }
+
+func TestGoogleHarness(t *testing.T) {
+	cases := map[string]struct {
+		record  string
+		missing bool
+		want    string
+		err     string
+	}{
+		"no record":       {missing: true, want: "antigravity"},
+		"antigravity":     {record: "antigravity\n", want: "antigravity"},
+		"opencode pinned": {record: "opencode\n", want: "opencode"},
+		"unknown harness": {record: "claude\n", err: `holds "claude"`},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			if !c.missing {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, googleHarnessFile), []byte(c.record), 0o644))
+			}
+
+			got, err := googleHarness(dir)
+
+			if c.err != "" {
+				require.ErrorContains(t, err, c.err)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, c.want, got)
+		})
+	}
+}

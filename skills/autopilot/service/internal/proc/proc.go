@@ -127,7 +127,7 @@ func sessionProgram(pid int) bool {
 		return false
 	}
 	switch strings.TrimSpace(string(comm)) {
-	case "zmx", "claude", "opencode":
+	case "zmx", "claude", "opencode", "agy":
 		return true
 	}
 	return false

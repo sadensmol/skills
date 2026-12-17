@@ -16,6 +16,9 @@ import (
 // ProviderOpenAI is the provider of a run whose control room recorded none: the owner's own OpenCode config.
 const ProviderOpenAI = "openai"
 
+// ProviderGoogle is the provider of the Google AI plan. Its runs go to Antigravity unless the owner pins OpenCode.
+const ProviderGoogle = "google-ai-plan"
+
 const (
 	// ProvidersEnv overrides the path of the per-role model table.
 	ProvidersEnv = "AUTOPILOT_PROVIDER_MODELS"

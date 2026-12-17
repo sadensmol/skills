@@ -42,6 +42,8 @@ type ControlQueueData struct {
 	Projects        IControlProjects
 	// ClaudeTokens reads the context size of a Claude Code session.
 	ClaudeTokens func(session string) (int, error)
+	// AntigravityTokens reads the context size of an agy conversation; nil leaves an agy control room as it is.
+	AntigravityTokens func(conversation string) (int, error)
 	// Tick is the pause between two looks for lines that wait with no waiter.
 	Tick time.Duration
 	Now  func() time.Time

@@ -20,6 +20,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/opencode"
 )
 
@@ -33,6 +34,9 @@ const (
 	providerFile       = "provider"
 	modelFile          = "model"
 	controlSessionFile = "control-session"
+	// googleHarnessFile pins the harness of the runs on the Google provider: `opencode` keeps them in OpenCode. A
+	// missing file, or `antigravity`, runs them in agy.
+	googleHarnessFile = "google-harness"
 )
 
 var openCodeDBPath = defaultOpenCodeDBPath
@@ -131,6 +135,24 @@ func controlProvider(settingsDir string) (string, error) {
 		return "", fmt.Errorf("%s: %w", filepath.Join(settingsDir, providerFile), err)
 	}
 	return provider, nil
+}
+
+// googleHarness is the harness of the runs on the Google provider: antigravity, unless the settings pin opencode.
+func googleHarness(settingsDir string) (string, error) {
+	path := filepath.Join(settingsDir, googleHarnessFile)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return domain.HarnessAntigravity, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("cannot read %s: %w", path, err)
+	}
+	switch harness := strings.TrimSpace(string(data)); harness {
+	case domain.HarnessAntigravity, domain.HarnessOpenCode:
+		return harness, nil
+	default:
+		return "", fmt.Errorf("%s holds %q: write %s or %s", path, harness, domain.HarnessAntigravity, domain.HarnessOpenCode)
+	}
 }
 
 // controlModel is the OpenCode model (provider/model#variant) of the control room; empty when none is recorded.

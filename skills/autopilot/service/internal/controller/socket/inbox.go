@@ -11,7 +11,7 @@ import (
 // IControlInbox holds the lines for the control room.
 type IControlInbox interface {
 	Take(ctx context.Context) (string, error)
-	// Attend records the Claude Code session that waits for the lines; empty in OpenCode.
+	// Attend records the Claude Code session or the agy conversation that waits for the lines; empty in OpenCode.
 	Attend(session string)
 	Send(ctx context.Context, project, line string) error
 }

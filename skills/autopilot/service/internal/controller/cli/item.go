@@ -19,9 +19,12 @@ const (
 	agtermSocketEnv  = "AGTERM_SOCKET"
 	agtermSessionEnv = "AGTERM_SESSION_ID"
 	claudeSessionEnv = "CLAUDE_CODE_SESSION_ID"
-	claudeConfigEnv  = "CLAUDE_CONFIG_DIR"
-	defaultAgtermBin = "agtermctl"
-	itemViewPoll     = time.Second
+	// agyConversationEnv is set for every command that agy runs; an agy started from a Claude Code shell also
+	// inherits claudeSessionEnv, so it is read first
+	agyConversationEnv = "ANTIGRAVITY_CONVERSATION_ID"
+	claudeConfigEnv    = "CLAUDE_CONFIG_DIR"
+	defaultAgtermBin   = "agtermctl"
+	itemViewPoll       = time.Second
 )
 
 var itemStates = map[string]engine.ItemState{"start": engine.ItemActive, "done": engine.ItemDone, "blocked": engine.ItemBlocked}
@@ -104,9 +107,25 @@ func newRows(env Env) (*engine.Rows, string) {
 		bin = defaultAgtermBin
 	}
 	return engine.NewRows(engine.RowsData{
-		Rows: agterm.New(bin, socket), RunSession: session, ClaudeSession: env.Getenv(claudeSessionEnv),
+		Rows: agterm.New(bin, socket), RunSession: session, ClaudeSession: claudeSession(env),
 		Program: program, Now: time.Now,
 	}), ""
+}
+
+// claudeSession is the Claude Code session of the caller; empty inside agy, whose subagents the item view cannot read.
+func claudeSession(env Env) string {
+	if env.Getenv(agyConversationEnv) != "" {
+		return ""
+	}
+	return env.Getenv(claudeSessionEnv)
+}
+
+// nativeSession is the caller's agy conversation, else its Claude Code session; empty in OpenCode.
+func nativeSession(env Env) string {
+	if conversation := env.Getenv(agyConversationEnv); conversation != "" {
+		return conversation
+	}
+	return env.Getenv(claudeSessionEnv)
 }
 
 func claudeProjects(env Env) string {
