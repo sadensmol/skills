@@ -9,7 +9,7 @@
 #   tree (uncommitted and unpushed work included) and the paths it removed; the box takes them into its working
 #   tree only and records the result as synced, so its Stop hook does not offer them back. A repo with box
 #   edits that are not synced yet is skipped. Then the box links the Mac's git-backed skills and commands,
-#   runs this skills repo's Claude settings installer, and refreshes the plugins of every directory marketplace
+#   runs this skills repo's settings installer of the box's harness, and refreshes the plugins of every directory marketplace
 #   that got files. The owner commits and pushes on this Mac.
 # --mark-synced: record the box's state as synced and apply nothing to this Mac (the owner merged a conflict by
 # hand and keeps this Mac's version), then send this Mac's files to the box.
@@ -69,11 +69,13 @@ yaml_value() { sed -n "s/^$1: *\"\{0,1\}\([^\"]*\)\"\{0,1\} *$/\1/p" "$remote_fi
 alias="$(yaml_value box_alias)" dest="$(yaml_value box_folder)"
 harness="${AUTOPILOT_HARNESS:-$(yaml_value harness)}"
 harness="${harness:-claude}"
-case "$harness" in claude|opencode) ;; *) die "harness must be claude or opencode" ;; esac
+case "$harness" in claude|opencode|antigravity) ;; *) die "harness must be claude, opencode or antigravity" ;; esac
 agent_home="$HOME/.claude" skills_source="$HOME/.claude/skills" installer_kind=claude-code
-if [ "$harness" = opencode ]; then
-  agent_home="$HOME/.config/opencode" skills_source="$HOME/.agents/skills" installer_kind=opencode
-fi
+case "$harness" in
+  opencode) agent_home="$HOME/.config/opencode" skills_source="$HOME/.agents/skills" installer_kind=opencode ;;
+  # its installer writes the commands, agents and GEMINI.md from the skills repo: only the skill links go to the box
+  antigravity) agent_home="$HOME/.gemini" skills_source="$HOME/.agents/skills" installer_kind=antigravity ;;
+esac
 [ -n "$alias" ] || die "key box_alias is missing in $remote_file"
 [ -n "$dest" ] || die "key box_folder is missing in $remote_file"
 B() { ssh -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 "$alias" "$@"; }
@@ -91,7 +93,7 @@ add_top() {
 for e in "$skills_source"/*; do
   rp="$(realpath_of "$e")"
   [ -d "$rp" ] || continue
-  [ -f "$rp/SKILL.md" ] || { [ "$harness" = opencode ] && [ -n "$(find "$rp" -name SKILL.md -print -quit)" ]; } || continue
+  [ -f "$rp/SKILL.md" ] || { [ "$harness" != claude ] && [ -n "$(find "$rp" -name SKILL.md -print -quit)" ]; } || continue
   add_top "$rp"
 done
 for e in "$agent_home"/commands/*.md "$agent_home"/command/*.md "$agent_home/agents" "$agent_home/agent" \
@@ -217,10 +219,11 @@ cur="$(GIT_INDEX_FILE="$idx" git write-tree)"; rm -f "$idx"
 [ "$cur" = "$2" ] || exit 4
 git update-ref refs/autopilot/synced-base "$(git rev-parse HEAD)" && git update-ref refs/autopilot/synced-tree "$cur"'
 # box finish: stdin lines `skill|command <TAB> name <TAB> box target` and `repo <TAB> box path that got files`;
-# $1 is this skills repo's Claude settings installer in the box (may be absent)
+# $1 is this skills repo's settings installer of the harness $2 in the box (may be absent)
 box_finish='problems=0
 agent_home="$HOME/.claude" skills="$HOME/.claude/skills"
 if [ "$2" = opencode ]; then agent_home="$HOME/.config/opencode"; skills="$HOME/.agents/skills"; fi
+if [ "$2" = antigravity ]; then agent_home="$HOME/.gemini"; skills="$HOME/.agents/skills"; fi
 links="$(cat)"
 for kind in skill command link; do
   case "$kind" in skill) dir="$skills" ;; command) dir="$agent_home/commands" ;; link) dir="$agent_home" ;; esac
@@ -246,7 +249,7 @@ if [ -n "$1" ]; then
   if [ -x "$1" ]; then "$1" >/dev/null && echo "   $2 settings set" || { echo "   NOT READY: $1 failed"; problems=1; }
   else echo "   NOT READY: the $2 settings installer $1 is not in the box"; problems=1; fi
 fi
-if [ "$2" = opencode ]; then exit "$problems"; fi
+if [ "$2" != claude ]; then exit "$problems"; fi
 markets="$(claude plugin marketplace list --json 2>/dev/null || echo "[]")"
 installed="$(claude plugin list --json 2>/dev/null || echo "[]")"
 while IFS="	" read -r k p _; do

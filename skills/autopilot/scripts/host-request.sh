@@ -38,12 +38,13 @@ ans="$(C ask open "The box asks this session for help" --message "$from: ${body:
   --button deliver=Deliver --button skip=Skip --default skip --target "$parent" --timeout 1800 2>/dev/null || true)"
 [ "$(jq -r '.id // empty' <<<"$ans" 2>/dev/null)" = deliver ] || exit 0
 
-# idle: no running turn, and an empty input box (Claude Code: the prompt line below a rule; OpenCode: the bar block)
+# idle: no running turn, and an empty input box (Claude Code: the prompt line below a rule; OpenCode: the bar block;
+# Antigravity: the `>` line between two rules, with `? for shortcuts` below it while the box is empty)
 idle() {
   C session text --target "$parent" | python3 -I -c '
 import sys
 lines = sys.stdin.read().split("\n")
-if any(m in l for l in lines for m in ("esc to interrupt", "esc interrupt")): sys.exit(1)
+if any(m in l for l in lines for m in ("esc to interrupt", "esc interrupt", "esc to cancel")): sys.exit(1)
 rule = lambda l: l.strip() != "" and l.strip().strip("─") == ""
 for i in range(len(lines) - 1, 0, -1):
     if lines[i].strip().startswith("╹▀"):
@@ -55,6 +56,10 @@ for i in range(len(lines) - 1, 0, -1):
     if lines[i].strip().startswith("❯") and rule(lines[i - 1]):
         text = lines[i].strip()[1:].replace(" ", " ").strip()
         sys.exit(0 if text == "" or text.startswith("Try \"") else 1)
+    if lines[i].strip().startswith(">") and rule(lines[i - 1]) and i + 1 < len(lines) and rule(lines[i + 1]):
+        # an empty box shows a placeholder, and `? for shortcuts` in the footer
+        empty = lines[i].strip()[1:].strip() == "" or any("? for shortcuts" in l for l in lines[i + 2:])
+        sys.exit(0 if empty else 1)
 sys.exit(1)'
 }
 for _ in $(seq 90); do

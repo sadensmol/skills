@@ -40,6 +40,17 @@ for dir in "$HOME"/workspaces/*/; do
         flag="$flag --model $mw"
       fi
       command="AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\''{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}'\'' autopilot opencode$flag --prompt /autopilot" ;;
+    # as scripts/box-session.sh starts it (agy_line): no permissions mode, and the conversation that
+    # harness/antigravity/hook.py recorded in AGY_SESSION_FILE resumes while agy still stores it
+    antigravity)
+      file="$dir/.workspace/autopilot/agy-session" conversation=""
+      case "$file" in *[!A-Za-z0-9_./-]*) echo "$ws: the folder has characters that a start line cannot hold" >&2; failed=$((failed + 1)); continue ;; esac
+      [ ! -f "$file" ] || conversation="$(head -n 1 "$file" | tr -d '[:space:]')"
+      case "$conversation" in *[!A-Za-z0-9-]*) conversation="" ;; esac
+      if [ -n "$conversation" ] && [ -f "$HOME/.gemini/antigravity-cli/conversations/$conversation.db" ]; then
+        flag=" --conversation $conversation"
+      fi
+      command="AUTOPILOT_HARNESS=antigravity AGY_SESSION_FILE=$file agy$flag --dangerously-skip-permissions --model gemini-4-neon-high -i /autopilot" ;;
     *) echo "$ws: invalid autopilot harness" >&2; failed=$((failed + 1)); continue ;;
   esac
   tree="$("$ctl" tree --json)"

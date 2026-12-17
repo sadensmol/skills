@@ -30,7 +30,7 @@ sessions() { # <agterm workspace> <live|ended>: the ids of its `auto main` sessi
 }
 
 start_session() { # <dir> <agterm workspace> <harness>
-  local command id provider flag=""
+  local command id provider flag="" file conversation=""
   case "$3" in
     claude) command="AUTOPILOT_HARNESS=claude claude /autopilot" ;;
     # no permissions mode on a private server, as scripts/box-session.sh starts it (opencode.StartLine), on the
@@ -57,6 +57,17 @@ start_session() { # <dir> <agterm workspace> <harness>
         flag="$flag --model $mw"
       fi
       command="AUTOPILOT_HARNESS=opencode OPENCODE_CONFIG_CONTENT='\\''{\"permissions\":[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"allow\"}]}'\\'' autopilot opencode$flag --prompt /autopilot" ;;
+    # as scripts/box-session.sh starts it (agy_line): no permissions mode, and the conversation that
+    # harness/antigravity/hook.py recorded in AGY_SESSION_FILE resumes while agy still stores it
+    antigravity)
+      file="$1/.workspace/autopilot/agy-session"
+      case "$file" in *[!A-Za-z0-9_./-]*) log "$2: the folder $1 has characters that a start line cannot hold"; return ;; esac
+      [ ! -f "$file" ] || conversation="$(head -n 1 "$file" | tr -d '[:space:]')"
+      case "$conversation" in *[!A-Za-z0-9-]*) conversation="" ;; esac
+      if [ -n "$conversation" ] && [ -f "$HOME/.gemini/antigravity-cli/conversations/$conversation.db" ]; then
+        flag=" --conversation $conversation"
+      fi
+      command="AUTOPILOT_HARNESS=antigravity AGY_SESSION_FILE=$file agy$flag --dangerously-skip-permissions --model gemini-4-neon-high -i /autopilot" ;;
     *) log "$2: unknown harness $3"; return ;;
   esac
   sessions "$2" ended | while read -r id; do agtermctl session close --target "$id" >/dev/null; done

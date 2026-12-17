@@ -1,4 +1,4 @@
-# The autopilot remote box: agterm-server, Claude Code, gh and the project toolchains under systemd,
+# The autopilot remote box: agterm-server, Claude Code, OpenCode, Antigravity, gh and the project toolchains under systemd,
 # reached over ssh. It holds no secret: logins and workspaces live on the encrypted disk that the  # pragma: allowlist secret
 # `/autopilot remote` session opens after each start; its steps come from the skill, never from this image.
 FROM ubuntu:24.04
@@ -53,7 +53,9 @@ RUN curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg -o /usr/share/keyr
  && apt-get install -y -qq --no-install-recommends cloudflared \
  && rm -rf /var/lib/apt/lists/*
 
-RUN printf 'export PATH="/usr/local/go/bin:$HOME/go/bin:$HOME/.local/bin:$PATH"\nexport DISABLE_AUTOUPDATER=1\nexport CLAUDE_CONFIG_DIR="$HOME/.claude"\n' \
+# Claude Code and agy never update themselves while a run works: Claude Code comes with the image, and agy is updated
+# at most once a day when a box session starts (skills/antigravity/scripts/ensure-agy.sh, from scripts/box-session.sh).
+RUN printf 'export PATH="/usr/local/go/bin:$HOME/go/bin:$HOME/.local/bin:$PATH"\nexport DISABLE_AUTOUPDATER=1\nexport AGY_CLI_DISABLE_AUTO_UPDATE=1\nexport CLAUDE_CONFIG_DIR="$HOME/.claude"\n' \
     | tee /etc/profile.d/autopilot.sh >> /etc/zsh/zshenv
 
 # The box user: lingering for its systemd user manager (agterm-server), docker access for its own engine,
@@ -64,6 +66,14 @@ RUN useradd -m -s /bin/zsh "$BOX_USER" \
  && printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/autopilot-disk\n' "$BOX_USER" > /etc/sudoers.d/autopilot \
  && chmod 0440 /etc/sudoers.d/autopilot \
  && touch "/home/$BOX_USER/.zshrc" && chown "$BOX_USER:$BOX_USER" "/home/$BOX_USER/.zshrc"
+
+# Antigravity (`agy`): Google's official installer puts the binary in the box user's ~/.local/bin. The home volume
+# keeps the copy of its first start, so the box session also installs or updates it (ensure-agy.sh).
+USER $BOX_USER
+RUN curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/agy-install.sh \
+ && bash /tmp/agy-install.sh \
+ && rm -f /tmp/agy-install.sh
+USER root
 
 # sshd: key login only; the host key and the authorized key live in the state volume.
 RUN printf '%s\n' \

@@ -1,7 +1,7 @@
 #!/bin/bash
 # autopilot-connect [SIZE] — what the Mac runs in a new agterm session of the box (scripts/remote.sh): open the
-# disk when it is closed, sign in to Claude and GitHub when signed out, then start every workspace's
-# control room. Every prompt is answered by the owner at this terminal.
+# disk when it is closed, sign in to the harness of each workspace (Claude Code, OpenCode or Antigravity) and GitHub
+# when signed out, then start every workspace's control room. Every prompt is answered by the owner at this terminal.
 set -euo pipefail
 if [ "$(sudo -n /usr/local/sbin/autopilot-disk status)" != open ]; then
   autopilot-unlock "${1:-}"
@@ -14,6 +14,9 @@ for dir in "$HOME"/workspaces/*/; do
       if ! claude auth status --json 2>/dev/null | jq -e '.loggedIn == true' >/dev/null; then claude auth login; fi ;;
     opencode)
       if ! opencode auth list --format json 2>/dev/null | jq -e 'any(.[]; (.connections // []) | length > 0)' >/dev/null 2>&1; then opencode auth login; fi ;;
+    # a browser on the Mac cannot reach the box: agy prints the sign-in link and takes the code here
+    antigravity)
+      if ! agy login --status >/dev/null 2>&1; then agy login --no-browser; fi ;;
     *) echo "invalid autopilot harness" >&2; exit 1 ;;
   esac
 done

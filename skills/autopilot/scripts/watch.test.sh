@@ -11,7 +11,7 @@ echo '{"agterm_workspace":"acme"}' > "$t/ws/acme/.workspace/settings.json"
 AUTOPILOT_WATCH_ROOT="$t/ws"; . "$here/watch.sh" source
 calls="$t/calls"; : > "$calls"
 ping=0 tree_sessions='{"id":"S1","name":"auto main"}' process=""
-agtermctl() { if [ "$1" = tree ]; then echo "{\"result\":{\"tree\":{\"workspaces\":[{\"name\":\"acme\",\"sessions\":[$tree_sessions]}]}}}"; else echo "agtermctl $1 $2" >> "$calls"; fi; }
+agtermctl() { if [ "$1" = tree ]; then echo "{\"result\":{\"tree\":{\"workspaces\":[{\"name\":\"acme\",\"sessions\":[$tree_sessions]}]}}}"; else echo "agtermctl $*" >> "$calls"; fi; }
 timeout() { shift; "$@"; }
 autopilot() { return "$ping"; }
 ps() { echo "$process"; }
@@ -40,4 +40,22 @@ eq "$(count kill)" 0 "a service that starts gets time"
 looks 1; eq "$(count 'kill -KILL 999')" 1 "a service that hangs is ended for its supervisor"
 reset; process="some other program"; echo 42 > "$s/supervise.pid"; looks 3
 eq "$(count systemd-run)" 1 "a reused pid is not the supervisor"
+
+# Antigravity: the control room starts as scripts/box-session.sh starts it, and resumes the recorded conversation
+# only while agy stores it
+echo antigravity > "$s/harness"; ping=0; HOME="$t/home"
+line="AUTOPILOT_HARNESS=antigravity AGY_SESSION_FILE=[^ ]*/ws/acme/.workspace/autopilot/agy-session agy"
+reset; tree_sessions=""; looks 3
+eq "$(count 'session new')" 1 "a missing Antigravity auto main is started"
+eq "$(count "$line --dangerously-skip-permissions --model gemini-4-neon-high -i /autopilot'")" 1 "it starts agy in no permissions mode"
+echo 0a1f5f1f-62c5-4dbe-a66e-e27c3f1f9842 > "$s/agy-session"
+reset; looks 3
+eq "$(count "$line --dangerously-skip-permissions")" 1 "a conversation that agy does not store is not resumed"
+mkdir -p "$HOME/.gemini/antigravity-cli/conversations"; touch "$HOME/.gemini/antigravity-cli/conversations/0a1f5f1f-62c5-4dbe-a66e-e27c3f1f9842.db"
+reset; looks 3
+eq "$(count "$line --conversation 0a1f5f1f-62c5-4dbe-a66e-e27c3f1f9842 --dangerously-skip-permissions")" 1 "the recorded conversation resumes"
+echo 'x;y' > "$s/agy-session"; reset; looks 3
+eq "$(count "$line --dangerously-skip-permissions")" 1 "an invalid conversation id is not used"
+reset; tree_sessions='{"id":"S1","name":"auto main"}' ping=3; looks 3
+eq "$(count 'systemd-run .* antigravity S1$')" 1 "the supervisor gets the Antigravity harness"
 exit $fails

@@ -57,12 +57,12 @@ First do *Find the local data* in `SKILL.md`. It gives `<workspace>`, `<settings
    session: it moves it to the top again at each run start and places the run session right
    after it. A run cannot start when the workspace has no `auto main` session.
    Detect the caller first: `bash <this-skill-dir>/scripts/harness.sh`. Keep its result
-   (`claude` or `opencode`) as `<harness>` for the supervisor. A detection error stops startup.
+   (`claude`, `opencode` or `antigravity`) as `<harness>` for the supervisor. A detection error stops startup.
    With `opencode`, detect the caller's provider and model too, and record them for the runs:
    `bash <this-skill-dir>/scripts/provider.sh --record "<settings>/provider" --record-model "<settings>/model" --record-session "<settings>/control-session"`. It reads the model the
    session runs on: its stored model, else its agent's model, else the config's default model (an OpenAI control
    room of `autopilot opencode` stores no model). It writes the records only
-   after the detection succeeded; never redirect its output into the records. With `claude`, remove
+   after the detection succeeded; never redirect its output into the records. With `claude` or `antigravity`, remove
    `<settings>/provider`, `<settings>/model` and `<settings>/control-session`. A detection error stops startup and keeps the previous records. Step 7 refuses
    an empty record and a provider that has no models; the service never reads an empty record as OpenAI.
 5. **Build the binary when it is missing or old.** Read the key `service.source_dir` from
@@ -127,7 +127,8 @@ the watchdog starts it again; elsewhere do not restart it unless the owner says 
 At each start, `serve` checks every working run. A run whose session died or never got a
 terminal gets a new run session in its run base, with no step by the control room. The new
 session resumes the old conversation of its harness: in Claude Code the `agent_session` of the
-run, in OpenCode the newest session of the run base. An OpenCode run session runs `autopilot opencode`: a private
+run, in OpenCode the newest session of the run base, in Antigravity the conversation that `harness/antigravity/hook.py`
+wrote to the file of `AGY_SESSION_FILE`. An OpenCode run session runs `autopilot opencode`: a private
 server that ends with its pane, with the no permissions overlay. A new session gets its first prompt once that server
 has loaded the agent, and runs `/autopilot run <KEY>` as a command; a session whose first prompt fails is deleted. A run session of another harness than this
 control room is closed first, and its run goes on in this one. A working run whose session lives and shows its prompt gets the line `autopilot restarted
@@ -209,7 +210,7 @@ If the actual background capability fails, record its exact error and repair the
 ## Run health (MUST FOLLOW)
 
 The service checks every active run periodically, even when this session waits for inbox
-messages. Keep that watcher enabled in both harnesses. Do not depend on an owner asking for
+messages. Keep that watcher enabled in every harness. Do not depend on an owner asking for
 status. At startup, after a service upgrade, and after a stall alert, audit all active runs:
 
 The scan runs each minute. Ten minutes without meaningful progress triggers a native inbox
@@ -559,7 +560,7 @@ Run each verb from this session only. Never run a control-room verb from a run w
 
 ### PR preview and test stop
 
-Both Claude Code and OpenCode use the same native CLI and service-owned tester:
+Claude Code, OpenCode and Antigravity use the same native CLI and service-owned tester:
 
 **An owner test request comes first.** Defer other local development and QA execution as needed to
 make room. Keep model-only planning active under `SKILL.md` → *Planning stays active*.
@@ -605,7 +606,7 @@ No new Slack scope or harness permission is needed.
 
 Every owner-test stack expires one hour after its original start. This includes PR
 previews, default-branch tests, automatic tests and tests still building or starting.
-The service enforces the deadline in Claude Code and OpenCode without asking again.
+The service enforces the deadline in Claude Code, OpenCode and Antigravity without asking again.
 Service restarts, restored sessions, repeated cards and reused test requests cannot
 renew the original deadline. Expired saved tests stop instead of starting again.
 

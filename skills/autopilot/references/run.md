@@ -28,7 +28,7 @@ All work runs in three subagents of this session (`spawn-subagent`, as a `backgr
 - The three stay separate: the builder never writes QA's tests, and neither of them reviews.
 - One subagent works at a time. All of them share the worktree.
 - Explicit fixture acceptance keeps the same QA and reviewer roles. OpenCode continues them with the `sessionID` of the role (`testing.md`).
-- Never start another agent session: no `claude` or `opencode` command. The rows under this
+- Never start another agent session: no `claude`, `opencode` or `agy` command. The rows under this
   session only show the work (*Rows*).
 - Start a mission, then end the turn. Its notification wakes the session, and the owner's
   messages are answered in between. Never poll a subagent. In OpenCode every subagent runs in
@@ -521,7 +521,7 @@ resource pause the phase and the counts are as they were: run the refused comman
 
 ## Resource pause
 
-Follow `SKILL.md` → *Planning stays active* in both Claude Code and OpenCode.
+Follow `SKILL.md` → *Planning stays active* in Claude Code, OpenCode and Antigravity.
 Ordinary memory pressure, CPU load, a busy QA lane, and owner-test priority never pause model-only planning.
 Only a verified critical device emergency permits a temporary planning pause.
 Record the emergency evidence and resume planning when the critical condition clears.
@@ -568,7 +568,7 @@ in that order first. Nothing of this is the run's choice: never check the device
   Issue numbers, run-start time, restart time and phase never replace that timestamp. Apply oldest-first within the highest tier too.
   A waiting run never loses its memory to a later one, and a later run that
    fits beside it still starts. **Priority orders admission and safe checkpoints, not cancellation of active proofs.**
-   In Claude Code and OpenCode, a tracked red proof or gate keeps running through verification,
+   In Claude Code, OpenCode and Antigravity, a tracked red proof or gate keeps running through verification,
    cleanup and result storage. A higher-priority waiter waits for that step to finish.
    Two cases park a QA execution session: an earlier eligible waiter needs its memory at
    a safe checkpoint without a tracked proof, or the owner starts a test that does not fit beside the QA steps.

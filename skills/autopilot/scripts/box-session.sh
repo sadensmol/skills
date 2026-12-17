@@ -10,6 +10,7 @@
 #      rewrite Mac paths, check the settings and the secret keys (names only), trust the folder.
 #   4. MODE main: run the harness in the workspace folder, in this session. MODE sync: end. MODE switch: stop
 #      the control room OLD_MAIN, which runs the other harness, provider or model, then go on as MODE main.
+# HARNESS is claude, opencode or antigravity (the `agy` CLI).
 # PROVIDER and MODEL are the OpenCode provider and model of the caller; the box keeps them for the control room and
 # every new run, and keeps its stored ones when empty.
 # ~/.autopilot-remote-TOKEN (outside the disk, so it works before the disk opens) tells the Mac the stage:
@@ -18,7 +19,7 @@ set -uo pipefail
 
 mode="${1:?mode}" ws="${2:?workspace}" token="${3:?token}" size="${4:-}" harness="${5:-claude}" old_main="${6:-}"  # pragma: allowlist secret
 run_provider="${7:-}" run_model="${8:-}"
-case "$harness" in claude|opencode) ;; *) echo "box: invalid harness" >&2; exit 1 ;; esac
+case "$harness" in claude|opencode|antigravity) ;; *) echo "box: invalid harness" >&2; exit 1 ;; esac
 case "$run_provider" in *[!a-z0-9-]*) echo "box: invalid provider" >&2; exit 1 ;; esac
 if [ -n "$run_model" ] && ! [[ "$run_model" =~ ^[a-z0-9-]+/[^#[:space:]\'\"\\]+(#[^[:space:]\'\"\\]+)?$ ]]; then
   echo "box: invalid model" >&2; exit 1
@@ -155,6 +156,50 @@ signin_provider() {
 }
 # --- end of the OpenCode 2 helpers ---
 
+# --- Antigravity helpers (box-session.test.sh sources this block) ---
+# the model of an Antigravity control room (`agy models`)
+agy_control_model=gemini-4-neon-high
+# agy_bin: the agy binary; Google's installer puts it in ~/.local/bin
+agy_bin() { command -v agy 2>/dev/null || printf '%s' "$HOME/.local/bin/agy"; }
+# ensure_agy SCRIPT: SCRIPT (skills/antigravity/scripts/ensure-agy.sh of the skills repo) installs agy when it is
+# missing and updates it once a day. Not signed in (exit 3): the owner signs in here with a code, since a browser on
+# the Mac cannot reach the box.
+ensure_agy() {
+  local rc=0
+  [ -f "$1" ] || die "the Antigravity CLI script $1 is not in the box (is it pushed?)"
+  sh "$1" --require-login >/dev/null || rc=$?
+  case "$rc" in
+    0) ;;
+    3)
+      echo "   Antigravity: agy login --no-browser below: open the link it prints on your Mac, then paste the code here"
+      "$(agy_bin)" login --no-browser || die "the Antigravity sign-in did not finish"
+      sh "$1" --no-update --require-login >/dev/null || die "agy is still not signed in: run agy login --no-browser" ;;
+    *) die "the Antigravity CLI is missing and its install failed (exit $rc)" ;;
+  esac
+}
+# agy_trust SETTINGS DIR...: agy asks before it works in a folder that is not in trustedWorkspaces of its settings
+# (an exact path; agy names the folder by $PWD, so the caller gives the link and its target)
+agy_trust() {
+  local f="$1" tmp; shift
+  mkdir -p "$(dirname "$f")"
+  [ -s "$f" ] || echo '{}' > "$f"
+  tmp="$(mktemp "$f.XXXXXX")"
+  jq '.trustedWorkspaces = ((.trustedWorkspaces // []) as $t | $t + ($ARGS.positional - $t))' --args "$@" < "$f" > "$tmp" \
+    && chmod 600 "$tmp" && mv "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+}
+# agy_line DIR: the shell line of the Antigravity control room of the workspace folder DIR, in no permissions mode.
+# harness/antigravity/hook.py writes the conversation id to AGY_SESSION_FILE; a later start resumes that conversation
+# while agy still stores it.
+agy_line() {
+  local file="$1/.workspace/autopilot/agy-session" id="" resume=""
+  case "$file" in *[!A-Za-z0-9_./-]*) echo "box: invalid folder $1" >&2; return 1 ;; esac
+  [ ! -f "$file" ] || id="$(head -n 1 "$file" | tr -d '[:space:]')"
+  case "$id" in *[!A-Za-z0-9-]*) id="" ;; esac
+  if [ -n "$id" ] && [ -f "$HOME/.gemini/antigravity-cli/conversations/$id.db" ]; then resume=" --conversation $id"; fi
+  printf '%s' "AUTOPILOT_HARNESS=antigravity AGY_SESSION_FILE=$file agy$resume --dangerously-skip-permissions --model $agy_control_model -i /autopilot"
+}
+# --- end of the Antigravity helpers ---
+
 echo "== disk"
 if [ "$(sudo -n /usr/local/sbin/autopilot-disk status 2>/dev/null)" != open ]; then
   sudo -n /usr/local/sbin/autopilot-disk open "$size" || die "the disk did not open"
@@ -166,11 +211,13 @@ link_into_disk() {
   ln -sfn "$2" "$1"
 }
 mkdir -p "$HOME/.config" "$HOME/.local/share" /secure/home/.claude /secure/home/.config/gh /secure/home/workspaces \
-  /secure/home/.config/opencode /secure/home/.local/share/opencode /secure/home/.agents/skills  # pragma: allowlist secret
+  /secure/home/.config/opencode /secure/home/.local/share/opencode /secure/home/.agents/skills /secure/home/.gemini  # pragma: allowlist secret
 if [ "$harness" = claude ]; then link_into_disk "$HOME/.claude" /secure/home/.claude; fi
 link_into_disk "$HOME/.config/gh" /secure/home/.config/gh  # pragma: allowlist secret
 link_into_disk "$HOME/.config/opencode" /secure/home/.config/opencode
 link_into_disk "$HOME/.local/share/opencode" /secure/home/.local/share/opencode
+# agy keeps its settings and conversations in ~/.gemini
+link_into_disk "$HOME/.gemini" /secure/home/.gemini
 link_into_disk "$HOME/.agents" /secure/home/.agents
 link_into_disk "$HOME/workspaces" /secure/home/workspaces
 # the box's own ssh keys and known hosts live on its disk; the Mac never sends any
@@ -193,9 +240,11 @@ if ! gh auth status >/dev/null 2>&1; then
 fi
 gh auth setup-git >/dev/null
 if [ "$harness" = claude ]; then echo "   Claude and GitHub signed in"; else echo "   GitHub signed in"; fi
+# agy signs in after the repos: its CLI script comes with the skills repo
 
 agent_home="$HOME/.claude"
 [ "$harness" != opencode ] || agent_home="$HOME/.config/opencode"
+[ "$harness" != antigravity ] || agent_home="$HOME/.gemini"
 inc="$agent_home/.autopilot-incoming/$token"
 mkdir -p "$inc" && chmod 700 "$agent_home/.autopilot-incoming" "$inc"
 echo connected > "$status"
@@ -279,6 +328,14 @@ while IFS=$'\t' read -r kind a b c; do
   esac
 done <<<"$manifest"
 
+# agy installs and updates itself from the skills repo's CLI script, which the mirrors now hold
+if [ "$harness" = antigravity ]; then
+  echo "== Antigravity CLI"
+  [ -n "$(field ensure_agy)" ] || die "the Mac sent no path of skills/antigravity/scripts/ensure-agy.sh: is the skills repo mirrored?"
+  ensure_agy "$(field ensure_agy)"
+  echo "   $("$(agy_bin)" --version 2>/dev/null | head -n 1) signed in"
+fi
+
 # file by file: ~/.claude is a link onto the disk, which a recursive copy would not enter
 if [ -d "$inc/home" ]; then
   (cd "$inc/home" && find . -type f) | while read -r f; do
@@ -314,7 +371,7 @@ for _ in $(seq 2400); do [ -f "$inc/skills-sent" ] && break; sleep 1; done
 
 echo "== skills"
 skills="$HOME/.claude/skills"
-[ "$harness" != opencode ] || skills="$HOME/.agents/skills"
+[ "$harness" = claude ] || skills="$HOME/.agents/skills"
 mkdir -p "$skills" "$inc/copies"
 [ ! -f "$inc/copies.tar" ] || tar -C "$inc/copies" -xf "$inc/copies.tar" --warning=no-unknown-keyword --no-same-owner
 want=" " want_commands=" "
@@ -322,8 +379,8 @@ while IFS=$'\t' read -r kind a b c; do
   case "$kind" in
     skill)
       want+="$a "
-      # an OpenCode entry can be a namespace folder: its skills are one level down
-      [ -f "$b/SKILL.md" ] || { [ "$harness" = opencode ] && ls "$b"/*/SKILL.md >/dev/null 2>&1; } \
+      # an OpenCode or Antigravity entry can be a namespace folder: its skills are one level down
+      [ -f "$b/SKILL.md" ] || { [ "$harness" != claude ] && ls "$b"/*/SKILL.md >/dev/null 2>&1; } \
         || { bad "skill $a: $b/SKILL.md is not in the box (is it pushed?)"; continue; }
       if [ "$(readlink "$skills/$a" 2>/dev/null)" != "$b" ]; then rm -rf "${skills:?}/$a"; ln -s "$b" "$skills/$a"; fi ;;
     copy)
@@ -381,7 +438,8 @@ done
 fi
 
 echo "== $harness settings"
-# the skills repo's own installer sets the Claude Code settings it owns, from the updated mirror
+# the skills repo's own installer sets the harness settings it owns, from the updated mirror; the Antigravity one also
+# registers the skill folders and writes the commands, the agents and GEMINI.md
 while IFS=$'\t' read -r kind a b c; do
   [ "$kind" = harness ] || continue
   [ -x "$a" ] || { bad "the settings installer $a is not in the box (is it pushed?)"; continue; }
@@ -461,6 +519,10 @@ if [ "$(jq -r --arg d "$dir" '.projects[$d].hasTrustDialogAccepted // false' "$c
     || bad "cannot record the folder trust of $dir"
 fi
 echo "   $dir is trusted"
+fi
+if [ "$harness" = antigravity ]; then
+  agy_trust "$HOME/.gemini/antigravity-cli/settings.json" "$dest" "$(readlink -f "$dest")" \
+    && echo "   $dest is trusted" || bad "cannot record the folder trust of $dest for agy"
 fi
 
 rm -rf "$inc/copies" "$inc/copies.tar" "$inc/home"
@@ -553,6 +615,12 @@ if [ "$mode" = main ]; then
       || die "cannot build the autopilot binary in $src"
     # no permissions mode, by the owner's decision: autopilot runs unattended, on a private server with its overlay
     line="$(control_room_line "$new_provider" "$new_model")" || die "cannot start the control room on $new_provider"
+    cd "$dest" && exec zsh -lc "$line"
+  fi
+  if [ "$harness" = antigravity ]; then
+    # a control room that ran another harness leaves no agy conversation to resume
+    [ "$old_harness" = antigravity ] || rm -f "$dest/.workspace/autopilot/agy-session"
+    line="$(agy_line "$dest")" || die "cannot start the Antigravity control room"
     cd "$dest" && exec zsh -lc "$line"
   fi
   cd "$dest" && exec zsh -lc 'claude /autopilot'

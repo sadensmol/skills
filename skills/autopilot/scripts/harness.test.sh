@@ -5,13 +5,16 @@ base="${AUTOPILOT_TEST_TMPDIR:-$PWD/.scratch}"
 mkdir -p "$base"
 work="$(mktemp -d "$base/autopilot-test.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
+# the fake home is no part of a git repo, also when the test folder lies inside one (the default .scratch of a checkout):
+# remote.sh mirrors a skill or command whose folder is in a github.com repo, and copies only the others
+export GIT_CEILING_DIRECTORIES="$(cd "$work" && pwd -P)"
 export HOME="$work/home" FAKE_AUTOPILOT_TEST="$work"
 mkdir -p "$HOME/.ssh" "$HOME/.local/bin" "$HOME/.agents/skills/example/one" \
   "$HOME/.config/opencode/agents" "$HOME/.config/opencode/command" "$work/bin" \
   "$work/ws/.workspace/autopilot" "$work/ws/.workspace/projects"
 export PATH="$work/bin:$PATH" AGTERMCTL=agtermctl AGTERM_SESSION_ID=caller \
   AGTERM_WINDOW_ID=window AGTERM_SOCKET="$work/socket" AGTERM_PANE=left
-unset AUTOPILOT_HARNESS AGTERM_PANE_ID OPENCODE_SESSION_ID
+unset AUTOPILOT_HARNESS AGTERM_PANE_ID OPENCODE_SESSION_ID ANTIGRAVITY_AGENT ANTIGRAVITY_CONVERSATION_ID
 cat > "$work/bin/agtermctl" <<'SH'
 #!/bin/bash
 case "$1 $2" in
@@ -40,6 +43,15 @@ echo '{"result":{"tree":{"workspaces":[{"sessions":[{"id":"caller","foreground":
 if bash "$here/harness.sh" >/dev/null 2>&1; then echo 'unsupported caller accepted' >&2; exit 1; fi
 echo '{"result":{"tree":{"workspaces":[{"sessions":[{"id":"caller"}]}]}}}' > "$work/tree.json"
 [ "$(AUTOPILOT_HARNESS=opencode bash "$here/harness.sh")" = opencode ]
+# Antigravity: the pane shows `agy`; a pane with no program takes AUTOPILOT_HARNESS, else agy's own variable
+[ "$(AUTOPILOT_HARNESS=antigravity bash "$here/harness.sh")" = antigravity ]
+[ "$(ANTIGRAVITY_AGENT=1 bash "$here/harness.sh")" = antigravity ]
+[ "$(ANTIGRAVITY_AGENT=1 AUTOPILOT_HARNESS=claude bash "$here/harness.sh")" = claude ]
+if bash "$here/harness.sh" >/dev/null 2>&1; then echo 'a pane with no program and no variable was accepted' >&2; exit 1; fi
+echo '{"result":{"tree":{"workspaces":[{"sessions":[{"id":"caller","foreground":["/usr/local/bin/agy","--model","gemini-4-neon-high"]}]}]}}}' > "$work/tree.json"
+[ "$(bash "$here/harness.sh")" = antigravity ]
+echo '{"result":{"tree":{"workspaces":[{"sessions":[{"id":"caller","foreground":["vim"]}]}]}}}' > "$work/tree.json"
+if ANTIGRAVITY_AGENT=1 bash "$here/harness.sh" >/dev/null 2>&1; then echo 'agy variables won over the pane' >&2; exit 1; fi
 cp "$work/known-tree.json" "$work/tree.json"
 echo 'caller and pane detection: PASS'
 
@@ -240,11 +252,12 @@ if (cd "$work/ws" && bash "$here/remote.sh" --harness vim) >/dev/null 2>&1; then
 
 # the box takes the provider and model of an OpenCode caller; a new provider or model is a switch, the same one a sync
 export FAKE_BOX_HARNESS=opencode
-OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan run_remote
+# (the Google provider stays on OpenCode only with --harness opencode)
+OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan run_remote --harness opencode
 case "$(box_args)" in "switch example "*" opencode old-main google-ai-plan google-ai-plan/m#high ") ;; *) fail "a Google caller did not switch an OpenAI box: $(box_args)" ;; esac
-FAKE_BOX_PROVIDER=google-ai-plan FAKE_BOX_MODEL=google-ai-plan/m#high OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan run_remote
+FAKE_BOX_PROVIDER=google-ai-plan FAKE_BOX_MODEL=google-ai-plan/m#high OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan run_remote --harness opencode
 case "$(box_args)" in "sync example "*" opencode old-main google-ai-plan google-ai-plan/m#high ") ;; *) fail "the same provider and model is not a sync: $(box_args)" ;; esac
-FAKE_BOX_PROVIDER=google-ai-plan FAKE_BOX_MODEL=google-ai-plan/other#high OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan run_remote
+FAKE_BOX_PROVIDER=google-ai-plan FAKE_BOX_MODEL=google-ai-plan/other#high OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan run_remote --harness opencode
 case "$(box_args)" in "switch example "*" opencode old-main google-ai-plan google-ai-plan/m#high ") ;; *) fail "a new model on the same provider did not switch: $(box_args)" ;; esac
 FAKE_BOX_PROVIDER=google-ai-plan FAKE_BOX_MODEL=google-ai-plan/m#high OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=openai run_remote
 case "$(box_args)" in "switch example "*" opencode old-main openai openai/m#high ") ;; *) fail "an OpenAI caller did not switch a Google box: $(box_args)" ;; esac
@@ -258,3 +271,38 @@ FAKE_BOX_PROVIDER=google-ai-plan OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PRO
 case "$(box_args)" in "switch example "*" opencode old-main openai openai/m ") ;; *) fail "an OpenAI caller with no stored model did not switch a Google box: $(box_args)" ;; esac
 if (cd "$work/ws" && OPENCODE_SESSION_ID=ses_other bash "$here/remote.sh") >/dev/null 2>&1; then fail 'an OpenCode caller whose provider is unknown went on'; fi
 echo 'the box takes the provider and model of an OpenCode caller: PASS'
+
+# the Google provider runs on Antigravity: a Google caller that does not ask for OpenCode gets an Antigravity box,
+# with the skill links, the Antigravity installer and its CLI script, and no OpenCode or Claude Code files
+OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=google-ai-plan run_remote
+case "$(box_args)" in "switch example "*" antigravity old-main '' '' ") ;; *) fail "a Google caller did not get Antigravity: $(box_args)" ;; esac
+grep -q '^harness: "antigravity"$' "$work/ws/.workspace/autopilot/remote.yaml" || fail 'the switch did not record Antigravity'
+grep -q '/harness/antigravity/install.sh$' "$payload/manifest" || fail 'the Antigravity installer is not in the manifest'
+grep -q '^ensure_agy	.*/skills/antigravity/scripts/ensure-agy.sh$' "$payload/manifest" || fail 'the agy CLI script is not in the manifest'
+! grep -qE '/harness/(opencode|claude-code)/install.sh|^(command|link|market|plugin)	' "$payload/manifest" || fail 'the Antigravity manifest holds files of another harness'
+[ ! -e "$payload/home/.config/opencode" ] && [ ! -e "$payload/home/.claude" ] || fail 'the Antigravity box got harness files'
+tar -tf "$payload/copies.tar" | grep -q 'example/one/SKILL.md' || fail 'the skills of ~/.agents/skills did not go to the box'
+grep -q antigravity "$work/remote-command" || fail 'the box session does not start Antigravity'
+echo 'a Google caller gets Antigravity: PASS'
+
+# a box on Antigravity stays there for another caller; --harness moves it
+export FAKE_BOX_HARNESS=antigravity
+run_remote
+case "$(box_args)" in "sync example "*" antigravity old-main '' '' ") ;; *) fail "a box on Antigravity left it: $(box_args)" ;; esac
+OPENCODE_SESSION_ID=ses_caller FAKE_SESSION_PROVIDER=openai run_remote
+case "$(box_args)" in "sync example "*" antigravity old-main '' '' ") ;; *) fail "an OpenCode caller moved a box on Antigravity: $(box_args)" ;; esac
+run_remote --harness claude
+case "$(box_args)" in "switch example "*" claude old-main '' '' ") ;; *) fail "--harness claude did not move a box on Antigravity: $(box_args)" ;; esac
+echo 'a box on Antigravity keeps it: PASS'
+
+# an agy caller gets an Antigravity box; --harness antigravity asks for one from any caller
+rm -f "$work/ws/.workspace/autopilot/remote.yaml"
+export FAKE_BOX_HARNESS=claude
+echo '{"result":{"tree":{"workspaces":[{"sessions":[{"id":"caller","foreground":["/usr/local/bin/agy"]}]}]}}}' > "$work/tree.json"
+run_remote
+case "$(box_args)" in "switch example "*" antigravity old-main '' '' ") ;; *) fail "an agy caller did not get Antigravity: $(box_args)" ;; esac
+rm -f "$work/ws/.workspace/autopilot/remote.yaml"
+echo '{"result":{"tree":{"workspaces":[{"sessions":[{"id":"caller","foreground":["claude"]}]}]}}}' > "$work/tree.json"
+run_remote --harness antigravity
+case "$(box_args)" in "switch example "*" antigravity old-main '' '' ") ;; *) fail "--harness antigravity was not taken: $(box_args)" ;; esac
+echo 'an agy caller and --harness antigravity get Antigravity: PASS'

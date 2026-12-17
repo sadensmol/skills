@@ -262,7 +262,7 @@ No other unquoted text is allowed before or after the marker. A marker only insi
 Mixed or contradictory unquoted text still fails; matching a hash somewhere in a response is insufficient.
 The service checks the actual successful report write and native completion, not the report label.
 An asynchronous launch receipt alone is insufficient. Never launch replacement auditors to bypass missing provenance.
-OpenCode continues the same child (*spawn-subagent* in the harness file), retaining its original parent and role. Its result is always the background notice that section names.
+OpenCode and Antigravity continue the same child (*spawn-subagent* in the harness file), retaining its original parent and role. Its result is always the background notice that section names.
 In Claude Code, foreground completion retains its strict invocation-return timing checks.
 An explicit background launch needs matching native background/job metadata and the current continuation's authenticated completion.
 The service binds its original typed launch, coordinator messages, report write, and native child final to the existing synthetic completion.
@@ -303,7 +303,7 @@ Keep the normal final review, PR, owner approval, and actual default-branch merg
 
 #### Replace a rejected fixture generation
 
-Keep the same run, checkout, coordinator, QA child, and reviewer child in both harnesses.
+Keep the same run, checkout, coordinator, QA child, and reviewer child in every harness.
 Keep the rejected branch, commit, receipt, audits, suite reports, and full-review report unchanged.
 Use this path only for QA-owned blocking findings after the rejected commit's gate PASS.
 Product findings use the ordinary fix path. An equivalence audit is not a normal full review.
@@ -361,7 +361,7 @@ Product findings use the ordinary fix path. An equivalence audit is not a normal
 
 ### Source-bound obligation-text correction
 
-Use this control-room-only protocol in Claude Code and OpenCode for a documented scope clarification.
+Use this control-room-only protocol in Claude Code, OpenCode and Antigravity for a documented scope clarification.
 It supports ordinary mixed proofs; fixture generations retain their separate lifecycle.
 An existing answered native Ask must belong to the same issue.
 Its presence records the source, not a selected policy outcome or an automatic waiver.
