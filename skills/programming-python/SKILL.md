@@ -142,7 +142,7 @@ Read `references/async.md` before you write `async` code, a worker or a backgrou
 ## Testing
 
 Test principles (test-first for bug fixes only, independent oracle, black-box, assert on
-meaning) are in `sadensmol-programming` → *Testing*. Python mechanics:
+meaning) are in `sadensmol-tests`. Python mechanics:
 
 - `pytest` only — plain `assert`, plain functions, no `unittest.TestCase` in new code.
 - Tests live in `tests/`, mirror the package layout, and are named `test_<unit>.py`.

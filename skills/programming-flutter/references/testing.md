@@ -1,6 +1,8 @@
 # Flutter Testing
 
-Read this when you write or change unit, widget, golden or integration tests.
+Read this when you write or change unit, widget, golden or integration tests. Test rules
+are in `sadensmol-tests`; this file is the Flutter mechanics. Keep goldens for a few core
+screens only (`sadensmol-tests` → `references/frontend.md` → *Visual regression*).
 
 ## Testing
 

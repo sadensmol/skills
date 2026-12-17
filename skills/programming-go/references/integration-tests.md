@@ -7,12 +7,12 @@ services, and test-repository-managed data.
 
 ## Before Writing Tests
 
-General test principles are in `sadensmol-programming` → *Testing* — load it with this
+General test principles are in `sadensmol-tests` — load it with this
 file. Go integration specifics (full text: `references/integration-tests/test-rules.md`):
 
-1. **Check existing tests first** — see `sadensmol-programming` → *Testing*.
-2. **Follow the same pattern** — see `sadensmol-programming` → *Testing*.
-3. **NEVER touch the code when writing tests** — see `sadensmol-programming` → *Testing*.
+1. **Check existing tests first** — see `sadensmol-tests`.
+2. **Follow the same pattern** — see `sadensmol-tests`.
+3. **NEVER touch the code when writing tests** — see `sadensmol-tests`.
 4. **Use testify/suite** - All integration tests use testify/suite framework
 5. **Fixtures for read-only tests ONLY** - If test modifies data, use dynamic data with defer cleanup
 6. **Prefer `require.Eventually` over `time.Sleep`** — the ONLY exception is proving a
@@ -122,7 +122,7 @@ For operations that change state, read the record before and after through the
 
 **IMPORTANT: Always use VSCode MCP tasks to run tests** - never use command line directly.
 
-**When tests fail:** read the logs first — `sadensmol-programming` → *Testing*.
+**When tests fail:** read the logs first — `sadensmol-tests`.
 
 **After changing existing tests:**
 - Always run the test to ensure it still works

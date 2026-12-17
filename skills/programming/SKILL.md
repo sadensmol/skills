@@ -1,6 +1,6 @@
 ---
 name: sadensmol-programming
-description: "Language-agnostic programming principles that every language skill builds on: naming, comments, code shape, domain types and value objects, layer and domain boundaries, error handling and logging, absence and nil handling, backward-compatible data, and test principles. Use when (1) writing, reviewing or refactoring code in any language, (2) any language skill loads (`sadensmol-programming-go`, `sadensmol-programming-typescript`, `sadensmol-programming-dart`, `sadensmol-programming-flutter`, `sadensmol-programming-swift`, `sadensmol-programming-python`) — load this one with it, (3) writing or reviewing tests, (4) deciding where logic, validation, conversion or error handling belongs, (5) naming a method, type or repository finder."
+description: "Language-agnostic programming principles that every language skill builds on: naming, comments, code shape, domain types and value objects, layer and domain boundaries, error handling and logging, absence and nil handling, backward-compatible data. Test rules live in `sadensmol-tests`. Use when (1) writing, reviewing or refactoring code in any language, (2) any language skill loads (`sadensmol-programming-go`, `sadensmol-programming-typescript`, `sadensmol-programming-dart`, `sadensmol-programming-flutter`, `sadensmol-programming-swift`, `sadensmol-programming-python`) — load this one with it, (3) writing or reviewing tests — load `sadensmol-tests` with it, (4) deciding where logic, validation, conversion or error handling belongs, (5) naming a method, type or repository finder."
 ---
 
 # Programming Principles
@@ -159,26 +159,10 @@ rules live in `sadensmol-programming-api`.
 
 ## Testing
 
-**Full rules:** read `references/testing.md` before you write a test, compute an expected value, or assert on an error.
-
-- **Local tests run in parallel, like CI (MUST FOLLOW).** Use the project's own package
-  and subtest parallelism (its CI values, at least 4 workers); never force one worker.
-  Several test commands may run at the same time across repos and sessions.
-- **Test-first applies to BUG FIXES ONLY (MUST FOLLOW).** Does the behaviour already exist
-  and misbehave? Yes → test first. No → code first. Never invoke
-  `superpowers:test-driven-development` for new functionality.
-- Follow the existing tests' pattern; add to the feature's existing test file.
-- Never change production code while you write tests. If it must change, ask first.
-- Use constants for test data.
-- **The expected-value oracle is an independent implementation.**
-- **Black-box:** drive the public API; fake only dependencies, within their real contract.
-- **Assert on meaning, not on library message text.**
-- **Reproduce a bug with the fewest entities**, with fakes as strict as the real dependency.
-- One behaviour per test, named by the behaviour; Arrange-Act-Assert.
-- Deterministic: inject clock, network, storage; poll instead of sleep, except to prove
-  something did NOT happen. Poll for every value you then assert, not for a signal that
-  comes before it.
-- When a test fails, read the logs first. Never guess.
+**Load `sadensmol-tests` before you write, review, run or delete a test (MUST FOLLOW).**
+It holds every test rule for all languages: what deserves a test, the owner layer, where a
+test lives, oracles, determinism, pruning and gates. A language skill adds only its
+framework mechanics and wins where the two conflict.
 
 ## Read on demand
 
@@ -196,5 +180,3 @@ Each section above states its rules briefly; the reference holds the full text a
 - `references/backward-compatible-data.md` — read when you change a persisted model or a
   released contract.
 - `references/errors.md` — read when you handle, wrap, swallow or catch an error.
-- `references/testing.md` — read when you write a test, compute an expected value, or
-  assert on an error.

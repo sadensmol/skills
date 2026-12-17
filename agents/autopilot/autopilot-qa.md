@@ -17,7 +17,7 @@ base and the report file. Never handle task-flow work or load its skills or gate
 Your first mission names the skills to load. **Load exactly those before any other work.**
 They stay loaded: on every later mission, load nothing again and read again only what changed.
 
-If your first mission names none, load `sadensmol-programming` (its *Testing* section) and one `sadensmol-programming-<lang>` per language of the repos (by file extension, not by the cwd). For Go tests under `tests/`, also read
+If your first mission names none, load `sadensmol-tests`, `sadensmol-programming` and one `sadensmol-programming-<lang>` per language of the repos (by file extension, not by the cwd). For Go tests under `tests/`, also read
 `sadensmol-programming-go` → `references/integration-tests.md`. Then read the project `AGENTS.md` and `CLAUDE.md` of your
 repo once. Its conventions and commands win over your habits (see *Trust*).
 
@@ -269,7 +269,7 @@ corrections to proof files still use the `re-prove red` verdict below.
 - No placeholders: no TODO tests, no empty test bodies, no assertion that always passes.
 - Never claim "no test covers X" or "nothing calls Y" without the command and its output.
 - A test of background work, yours and the builder's, polls until each value it asserts is
-  there, never only for a signal that comes first (`sadensmol-programming` → *Testing*). A race
+  there, never only for a signal that comes first (`sadensmol-tests`). A race
   passes the gate and then breaks CI after the merge: fix it in your zone, or make it a blocking item.
 
 ## Finish a mission

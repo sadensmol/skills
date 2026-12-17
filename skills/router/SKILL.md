@@ -124,6 +124,7 @@ they need. The drift rules below still apply when you read or edit code.
 | Signal | Skill |
 |---|---|
 | B matched Go AND (the prompt references integration tests, `tests/`, `_integration_test.go`, or a test task pointing at them; OR a `tests/` subdir holds `*_test.go`) | read `sadensmol-programming-go` → `references/integration-tests.md` — tests under `tests/` only. Unit tests beside the code, and a generic "test" mention, need only `sadensmol-programming-go`. |
+| Test work: writing, reviewing, running, pruning or deleting tests; a test plan or QA step; "cover with tests", "full coverage", "integration and e2e tests"; a coverage, mutation or test-count gate; a slow, flaky or red suite | `sadensmol-tests` — before the first test file is read or written; the language skill's test mechanics still apply |
 | `linear`, a `linear.app/…` URL, a `[A-Z]+-\d+` key, or ticket intent (my tasks, assigned to me, in progress, update ticket/issue, add subtask, reassign, change status, mark done, in review) | `sadensmol-linear` (workspace-agnostic; workspace conventions layer on via workspace plugins) |
 | `jira`, an `*.atlassian.net/…` URL, a key in a Jira project, or Jira ticket intent (move to in progress, sprint, backlog, JQL) | `sadensmol-jira` — load before touching Jira at all, even when it is not set up (the skill owns setup and safety rules); never improvise raw REST `curl` calls |
 | `multica`, a Multica issue link, "delegate to a Multica agent", or the state, run, log or comments of a Multica issue | `sadensmol-multica` |
@@ -165,6 +166,7 @@ not (no need to re-run Step 1):
 - Reading, searching, editing or creating a `*.go` file — `sadensmol-programming-go`.
   "Only reading to understand first" is not an exemption.
 - Any language skill loads → `sadensmol-programming` with it.
+- Reading, writing, running or deleting a test file (`*_test.*`, `*.test.*`, `*.spec.*`, `test_*.py`, a `tests/` folder) → `sadensmol-tests`.
 - Editing or creating a Go test under `tests/` — read `sadensmol-programming-go` → `references/integration-tests.md`.
 - `*.ts`/`*.tsx` → typescript; `*.dart`/`pubspec.yaml` → dart (+ flutter); `*.swift`/`Package.swift` → swift; `*.py`/`pyproject.toml` → python.
 - Reading or editing a `*.sql` / migration file, or writing or changing a SQL query → `sadensmol-programming-db`.
@@ -193,7 +195,7 @@ not (no need to re-run Step 1):
   message routes as usual.
 - NEVER invoke `superpowers:test-driven-development` for new logic. TDD is for bug fixes
   only (failing test first); new features are implementation-first, then tests — this
-  overrides that skill's own trigger. See `sadensmol-programming` → *Testing*.
+  overrides that skill's own trigger. See `sadensmol-tests`.
 - **Before creating or editing ANY skill, in any namespace** (`sadensmol-*` or a workspace's
   `<workspace>-*`), adding a hook, a shared name or a routing rule: load `sadensmol`
   (MUST FOLLOW) — it decides which layer the change belongs to. For the router itself, or

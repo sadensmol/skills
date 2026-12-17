@@ -46,7 +46,7 @@ language features over custom abstractions. Always run `dart format` and
 ## Testing
 
 - `package:test` (Dart) or `flutter_test` (Flutter); `group(...)` related tests.
-- Test names are sentences: `'returns empty list when query is blank'` (principles: `sadensmol-programming` → *Testing*).
+- Test names are sentences: `'returns empty list when query is blank'` (principles: `sadensmol-tests`).
 - Prefer hand-written fakes over mock frameworks for simple dependencies.
 
 ## Flutter

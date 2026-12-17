@@ -1,7 +1,8 @@
-# Test Oracles and Error Assertions
+# Test Oracles, Error Assertions and Discipline
 
-Read this when you write or review a test, compute an expected value, or assert on an
-error. Examples are in Go; the rule is the same in any language.
+Read this when you compute an expected value, assert on an error, or need the full text
+of SKILL.md → *Test discipline* and *Running tests*. Examples are in Go; the rule is the
+same in any language.
 
 ## The expected-value oracle must be an INDEPENDENT implementation
 
@@ -47,9 +48,9 @@ Instrumentation and middleware are a common cause: wrapping a client changes how
 errors read, without any change in behaviour. The language skill records the concrete
 cases.
 
-## Testing rules — full text
+## Test discipline and running — full text
 
-The full text of SKILL.md → *Testing*.
+The full text of SKILL.md → *Test discipline* and *Running tests*.
 
 - **Local tests run in parallel, like CI (MUST FOLLOW).** Use the project's own package
   and subtest parallelism (its CI values, at least 4 workers); never force one worker. A
