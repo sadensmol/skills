@@ -26,7 +26,8 @@ so the standing instructions are identical everywhere. Anything that holds only 
 belongs in this file, never in that shared one.
 
 The router and this file reach you through a `PreInvocation` hook at the start of every user
-turn (`hook.py router`, registered by `harness/antigravity/install.sh`).
+turn (`hook.py pre-invocation`, registered by `harness/antigravity/install.sh`). The same hook
+runs the commit secret scan and, in a pair pane (`PAIR_BASE`, `PAIR_ROLE`), the pair hooks.
 
 ## load-skill
 

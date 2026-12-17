@@ -14,9 +14,10 @@
 #   3. generates the subagents into config/agents/<name>.md from agents/, with the
 #      frontmatter `agy` reads (subagent, mainAgent, tools)
 #   4. links GEMINI.md -> instructions/AGENTS.md, the standing instructions
-#   5. adds two named hooks to config/hooks.json: <ns>-router (PreInvocation:
-#      router + harness/antigravity/antigravity.md every user turn) and
-#      <ns>-secret-scan (PreToolUse on run_command)
+#   5. adds one named hook <ns> to config/hooks.json, which runs
+#      harness/antigravity/hook.py on SessionStart, PreInvocation, PreToolUse,
+#      PostToolUse and Stop: the router + antigravity.md every user turn, the
+#      commit secret scan, the pair-mode and autopilot hooks, AGY_SESSION_FILE
 #
 # It owns exactly those. Other entries in skills.json, other hooks and other
 # agents are yours and are left alone; what it added last time is remembered in
@@ -174,11 +175,15 @@ for f in sorted((repo / "agents").rglob("*.md")):
 
 # 5. hooks.json: replace our named hooks only.
 hooks = load(hooks_json, {})
-hooks = {k: v for k, v in hooks.items() if not k.startswith(f"{ns}-")}
-cmd = lambda mode: f"python3 -I {shlex.quote(str(hook))} {mode}"
-hooks[f"{ns}-router"] = {"PreInvocation": [{"type": "command", "command": cmd("router"), "timeout": 30}]}
-hooks[f"{ns}-secret-scan"] = {"PreToolUse": [{"matcher": "run_command", "hooks": [
-    {"type": "command", "command": cmd("secret-scan"), "timeout": 30}]}]}
+hooks = {k: v for k, v in hooks.items() if k != ns and not k.startswith(f"{ns}-")}
+cmd = lambda mode: {"type": "command", "command": f"python3 -I {shlex.quote(str(hook))} {mode}", "timeout": 30}
+hooks[ns] = {
+    "SessionStart": [cmd("session-start")],
+    "PreInvocation": [cmd("pre-invocation")],
+    "PreToolUse": [{"matcher": "run_command|write_file|edit_file", "hooks": [cmd("pre-tool")]}],
+    "PostToolUse": [{"matcher": "*", "hooks": [cmd("post-tool")]}],
+    "Stop": [cmd("stop")],
+}
 
 instructions = repo / "instructions" / "AGENTS.md"
 

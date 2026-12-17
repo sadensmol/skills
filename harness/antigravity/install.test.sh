@@ -28,9 +28,12 @@ run; rc=$?
   && ok "skills.json lists this repository's skills/ first" || bad "skills.json first entry"
 [ "$(jget "$CFG/skills.json" "d['entries'][-1]['path']")" = "$AGY_HOME/$NS-commands" ] \
   && ok "skills.json lists the generated commands" || bad "commands entry"
-[ "$(jget "$CFG/hooks.json" "sorted(d)")" = "['$NS-router', '$NS-secret-scan']" ] \
-  && ok "hooks.json holds the two named hooks" || bad "hooks.json names" "$(cat "$CFG/hooks.json")"
-grep -q "hook.py.* router" "$CFG/hooks.json" && ok "router hook runs hook.py router" || bad "router hook command"
+[ "$(jget "$CFG/hooks.json" "sorted(d)")" = "['$NS']" ] \
+  && ok "hooks.json holds one named hook" || bad "hooks.json names" "$(cat "$CFG/hooks.json")"
+[ "$(jget "$CFG/hooks.json" "sorted(d['$NS'])")" = "['PostToolUse', 'PreInvocation', 'PreToolUse', 'SessionStart', 'Stop']" ] \
+  && ok "the hook covers the five events" || bad "hook events"
+grep -q 'hook.py.* pre-invocation' "$CFG/hooks.json" && grep -q '"matcher": "run_command|write_file|edit_file"' "$CFG/hooks.json" \
+  && ok "PreInvocation runs hook.py; PreToolUse matches agy's hook tool names" || bad "hook commands"
 want="$(find "$REPO/agents" -name '*.md' | wc -l | tr -d ' ')"; got="$(ls "$CFG/agents" | wc -l | tr -d ' ')"
 [ "$want" = "$got" ] && ok "one subagent per agents/*.md ($got)" || bad "subagent count" "want $want got $got"
 grep -q '^subagent: true' "$CFG/agents/quality.md" && grep -q '^mainAgent: false' "$CFG/agents/quality.md" \
@@ -96,28 +99,79 @@ mkdir -p "$CFG"; echo '{broken' > "$CFG/hooks.json"; run; rc=$?
 sh "$INSTALL" --bogus >/dev/null 2>&1; [ $? -eq 2 ] && ok "unknown argument exits 2" || bad "unknown argument"
 
 echo "hook.py"
+H() { python3 -I "$HOOK" "$@"; }
 
 # 8. router: injects at the start of a user turn only; output parses as the strict schema
-echo '{"invocationNum":0,"lastUserInput":"hi"}' | python3 -I "$HOOK" router > "$T/h"
-jget "$T/h" "list(d)" | grep -q injectSteps && jget "$T/h" "d['injectSteps'][0]['systemMessage']['systemMessage']" > "$T/msg" \
+echo '{"invocationNum":0,"lastUserInput":"hi","conversationId":"c1","rootConversationId":"c1"}' | H pre-invocation > "$T/h"
+jget "$T/h" "d['injectSteps'][0]['systemMessage']['systemMessage']" > "$T/msg" \
   && grep -q "name: $NS-router" "$T/msg" && grep -q "Runtime: Antigravity" "$T/msg" && grep -q "QUOTE THE QUESTION" "$T/msg" \
   && ok "turn start injects router, runtime file and quote rule" || bad "router injection"
-[ "$(echo '{"invocationNum":3}' | python3 -I "$HOOK" router)" = "{}" ] && ok "later model calls inject nothing" || bad "invocationNum>0"
-echo '{"invocationNum":0,"lastUserInput":"Task: your context was cleared on purpose"}' | python3 -I "$HOOK" router > "$T/h"
+[ "$(echo '{"invocationNum":3,"conversationId":"c1"}' | H pre-invocation)" = "{}" ] && ok "later model calls inject nothing" || bad "invocationNum>0"
+[ "$(echo '{"invocationNum":0,"conversationId":"sub","rootConversationId":"c1"}' | H pre-invocation)" = "{}" ] && ok "a subagent gets no router" || bad "subagent router"
+echo '{"invocationNum":0,"lastUserInput":"Task: your context was cleared on purpose"}' | H pre-invocation > "$T/h"
 jget "$T/h" "d['injectSteps'][0]['systemMessage']['systemMessage']" > "$T/msg"
 grep -q "TASK FRESH START" "$T/msg" && ! grep -q "name: $NS-router" "$T/msg" && ok "a task fresh start skips the router" || bad "fresh start"
-out="$(echo 'not json' | python3 -I "$HOOK" router)"; printf '%s' "$out" | python3 -c 'import json,sys;json.load(sys.stdin)' && ok "malformed input still prints valid JSON" || bad "malformed input"
-[ "$(echo '{}' | python3 -I "$HOOK" nope)" = "{}" ] && ok "unknown mode prints {}" || bad "unknown mode"
+out="$(echo 'not json' | H pre-invocation)"; printf '%s' "$out" | python3 -c 'import json,sys;json.load(sys.stdin)' && ok "malformed input still prints valid JSON" || bad "malformed input"
+[ "$(echo '{}' | H nope)" = "{}" ] && ok "unknown mode prints {}" || bad "unknown mode"
 
-# 9. secret-scan: only a git commit is scanned; a staged finding denies it
+# 9. secret scan: only a git commit is scanned; a staged finding denies it
 G="$T/git"; mkdir -p "$G"; (cd "$G" && git init -q && git config user.email t@example.com && git config user.name t)
 printf 'path = "/ho%s/alice/notes"\n' me > "$G/leak.txt"; (cd "$G" && git add leak.txt)
 payload() { printf '{"toolCall":{"name":"run_command","args":{"CommandLine":"%s"}},"cwd":"%s"}' "$1" "$G"; }
-[ "$(payload 'ls -la' | python3 -I "$HOOK" secret-scan)" = "{}" ] && ok "a non-commit command is allowed" || bad "non-commit"
-payload 'git commit -m x' | python3 -I "$HOOK" secret-scan > "$T/h"
+[ "$(payload 'ls -la' | H pre-tool)" = "{}" ] && ok "a non-commit command is allowed" || bad "non-commit"
+payload 'git commit -m x' | H pre-tool > "$T/h"
 [ "$(jget "$T/h" "d.get('decision')")" = deny ] && ok "a commit with a staged finding is denied" || bad "commit deny" "$(cat "$T/h")"
 (cd "$G" && git reset -q && printf 'clean\n' > ok.txt && git add ok.txt)
-[ "$(payload 'git commit -m x' | python3 -I "$HOOK" secret-scan)" = "{}" ] && ok "a clean commit is allowed" || bad "clean commit"
+[ "$(payload 'git commit -m x' | H pre-tool)" = "{}" ] && ok "a clean commit is allowed" || bad "clean commit"
+
+# 10. AGY_SESSION_FILE keeps the main conversation id, never a subagent's
+SF="$T/sess/agy.session"
+echo '{"conversationId":"c1","rootConversationId":"c1"}' | AGY_SESSION_FILE="$SF" H session-start >/dev/null
+[ "$(cat "$SF")" = c1 ] && ok "SessionStart writes the conversation id" || bad "session file write"
+echo '{"invocationNum":1,"conversationId":"sub","rootConversationId":"c1"}' | AGY_SESSION_FILE="$SF" H pre-invocation >/dev/null
+[ "$(cat "$SF")" = c1 ] && ok "a subagent does not overwrite it" || bad "subagent overwrite"
+
+# 11. pair mode: the pair.py hooks run with Claude Code payloads; their answers become agy answers
+FP="$T/pair.py"; PB="$T/pairbase"; mkdir -p "$PB"
+cat > "$FP" <<'PYEOF'
+import json, sys
+cmd, role = sys.argv[1], sys.argv[sys.argv.index("--role") + 1]
+p = json.load(sys.stdin)
+open(sys.argv[sys.argv.index("--base") + 1] + "/calls", "a").write(json.dumps([cmd, role, p]) + "\n")
+if cmd == "user-prompt":
+    print("PAIR NOTE for " + p["prompt"])
+elif cmd == "edit-guard" and p["tool_input"]["file_path"].endswith("locked.txt"):
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": "thread open"}}))
+elif cmd == "guard" and p["hook_event_name"] == "Stop" and not p.get("stop_hook_active"):
+    print(json.dumps({"decision": "block", "reason": "WAITER DOWN"}))
+elif cmd == "guard" and p["hook_event_name"] == "PostToolUse":
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "LANDED NOTE"}}))
+elif cmd == "session-start":
+    print("RESUMED AFTER CLEAR")
+PYEOF
+PE() { AGY_HOOK_PAIR_PY="$FP" PAIR_BASE="$PB" PAIR_ROLE="${ROLE:-writer}" AGY_SESSION_FILE="$T/pair.session" H "$@"; }
+echo '{"invocationNum":0,"lastUserInput":"do it","conversationId":"p1","rootConversationId":"p1","cwd":"'"$PB"'"}' | PE pre-invocation > "$T/h"
+jget "$T/h" "d['injectSteps'][0]['systemMessage']['systemMessage']" | grep -q "PAIR NOTE for do it" && ok "user-prompt output reaches the model" || bad "pair user-prompt"
+grep -q '"user-prompt", "writer", {"session_id": "p1"' "$PB/calls" && ok "user-prompt gets a Claude Code payload" || bad "user-prompt payload" "$(cat "$PB/calls")"
+echo '{"toolCall":{"name":"edit_file","args":{"Path":"'"$PB"'/locked.txt"}},"conversationId":"p1","rootConversationId":"p1"}' | PE pre-tool > "$T/h"
+[ "$(jget "$T/h" "d.get('decision')")" = deny ] && ok "edit-guard deny becomes an agy deny" || bad "edit-guard" "$(cat "$T/h")"
+[ "$(echo '{"toolCall":{"name":"edit_file","args":{"Path":"'"$PB"'/free.txt"}},"conversationId":"p1"}' | PE pre-tool)" = "{}" ] && ok "a free file is not blocked" || bad "free file"
+[ "$(echo '{"toolCall":{"name":"edit_file","args":{"Path":"'"$PB"'/locked.txt"}},"conversationId":"p1"}' | ROLE=reviewer PE pre-tool)" = "{}" ] && ok "the reviewer has no edit guard" || bad "reviewer edit guard"
+echo '{"toolCall":{"name":"run_command","args":{"CommandLine":"ls"}},"conversationId":"p1","rootConversationId":"p1"}' | PE post-tool >/dev/null
+echo '{"invocationNum":2,"conversationId":"p1","rootConversationId":"p1"}' | PE pre-invocation > "$T/h"
+jget "$T/h" "d['injectSteps'][0]['systemMessage']['systemMessage']" | grep -q "LANDED NOTE" && ok "a PostToolUse note goes out with the next model call" || bad "post-tool note" "$(cat "$T/h")"
+[ "$(echo '{"invocationNum":3,"conversationId":"p1","rootConversationId":"p1"}' | PE pre-invocation)" = "{}" ] && ok "a note goes out once" || bad "note once"
+echo '{"conversationId":"p1","rootConversationId":"p1","continuationActive":false}' | PE stop > "$T/h"
+[ "$(jget "$T/h" "d.get('decision')")" = continue ] && grep -q "WAITER DOWN" "$T/h" && ok "a guard block on Stop keeps the agent going" || bad "stop block" "$(cat "$T/h")"
+[ "$(echo '{"conversationId":"p1","rootConversationId":"p1","continuationActive":true}' | PE stop)" = "{}" ] && ok "never blocks twice in one turn" || bad "stop loop"
+rm -f "$T/pair.session"
+echo '{"conversationId":"p1","rootConversationId":"p1"}' | PE session-start > "$T/h"
+[ "$(cat "$T/h")" = "{}" ] && ok "the first SessionStart is no /clear" || bad "first session start"
+echo '{"conversationId":"p2","rootConversationId":"p2"}' | PE session-start > "$T/h"
+grep -q "RESUMED AFTER CLEAR" "$T/h" && ok "a new conversation in the same pane runs session-start" || bad "clear session start" "$(cat "$T/h")"
+calls_before="$(wc -l < "$PB/calls")"
+echo '{"invocationNum":0,"lastUserInput":"x","conversationId":"q"}' | AGY_HOOK_PAIR_PY="$FP" H pre-invocation >/dev/null
+[ "$(wc -l < "$PB/calls")" = "$calls_before" ] && ok "no pair call without PAIR_BASE and PAIR_ROLE" || bad "pair without env"
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

@@ -44,7 +44,7 @@ body. All three harnesses read that format, so the same folder serves all of the
 │   │   └── install.test.sh           its checks; hermetic, no Codex needed
 │   ├── antigravity/
 │   │   ├── antigravity.md            injected by the PreInvocation hook
-│   │   ├── hook.py                   that hook (router) and the commit secret scan
+│   │   ├── hook.py                   the hooks: router, commit secret scan, pair and autopilot
 │   │   ├── install.sh                installs/updates agy, writes skills.json, hooks.json,
 │   │   │                             GEMINI.md, generates the commands and agents
 │   │   └── install.test.sh           its checks; hermetic, no agy needed
@@ -200,9 +200,11 @@ Everything it writes is under `~/.gemini`:
 - `config/agents/<name>.md` is generated from `agents/`, with the frontmatter `agy` reads
   (`subagent`, `mainAgent`, `tools`).
 - `GEMINI.md` -> `instructions/AGENTS.md`.
-- `config/hooks.json` gets the named hooks `<ns>-router` (`PreInvocation`: the router and
-  `harness/antigravity/antigravity.md` at the start of every user turn) and
-  `<ns>-secret-scan` (`PreToolUse` on `run_command`).
+- `config/hooks.json` gets one named hook, `<ns>`, which runs `harness/antigravity/hook.py` on
+  `SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse` and `Stop`: the router and
+  `harness/antigravity/antigravity.md` at the start of every user turn, the commit secret scan,
+  the pair-mode and autopilot hooks of the Claude Code plugin (adapted to `agy`'s payloads), and
+  the conversation id in `$AGY_SESSION_FILE` for a launcher that set it.
 
 Re-run it after adding an agent or a command, or after moving the clone. `--dry-run` prints
 the plan; `--no-cli` leaves the CLI alone. The `sadensmol-antigravity` skill covers the CLI
@@ -258,7 +260,7 @@ here loads automatically. Each harness delivers it differently, and both are set
 | Claude Code | the plugin's `UserPromptSubmit` hook runs `skill-activation.sh`, which prints the router **and `harness/claude-code.md`** | every prompt |
 | Codex | the `UserPromptSubmit` hook in `~/.codex/hooks.json` runs `harness/codex/router-inject.sh`, which prints the router **and `harness/codex/codex.md`** | every prompt |
 | OpenCode | `instructions` in `~/.config/opencode/opencode.json`, listing the router **and `harness/opencode/opencode.md`** | once per session, in the system prompt |
-| Antigravity | the `<ns>-router` `PreInvocation` hook in `~/.gemini/config/hooks.json` runs `harness/antigravity/hook.py router`, which injects the router **and `harness/antigravity/antigravity.md`** as a system message | every user turn (`invocationNum` 0) |
+| Antigravity | the `<ns>` hook in `~/.gemini/config/hooks.json` runs `harness/antigravity/hook.py pre-invocation`, which injects the router **and `harness/antigravity/antigravity.md`** as a system message | every user turn (`invocationNum` 0) |
 
 Codex's hook is the same event as Claude Code's, but not the same contract, and
 `skill-activation.sh` does **not** work there unchanged: Codex parses a hook's stdout as

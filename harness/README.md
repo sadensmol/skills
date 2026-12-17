@@ -12,7 +12,7 @@ Each harness injects its own file the same way it injects the router:
 | Claude Code | the plugin's `UserPromptSubmit` hook, after the router |
 | Codex | `harness/codex/router-inject.sh`, the `UserPromptSubmit` hook in `~/.codex/hooks.json`, after the router |
 | OpenCode | the `instructions` list in `opencode.json`, beside the router |
-| Antigravity | `harness/antigravity/hook.py router`, a `PreInvocation` hook in `~/.gemini/config/hooks.json`, after the router |
+| Antigravity | `harness/antigravity/hook.py pre-invocation`, a `PreInvocation` hook in `~/.gemini/config/hooks.json`, after the router |
 
 So no detection is needed: whichever file is in context is the harness you are in.
 
