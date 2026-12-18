@@ -38,7 +38,7 @@ func (g *Gate) FixtureBinding(ctx context.Context, d FixtureData) (domain.Fixtur
 	if !slices.Equal(strings.Fields(parents), []string{sha, baseline}) { return domain.FixtureBinding{}, fmt.Errorf("%w: fixture maintenance must be one commit directly on its pinned baseline", ErrRefused) }
 	criteria, qa, err := loadRunTests(d.RunBase)
 	if err != nil { return domain.FixtureBinding{}, err }
-	if len(qa.Files) != 0 || len(qa.SupplementaryFiles) == 0 { return domain.FixtureBinding{}, fmt.Errorf("%w: fixture acceptance requires supplementary QA ownership and no protected red inputs", ErrRefused) }
+	if len(qa.Files) != 0 || len(qa.SupplementaryFiles) == 0 || len(qa.Tests) != 0 || len(qa.SupplementaryTests) != 0 { return domain.FixtureBinding{}, fmt.Errorf("%w: fixture acceptance requires supplementary QA ownership and no protected red inputs", ErrRefused) }
 	dirs, err := testDirs(d.Checkout, "", d.Overrides, qa.SupplementaryFiles)
 	if err != nil { return domain.FixtureBinding{}, err }
 	det, err := g.d.Detect(dirs.Repo, d.Overrides)
@@ -144,7 +144,7 @@ func (g *Gate) AcceptFixture(ctx context.Context, d FixtureData) (domain.RedBase
 	if !reflect.DeepEqual(binding, again) { return domain.RedBase{}, fmt.Errorf("%w: fixture inputs changed during verification", ErrRefused) }
 	tracked, err := trackedFiles(ctx, d.Checkout, binding.After)
 	if err != nil { return domain.RedBase{}, err }
-	_, tests := redTests(criteria, qa, tracked)
+	_, _, tests := redTests(criteria, qa, tracked)
 	tests = append(tests, domain.CriterionTest{Requirement: "fixture-migration", Fixture: &domain.FixtureCheckpoint{Binding: binding, Cases: baseline.counts}})
 	return domain.RedBase{BaseSHA: binding.Before, TestsSHA: binding.After, QAFiles: slices.Clone(qa.SupplementaryFiles), CriteriaTests: tests}, nil
 }

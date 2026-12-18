@@ -146,5 +146,6 @@ func criteriaCheck(_ context.Context, e engineRun) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	return append(engine.ValidateCriteria(c, prof.Language), engine.QAOwnershipProblems(c, qaFiles)...), nil
+	problems := append(engine.ValidateCriteria(c, prof.Language), engine.QAOwnershipProblems(c, qaFiles)...)
+	return append(problems, engine.ValidateQATestsExist(repo, qaFiles)...), nil
 }

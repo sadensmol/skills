@@ -70,7 +70,7 @@ func (r *gateRun) criteriaCheck(ctx context.Context, language profile.Language, 
 	}
 	checked := 0
 	if r.d.Red.TestsSHA != "" {
-		_, current := redTests(criteria, qaFiles, here)
+		_, _, current := redTests(criteria, qaFiles, here)
 		for _, t := range current {
 			if t.Requirement != "" && !slices.ContainsFunc(r.d.Red.CriteriaTests, func(old domain.CriterionTest) bool { return old.Requirement == t.Requirement && old.CriterionID == t.CriterionID }) {
 				problems = append(problems, fmt.Sprintf("required %s criterion %s has no stored proof checkpoint", t.Requirement, t.CriterionID))
@@ -142,7 +142,7 @@ func frozenTestProblems(criteria engine.Criteria, frozen []domain.CriterionTest)
 		kept := false
 		for _, cr := range criteria.Criteria {
 			for _, t := range cr.Tests {
-				kept = kept || sameCriterionTest(domain.CriterionTest{ID: t.ID, JUnitName: t.JUnitName, File: t.File, Proof: t.Proof, CriterionID: cr.ID, HasInputs: cr.HasInputs}, old)
+				kept = kept || sameCriterionTest(domain.CriterionTest{ID: t.ID, JUnitName: t.JUnitName, File: t.File, OwnedTest: old.OwnedTest, Proof: t.Proof, CriterionID: cr.ID, HasInputs: cr.HasInputs}, old)
 			}
 		}
 		if !kept {

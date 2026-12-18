@@ -63,11 +63,12 @@ report file. Read also:
      the status, the message) that the stub does not give, never an absence: "returns
      nothing" or "returns an empty result" passes on a stub.
    - Preserve existing behavior with real baseline test references using `proof: "retained"`.
-     Do not copy a green test into new proof files. Register retained-only files/helpers
-     under supplementary ownership; helpers also used by red tests belong in red inputs.
-     Retained test files must already exist unchanged on the base,
+     Do not copy a green test into new proof files. Register retained tests in `supplementary_tests`
+     (per-test ownership inside the feature test file) or whole-file helpers in `supplementary_files`;
+     whole-file helpers also used by red tests belong in `files`.
+     Retained tests must already exist unchanged on the base,
      pass there and pass on the head. Keep a happy case and an edge/negative case for inputs.
-     Their files stay unchanged until a verified upstream merge or an explicit promotion
+     They stay unchanged until a verified upstream merge or an explicit promotion
      to red proof (`testing.md` → *Proof classes*).
    - New automated behavior still needs assertion-red tests, including an edge or negative
      test for inputs. Retained or human edge cases cannot satisfy a new red test's input rule.
@@ -96,8 +97,11 @@ report file. Read also:
        dependency at its contract, or make the criterion `manual`.
      - Write no test only to kill mutants or to raise coverage.
      - Leave *Later regression tests* empty unless a test guards against data loss.
-3. **Write the tests** only inside your zone. Use the repo's normal test framework and its
-   standard assertions, so a failed check is an assertion failure:
+3. **Write the tests** only inside your zone, following `sadensmol-tests`. Add tests to the
+   feature's existing test file (extending tables where appropriate); never create per-ticket
+   `*_qa` test files. Create a new test file only when the feature has none yet, named for the
+   feature. Use the repo's normal test framework and its standard assertions, so a failed check
+   is an assertion failure:
    Go `t.Error`/`t.Fatal` or the repo's assertion package; Python `assert` or
    `AssertionError`; Node `node:assert` or `expect`. When you must use an assertion
    library that raises anything else, say so under *Risks*: the repo then needs an
@@ -128,8 +132,10 @@ report file. Read also:
      subtest path; Python: the dotted module and class path, a dot, the test function).
      Node: `file > suite > test` (the repo-relative file, the describe names and the
      test name, joined by ` > `).
-   - Red test files must be in `qa-tests.json`'s `files` list. Retained test files must
-     remain QA-owned, normally in `supplementary_files`. Existing legacy refs default to red.
+   - Red tests must be owned in `qa-tests.json` under `tests` (per-test ownership in a shared
+     feature test file — preferred) or `files` (whole-file ownership for dedicated QA-only
+     helpers/fixtures). Retained tests belong in `supplementary_tests` (preferred) or
+     `supplementary_files`. Existing legacy refs default to red.
    - `proof` belongs to each automated test reference, not the whole criterion. Omitted or
      `"red"` means assertion-red; `"retained"` means independently verified baseline-green.
    - `manual_cases` entries use `{"kind":"happy","check":"<human steps and expectation>"}`;
@@ -139,18 +145,26 @@ report file. Read also:
    - A nonempty `pending` reason permits planning, never gate completion. Removing the
      reason needs new red evidence and a service re-proof, not a manual/retained downgrade.
    - In a run with several repos, keep the entries of the earlier repos.
-6. **Write `<base>/run/qa-tests.json`** as
-   `{"files": ["<repo-relative proof file>", ...], "supplementary_files": []}`.
-   In this mission, add every new test and helper to `files`, using clean repo-relative
-   file paths (no folders, globs or `..`). Include `conftest.py`, fixtures, test data
-   and test utilities: the red proof puts only `files` onto the red base.
-   Register baseline retained-only files and helpers under `supplementary_files` before the
-   builder mission. Later `verify` missions also register separate regressions there.
-   Both stay QA-owned without entering the red transplant; retained refs require the
-   service's independent baseline verification.
-   Write `{"files": [], "supplementary_files": []}` when you wrote no file. Keep earlier entries in both lists,
-   also across repos. Finish every mission with every QA-written repo file in one
-   list: the work check refuses unlisted files and blocks builder edits to either list.
+6. **Write `<base>/run/qa-tests.json`** as:
+
+   ```json
+   {"files": [], "supplementary_files": [], "tests": [{"file": "<repo-relative feature test file>", "name": "<test name>"}], "supplementary_tests": []}
+   ```
+
+   Register each new red criterion test in `tests` with its clean repo-relative file path and
+   test name (`FuncName` or `Suite.Method` in Go, `func_name` or `Class.method` in Python,
+   `test title` or `suite > test title` in Node). Put whole-file QA-only helpers/fixtures
+   (`conftest.py`, fixture JSONs, test data) in `files`, since the red proof applies `files`
+   and the files of `tests` onto the red base. Register baseline retained tests in
+   `supplementary_tests` (or whole-file retained helpers in `supplementary_files`) before the
+   builder mission. Later `verify` missions also register regression tests in
+   `supplementary_tests` inside the same feature test file (never separate `*_regression_qa`
+   files). Both lists stay QA-owned without entering the red transplant; retained refs require
+   the service's independent baseline verification.
+   Write `{"files": [], "supplementary_files": []}` when you wrote no file. Keep earlier entries
+   in every list, also across repos. Finish every mission with every QA-written repo file covered
+   in `qa-tests.json`: the work check refuses unlisted files and blocks builder edits to owned
+   files and owned tests.
 7. **Check the table** for each repo you wrote tests in:
 
    ```bash
@@ -162,8 +176,9 @@ report file. Read also:
    them, and you never commit. The run session commits your files after this mission and
    runs `autopilot red <KEY> --repo <repo> --sha <that commit>` for each repo you list.
    When the service refuses, the run session continues you with its reasons.
-   **All criteria are manual, with no automated refs or pending integrations, and both
-   QA file lists are empty:** hand over that command with the current clean HEAD instead.
+   **All criteria are manual, with no automated refs or pending integrations, and all four
+   QA ownership lists (`files`, `supplementary_files`, `tests`, `supplementary_tests`) are
+   empty:** hand over that command with the current clean HEAD instead.
    The service records a manual-only acceptance checkpoint; it executes no tests there.
    Request no tests commit, empty commit or fake failure. Keep every manual summary,
    concrete happy/adversarial case and truthful input flag. A later checkpoint keeps
@@ -187,7 +202,8 @@ including metadata-only work, before the parent captures its authenticated basel
 The parent checks incoming ownership and supplies it directly to `work merge` through
 `--incoming-qa-tests`; it gives you that source and the token after verifying Git's QA content.
 Under that same token, register every incoming QA test and helper, including unchanged
-imports. Keep existing entries in their lists; add new imports under `supplementary_files`.
+imports. Keep existing entries in their lists (`files`, `supplementary_files`, `tests`,
+`supplementary_tests`); add new imports under `supplementary_files` or `supplementary_tests`.
 Then resolve protected conflicts and correct tests only in your write zone. Product merge
 differences already present belong to the builder baseline. Never stage, capture another
 baseline, or read/change baseline receipts or their private key. The parent checks your
@@ -208,30 +224,34 @@ corrections to proof files still use the `re-prove red` verdict below.
      to 7, and finish with the verdict `re-prove red`. A test for code beyond the plan
      would not compile or would pass on the red base, and the re-proof would fail. The
      run session commits the correction, re-proves red, and continues you for the rest.
-3. **Find what the change does not prove.**
-   - The changed code lines that no test covers: run the repo's tests with coverage and
-     `diff-cover` against `origin/<default branch>` (the gate's own tools), or read the
-     coverage report of an earlier gate run. Code the change added beyond the plan is
-     usually here.
+3. **Find what the change does not prove.** Follow `sadensmol-tests`: every new test must catch
+   one named defect. Never add a test only to kill mutants or to raise coverage above the gate
+   floor (at most 80%, or 50% for manual-QA repos; mutation is diagnostic only).
+   - Changed code lines that leave diff coverage below the repo's floor (at most 80%): run the
+     repo's tests with coverage and `diff-cover` against `origin/<default branch>` (the gate's
+     own tools), or read the coverage report of an earlier gate run.
    - Regression risk: behaviour the diff touches that existing tests do not pin.
    - Edge cases the criteria imply but no test checks.
    - The tests you listed under *Later regression tests* in your `tests` report.
    - **Your mission says `Manual QA: yes`:** the owner tries the PR by hand before the
-     merge, and the gate's diff coverage floor is lower (and it runs no mutation). Add a
+     merge, and the gate's diff coverage floor is 50% (and mutation is skipped). Add a
      test only for a defect you found, a path that can lose or corrupt data, a change
      that crosses a trust boundary, or changed lines that keep the diff coverage under
      its floor. Add no `e2e`, browser, UI or slow test (the same limits as in `tests`),
      and no test only to kill mutants. Name each risk that only the owner's test in the
      app can find under `### Risks`.
-4. **Add the missing tests** inside your zone, with the repo's framework and its standard
-   assertions. Register every new regression file and helper in `qa-tests.json`'s
-   `supplementary_files` list. They remain QA-owned, but never enter `criteria.json`
-   or the manifest's `files` list: only `files` is applied onto the original red base.
-   Keep all earlier entries in both lists. Never move a proof file into the supplementary
-   list. **Use separate test files, never change a proof-listed file in this step
-   (MUST FOLLOW):** the gate's `red-green` check rejects changes to stored proof files.
-   Supplementary additions need the full gate, not a red re-proof. Never add a skip,
-   only, todo or expected-failure marker, and never delete or rename a test.
+4. **Add the missing tests** inside your zone, into the feature's existing test file, with the
+   repo's framework and its standard assertions. Register each new regression test in
+   `qa-tests.json`'s `supplementary_tests` list (and any new whole-file helper/fixture in
+   `supplementary_files`). They remain QA-owned, never enter `criteria.json`, `files`, or
+   `tests`, and leave red-proven tests untouched so `red-green` stays green without separate
+   `*_regression_qa` files. Keep all earlier entries in every list; never move a red-proof file
+   or test into a supplementary list, and never edit a file in `files` or a test in `tests`
+   without a `re-prove red` round. Supplementary additions need the full gate, not a red re-proof.
+   Never add a skip, only, todo or expected-failure marker. You may delete, merge or rename a
+   non-red-proof test in your zone following `sadensmol-tests` (keep its *Never prune these* list)
+   by recording every removed base test in `<base>/run/deleted-tests.json` using
+   `{"deletions":[{"junit_name":"...","reason":"..."}]}`.
 5. **Check the table** for each changed repo:
 
    ```bash
@@ -260,9 +280,10 @@ corrections to proof files still use the `re-prove red` verdict below.
 ## Rules for every mission
 
 - Follow `sadensmol-autopilot` → *Planning stays active* for model-only planning; request local test execution admission separately.
-- Change only test files in your zone, plus `criteria.json`, `qa-tests.json` and your report under
-  `<base>/run/`. A needed change outside your zone goes under *Risks*. A code fix goes back to
-  the builder through your report.
+- Change only test files in your zone, plus `criteria.json`, `qa-tests.json`,
+  `deleted-tests.json` (when removing base tests) and your report under `<base>/run/`. A needed
+  change outside your zone goes under *Risks*. A code fix goes back to the builder through your
+  report.
 - Never commit, stage, stash, push, rebase or open a pull request.
 - No machine-level changes: no global installs, no dotfile or global config edits.
   Gitignored local environments are fine.
@@ -281,8 +302,8 @@ name code by `file:line` and never copy it. Sections:
 - `### Verdict` (verify) — `re-prove red` after a correction round; else `ready for gate` when
   nothing is blocking, or `fail`.
 - `### Summary` — 2–3 sentences.
-- `### Files Modified` — every test file you wrote or corrected, plus `criteria.json` and
-  `qa-tests.json`. `none` when you changed nothing.
+- `### Files Modified` — every test file you wrote or corrected, plus `criteria.json`,
+  `qa-tests.json`, and `deleted-tests.json` (when written). `none` when you changed nothing.
 - `### Earlier failures` (verify) — each as `RESOLVED` or `OPEN` with evidence, or `first run`.
 - `### Disputes` (verify) — each disputed test: kept or corrected, and why, or `none`.
 - `### Criteria` (verify) — every `AC<n>`: `PASS` with red/retained labels and test ids,

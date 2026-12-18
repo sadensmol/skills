@@ -13,14 +13,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
-
-	"github.com/stretchr/testify/suite"
 
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/controller/cli"
@@ -69,7 +68,40 @@ type GateTestSuite struct {
 }
 
 func TestGateTestSuite(t *testing.T) {
-	suite.Run(t, new(GateTestSuite))
+	seed := new(GateTestSuite)
+	seed.SetT(t)
+	seed.SetupSuite()
+	t.Cleanup(seed.TearDownSuite)
+
+	// Keep tests that mutate process env vars or assert tight wall-clock time boxes sequential.
+	sequential := map[string]bool{
+		"TestFixtureAcceptanceRefusesEveryTrustBoundaryChange":                   true,
+		"TestNativeConfiguredPriorityPreservesRealReproofThroughCleanupAndStorage": true,
+		"TestGate_MutationHasItsOwnTimeBoxAfterTheGateTimeBox":                   true,
+		"TestGate_TestCountHasItsOwnTimeBoxAfterTheGateTimeBox":                  true,
+		"TestGate_TestCountTimeBoxHitCouldNotRun":                                true,
+		"TestGate_TimeBoxFailsAndRemovesWorktrees":                               true,
+		"TestGate_ManualQARepoTimeBoxLeavesMutationNotApplicable":                true,
+	}
+	canParallel := os.Getenv("GOFLAGS") == "" && os.Getenv("PYTEST_ADDOPTS") == "" && os.Getenv("NODE_OPTIONS") == ""
+	suiteType := reflect.TypeOf((*GateTestSuite)(nil))
+	for i := 0; i < suiteType.NumMethod(); i++ {
+		m := suiteType.Method(i)
+		if !strings.HasPrefix(m.Name, "Test") || m.Type.NumIn() != 1 || m.Type.NumOut() != 0 {
+			continue
+		}
+		method := m
+		t.Run(method.Name, func(t *testing.T) {
+			if canParallel && !sequential[method.Name] {
+				t.Parallel()
+			}
+			s := new(GateTestSuite)
+			s.SetT(t)
+			s.SetupTest()
+			defer s.TearDownTest()
+			method.Func.Call([]reflect.Value{reflect.ValueOf(s)})
+		})
+	}
 }
 
 func gateRegistry() config.Registry {
@@ -81,23 +113,63 @@ func gateRegistry() config.Registry {
 	return b
 }
 
+type gateRepoSeed struct {
+	origin   string
+	checkout string
+	mainSHA  string
+}
+
+var gateSeed *gateRepoSeed
+
+func (s *GateTestSuite) SetupSuite() {
+	root := s.T().TempDir()
+	origin := filepath.Join(root, "origin.git")
+	checkout := filepath.Join(root, "checkout")
+	s.git(root, "init", "--quiet", "--bare", "-b", "main", origin)
+	s.git(root, "clone", "--quiet", origin, checkout)
+	s.git(checkout, "checkout", "--quiet", "-b", "main")
+	s.checkout = checkout
+	mainSHA := s.commit("main", map[string]string{
+		oldTestFile:    "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n",
+		"src/core.txt": "core\n",
+	})
+	s.git(checkout, "push", "--quiet", "origin", "main")
+	s.git(checkout, "checkout", "--quiet", "-b", "kim/acm-11")
+	s.checkout = ""
+	gateSeed = &gateRepoSeed{origin: origin, checkout: checkout, mainSHA: mainSHA}
+}
+
+func (s *GateTestSuite) TearDownSuite() {
+	gateSeed = nil
+}
+
 func (s *GateTestSuite) SetupTest() {
 	s.Suite.SetupTest()
 	root := s.T().TempDir()
 	s.root = root
 	s.registry = gateRegistry()
 	origin := filepath.Join(root, "origin.git")
-	s.git(root, "init", "--quiet", "--bare", "-b", "main", origin)
 	s.base = filepath.Join(root, "runs", string(gateKey))
 	s.checkout = filepath.Join(s.base, gateRepo)
-	s.git(root, "clone", "--quiet", origin, s.checkout)
-	s.git(s.checkout, "checkout", "--quiet", "-b", "main")
-	s.mainSHA = s.commit("main", map[string]string{
-		oldTestFile:    "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n",
-		"src/core.txt": "core\n",
-	})
-	s.git(s.checkout, "push", "--quiet", "origin", "main")
-	s.git(s.checkout, "checkout", "--quiet", "-b", "kim/acm-11")
+	if gateSeed != nil {
+		s.Require().NoError(os.CopyFS(origin, os.DirFS(gateSeed.origin)))
+		s.Require().NoError(os.CopyFS(s.checkout, os.DirFS(gateSeed.checkout)))
+		cfgPath := filepath.Join(s.checkout, ".git", "config")
+		raw, err := os.ReadFile(cfgPath)
+		s.Require().NoError(err)
+		s.Require().NoError(os.WriteFile(cfgPath, []byte(strings.ReplaceAll(string(raw), gateSeed.origin, origin)), 0o644))
+		s.mainSHA = gateSeed.mainSHA
+	} else {
+		s.git(root, "init", "--quiet", "--bare", "-b", "main", origin)
+		s.git(root, "clone", "--quiet", origin, s.checkout)
+		s.git(s.checkout, "checkout", "--quiet", "-b", "main")
+		s.mainSHA = s.commit("main", map[string]string{
+			oldTestFile:    "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n",
+			"src/core.txt": "core\n",
+		})
+		s.git(s.checkout, "push", "--quiet", "origin", "main")
+		s.git(s.checkout, "checkout", "--quiet", "-b", "kim/acm-11")
+	}
 	s.Require().NoError(os.MkdirAll(engine.RunFolder(s.base), 0o755))
 	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
 		{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
@@ -236,7 +308,7 @@ func (s *GateTestSuite) requireOnlyFailing(v domain.Verdict, name, detail string
 			s.Contains(c.Detail, detail)
 			continue
 		}
-		s.Contains([]domain.CheckStatus{domain.CheckPass, domain.CheckNotApplicable}, c.Status, "%s: %s", c.Name, c.Detail)
+		s.Contains([]domain.CheckStatus{domain.CheckPass, domain.CheckNotApplicable, domain.CheckDiagnostic}, c.Status, "%s: %s", c.Name, c.Detail)
 	}
 }
 
@@ -250,7 +322,11 @@ func (s *GateTestSuite) TestGate_PassBindsToTheHeadSHA() {
 	s.Equal(gateRepo, verdict.Repo)
 	var names []string
 	for _, c := range verdict.Checks {
-		s.Equal(domain.CheckPass, c.Status, "%s: %s", c.Name, c.Detail)
+		if c.Name == gate.CheckMutation {
+			s.Equal(domain.CheckNotApplicable, c.Status, "%s: %s", c.Name, c.Detail)
+		} else {
+			s.Equal(domain.CheckPass, c.Status, "%s: %s", c.Name, c.Detail)
+		}
 		names = append(names, c.Name)
 	}
 	s.Equal([]string{gate.CheckTestsPass, gate.CheckRedGreen, gate.CheckCriteria, gate.CheckDiffCoverage, gate.CheckMutation, gate.CheckTestCount}, names)
@@ -261,7 +337,7 @@ func (s *GateTestSuite) TestGate_PassBindsToTheHeadSHA() {
 	s.Equal(verdict.Checks, stored.Checks)
 	s.Equal(verdict.Manual, stored.Manual)
 	s.Equal([]string{s.mainSHA}, s.stub.CompareRefs())
-	s.Equal([][]string{{".stub/coverage.xml", ".stub/diff-cover.json", ".stub/mutation.json", "src/add.txt", addTestFile}}, s.stub.MutationFiles())
+	s.Empty(s.stub.MutationFiles())
 }
 
 type planningSampler struct{}
@@ -467,7 +543,7 @@ func (s *GateTestSuite) TestManualOnlyCheckpointNewAutomatedEvidenceRequiresQA()
 
 func (s *GateTestSuite) TestManualOnlyCheckpointRefreshRequiresPlanningOrQA() {
 	for _, phase := range []domain.Phase{"implementing", "review", "pr", "blocked"} {
-		s.proofScenario(string(phase), func(s *GateTestSuite) {
+		s.proofScenarioParallel(string(phase), func(s *GateTestSuite) {
 			baseline := s.manualOnlySetup()
 			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
 			s.Require().NoError(err)
@@ -487,7 +563,7 @@ func (s *GateTestSuite) TestManualOnlyCheckpointRefreshRequiresPlanningOrQA() {
 
 func (s *GateTestSuite) TestManualOnlyCheckpointKeepsCleanHeadAndAncestryGuards() {
 	for _, invalid := range []string{"dirty tree", "not HEAD", "unrelated head"} {
-		s.proofScenario(invalid, func(s *GateTestSuite) {
+		s.proofScenarioParallel(invalid, func(s *GateTestSuite) {
 			baseline := s.manualOnlySetup()
 			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
 			s.Require().NoError(err)
@@ -516,7 +592,7 @@ func (s *GateTestSuite) TestManualOnlyCheckpointKeepsCleanHeadAndAncestryGuards(
 
 func (s *GateTestSuite) TestManualOnlyCheckpointCannotLoseObligationsOrBecomeAPendingWaiver() {
 	for _, change := range []string{"criterion", "summary", "happy", "adversarial", "inputs", "pending", "owned files"} {
-		s.proofScenario(change, func(s *GateTestSuite) {
+		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			baseline := s.manualOnlySetup()
 			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
 			s.Require().NoError(err)
@@ -660,6 +736,56 @@ func (s *GateTestSuite) TestManualPolicyRefreshArchivesBothPoliciesAndEnablesNat
 	s.True(s.runGate(head).Passed())
 	_, err = s.uc.RefreshManualPolicy(s.Ctx, d)
 	s.Require().ErrorIs(err, gate.ErrRefused)
+}
+
+func (s *GateTestSuite) TestMixedManualScopeCorrection_PerTestOwnershipAllowsSiblingEditRejectsOwnedEdit() {
+	s.mixedProofSetup()
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(`{
+		"files": [],
+		"supplementary_files": [],
+		"tests": [
+			{"file": "tests/add_test.stub", "name": "TestAdd"},
+			{"file": "tests/add_test.stub", "name": "TestAddRejectsNegative"}
+		],
+		"supplementary_tests": [
+			{"file": "tests/old_test.stub", "name": "TestOld"},
+			{"file": "tests/old_test.stub", "name": "TestOld2"}
+		]
+	}`), 0o600))
+	s.commitQA(qaTestsAdded+"acme.add TestSibling pass\n", nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+
+	// Builder edits an independent sibling test in the shared per-test file.
+	impl := implFiles()
+	impl[addTestFile] = qaTestsAdded + "acme.add TestSibling pass\nacme.add TestBuilderAdded pass\n"
+	head := s.commit("builder adds sibling test", impl)
+
+	store := repository.NewAsk(s.DB)
+	s.uc = usecase.NewGate(usecase.GateData{OwnerAsks: store, Guard: usecase.NewAsk(usecase.AskData{}), Registry: s.registry,
+		Runs: s.runs, Verdicts: s.verdicts, Checker: gate.New(gate.Data{Detect: s.stub.Detect, Timeout: gateTimeout}), Now: s.Clock.Now})
+	ask, err := store.Create(s.Ctx, repository.CreateAskData{IssueKey: gateKey, Question: "Scope?", Now: s.Clock.Now()})
+	s.Require().NoError(err)
+	s.Require().NoError(store.Answer(s.Ctx, ask.ID, domain.AskAnswer{Text: "Keep original scope.", By: domain.AnsweredBySlack}, s.Clock.Now()))
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "issue.md"), []byte("Original scope.\n"), 0o600))
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "scope-proposal.md"), []byte("# Scope\n"), 0o600))
+	patch := `{"changes":[{"criterion_id":"AC2","field":"manual","before":"Owner checks the actual pictures","after":"Owner checks the requested pictures"}]}`
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "scope-corrections.json"), []byte(patch), 0o600))
+
+	d := usecase.ManualPolicyRefreshData{Key: gateKey, Repo: gateRepo, SHA: head, Reason: "Clarify manual scope", OwnerAsk: ask.ID,
+		QAProposal: "run/scope-proposal.md", Corrections: "run/scope-corrections.json"}
+	preview, err := s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().NoError(err)
+	s.Len(preview.Receipt, 64)
+
+	// Editing the QA-owned test in the shared file must be refused.
+	tampered := s.commit("tamper owned test", map[string]string{
+		addTestFile: "acme.add TestAdd pass\nacme.add TestAddRejectsNegative needs:src/add.txt\nacme.add TestSibling pass\n",
+	})
+	d.SHA = tampered
+	_, err = s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().ErrorIs(err, gate.ErrRefused)
+	s.Contains(err.Error(), "TestAdd")
 }
 
 func (s *GateTestSuite) TestMixedManualScopeCorrectionNativePreviewPreservesProof() {
@@ -821,7 +947,7 @@ func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeUsesSelectedRunner()
 			{name: "Go", language: profile.LanguageGo},
 			{name: "Python", language: profile.LanguagePython},
 		} {
-			s.proofScenario(fmt.Sprintf("%s/%s", harness, runner.name), func(s *GateTestSuite) {
+			s.proofScenarioParallel(fmt.Sprintf("%s/%s", harness, runner.name), func(s *GateTestSuite) {
 				if runner.name == "Vitest dir override" { s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"dir": runner.folder} }
 				head, ask := s.scopeRunnerSetup(runner.language, runner.folder)
 				before, err := s.runs.Repos(s.Ctx, gateKey)
@@ -876,7 +1002,7 @@ func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeUsesSelectedRunner()
 func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeRejectsInvalidRunnerEvidence() {
 	for _, harness := range []string{"claude", "opencode"} {
 		for _, invalid := range []string{"malformed name", "Go grammar", "retained file", "missing working evidence", "missing index evidence", "changed evidence", "missing profile", "mixed folders", "missing source"} {
-			s.proofScenario(fmt.Sprintf("%s/%s", harness, invalid), func(s *GateTestSuite) {
+			s.proofScenarioParallel(fmt.Sprintf("%s/%s", harness, invalid), func(s *GateTestSuite) {
 				head, ask := s.scopeRunnerSetup(profile.LanguageNode, "web")
 				criteriaPath := filepath.Join(engine.RunFolder(s.base), "criteria.json")
 				criteria, err := engine.LoadCriteria(criteriaPath)
@@ -925,7 +1051,7 @@ func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeRejectsInvalidRunner
 func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeRejectsStaleRunnerSource() {
 	for _, harness := range []string{"claude", "opencode"} {
 		for _, changed := range []string{"issue", "proposal", "corrections", "HEAD", "working evidence"} {
-			s.proofScenario(fmt.Sprintf("%s/%s", harness, changed), func(s *GateTestSuite) {
+			s.proofScenarioParallel(fmt.Sprintf("%s/%s", harness, changed), func(s *GateTestSuite) {
 				head, ask := s.scopeRunnerSetup(profile.LanguageNode, "web")
 				call, stop := s.scopeNativeClient()
 				defer stop()
@@ -964,7 +1090,7 @@ func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeRejectsStaleRunnerSo
 
 func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeApplyKeepsAutomatedProofAndPendingClass() {
 	for _, harness := range []string{"claude", "opencode"} {
-		s.proofScenario(harness, func(s *GateTestSuite) {
+		s.proofScenarioParallel(harness, func(s *GateTestSuite) {
 			head, ask := s.scopeCorrectionSetup(true)
 			call, stop := s.scopeNativeClient()
 			defer stop()
@@ -1020,7 +1146,7 @@ func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeApplyKeepsAutomatedP
 
 func (s *GateTestSuite) TestMixedManualScopeCorrectionNativePreservesUnrelatedProductWIP() {
 	for _, harness := range []string{"claude", "opencode"} {
-		s.proofScenario(harness, func(s *GateTestSuite) {
+		s.proofScenarioParallel(harness, func(s *GateTestSuite) {
 			head, ask := s.scopeCorrectionSetup(true)
 			s.False(s.runGate(head).Passed(), "the original integration remains pending")
 			before, err := s.runs.Repos(s.Ctx, gateKey)
@@ -1112,7 +1238,7 @@ func (s *GateTestSuite) TestMixedManualScopeCorrectionNativePreservesUnrelatedPr
 func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeRejectsProtectedEvidenceChanges() {
 	for _, harness := range []string{"claude", "opencode"} {
 		for _, changed := range []string{"unstaged red", "unstaged retained", "staged red", "staged retained", "assume unchanged", "skip worktree", "symlink file", "symlink directory", "deleted working", "deleted index", "index symlink mode", "working executable mode", "new registered input", "committed evidence"} {
-			s.proofScenario(fmt.Sprintf("%s/%s", harness, changed), func(s *GateTestSuite) {
+			s.proofScenarioParallel(fmt.Sprintf("%s/%s", harness, changed), func(s *GateTestSuite) {
 				head, ask := s.scopeCorrectionSetup(true)
 				call, stop := s.scopeNativeClient()
 				defer stop()
@@ -1273,7 +1399,7 @@ func (s *GateTestSuite) TestNativePRRevalidatesExistingGateWithItsTestProfile() 
 			"remote SHA", "latest FAIL", "missing verdict", "dropped ID", "swapped ID", "swapped file", "swapped class", "ownership",
 			"manual summary", "manual case", "reproofs", "pending integration", "malformed Node", "wrong Node grammar",
 			"unrelated retained file", "mixed selected folders", "missing profile", "invalid dir", "Go rejects Node", "Python rejects Node"} {
-			s.proofScenario(fmt.Sprintf("%s_%s", harness, strings.ReplaceAll(change, " ", "_")), func(s *GateTestSuite) {
+			s.proofScenarioParallel(fmt.Sprintf("%s_%s", harness, strings.ReplaceAll(change, " ", "_")), func(s *GateTestSuite) {
 				folder, language := "web", profile.LanguageNode
 				if change == "node root" { folder = "" }
 				if change == "go root" || change == "Go rejects Node" { folder, language = "", profile.LanguageGo }
@@ -1479,7 +1605,7 @@ func (s *GateTestSuite) TestNativePRRevalidatesExistingGateWithItsTestProfile() 
 
 func (s *GateTestSuite) TestMixedManualScopeCorrectionRefusesMissingAuthorityAndUnsafeEdits() {
 	for _, invalid := range []string{"reason alone", "open source", "cancelled source", "other issue", "missing source", "empty proposal", "outside proposal", "criterion text", "inputs", "case kind", "case missing", "pending removal", "wrong before"} {
-		s.proofScenario(invalid, func(s *GateTestSuite) {
+		s.proofScenarioParallel(invalid, func(s *GateTestSuite) {
 			head, ask := s.scopeCorrectionSetup(true)
 			call, stop := s.scopeNativeClient()
 			defer stop()
@@ -1534,7 +1660,7 @@ func (s *GateTestSuite) TestMixedManualScopeCorrectionRefusesMissingAuthorityAnd
 
 func (s *GateTestSuite) TestMixedManualScopeCorrectionRefusesStaleSourceProofAndEvidence() {
 	for _, changed := range []string{"owner source", "thread", "proposal", "patch", "issue", "criteria", "proof", "HEAD", "ownership", "working evidence"} {
-		s.proofScenario(changed, func(s *GateTestSuite) {
+		s.proofScenarioParallel(changed, func(s *GateTestSuite) {
 			head, ask := s.scopeCorrectionSetup(true)
 			d := usecase.ManualPolicyRefreshData{Key: gateKey, Repo: gateRepo, SHA: head, Reason: "Explicit original-scope adjudication", OwnerAsk: ask.ID,
 				QAProposal: "run/scope-proposal.md", Corrections: "run/scope-corrections.json"}
@@ -1747,7 +1873,7 @@ func (s *GateTestSuite) TestManualPolicyRefreshSerializesConcurrentReceipts() {
 
 func (s *GateTestSuite) TestManualPolicyRefreshRefusesUnsafeTransitionsAndStaleReceipts() {
 	for _, change := range []string{"old automated", "old pending", "no proof", "current automated", "current pending", "owned files", "supplementary files", "dropped id", "inputs downgrade", "edge downgrade", "negative downgrade", "empty reason", "wrong run", "wrong repo", "wrong head", "dirty checkout", "stale criteria", "stale checkpoint", "stale head", "stale reason", "unrelated head"} {
-		s.proofScenario(change, func(s *GateTestSuite) {
+		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			_, head := s.manualPolicySetup()
 			d := usecase.ManualPolicyRefreshData{Key: gateKey, Repo: gateRepo, SHA: head, Reason: "Owner changed the review delivery policy"}
 			preview, err := s.uc.RefreshManualPolicy(s.Ctx, d)
@@ -1803,7 +1929,7 @@ func (s *GateTestSuite) TestManualPolicyRefreshRefusesUnsafeTransitionsAndStaleR
 
 func (s *GateTestSuite) TestManualOnlyCheckpointCannotReplaceStoredAutomatedOrPendingProofs() {
 	for _, previous := range []string{"red", "retained", "pending"} {
-		s.proofScenario(previous, func(s *GateTestSuite) {
+		s.proofScenarioParallel(previous, func(s *GateTestSuite) {
 			baseline := s.manualOnlySetup()
 			old := domain.RedBase{Repo: gateRepo, BaseSHA: baseline, TestsSHA: baseline}
 			switch previous {
@@ -1862,7 +1988,7 @@ func (s *GateTestSuite) TestManualOnlyCheckpointCLIClaimsNoAutomatedRedProof() {
 
 func (s *GateTestSuite) TestManualOnlyCheckpointIsNotAZeroTestCatchAll() {
 	for _, invalid := range []string{"pending", "retained", "missing red file", "missing human cases", "supplementary files"} {
-		s.proofScenario(invalid, func(s *GateTestSuite) {
+		s.proofScenarioParallel(invalid, func(s *GateTestSuite) {
 			baseline := s.manualOnlySetup()
 			var c engine.Criteria
 			s.Require().NoError(json.Unmarshal([]byte(manualOnlyCriteria), &c))
@@ -1915,6 +2041,19 @@ func (s *GateTestSuite) proofScenario(name string, run func(*GateTestSuite)) {
 	})
 }
 
+func (s *GateTestSuite) proofScenarioParallel(name string, run func(*GateTestSuite)) {
+	s.T().Run(name, func(t *testing.T) {
+		if os.Getenv("GOFLAGS") == "" && os.Getenv("PYTEST_ADDOPTS") == "" && os.Getenv("NODE_OPTIONS") == "" {
+			t.Parallel()
+		}
+		child := new(GateTestSuite)
+		child.SetT(t)
+		child.SetupTest()
+		defer child.TearDownTest()
+		run(child)
+	})
+}
+
 func (s *GateTestSuite) TestProofClassesKeepNewRedRetainedGreenAndManualSeparate() {
 	s.mixedProofSetup()
 	s.commitQA(qaTestsAdded, nil)
@@ -1939,7 +2078,7 @@ func (s *GateTestSuite) TestProofClassesKeepNewRedRetainedGreenAndManualSeparate
 
 func (s *GateTestSuite) TestProofClassesPendingCannotBeDroppedOrDowngraded() {
 	for _, change := range []string{"drop", "manual", "retained", "inputs"} {
-		s.proofScenario(change, func(s *GateTestSuite) {
+		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			s.mixedProofSetup()
 			s.commitQA(qaTestsAdded, nil)
 			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
@@ -2199,6 +2338,8 @@ func (s *GateTestSuite) TestProofClassesCLISeparatesRedRetainedManualAndPending(
 }
 
 func (s *GateTestSuite) TestGate_MutationGetsTheCompareCommitAndTheTestRunTime() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
+	s.uc = s.newGate(gateTimeout)
 	head := s.provenRed(nil)
 
 	s.runGate(head)
@@ -2376,9 +2517,15 @@ func (s *GateTestSuite) TestGate_NoChangedCoverableLineIsNotApplicable() {
 }
 
 func (s *GateTestSuite) TestGate_MutationScoreBelowFloorFails() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
+	s.uc = s.newGate(gateTimeout)
 	head := s.provenRed(map[string]string{".stub/mutation.json": `{"killed":1,"survived":9}`})
 
-	s.requireOnlyFailing(s.runGate(head), gate.CheckMutation, "10.0%")
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	s.Equal(domain.CheckDiagnostic, checkOf(verdict, gate.CheckMutation).Status)
+	s.Contains(checkOf(verdict, gate.CheckMutation).Detail, "10.0%")
 }
 
 func (s *GateTestSuite) useManualQARepo() {
@@ -2387,13 +2534,16 @@ func (s *GateTestSuite) useManualQARepo() {
 }
 
 func (s *GateTestSuite) TestGate_ManualQARepoSkipsMutation() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
 	s.useManualQARepo()
 	head := s.provenRed(map[string]string{".stub/mutation.json": `{"killed":1,"survived":9}`})
 
 	verdict := s.runGate(head)
 
 	s.True(verdict.Passed(), "%+v", verdict.Checks)
-	s.Equal(domain.CheckNotApplicable, checkOf(verdict, gate.CheckMutation).Status)
+	mut := checkOf(verdict, gate.CheckMutation)
+	s.Equal(domain.CheckNotApplicable, mut.Status)
+	s.Equal("skipped: the owner tests this repo by hand", mut.Detail)
 	s.Empty(s.stub.MutationFiles())
 }
 
@@ -2418,7 +2568,7 @@ func (s *GateTestSuite) TestGate_ManualQARepoWithADiffCoverageOverrideKeepsThePr
 
 // a repo whose code is in one subfolder: every test run and the changed files are in that folder
 func (s *GateTestSuite) TestGate_RunsInTheTestDirOfTheRepo() {
-	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"dir": "svc"}
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"dir": "svc", "critical_modules": "*"}
 	s.uc = s.newGate(gateTimeout)
 	s.git(s.checkout, "checkout", "--quiet", "main")
 	s.mainSHA = s.commit("move the code to svc", map[string]string{
@@ -2453,7 +2603,45 @@ func (s *GateTestSuite) TestGate_RunsInTheTestDirOfTheRepo() {
 	s.Contains(checkOf(verdict, gate.CheckTestCount).Detail, "5 tests on the head, 3 on main")
 }
 
+func (s *GateTestSuite) TestGate_SubfolderRepoMatchesRepoRelativeCriticalModules() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"dir": "svc", "critical_modules": "svc/src"}
+	s.uc = s.newGate(gateTimeout)
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	s.mainSHA = s.commit("move the code to svc", map[string]string{
+		oldTestFile: "", "src/core.txt": "",
+		"svc/" + oldTestFile: "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n",
+		"svc/src/core.txt":   "core\n",
+	})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "-B", "kim/acm-11", "main")
+	qaFile := "svc/" + addTestFile
+	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
+		{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
+			{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: qaFile, JUnitName: testAdd},
+			{ID: "T2", Level: engine.LevelUnit, Kind: engine.KindNegative, File: qaFile, JUnitName: testAddNeg},
+		}},
+	}})
+	s.writeQATests(qaFile)
+	s.qaSHA = s.commit("qa tests", map[string]string{qaFile: qaTestsAdded})
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	impl := map[string]string{}
+	for rel, content := range implFiles() {
+		impl["svc/"+rel] = content
+	}
+	head := s.commit("implementation", impl)
+
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	mut := checkOf(verdict, gate.CheckMutation)
+	s.Equal(domain.CheckDiagnostic, mut.Status, mut.Detail)
+	s.Equal([][]string{{"src/add.txt"}}, s.stub.MutationFiles())
+}
+
 func (s *GateTestSuite) TestGate_NothingMutableIsNotApplicable() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
+	s.uc = s.newGate(gateTimeout)
 	files := implFiles()
 	delete(files, ".stub/mutation.json")
 	s.commitQA(qaTestsAdded, nil)
@@ -2464,16 +2652,52 @@ func (s *GateTestSuite) TestGate_NothingMutableIsNotApplicable() {
 	verdict := s.runGate(head)
 
 	s.True(verdict.Passed(), "%+v", verdict.Checks)
-	s.Equal(domain.CheckNotApplicable, checkOf(verdict, gate.CheckMutation).Status)
+	mut := checkOf(verdict, gate.CheckMutation)
+	s.Equal(domain.CheckNotApplicable, mut.Status)
+	s.Equal("no mutable code in the changed files", mut.Detail)
+	s.Len(s.stub.MutationFiles(), 1)
+}
+
+func (s *GateTestSuite) TestRed_RefusesUnextractableOrAmbiguousOwnedTest() {
+	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
+		{ID: "AC1", Text: "adds two numbers", HasInputs: false, Tests: []engine.TestRef{
+			{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
+		}},
+	}})
+	body, err := json.Marshal(engine.QATests{
+		Files: []string{},
+		Tests: []engine.QATest{{File: addTestFile, Name: "TestAdd"}},
+	})
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), body, 0o644))
+	// Ambiguous duplicate TestAdd in addTestFile matches TestMatchesJUnit but fails ExtractTest.
+	sha := s.commit("ambiguous owned test", map[string]string{
+		addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAdd needs:src/other.txt\n",
+	})
+
+	_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, sha)
+
+	s.Require().ErrorIs(err, gate.ErrRefused)
+	s.Contains(err.Error(), "ambiguous")
+	repos, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Empty(repos)
 }
 
 func (s *GateTestSuite) TestMutation_TimeboxHitFails() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
+	s.uc = s.newGate(gateTimeout)
 	head := s.provenRed(map[string]string{".stub/mutation-timeout": "x\n"})
 
-	s.requireOnlyFailing(s.runGate(head), gate.CheckMutation, "mutation timed out")
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	s.Equal(domain.CheckDiagnostic, checkOf(verdict, gate.CheckMutation).Status)
+	s.Contains(checkOf(verdict, gate.CheckMutation).Detail, "mutation timed out")
 }
 
 func (s *GateTestSuite) TestGate_MutationHasItsOwnTimeBoxAfterTheGateTimeBox() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
 	head := s.provenRed(map[string]string{".stub/mutation-slow": "x\n"})
 	s.uc = s.newGate(time.Second)
 
@@ -2483,6 +2707,8 @@ func (s *GateTestSuite) TestGate_MutationHasItsOwnTimeBoxAfterTheGateTimeBox() {
 }
 
 func (s *GateTestSuite) TestGate_TestCountRunsBeforeMutation() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
+	s.uc = s.newGate(gateTimeout)
 	head := s.provenRed(nil)
 
 	s.runGate(head)
@@ -2516,7 +2742,7 @@ func (s *GateTestSuite) TestGate_TestCountTimeBoxHitCouldNotRun() {
 			s.Contains(c.Detail, "time box")
 			continue
 		}
-		s.Contains([]domain.CheckStatus{domain.CheckPass, domain.CheckNotApplicable}, c.Status, "%s: %s", c.Name, c.Detail)
+		s.Contains([]domain.CheckStatus{domain.CheckPass, domain.CheckNotApplicable, domain.CheckDiagnostic}, c.Status, "%s: %s", c.Name, c.Detail)
 	}
 }
 
@@ -2597,6 +2823,8 @@ func (s *GateTestSuite) TestGate_ProductNotInTheRegistryIsAClearError() {
 }
 
 func (s *GateTestSuite) TestGate_ToolUnavailableCouldNotRun() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
+	s.uc = s.newGate(gateTimeout)
 	head := s.provenRed(map[string]string{".stub/probe-fails": "x\n"})
 
 	verdict := s.runGate(head)
@@ -2610,6 +2838,7 @@ func (s *GateTestSuite) TestGate_ToolUnavailableCouldNotRun() {
 }
 
 func (s *GateTestSuite) TestGate_TimeBoxFailsAndRemovesWorktrees() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
 	head := s.provenRed(map[string]string{".stub/sleep": "x\n"})
 	s.uc = s.newGate(time.Second)
 
@@ -2623,6 +2852,7 @@ func (s *GateTestSuite) TestGate_TimeBoxFailsAndRemovesWorktrees() {
 }
 
 func (s *GateTestSuite) TestGate_ManualQARepoTimeBoxLeavesMutationNotApplicable() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
 	s.useManualQARepo()
 	head := s.provenRed(map[string]string{".stub/sleep": "x\n"})
 	s.uc = s.newGate(time.Second)
@@ -2630,7 +2860,9 @@ func (s *GateTestSuite) TestGate_ManualQARepoTimeBoxLeavesMutationNotApplicable(
 	verdict := s.runGate(head)
 
 	s.False(verdict.Passed())
-	s.Equal(domain.CheckNotApplicable, checkOf(verdict, gate.CheckMutation).Status)
+	mut := checkOf(verdict, gate.CheckMutation)
+	s.Equal(domain.CheckNotApplicable, mut.Status)
+	s.Equal("skipped: the owner tests this repo by hand", mut.Detail)
 	s.Equal(domain.CheckFail, checkOf(verdict, gate.CheckTestCount).Status)
 }
 
@@ -3517,7 +3749,11 @@ func (s *GateTestSuite) TestRed_ReProofDroppingAStoredQAFileIsRefused() {
 }
 
 func (s *GateTestSuite) fixtureSetup(change string) usecase.FixtureAcceptanceData {
-	for _, name := range []string{"GOFLAGS", "PYTEST_ADDOPTS", "NODE_OPTIONS"} { s.T().Setenv(name, "") }
+	for _, name := range []string{"GOFLAGS", "PYTEST_ADDOPTS", "NODE_OPTIONS"} {
+		if os.Getenv(name) != "" {
+			s.T().Setenv(name, "")
+		}
+	}
 	s.git(s.checkout, "checkout", "--quiet", "main")
 	baseline := map[string]string{
 		".stub/coverage.xml": "<coverage/>",
@@ -3546,6 +3782,8 @@ func (s *GateTestSuite) fixtureSetup(change string) usecase.FixtureAcceptanceDat
 	case "claimed product": headFiles["src/core.txt"] = "changed product\n"; qa.SupplementaryFiles = append(qa.SupplementaryFiles, "src/core.txt")
 	case "unowned helper": qa.SupplementaryFiles = qa.SupplementaryFiles[:1]
 	case "protected red": qa.Files = []string{oldTestFile}; qa.SupplementaryFiles = []string{"tests/fixture.json"}
+	case "per-test proof": qa.Tests = []engine.QATest{{File: oldTestFile, Name: "TestOld"}}; qa.SupplementaryFiles = []string{"tests/fixture.json"}
+	case "per-test supplementary": qa.SupplementaryTests = []engine.QATest{{File: oldTestFile, Name: "TestOld"}}; qa.SupplementaryFiles = []string{"tests/fixture.json"}
 	case "retained substitution": c.Criteria[0].Tests[0].Proof = "retained"
 	case "pending": c.Criteria[0].Pending = "Required integration"
 	}
@@ -3602,7 +3840,7 @@ func (s *GateTestSuite) nativeFixtureAudits(d usecase.FixtureAcceptanceData, har
 
 func (s *GateTestSuite) TestFixtureAcceptanceUsesTwoNativeAuditorsAndKeepsTheWholeGate() {
 	for _, harness := range []string{"opencode", "claude", "claude-background"} {
-		s.proofScenario(harness, func(s *GateTestSuite) {
+		s.proofScenarioParallel(harness, func(s *GateTestSuite) {
 			d := s.fixtureSetup("")
 			s.nativeFixtureAudits(d, harness, "")
 			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, d.SHA)
@@ -3635,8 +3873,12 @@ func (s *GateTestSuite) TestFixtureAcceptanceUsesTwoNativeAuditorsAndKeepsTheWho
 }
 
 func (s *GateTestSuite) TestFixtureAcceptanceRefusesEveryTrustBoundaryChange() {
-	for _, change := range []string{"missing baseline", "wrong baseline", "dirty tree", "product change", "claimed product", "unowned helper", "protected red", "retained substitution", "pending", "removed test", "renamed test", "duplicate testcase", "skipped test", "skip marker", "head fails", "baseline fails", "missing audit", "caller roles only", "stale audit", "missing assertions", "missing expectations", "missing later assertions", "negative audit", "custom command", "inherited filter", "old proof"} {
-		s.proofScenario(change, func(s *GateTestSuite) {
+	for _, change := range []string{"missing baseline", "wrong baseline", "dirty tree", "product change", "claimed product", "unowned helper", "protected red", "per-test proof", "per-test supplementary", "retained substitution", "pending", "removed test", "renamed test", "duplicate testcase", "skipped test", "skip marker", "head fails", "baseline fails", "missing audit", "caller roles only", "stale audit", "missing assertions", "missing expectations", "missing later assertions", "negative audit", "custom command", "inherited filter", "old proof"} {
+		scenario := s.proofScenarioParallel
+		if change == "inherited filter" {
+			scenario = s.proofScenario
+		}
+		scenario(change, func(s *GateTestSuite) {
 			d := s.fixtureSetup(change)
 			s.nativeFixtureAudits(d, "opencode", change)
 			switch change {
@@ -3662,7 +3904,7 @@ func (s *GateTestSuite) TestFixtureAcceptanceRefusesEveryTrustBoundaryChange() {
 
 func (s *GateTestSuite) TestFixtureCheckpointRefusesPostAcceptanceChanges() {
 	for _, change := range []string{"head", "criteria", "ownership", "report", "native completion", "native revision", "suite evidence", "proof identity"} {
-		s.proofScenario(change, func(s *GateTestSuite) {
+		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			d := s.fixtureSetup("")
 			fx := s.nativeFixtureAudits(d, "opencode", "")
 			proof, err := s.uc.AcceptFixture(s.Ctx, d)
@@ -3691,7 +3933,11 @@ func (l *fixtureAcceptanceLane) Enter(context.Context, domain.IssueKey) (func(),
 }
 
 func (s *GateTestSuite) qaDirectoryFixture(change string) (usecase.FixtureAcceptanceData, map[string]string) {
-	for _, name := range []string{"GOFLAGS", "PYTEST_ADDOPTS", "NODE_OPTIONS"} { s.T().Setenv(name, "") }
+	for _, name := range []string{"GOFLAGS", "PYTEST_ADDOPTS", "NODE_OPTIONS"} {
+		if os.Getenv(name) != "" {
+			s.T().Setenv(name, "")
+		}
+	}
 	const testFile = "web/tests/layout_test.stub"
 	helpers := []string{"web/src/qa/first/fake-client.ts", "web/src/qa/second/actions.ts", "web/src/qa/third/runtime.ts"}
 	if change != "" && change != "absent before" { helpers[0] = change }
@@ -3725,7 +3971,7 @@ func (s *GateTestSuite) qaDirectoryFixture(change string) (usecase.FixtureAccept
 
 func (s *GateTestSuite) TestFixtureAcceptanceMigratesExistingSourceQADirectoriesFromPlanning() {
 	for _, harness := range []string{"opencode", "claude-background"} {
-		s.proofScenario(harness, func(s *GateTestSuite) {
+		s.proofScenarioParallel(harness, func(s *GateTestSuite) {
 			d, files := s.qaDirectoryFixture("")
 			run, err := s.runs.FindByKey(s.Ctx, gateKey)
 			s.Require().NoError(err)
@@ -3802,7 +4048,7 @@ func (s *GateTestSuite) TestFixtureAcceptanceMigratesExistingSourceQADirectories
 
 func (s *GateTestSuite) TestFixtureQADirectorySupportKeepsProductConfigAndExistingFileGuards() {
 	for _, change := range []string{"web/src/components/runtime.ts", "web/src/qa-tools/runtime.ts", "web/qa/runtime.ts", "web/src/qa/first/package.json", "web/src/qa/first/vite.config.ts", "absent before"} {
-		s.proofScenario(change, func(s *GateTestSuite) {
+		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			d, files := s.qaDirectoryFixture(change)
 			d.SHA = s.commit("attempted fixture maintenance", files)
 			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
@@ -3887,7 +4133,7 @@ func (s *GateTestSuite) replacementFixtureAudits(d usecase.FixtureAcceptanceData
 
 func (s *GateTestSuite) TestFixtureReplacementCLIArchivesRejectedHistoryAndRequiresFreshGateAndReview() {
 	for _, harness := range []string{"opencode", "claude", "claude-background"} {
-		s.proofScenario(harness, func(s *GateTestSuite) {
+		s.proofScenarioParallel(harness, func(s *GateTestSuite) {
 			d, fx, predecessor := s.rejectedFixture(harness)
 			originalArchive, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "fixture-acceptance", gateRepo, fmt.Sprintf("%s.json", predecessor.Receipt)))
 			s.Require().NoError(err)
@@ -3998,7 +4244,7 @@ func (s *GateTestSuite) TestFixtureReplacementCLIArchivesRejectedHistoryAndRequi
 
 func (s *GateTestSuite) TestFixtureReplacementRefusesInvalidPredecessorsAndRejections() {
 	for _, change := range []string{"stale receipt", "equivalence report", "changed review", "unfinished reviewer", "wrong coordinator", "missing acceptance archive", "changed suite", "dirty tree", "product route", "unpassed gate", "ordinary proof", "paused run"} {
-		s.proofScenario(change, func(s *GateTestSuite) {
+		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			d, fx, checkpoint := s.rejectedFixture("opencode")
 			req := usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:checkpoint.Receipt, Review:"reviewer-rejected.md"}
 			switch change {
@@ -4063,7 +4309,7 @@ func (s *GateTestSuite) TestFixtureReplacementPreparationRecoversAfterBranchCrea
 
 func (s *GateTestSuite) TestFixtureReplacementPreparationRejectsChangedReservedInputs() {
 	for _, change := range []string{"archive", "metadata", "rejected ref", "baseline", "dirty checkout", "stale generation"} {
-		s.proofScenario(change, func(s *GateTestSuite) {
+		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			d, _, checkpoint := s.rejectedFixture("opencode")
 			generation, err := s.uc.ReplaceFixture(s.Ctx, usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:checkpoint.Receipt, Review:"reviewer-rejected.md"})
 			s.Require().NoError(err)
@@ -4090,7 +4336,7 @@ func (s *GateTestSuite) TestFixtureReplacementPreparationRejectsChangedReservedI
 
 func (s *GateTestSuite) TestFixtureReplacementAcceptanceRejectsStaleAuditsAndChangedContracts() {
 	for _, change := range []string{"wrong generation", "missing generation", "wrong baseline", "stale audits", "changed reviewer", "changed criteria", "changed ownership", "product change", "changed testcase", "dirty checkout"} {
-		s.proofScenario(change, func(s *GateTestSuite) {
+		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			d, fx, checkpoint := s.rejectedFixture("opencode")
 			generation, err := s.uc.ReplaceFixture(s.Ctx, usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:checkpoint.Receipt, Review:"reviewer-rejected.md"})
 			s.Require().NoError(err)
@@ -4125,7 +4371,7 @@ func (s *GateTestSuite) TestFixtureReplacementAcceptanceRejectsStaleAuditsAndCha
 
 func (s *GateTestSuite) TestFixtureReplacementKeepsEveryRejectedGenerationInItsSuccessorHistory() {
 	for _, change := range []string{"ancestor archive", "ancestor ref"} {
-		s.proofScenario(change, func(s *GateTestSuite) {
+		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			d, fx, original := s.rejectedFixture("opencode")
 			first, err := s.uc.ReplaceFixture(s.Ctx, usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:original.Receipt, Review:"reviewer-rejected.md"})
 			s.Require().NoError(err)
@@ -4443,7 +4689,7 @@ exec %q "$@"
 
 func (s *GateTestSuite) TestFixtureFinalizationCompletesAdmittedNextStepPauseAndHousekeeping() {
 	for _, harness := range []string{"opencode","claude"} {
-		s.proofScenario(harness,func(s *GateTestSuite) {
+		s.proofScenarioParallel(harness,func(s *GateTestSuite) {
 			d,fx,checkpoint := s.rejectedFixture(harness)
 			generation,err := s.uc.ReplaceFixture(s.Ctx,usecase.ReplaceFixtureData{Key:gateKey,Repo:gateRepo,Receipt:checkpoint.Receipt,Review:"reviewer-rejected.md"})
 			s.Require().NoError(err)
@@ -4498,7 +4744,7 @@ func (s *GateTestSuite) TestFixtureFinalizationCompletesAdmittedNextStepPauseAnd
 
 func (s *GateTestSuite) TestFixtureFinalizationRefusesProtectedAndStaleExecution() {
 	for _,change:=range []string{"phase","session","coordinator","ended","critical","owner","lane","cancelled","criteria","audit","generation race","unadmitted step"} {
-		s.proofScenario(change,func(s *GateTestSuite) {
+		s.proofScenarioParallel(change,func(s *GateTestSuite) {
 			d,fx,checkpoint:=s.rejectedFixture("opencode")
 			generation,err:=s.uc.ReplaceFixture(s.Ctx,usecase.ReplaceFixtureData{Key:gateKey,Repo:gateRepo,Receipt:checkpoint.Receipt,Review:"reviewer-rejected.md"})
 			s.Require().NoError(err)
@@ -4551,7 +4797,7 @@ func (s *GateTestSuite) TestFixtureFinalizationRefusesProtectedAndStaleExecution
 
 func (s *GateTestSuite) TestFixtureFinalizationRetryPreservesAnIdenticalUnselectedArchive() {
 	for _,change:=range []string{"identical","corrupted"} {
-		s.proofScenario(change,func(s *GateTestSuite) {
+		s.proofScenarioParallel(change,func(s *GateTestSuite) {
 			d,fx,checkpoint:=s.rejectedFixture("opencode")
 			generation,err:=s.uc.ReplaceFixture(s.Ctx,usecase.ReplaceFixtureData{Key:gateKey,Repo:gateRepo,Receipt:checkpoint.Receipt,Review:"reviewer-rejected.md"})
 			s.Require().NoError(err)
@@ -4624,7 +4870,7 @@ func (s *GateTestSuite) admittedFixtureGenerationForGate(harness string) fixture
 
 func (s *GateTestSuite) TestFixtureGenerationGateCompletesAdmittedNextStepPauseAndHousekeeping() {
 	for _,harness:=range []string{"opencode","claude"} {
-		s.proofScenario(harness,func(s *GateTestSuite) {
+		s.proofScenarioParallel(harness,func(s *GateTestSuite) {
 			f:=s.admittedFixtureGenerationForGate(harness)
 			_,err:=s.runs.Create(s.Ctx,domain.Run{IssueKey:"ACM-1",Product:gateProduct,ChannelID:"C1",RequestTS:"2.1",ThreadTS:"2.1",Phase:"implementing"},s.Clock.Now())
 			s.Require().NoError(err)
@@ -4669,7 +4915,7 @@ func (s *GateTestSuite) TestFixtureGenerationGateCompletesAdmittedNextStepPauseA
 func (s *GateTestSuite) TestFixtureGenerationGateRefusesProtectedStaleAndRacingCompletion() {
 	for _,harness:=range []string{"opencode","claude"} {
 		for _,change:=range []string{"phase","session","coordinator","ended","critical","parked","owner","lane","cancelled","criteria","audit","generation race","unadmitted step"} {
-			s.proofScenario(fmt.Sprintf("%s/%s",harness,change),func(s *GateTestSuite) {
+			s.proofScenarioParallel(fmt.Sprintf("%s/%s",harness,change),func(s *GateTestSuite) {
 				f:=s.admittedFixtureGenerationForGate(harness)
 				handler:=socket.QALane(f.watch,f.steps,s.runs,f.guard,s.Clock.Now,socket.NewGateHandler(s.uc))
 				if change=="unadmitted step" { handler=socket.NewGateHandler(s.uc) }

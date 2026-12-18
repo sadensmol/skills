@@ -80,17 +80,31 @@ func CheckWork(ctx context.Context, d WorkData) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		qaFiles := append(qa.Files, qa.SupplementaryFiles...)
+		wholeFiles := append(slices.Clone(qa.Files), qa.SupplementaryFiles...)
+		allOwned := qa.AllOwnedFiles()
 		for _, f := range changed {
-			owned := slices.ContainsFunc(qaFiles, func(q string) bool { return SameFile(q, f) })
-			if d.Role == RoleBuilder && owned {
-				problems = append(problems, fmt.Sprintf("QA test file edited: %s", f))
+			if d.Role == RoleBuilder {
+				if slices.ContainsFunc(wholeFiles, func(q string) bool { return SameFile(q, f) }) {
+					problems = append(problems, fmt.Sprintf("QA test file edited: %s", f))
+					continue
+				}
+				if ownedTests := qa.TestsForFile(f); len(ownedTests) > 0 {
+					problems = append(problems, builderPerTestProblems(ctx, d.Repo, d.SHA, f, ownedTests)...)
+				}
+				continue
 			}
-			if d.Role == RoleQA && !owned {
+			if !slices.ContainsFunc(allOwned, func(q string) bool { return SameFile(q, f) }) {
 				problems = append(problems, fmt.Sprintf("QA file is not listed in run/qa-tests.json: %s", f))
+				continue
+			}
+			if len(qa.TestsForFile(f)) > 0 {
+				if _, statErr := os.Stat(filepath.Join(d.Repo, filepath.FromSlash(f))); errors.Is(statErr, os.ErrNotExist) {
+					problems = append(problems, fmt.Sprintf("cannot read QA test file %s: %v", f, statErr))
+				}
 			}
 		}
 		if d.Role == RoleQA {
+			problems = append(problems, ValidateQATestsExist(d.Repo, qa)...)
 			forbidden = OutsideZones(changed, d.Zones)
 		}
 	case RoleReader:
@@ -102,4 +116,30 @@ func CheckWork(ctx context.Context, d WorkData) ([]string, error) {
 		problems = append(problems, fmt.Sprintf("file changed outside the write zone: %s", f))
 	}
 	return problems, nil
+}
+
+func builderPerTestProblems(ctx context.Context, repo, sha, file string, ownedTests []QATest) []string {
+	var problems []string
+	baseBody, baseErr := gitOutput(ctx, repo, "show", fmt.Sprintf("%s:%s", sha, file))
+	curBytes, curErr := os.ReadFile(filepath.Join(repo, filepath.FromSlash(file)))
+	curBody := string(curBytes)
+	for _, qt := range ownedTests {
+		if baseErr != nil || curErr != nil {
+			problems = append(problems, fmt.Sprintf("QA test edited: %s in %s", qt.Name, file))
+			continue
+		}
+		before, errBefore := ExtractTest(file, baseBody, qt.Name)
+		after, errAfter := ExtractTest(file, curBody, qt.Name)
+		if errBefore != nil || errAfter != nil || before != after {
+			problems = append(problems, fmt.Sprintf("QA test edited: %s in %s", qt.Name, file))
+		}
+	}
+	if baseErr == nil && curErr == nil {
+		beforeEnv, errBefore := FileEnvelope(file, baseBody)
+		afterEnv, errAfter := FileEnvelope(file, curBody)
+		if errBefore != nil || errAfter != nil || beforeEnv != afterEnv {
+			problems = append(problems, fmt.Sprintf("QA shared test file envelope edited: %s", file))
+		}
+	}
+	return problems
 }

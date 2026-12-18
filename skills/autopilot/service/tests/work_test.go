@@ -796,3 +796,104 @@ func (s *WorkTestSuite) TestCLI_CriteriaCheckMissingQATestsFileIsAnError() {
 	s.Equal(1, code)
 	s.Contains(errOut, "qa-tests.json")
 }
+
+func (s *WorkTestSuite) TestMergeHandoffPreservesIncomingGranularityAndBlocksProofEscalation() {
+	s.write(filepath.Join(s.repo, "src/shared_test.go"), "package src\n\nimport \"testing\"\n\nfunc TestBranch(t *testing.T) {}\n")
+	s.git("add", ".")
+	s.git("commit", "-m", "branch shared test")
+	branchBase := s.git("rev-parse", "HEAD")
+
+	s.git("checkout", "-b", "incoming")
+	s.write(filepath.Join(s.repo, "src/shared_test.go"), "package src\n\nimport \"testing\"\n\nfunc TestBranch(t *testing.T) {}\nfunc TestIncoming(t *testing.T) {}\n")
+	s.write(filepath.Join(s.repo, "src/new_whole_test.go"), "package src\n\nimport \"testing\"\n\nfunc TestWhole(t *testing.T) {}\n")
+	s.git("add", ".")
+	s.git("commit", "-m", "incoming adds per-test and whole-file qa")
+	incoming := s.git("rev-parse", "HEAD")
+	s.git("update-ref", "refs/remotes/origin/main", incoming)
+
+	s.git("checkout", "main")
+	s.git("reset", "--hard", branchBase)
+	s.write(filepath.Join(s.repo, "src/shared_test.go"), "package src\n\nimport \"testing\"\n\nfunc TestBranch(t *testing.T) { t.Log(\"branch\") }\n")
+	s.git("add", ".")
+	s.git("commit", "-m", "branch edits shared")
+	s.head = s.git("rev-parse", "HEAD")
+
+	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":[],"tests":[{"file":"src/shared_test.go","name":"TestBranch"}]}`)
+	incomingManifest := filepath.Join(s.base, "incoming-qa.json")
+	s.write(incomingManifest, `{"files":["src/new_whole_test.go"],"tests":[{"file":"src/shared_test.go","name":"TestIncoming"}]}`)
+
+	cmd := exec.Command("git", "-C", s.repo, "merge", "--no-commit", "--no-ff", "origin/main")
+	out, err := cmd.CombinedOutput()
+	s.Require().Error(err, string(out))
+
+	code, stdout, errOut := s.cli("work", "merge", "--repo", s.repo, "--base", s.base, "--sha", s.head, "--incoming", "origin/main", "--incoming-sha", incoming, "--incoming-qa-tests", incomingManifest)
+	s.Require().Equal(0, code, errOut)
+	token := strings.TrimPrefix(strings.TrimSpace(stdout), "work baseline ")
+
+	// Resolve shared_test.go cleanly for QA checks.
+	s.write(filepath.Join(s.repo, "src/shared_test.go"), "package src\n\nimport \"testing\"\n\nfunc TestBranch(t *testing.T) { t.Log(\"branch\") }\nfunc TestIncoming(t *testing.T) {}\n")
+
+	// 1. Downgrading incoming whole file to a single supplementary_tests entry must fail.
+	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{
+		"files": [],
+		"tests": [{"file":"src/shared_test.go","name":"TestBranch"}],
+		"supplementary_tests": [
+			{"file":"src/shared_test.go","name":"TestIncoming"},
+			{"file":"src/new_whole_test.go","name":"TestWhole"}
+		]
+	}`)
+	code, _, errOut = s.checkMergeQA(token, "src/**")
+	s.Equal(1, code)
+	s.Contains(errOut, "incoming QA ownership is missing: src/new_whole_test.go")
+
+	// 2. Putting new incoming per-test entry into proof qa.Tests instead of supplementary_tests must fail.
+	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{
+		"files": [],
+		"supplementary_files": ["src/new_whole_test.go"],
+		"tests": [
+			{"file":"src/shared_test.go","name":"TestBranch"},
+			{"file":"src/shared_test.go","name":"TestIncoming"}
+		]
+	}`)
+	code, _, errOut = s.checkMergeQA(token, "src/**")
+	s.Equal(1, code)
+	s.Contains(errOut, "new incoming QA test must be supplementary: TestIncoming in src/shared_test.go")
+
+	// 3. Dropping incoming per-test entry in an already-owned file must fail.
+	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{
+		"files": [],
+		"supplementary_files": ["src/new_whole_test.go"],
+		"tests": [{"file":"src/shared_test.go","name":"TestBranch"}]
+	}`)
+	code, _, errOut = s.checkMergeQA(token, "src/**")
+	s.Equal(1, code)
+	s.Contains(errOut, "incoming QA test ownership is missing: TestIncoming in src/shared_test.go")
+
+	// 4. Registering new incoming whole file in supplementary_files and new incoming test in supplementary_tests passes.
+	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{
+		"files": [],
+		"supplementary_files": ["src/new_whole_test.go"],
+		"tests": [{"file":"src/shared_test.go","name":"TestBranch"}],
+		"supplementary_tests": [{"file":"src/shared_test.go","name":"TestIncoming"}]
+	}`)
+	code, _, errOut = s.checkMergeQA(token, "src/**")
+	s.Equal(0, code, errOut)
+}
+
+func (s *WorkTestSuite) TestQACheckValidatesOwnedTestsOnUnchangedFiles() {
+	s.write(filepath.Join(s.repo, "src/existing_test.go"), "package src\n\nimport \"testing\"\n\nfunc TestExisting(t *testing.T) {}\n")
+	s.git("add", ".")
+	s.git("commit", "-m", "existing test file")
+	s.head = s.git("rev-parse", "HEAD")
+
+	// Register a nonexistent owned test in the unchanged repo file (metadata-only QA edit).
+	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{
+		"files": [],
+		"supplementary_tests": [{"file":"src/existing_test.go","name":"TestMissing"}]
+	}`)
+
+	code, _, errOut := s.check("qa", "--zone", "src/**")
+
+	s.Equal(1, code)
+	s.Contains(errOut, "TestMissing")
+}

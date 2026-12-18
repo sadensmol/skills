@@ -622,14 +622,17 @@ func (s *PRTestTestSuite) testMain(t *usecase.PRTest, registry config.Registry) 
 	return started
 }
 
-// eventuallyTestCard waits for the card of the default branch test in its thread.
+// eventuallyTestCard waits for the card of the default branch test in its thread and its persisted slot record.
 func (s *PRTestTestSuite) eventuallyTestCard() SlackPost {
 	var card SlackPost
 	s.Require().Eventually(func() bool {
 		for _, p := range s.slack.Posts() {
 			if p.ThreadTS == mainThreadTS && strings.Contains(p.Blocks, `"action_id":"`+slackpost.StopMainTestAction+`"`) {
-				card = p
-				return true
+				slot, held, err := testslot.New(s.slots).Current()
+				if err == nil && held && slot.CardTS == p.TS {
+					card = p
+					return true
+				}
 			}
 		}
 		return false
@@ -814,6 +817,7 @@ func (s *PRTestTestSuite) TestReplaceClick_StopsTheDefaultBranchTestAndStartsThe
 	tester := s.newTester(registry)
 	s.testMain(tester, registry)
 	card := s.eventuallyTestCard()
+	tester.Wait()
 
 	s.Require().NoError(tester.ReplaceClick(s.Ctx, controllerslack.TestClick{IssueKey: string(statusRunKey), PRURL: prURL, ChannelID: statusChannelID}))
 

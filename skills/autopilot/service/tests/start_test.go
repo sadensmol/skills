@@ -213,12 +213,61 @@ func (s *StartRunTestSuite) git(dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+type startRepoSeed struct {
+	origin   string
+	checkout string
+}
+
+var startSeed *startRepoSeed
+
+func (s *StartRunTestSuite) gitSeed(dir string, args ...string) {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.com",
+		"GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.com")
+	out, err := cmd.CombinedOutput()
+	s.Require().NoError(err, string(out))
+}
+
+func (s *StartRunTestSuite) SetupSuite() {
+	root := s.T().TempDir()
+	origin := filepath.Join(root, "origin.git")
+	checkout := filepath.Join(root, "checkout")
+	s.Require().NoError(os.MkdirAll(origin, 0o755))
+	s.gitSeed(origin, "init", "--bare", "-b", "main")
+	s.Require().NoError(os.MkdirAll(checkout, 0o755))
+	s.gitSeed(checkout, "init", "-b", "main")
+	s.gitSeed(checkout, "remote", "add", "origin", origin)
+	s.Require().NoError(os.WriteFile(filepath.Join(checkout, "f.txt"), []byte("1"), 0o644))
+	s.gitSeed(checkout, "add", ".")
+	s.gitSeed(checkout, "commit", "-m", "first")
+	s.gitSeed(checkout, "push", "origin", "main")
+	s.Require().NoError(os.WriteFile(filepath.Join(checkout, "local.txt"), []byte("2"), 0o644))
+	s.gitSeed(checkout, "add", ".")
+	s.gitSeed(checkout, "commit", "-m", "local only")
+	startSeed = &startRepoSeed{origin: origin, checkout: checkout}
+}
+
+func (s *StartRunTestSuite) TearDownSuite() {
+	startSeed = nil
+}
+
 // makeRepo creates <root>/<name> cloned from a local bare origin that holds one commit on main.
 func (s *StartRunTestSuite) makeRepo(name string) {
 	origin := filepath.Join(s.T().TempDir(), name+".git")
+	checkout := filepath.Join(s.root, name)
+	if startSeed != nil {
+		s.Require().NoError(os.CopyFS(origin, os.DirFS(startSeed.origin)))
+		s.Require().NoError(os.CopyFS(checkout, os.DirFS(startSeed.checkout)))
+		cfgPath := filepath.Join(checkout, ".git", "config")
+		raw, err := os.ReadFile(cfgPath)
+		s.Require().NoError(err)
+		s.Require().NoError(os.WriteFile(cfgPath, []byte(strings.ReplaceAll(string(raw), startSeed.origin, origin)), 0o644))
+		s.origins[name] = origin
+		return
+	}
 	s.Require().NoError(os.MkdirAll(origin, 0o755))
 	s.git(origin, "init", "--bare", "-b", "main")
-	checkout := filepath.Join(s.root, name)
 	s.Require().NoError(os.MkdirAll(checkout, 0o755))
 	s.git(checkout, "init", "-b", "main")
 	s.git(checkout, "remote", "add", "origin", origin)
@@ -252,6 +301,9 @@ func (s *StartRunTestSuite) SetupTest() {
 	s.T().Setenv("FAKE_AGTERM_DIR", s.fake)
 	s.T().Setenv("AGTERM_SESSION_ID", "outer")
 	s.T().Setenv("AGTERM_SOCKET", "/wrong/socket")
+	for _, key := range []string{"AUTOPILOT_HARNESS", "AUTOPILOT_CALLER_SESSION", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID"} {
+		s.T().Setenv(key, "")
+	}
 	s.slack = NewFakeSlack(s.T())
 	s.linear = NewFakeLinear(s.T())
 	s.linear.On("IssueByKey", func(map[string]any) LinearReply {

@@ -43,11 +43,15 @@ func goProfile() Profile {
 		probes: []probe{
 			{tool: fmt.Sprintf("gotestsum %s", gotestsumVersion), command: fmt.Sprintf("%s --version", gotestsum)},
 			{tool: fmt.Sprintf("gocover-cobertura %s", gocoverCoberturaVersion), command: fmt.Sprintf("%s -h", gocoverCobertura)},
+		},
+		mutationProbes: []probe{
 			{tool: fmt.Sprintf("gremlins %s", gremlinsVersion), command: fmt.Sprintf("%s --version", gremlins)},
 		},
 		// -coverpkg lets tests in another package, such as an integration tests folder, count for the code they run;
-		// -count=1 keeps the gate's second run, which looks for flaky tests, from reading the test cache
-		test:          fmt.Sprintf("%s --format testname --junitfile {junit} -- -count=1 -coverpkg=./... -coverprofile={coverage} ./...", gotestsum),
+		// -count=1 keeps the gate's second run, which looks for flaky tests, from reading the test cache;
+		// -timeout=0 leaves the deadline to the gate time box rather than Go's hardcoded 10m default.
+		test:          fmt.Sprintf("%s --format testname --junitfile {junit} -- -count=1 -timeout=0 -coverpkg=./... -coverprofile={coverage} ./...", gotestsum),
+		count:         fmt.Sprintf("%s --format testname --junitfile {junit} -- -count=1 -timeout=0 ./...", gotestsum),
 		rawCoverage:   "cover.out",
 		convert:       fmt.Sprintf("%s < {coverage} > {coverage_report}", gocoverCobertura),
 		mutateCommand: goMutateCommand,

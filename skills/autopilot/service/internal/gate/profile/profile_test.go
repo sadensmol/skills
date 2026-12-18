@@ -251,7 +251,7 @@ func TestDetect_Overrides(t *testing.T) {
 		"mutation_timeout_minutes": "5",
 	})
 	require.NoError(t, err)
-	assert.Equal(t, profile.Floors{DiffCoverageMin: 90, MutationMin: 72.5, MutationTimeout: 5 * time.Minute}, p.Floors)
+	assert.Equal(t, profile.Floors{DiffCoverageMin: 80, MutationMin: 72.5, MutationTimeout: 5 * time.Minute}, p.Floors)
 }
 
 func TestDetect_BadOverride(t *testing.T) {
@@ -479,7 +479,7 @@ func TestProbe(t *testing.T) {
 func TestProbe_FailingToolMeansCouldNotRun(t *testing.T) {
 	repo := repoWith(t, "go.mod")
 	fakePath(t, map[string]string{
-		"go":  `case "$*" in *gremlins*) echo "download failed" >&2; exit 1;; esac`,
+		"go":  `case "$*" in *gotestsum*) echo "download failed" >&2; exit 1;; esac`,
 		"uvx": "exit 0",
 	})
 	p, err := profile.Detect(repo, nil)
@@ -488,7 +488,64 @@ func TestProbe_FailingToolMeansCouldNotRun(t *testing.T) {
 	err = p.Probe(context.Background(), dirs(t, repo))
 
 	require.ErrorIs(t, err, profile.ErrCouldNotRun)
+	assert.Contains(t, err.Error(), "gotestsum")
+}
+
+func TestMutation_ProbesOnlyInsideMutationNotInProbe(t *testing.T) {
+	repo := repoWith(t, "go.mod", "calc.go")
+	fakePath(t, map[string]string{
+		"go":  `case "$*" in *gremlins*) echo "missing gremlins" >&2; exit 1;; esac`,
+		"uvx": "exit 0",
+	})
+	p, err := profile.Detect(repo, map[string]string{"critical_modules": "*"})
+	require.NoError(t, err)
+
+	// Probe succeeds even when critical_modules is configured and gremlins is missing.
+	require.NoError(t, p.Probe(context.Background(), dirs(t, repo)))
+
+	// Mutation probes gremlins lazily and returns ErrCouldNotRun (which mutationCheck turns into non-blocking diagnostic).
+	_, err = p.Mutation(context.Background(), dirs(t, repo), []string{"calc.go"})
+	require.ErrorIs(t, err, profile.ErrCouldNotRun)
 	assert.Contains(t, err.Error(), "gremlins")
+}
+
+func TestNode_StabilityTestsStandardPathsAndFallback(t *testing.T) {
+	const fakeNodeScript = `printf '%s\n' "$@"
+for a in "$@"; do
+	case "$a" in --test-reporter-destination=*.xml) printf '<testsuites/>' > "${a#*=}";; esac
+done`
+
+	t.Run("includes standard node --test file conventions", func(t *testing.T) {
+		files := []string{"src/a.test.js", "test/b.js", "tests/c.mjs", "src/__tests__/d.cjs", "test-e.js", "src/f_test.js", "src/g-test.js"}
+		repo := repoWith(t, append([]string{"package.json"}, files...)...)
+		fakePath(t, map[string]string{"npm": "exit 0", "node": fakeNodeScript})
+		p, err := profile.Detect(repo, nil)
+		require.NoError(t, err)
+		d := dirs(t, repo)
+
+		_, err = p.StabilityTests(context.Background(), d, files)
+		require.NoError(t, err)
+		body, err := os.ReadFile(filepath.Join(d.Out, "test.log"))
+		require.NoError(t, err)
+		for _, f := range files {
+			assert.Contains(t, string(body), f+"\n")
+		}
+	})
+
+	t.Run("unrecognized file mixed with test file falls back to full suite", func(t *testing.T) {
+		repo := repoWith(t, "package.json", "src/a.test.js", "src/custom_runner.js")
+		fakePath(t, map[string]string{"npm": "exit 0", "node": fakeNodeScript})
+		p, err := profile.Detect(repo, nil)
+		require.NoError(t, err)
+		d := dirs(t, repo)
+
+		_, err = p.StabilityTests(context.Background(), d, []string{"src/a.test.js", "src/custom_runner.js"})
+		require.NoError(t, err)
+		body, err := os.ReadFile(filepath.Join(d.Out, "test.log"))
+		require.NoError(t, err)
+		assert.NotContains(t, string(body), "src/a.test.js\n")
+		assert.NotContains(t, string(body), "src/custom_runner.js\n")
+	})
 }
 
 func TestDiffCoverage(t *testing.T) {

@@ -31,7 +31,7 @@ func diffCoverageCheck(ctx context.Context, det Detected, dirs profile.Dirs, cov
 		return stepResult(ctx, CheckDiffCoverage, err)
 	}
 	total, covered := dc.Lines+extra, dc.Lines-dc.Missing
-	floor := det.Floors.DiffCoverageMin
+	floor := min(det.Floors.DiffCoverageMin, profile.MaxDiffCoverageMin)
 	if total == 0 {
 		return domain.CheckResult{Name: CheckDiffCoverage, Status: domain.CheckNotApplicable, Detail: "no changed code line"}
 	}

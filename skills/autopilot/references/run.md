@@ -242,9 +242,9 @@ Skills to load (add `sadensmol-programming-<lang>` for each language of the repo
 
 | Subagent | Skills |
 |---|---|
-| builder | `sadensmol-plan`, `sadensmol-programming`, `-db` / `-api` / `-patterns` when the change needs them, `sadensmol-git` (safety only) |
-| qa | `sadensmol-programming` (*Testing*) |
-| reviewer | `sadensmol-programming` |
+| builder | `sadensmol-plan`, `sadensmol-programming`, `sadensmol-tests`, `-db` / `-api` / `-patterns` when the change needs them, `sadensmol-git` (safety only) |
+| qa | `sadensmol-tests`, `sadensmol-programming` |
+| reviewer | `sadensmol-programming`, `sadensmol-tests` |
 
 Every subagent writes its full report to the report file and ends with a message of at most
 10 lines: the status, the verdict when it gives one, and the report path.
@@ -263,12 +263,14 @@ autopilot work check --repo <base>/<repo> --base <base> --sha <noted HEAD> --rol
 autopilot work check --repo <base>/<repo> --base <base> --sha <noted HEAD> --role reader   # plan and review
 ```
 
-It must print `work ok`. It refuses a commit by a subagent, a QA-owned file that the builder
-changed, and a file outside QA's zone. QA must register every changed repo file in
-`qa-tests.json`: `files` for red-proof inputs, `supplementary_files` for separate later
-regression tests and helpers (`testing.md` → *QA ownership*). Both lists block builder
-edits; only `files` enters a red proof. On a failure, continue the same subagent with
-the printed lines, in the same mission, then check again.
+It must print `work ok`. It refuses a commit by a subagent, a whole-file QA asset or QA-owned
+test that the builder changed, and a file outside QA's zone. QA must cover every changed repo
+file in `qa-tests.json`: `tests` (preferred, per-test in feature test files) or `files` for
+red-proof inputs, and `supplementary_tests` or `supplementary_files` for later regression tests,
+retained tests, and helpers (`testing.md` → *QA ownership*). Owned files and owned tests block
+builder edits while allowing builder edits to unrelated tests in shared feature test files; only
+`files` and the files of `tests` enter a red proof. On a failure, continue the same subagent
+with the printed lines, in the same mission, then check again.
 
 - **A report that lacks a part** → ask the same subagent for that part only. Never run a
   mission again for a missing section.
@@ -290,8 +292,9 @@ Only this parent session runs the handoff command and keeps its token, never a s
    exactly as Git generated them, including conflict markers and clean imports. Neither
    subagent stages. This also supports an existing merge with product resolutions already
    in working files, provided protected content and the index still match Git's merge.
-2. Independently check the incoming work's QA manifest for this repo, including both
-   lists, helpers, fixtures and regression files. Do not use the builder's report as its
+2. Independently check the incoming work's QA manifest for this repo, including all four
+   ownership lists (`files`, `supplementary_files`, `tests`, `supplementary_tests`), helpers,
+   fixtures and regression files. Do not use the builder's report as its
    ownership source. Give that manifest path directly to the handoff command below.
    **Start no QA mission before the parent captures the receipt**, including a
    manifest-only mission: an early QA product edit could become part of the builder baseline.
@@ -318,8 +321,9 @@ Only this parent session runs the handoff command and keeps its token, never a s
 4. Only now continue QA with a `verify` mission, the checked incoming ownership source
    and that token. QA registers all incoming-owned files and helpers in the current
    manifest, then resolves protected conflicts and corrects fixtures in its write zone.
-   New imports go under `supplementary_files`; existing entries keep their list. QA keeps
-   all assertions and both ownership lists. It never reads or changes baseline receipts
+   New whole-file imports go under `supplementary_files` and new per-test imports go under
+   `supplementary_tests`; existing entries keep their list. QA keeps all assertions and all
+   four ownership lists. It never reads or changes baseline receipts
    or their private key.
    After the mission, check against the post-builder baseline, not the old commit alone:
 
@@ -392,7 +396,8 @@ After gate PASS, continue at *Review* below with the same reviewer. All ordinary
    (`testing.md` → *Red proof*). Classify new red refs, real retained refs, human cases and
    required pending integrations explicitly (`testing.md` → *Proof classes*). Planning
    validation accepts pending integrations so available implementation work can proceed.
-   When all criteria are manual and both QA file lists are empty, skip the tests commit.
+   When all criteria are manual and all four QA ownership lists (`files`,
+   `supplementary_files`, `tests`, `supplementary_tests`) are empty, skip the tests commit.
    Run `autopilot red` at the current clean HEAD for a manual-only acceptance checkpoint.
    Keep every human obligation; no automated red proof exists on that path.
    A separate QA-only upstream fixture-maintenance run may instead use `testing.md` → *Explicit fixture-migration acceptance*.
@@ -480,6 +485,8 @@ For each changed repo (commits ahead of `origin/<default_branch>`):
    - **Manual checks** — one `- [ ]` line per manual criterion, or `none`.
    - **Red re-proofs** — every `re-proof` line of the gate output, with the QA test files
      it changed, or `none`.
+   - **Deleted tests** — every removed test and its reason from `<base>/run/deleted-tests.json`,
+     or `none`.
    - **Follow-ups** — the reviewer's P2 findings, or `none`.
    - **Other PRs of this run** — add the links when the run has more than one PR.
 4. `gh pr create --base <default_branch> --head <issue branch> --title "<KEY>: <issue title>" --body-file <base>/run/pr-<repo>.md`.

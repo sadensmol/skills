@@ -20,3 +20,4 @@
 - Every OpenCode subagent runs on its parent session's provider, with that provider's model for its role; never fall back to another provider.
 - Keep Autopilot gates fast through native parallel tests and scoped repeat checks; measure live wall time without weakening proof, coverage, or admission.
 - Run work on the Google provider through the Antigravity CLI (`agy`) by default; keep OpenCode's Google provider in place, but never as the default.
+- Follow `sadensmol-tests` in the Autopilot gate and agents: allow lower test counts with named deletions while blocking new skips, cap diff-coverage at 80% (50% for manual-QA), report mutation as a non-blocking diagnostic on configured critical modules, and track QA ownership per test inside feature test files.

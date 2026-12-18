@@ -108,8 +108,9 @@ func (c junitCase) classify(p IProfile) outcome {
 
 // junitResults are the outcomes of one test run by test id.
 type junitResults struct {
-	counts map[string]int
-	byID map[string]outcome
+	counts       map[string]int
+	activeCounts map[string]int
+	byID         map[string]outcome
 	// ids keeps the report order, for stable reasons.
 	ids []string
 	ran int
@@ -126,7 +127,7 @@ func newJUnitResults(cases []junitCase, p IProfile, repoDir string) junitResults
 			own[k] = o
 		}
 	}
-	r := junitResults{byID: map[string]outcome{}, counts: map[string]int{}}
+	r := junitResults{byID: map[string]outcome{}, counts: map[string]int{}, activeCounts: map[string]int{}}
 	for _, c := range cases {
 		id := p.TestID(repoDir, c.JUnitCase)
 		r.counts[id]++
@@ -145,6 +146,7 @@ func newJUnitResults(cases []junitCase, p IProfile, repoDir string) junitResults
 		}
 		if o != outcomeSkipped {
 			r.ran++
+			r.activeCounts[id]++
 		}
 	}
 	return r

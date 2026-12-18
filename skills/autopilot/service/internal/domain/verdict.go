@@ -8,6 +8,7 @@ const (
 	CheckPass          CheckStatus = "pass"
 	CheckFail          CheckStatus = "fail"
 	CheckNotApplicable CheckStatus = "n/a"
+	CheckDiagnostic    CheckStatus = "diagnostic"
 	CheckCouldNotRun   CheckStatus = "could-not-run"
 )
 
@@ -29,10 +30,10 @@ type Verdict struct {
 	CreatedAt   time.Time
 }
 
-// Passed is true when the verdict has checks and every one passed or had nothing to measure.
+// Passed is true when the verdict has checks and every one passed, had nothing to measure, or was diagnostic.
 func (v Verdict) Passed() bool {
 	for _, c := range v.Checks {
-		if c.Status != CheckPass && c.Status != CheckNotApplicable {
+		if c.Status != CheckPass && c.Status != CheckNotApplicable && c.Status != CheckDiagnostic {
 			return false
 		}
 	}
