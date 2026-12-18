@@ -83,13 +83,13 @@ type ResourceWatch struct {
 	calm int
 	// lane serializes every decision about the QA lane and guards grants and meters
 	lane sync.Mutex
-	// grants are the runs the lane woke for their QA step, with the time; their memory counts until they start it
-	grants map[domain.IssueKey]time.Time
+	// grants are the runs the lane woke for their QA step, with the time and phase; their memory counts until they start it or leave that phase
+	grants map[domain.IssueKey]laneGrant
 	meters map[meterKey]*meter
 }
 
 func NewResourceWatch(d ResourceWatchData) *ResourceWatch {
-	return &ResourceWatch{d: d, grants: map[domain.IssueKey]time.Time{}, meters: map[meterKey]*meter{}}
+	return &ResourceWatch{d: d, grants: map[domain.IssueKey]laneGrant{}, meters: map[meterKey]*meter{}}
 }
 
 func (w *ResourceWatch) MovePlanning(ctx context.Context, key domain.IssueKey) error {

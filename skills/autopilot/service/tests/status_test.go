@@ -3,7 +3,9 @@ package tests
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -16,9 +18,11 @@ import (
 	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/git"
 	"github.com/sadensmol/autopilot/internal/linear"
 	"github.com/sadensmol/autopilot/internal/repository"
 	"github.com/sadensmol/autopilot/internal/slackpost"
+	"github.com/sadensmol/autopilot/internal/transcript"
 	"github.com/sadensmol/autopilot/internal/usecase"
 )
 
@@ -448,4 +452,234 @@ func (s *StatusTestSuite) TestFailedStuckPostLeavesTheBlockRetryable() {
 	s.Equal(domain.Phase("blocked"), s.phase())
 	s.Equal([]string{"st-Blocked"}, s.stateChanges())
 	s.Len(s.texts(), 1)
+}
+
+type fakeControlRoom struct {
+	sent []controlNotice
+	err  error
+}
+
+type controlNotice struct {
+	project string
+	line    string
+}
+
+func (f *fakeControlRoom) Send(_ context.Context, project, line string) error {
+	f.sent = append(f.sent, controlNotice{project: project, line: line})
+	return f.err
+}
+
+func (s *StatusTestSuite) runGit(dir string, args ...string) string {
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Test",
+		"GIT_AUTHOR_EMAIL=test@example.com",
+		"GIT_COMMITTER_NAME=Test",
+		"GIT_COMMITTER_EMAIL=test@example.com",
+	)
+	out, err := cmd.CombinedOutput()
+	s.Require().NoError(err, "git %v: %s", args, string(out))
+	return strings.TrimSpace(string(out))
+}
+
+func (s *StatusTestSuite) initCatchUpRepo(base, repoName string, originMoved bool) string {
+	origin := filepath.Join(s.T().TempDir(), repoName+".git")
+	s.Require().NoError(os.MkdirAll(origin, 0o755))
+	s.runGit(origin, "init", "--bare", "-b", "main")
+
+	seed := filepath.Join(s.T().TempDir(), "seed")
+	s.Require().NoError(os.MkdirAll(seed, 0o755))
+	s.runGit(seed, "init", "-b", "main")
+	s.runGit(seed, "remote", "add", "origin", origin)
+	s.Require().NoError(os.WriteFile(filepath.Join(seed, "a.txt"), []byte("base\n"), 0o644))
+	s.runGit(seed, "add", "a.txt")
+	s.runGit(seed, "commit", "-m", "base")
+	s.runGit(seed, "push", "-u", "origin", "main")
+
+	worktree := filepath.Join(base, repoName)
+	s.runGit(s.T().TempDir(), "clone", "-b", "main", origin, worktree)
+	s.runGit(worktree, "checkout", "-b", "feat/acm-9")
+	s.Require().NoError(os.WriteFile(filepath.Join(worktree, "feat.txt"), []byte("feature\n"), 0o644))
+	s.runGit(worktree, "add", "feat.txt")
+	s.runGit(worktree, "commit", "-m", "feature")
+	headSHA := s.runGit(worktree, "rev-parse", "HEAD")
+
+	if originMoved {
+		s.Require().NoError(os.WriteFile(filepath.Join(seed, "main.txt"), []byte("upstream\n"), 0o644))
+		s.runGit(seed, "add", "main.txt")
+		s.runGit(seed, "commit", "-m", "upstream main")
+		s.runGit(seed, "push", "origin", "main")
+		s.runGit(worktree, "fetch", "origin", "main")
+	}
+	return headSHA
+}
+
+// fails when a verified catch-up merge after passing review still consumes the review loop cap, or when an unverified or up-to-date branch skips it.
+func (s *StatusTestSuite) TestCatchUpMergeAfterPassingReviewDoesNotCountAsReviewLoop() {
+	const repoName = "acme-api"
+
+	cases := []struct {
+		name        string
+		key         domain.IssueKey
+		originMoved bool
+		reviewPass  bool
+		wantPhase   domain.Phase
+		wantLoops   int
+	}{
+		{
+			name:        "verified PASS and behind origin/main skips review loop even at cap",
+			key:         "ACM-91",
+			originMoved: true,
+			reviewPass:  true,
+			wantPhase:   "implementing",
+			wantLoops:   1,
+		},
+		{
+			name:        "failed review while behind origin/main still counts and blocks",
+			key:         "ACM-92",
+			originMoved: true,
+			reviewPass:  false,
+			wantPhase:   "blocked",
+			wantLoops:   2,
+		},
+		{
+			name:        "verified PASS already up to date with origin/main still counts and blocks",
+			key:         "ACM-93",
+			originMoved: false,
+			reviewPass:  true,
+			wantPhase:   "blocked",
+			wantLoops:   2,
+		},
+	}
+
+	verdicts := repository.NewVerdict(s.DB)
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			base := s.T().TempDir()
+			_, err := s.runs.Create(s.Ctx, domain.Run{
+				IssueKey: tc.key, Product: "widgets", ChannelID: statusChannelID,
+				RequestTS: fmt.Sprintf("1700003000.%s", tc.key), ThreadTS: statusThreadTS, Phase: "implementing",
+			}, s.Clock.Now())
+			s.Require().NoError(err)
+			s.Require().NoError(s.runs.SetSession(s.Ctx, tc.key, "sess-catchup", base, s.Clock.Now()))
+
+			headSHA := s.initCatchUpRepo(base, repoName, tc.originMoved)
+			s.Require().NoError(verdicts.Save(s.Ctx, domain.Verdict{
+				IssueKey: tc.key,
+				Repo:     repoName,
+				SHA:      headSHA,
+				Checks:   []domain.CheckResult{{Name: "test", Status: domain.CheckPass}},
+			}, s.Clock.Now()))
+
+			runDir := filepath.Join(base, "run")
+			s.Require().NoError(os.MkdirAll(runDir, 0o755))
+			reportPath := filepath.Join(runDir, "reviewer-1.md")
+			s.Require().NoError(os.WriteFile(reportPath, []byte("### Status\ndone\n"), 0o644))
+
+			reviewCheck := func(_ context.Context, d transcript.ReviewData) (domain.NativeAudit, error) {
+				if tc.reviewPass && d.Verdict == "PASS" && d.Repo == repoName && d.SHA == headSHA && d.Report == reportPath {
+					return domain.NativeAudit{Report: d.Report}, nil
+				}
+				return domain.NativeAudit{}, errors.New("review did not pass")
+			}
+
+			uc := usecase.NewStatus(usecase.StatusData{
+				Registry: testRegistry(),
+				LoopCap:  1,
+				Linear:   linear.NewClient(s.linear.URL(), "k", nil),
+				Slack:    slackpost.NewPoster(s.slack.API()),
+				Runs:     s.runs,
+				Asks:     s.asks,
+				Guard:    s.newAsk(),
+				Waker:    s.newWaker(),
+				Verdicts: verdicts,
+				Review:   reviewCheck,
+				Git:      git.New(),
+				Now:      s.Clock.Now,
+			})
+
+			// first review loop reaches cap=1
+			s.Require().NoError(uc.Move(s.Ctx, tc.key, "review"))
+			_, err = s.runs.IncLoop(s.Ctx, tc.key, domain.LoopReview, s.Clock.Now())
+			s.Require().NoError(err)
+
+			s.Require().NoError(uc.Move(s.Ctx, tc.key, "implementing"))
+
+			run, err := s.runs.FindByKey(s.Ctx, tc.key)
+			s.Require().NoError(err)
+			s.Equal(tc.wantPhase, run.Phase)
+			loops, err := s.runs.Loops(s.Ctx, tc.key)
+			s.Require().NoError(err)
+			s.Equal(tc.wantLoops, loops[domain.LoopReview])
+		})
+	}
+}
+
+// fails when blocking a run at loop_cap does not enqueue a control-room fault or undoes the block on control-room failure.
+func (s *StatusTestSuite) TestLoopCapBlockEnqueuesControlRoomFault() {
+	s.Run("enqueues fault with loop details and proof path", func() {
+		control := &fakeControlRoom{}
+		uc := usecase.NewStatus(usecase.StatusData{
+			Registry: testRegistry(),
+			LoopCap:  1,
+			Linear:   linear.NewClient(s.linear.URL(), "k", nil),
+			Slack:    slackpost.NewPoster(s.slack.API()),
+			Runs:     s.runs,
+			Asks:     s.asks,
+			Guard:    s.newAsk(),
+			Waker:    s.newWaker(),
+			Control:  control,
+			Now:      s.Clock.Now,
+		})
+
+		s.move(uc, "qa")
+		s.move(uc, "implementing")
+		s.move(uc, "qa")
+		s.move(uc, "implementing")
+
+		s.Equal(domain.Phase("blocked"), s.phase())
+		s.Require().Len(control.sent, 1)
+		s.Equal("widgets", control.sent[0].project)
+		runDir := filepath.Join(s.base, "run")
+		want := fmt.Sprintf(
+			"autopilot fault %s: gate loop ran 2 times (cap 1) on qa -> implementing and blocked the run; proof: %s; fix: inspect the run log and reports under %s, fix the root cause (service, skill, or run), and run autopilot resume %s (or cancel if unrecoverable)",
+			statusRunKey, runDir, runDir, statusRunKey,
+		)
+		s.Equal(want, control.sent[0].line)
+	})
+
+	s.Run("control room send failure does not undo blocked phase", func() {
+		key := domain.IssueKey("ACM-99")
+		base := s.T().TempDir()
+		_, err := s.runs.Create(s.Ctx, domain.Run{
+			IssueKey: key, Product: "widgets", ChannelID: statusChannelID,
+			RequestTS: "1700003999.000100", ThreadTS: statusThreadTS, Phase: "implementing",
+		}, s.Clock.Now())
+		s.Require().NoError(err)
+		s.Require().NoError(s.runs.SetSession(s.Ctx, key, "sess-99", base, s.Clock.Now()))
+
+		control := &fakeControlRoom{err: errors.New("queue unavailable")}
+		uc := usecase.NewStatus(usecase.StatusData{
+			Registry: testRegistry(),
+			LoopCap:  1,
+			Linear:   linear.NewClient(s.linear.URL(), "k", nil),
+			Slack:    slackpost.NewPoster(s.slack.API()),
+			Runs:     s.runs,
+			Asks:     s.asks,
+			Guard:    s.newAsk(),
+			Waker:    s.newWaker(),
+			Control:  control,
+			Now:      s.Clock.Now,
+		})
+
+		s.Require().NoError(uc.Move(s.Ctx, key, "qa"))
+		s.Require().NoError(uc.Move(s.Ctx, key, "implementing"))
+		s.Require().NoError(uc.Move(s.Ctx, key, "qa"))
+		s.Require().NoError(uc.Move(s.Ctx, key, "implementing"))
+
+		run, err := s.runs.FindByKey(s.Ctx, key)
+		s.Require().NoError(err)
+		s.Equal(domain.Phase("blocked"), run.Phase)
+		s.Len(control.sent, 1)
+	})
 }

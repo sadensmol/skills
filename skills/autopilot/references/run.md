@@ -74,6 +74,18 @@ Unanswered nudges escalate to the control room; do not reset recovery by merely 
 Record the worker id, mission, report path and last completed step in the run log at each
 handoff. A health nudge alone does not complete the mission or reset its obligations.
 
+## Recover after a quota reset (MUST FOLLOW)
+
+When `autopilot quota reset <KEY>: continue the run …` arrives after provider quota resets, resume the run automatically:
+
+1. **Ensure the inbox waiter runs.** Confirm `autopilot inbox wait --run <KEY>` is running as a `run-background-shell` with no timeout (*Inbox*). Start it again at once if it is not running.
+2. **Read run state.** Read `<base>/run/run-log.md`, the current phase (`autopilot runs`), and the last recorded worker IDs (`autopilot-builder`, `autopilot-qa`, `autopilot-reviewer`) and mission report path.
+3. **Preserve active work and valid waits.** Do not interrupt a running red proof, gate, test, owner approval, dependency wait, or active resource pause (`Pause` set or exit `76` waiting for `autopilot resumed`).
+4. **Handle completed or interrupted worker state.**
+   - If the coordinator stopped right after a worker's `Status: done` notice (or a valid completed report already exists on disk), validate it with `autopilot work check` and advance immediately to the next step.
+   - If an `autopilot-builder`, `autopilot-qa`, or `autopilot-reviewer` subagent stopped on a quota error before finishing its mission or report, continue that same subagent by its existing worker ID using the harness's native same-worker continuation (`send_message` in Antigravity, `subagent` with `sessionID` in OpenCode, `SendMessage` / resume in Claude Code) with its unfinished mission and report path. Start a replacement only if continuation fails because the worker is gone.
+5. **Confirm and continue.** Record the resumed worker ID and step in `<base>/run/run-log.md`, then end the turn to wait for the worker's completion notice.
+
 ## Rows
 
 The sidebar shows one row under this session for each problem, fix and step. A row is a viewer:
@@ -438,7 +450,10 @@ For each changed repo (commits ahead of `origin/<default_branch>`):
    <default_branch>`. When `git -C <base>/<repo> merge-base --is-ancestor origin/<default_branch> HEAD`
    fails, use *Merge handoff: builder, then QA* to merge `origin/<default_branch>` into
    the branch (never a rebase), resolve conflicts under the two ownership checks, and
-   commit the merge. Then run the gate and
+   commit the merge. Moving from `review` to `implementing` for this catch-up merge after
+   every changed repo has a verified `PASS` gate and verified `PASS` review at `HEAD` (while
+   at least one changed repo is behind `origin/<default_branch>`) does not consume the review
+   loop cap. Then run the gate and
    review the range of the merge (*Review* step 3) before step 1. A PR never opens behind its
    base branch: the owner's **Merge** must work at once.
 1. HEAD equals the SHA of its gate `PASS` and of the reviewer's `PASS`. The tree is clean.
@@ -496,15 +511,22 @@ the mission stays short.
 ## Loop-backs
 
 The service counts the loops: `qa` → `implementing` is the gate loop, `review` →
-`implementing` or `qa` is the review loop, `pr` → `implementing` is the PR loop. When the
-gate or review loop passes the cap (`loop_cap`, default 3), the service moves the run to
-`blocked` and posts the stuck line (`feed.md`). `autopilot status` still exits 0 then.
+`implementing` or `qa` is the review loop, `pr` → `implementing` is the PR loop. Moving
+from `review` to `implementing` to catch up with `origin/<default_branch>` after every
+changed repo has a verified `PASS` gate and verified `PASS` review at `HEAD` (while at least
+one changed repo is behind `origin/<default_branch>`) does not consume the review loop cap.
+When the gate or review loop passes the cap (`loop_cap`, default 3), the service moves the
+run to `blocked`, posts the stuck line (`feed.md`), and automatically sends a fault to the
+control room (`auto main`) so it can investigate, fix any systemic cause, and resume the run.
+`autopilot status` still exits 0 then.
 
 After each status move that goes back:
 
 1. Run `autopilot runs`. The line of `<KEY>` has the phase in its second column.
 2. Phase `blocked` → stop at once. Write the next step in the run log, then end the turn.
-   Only the owner resumes the run, from the control room.
+   The control room receives the automatic fault, investigates, fixes any systemic cause, and
+   resumes the run (escalating to the owner only for a product decision or after the 2-resume
+   cap is exhausted).
 
 **Never run a control-room verb from a run (MUST FOLLOW):** not `autopilot cancel`, not
 `autopilot resume`, not `autopilot merge-fix`, and not `stop`, `restart` or any other verb

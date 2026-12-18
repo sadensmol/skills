@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Dialog is a Claude Code or Antigravity start dialog that the service answers.
@@ -32,11 +33,17 @@ const (
 	// agyReadyFoot starts the footer of agy while its input box is empty and no turn runs
 	agyReadyFoot = "? for shortcuts"
 	agyInputMark = ">"
+	agyTipPrefix = "└ Tip:"
 )
 
 // agyFooter is the end of agy's footer: mode, model and effort, then the background tasks when there are some, such
 // as `auto · Gemini 4 Neon · high · 1 task(s) · /tasks`.
 var agyFooter = regexp.MustCompile(` · [^·]+ · (?:none|minimal|low|medium|high|xhigh|max)(?: · \d+ task\(s\) · /tasks)?$`)
+
+// agyCustomFooter matches the custom statusline.py footer that replaces agy's built-in footer.
+var agyCustomFooter = regexp.MustCompile(`^(?:Main|Planning|Review) · .+`)
+
+var agyQuotaMarkers = []string{"individual quota reached", "model quota reached", "resource_exhausted", "code 429"}
 
 // DialogAnswer returns the dialog on the screen and the bytes that accept it, and false for any other text.
 // Only the exact text of a known dialog is answered, so a session that waits for anything else stays blocked for a person.
@@ -60,31 +67,89 @@ func Ready(screen string) bool {
 	return strings.Contains(screen, readyMarker)
 }
 
-// AntigravityReady reports whether the screen shows agy's empty input box with no turn, dialog or popup open: its
-// footer then starts with the shortcuts hint, which a draft, a running turn and a popup all replace.
+// AntigravityReady reports whether the screen shows agy's empty input box with no turn, dialog or popup open.
 func AntigravityReady(screen string) bool {
-	foot, ok := agyFoot(screen)
+	foot, custom, ok := agyFoot(screen)
 	if !ok {
 		return false
 	}
-	_, boxed := agyBox(screen)
-	return boxed && strings.HasPrefix(foot, agyReadyFoot)
+	lines := strings.Split(screen, "\n")
+	text, start, boxed := agyBox(lines)
+	if !boxed {
+		return false
+	}
+	if !custom {
+		return strings.HasPrefix(foot, agyReadyFoot)
+	}
+	if _, _, dialog := DialogAnswer(screen); dialog || text != "" {
+		return false
+	}
+	if slices.ContainsFunc(blockedInputMarkers, func(m string) bool { return strings.Contains(strings.ToLower(screen), m) }) {
+		return false
+	}
+	for i := start - 2; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" || strings.HasPrefix(line, agyTipPrefix) {
+			continue
+		}
+		r, _ := utf8.DecodeRuneInString(line)
+		return r < '\u2801' || r > '\u28FF'
+	}
+	return true
+}
+
+// AntigravityLastTurn returns the last turn block above agy's input box, excluding the user prompt line and footer.
+func AntigravityLastTurn(screen string) string {
+	lines := strings.Split(screen, "\n")
+	_, start, boxed := agyBox(lines)
+	if !boxed || start < 2 {
+		return ""
+	}
+	from := start - 1
+	for i := start - 2; i >= 0; i-- {
+		if isRule(lines[i]) {
+			break
+		}
+		normalized := strings.ReplaceAll(lines[i], "\u00a0", " ")
+		if strings.HasPrefix(normalized, "> ") || strings.TrimSpace(normalized) == ">" {
+			break
+		}
+		from = i
+	}
+	return strings.TrimSpace(strings.Join(lines[from:start-1], "\n"))
+}
+
+// AntigravityQuotaExhausted reports whether an idle agy screen stopped on a quota-exhausted error in its last turn.
+func AntigravityQuotaExhausted(screen string) bool {
+	if !AntigravityReady(screen) {
+		return false
+	}
+	last := strings.ToLower(AntigravityLastTurn(screen))
+	return slices.ContainsFunc(agyQuotaMarkers, func(m string) bool { return strings.Contains(last, m) })
 }
 
 // AntigravityScreen reports whether the screen is agy's.
 func AntigravityScreen(screen string) bool {
-	_, ok := agyFoot(screen)
+	_, _, ok := agyFoot(screen)
 	return ok
 }
 
-// agyFoot is the last line of an agy screen; false for another screen.
-func agyFoot(screen string) (string, bool) {
+// agyFoot returns the last line of an agy screen and whether it uses the custom statusline.py footer.
+func agyFoot(screen string) (string, bool, bool) {
 	if strings.Contains(screen, openCodeFoot) {
-		return "", false
+		return "", false, false
 	}
 	lines := strings.Split(strings.TrimRight(screen, " \n"), "\n")
 	foot := strings.TrimSpace(lines[len(lines)-1])
-	return foot, agyFooter.MatchString(foot)
+	if !strings.Contains(screen, readyMarker) && agyCustomFooter.MatchString(foot) {
+		if _, _, closed := agyBox(lines); closed {
+			return foot, true, true
+		}
+	}
+	if agyFooter.MatchString(foot) {
+		return foot, false, true
+	}
+	return "", false, false
 }
 
 const (
@@ -119,7 +184,7 @@ func Idle(screen string) bool {
 	if _, _, dialog := DialogAnswer(screen); dialog {
 		return false
 	}
-	if _, agy := agyFoot(screen); agy {
+	if _, _, agy := agyFoot(screen); agy {
 		return AntigravityReady(screen)
 	}
 	text, found := inputBox(screen)
@@ -152,8 +217,8 @@ func inputBox(screen string) (string, bool) {
 		text, _, found := openCodeBox(screen)
 		return text, found
 	}
-	if _, agy := agyFoot(screen); agy {
-		text, found := agyBox(screen)
+	if _, _, agy := agyFoot(screen); agy {
+		text, _, found := agyBox(strings.Split(screen, "\n"))
 		// an empty box of agy shows a hint as its text: the footer tells it from a draft
 		if AntigravityReady(screen) {
 			text = ""
@@ -172,24 +237,24 @@ func claudeBox(screen string) (string, bool) {
 
 // agyBox finds agy's input box: the last prompt line right below a rule that a rule closes. A popup under the box
 // marks its selected row with the same ">", but no rule closes it.
-func agyBox(screen string) (string, bool) {
-	lines := strings.Split(screen, "\n")
+func agyBox(lines []string) (string, int, bool) {
 	for {
 		text, start, closed := markedBox(lines, agyInputMark)
 		if start < 0 || closed {
-			return text, closed
+			return text, start, closed
 		}
 		lines = lines[:start]
 	}
 }
 
+func isRule(line string) bool {
+	line = strings.TrimSpace(line)
+	return line != "" && strings.Trim(line, inputRule) == ""
+}
+
 // markedBox finds the last line that starts with mark right below a rule, and reads it up to the next rule; start is
 // -1 when there is none, and closed is false when no rule follows it.
 func markedBox(lines []string, mark string) (string, int, bool) {
-	isRule := func(line string) bool {
-		line = strings.TrimSpace(line)
-		return line != "" && strings.Trim(line, inputRule) == ""
-	}
 	start := -1
 	for i := len(lines) - 1; i > 0; i-- {
 		if strings.HasPrefix(strings.TrimSpace(lines[i]), mark) && isRule(lines[i-1]) {
