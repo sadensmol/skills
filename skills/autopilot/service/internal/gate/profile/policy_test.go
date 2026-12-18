@@ -116,7 +116,7 @@ func TestDetect_CriticalModulesAndSkippedMutationProbes(t *testing.T) {
 	})
 
 	t.Run("configured critical_modules parses prefixes and probes mutation tool", func(t *testing.T) {
-		repo := repoWith(t, "go.mod")
+		repo := repoWith(t, "go.mod", "internal/gate/a.go")
 		fakePath(t, map[string]string{
 			"go":  `case "$*" in *gremlins*) echo "missing gremlins" >&2; exit 1;; esac`,
 			"uvx": "exit 0",
@@ -128,7 +128,9 @@ func TestDetect_CriticalModulesAndSkippedMutationProbes(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []string{"internal/gate", "internal/engine"}, p.CriticalModules)
 
-		err = p.Probe(context.Background(), dirs(t, repo))
+		require.NoError(t, p.Probe(context.Background(), dirs(t, repo)))
+
+		_, err = p.Mutation(context.Background(), dirs(t, repo), []string{"internal/gate/a.go"})
 		require.ErrorIs(t, err, profile.ErrCouldNotRun)
 		assert.Contains(t, err.Error(), "gremlins")
 	})
