@@ -252,6 +252,17 @@ check; inspect actual child processes when native shell records outlive an inter
 Record audit results and recovery evidence in local workspace scratch. Keep private run
 identifiers out of the public skill source. Report only the requested results to the owner.
 
+After a provider quota outage resets, follow *Quota reset recovery* below to continue interrupted control-room subagents and audit every active run.
+
+### Quota reset recovery (MUST FOLLOW)
+
+When `autopilot quota reset: …` arrives after provider quota resets, recover automatically without waiting for the owner:
+
+1. **Restore control-room background loops.** Ensure `autopilot inbox wait` and the single native ten-minute stuck-check timer (*Ten-minute stuck check*) are running before doing anything else.
+2. **Continue quota-interrupted control-room subagents by their existing worker IDs.** Inspect any subagents this session started before the quota error (fixes, investigations, audits). Continue each interrupted worker by its existing ID using the harness's native same-worker continuation (`send_message` in Antigravity, `subagent` with `sessionID` in OpenCode, `SendMessage` / resume in Claude Code) so it finishes its original brief and report obligation. Replace a worker only when continuation proves it is gone.
+3. **Audit and wake stalled active child runs.** Read `autopilot runs` and check every working, unpaused run (`phase` not `pr`, `blocked`, `done`, or `canceled`). For any run that stalled during the quota outage and did not already resume meaningful work, send `autopilot tell <KEY>` asking its coordinator to continue its interrupted worker by its existing ID and check pending work. Never type into a session, and never disturb running proofs, running tests, owner approvals, dependency waits, or valid resource pauses.
+4. **Confirm real recovery, then end the turn.** Keep tracking any run that still fails to advance under *Run health* and *Faults*; once recovery is underway and loops are active, end the turn so the session stays small.
+
 ### Dependency resolution and handoff closure (MUST FOLLOW)
 
 Apply `SKILL.md` → *Resolve dependencies and complete handoffs* to every active session, including valid waits.
@@ -287,6 +298,7 @@ ask rule of `run.md` (*Ask the owner*) names what still needs the owner.
 Keep a repair worker's objective and report obligation when adding context or preferences.
 An acknowledgement does not finish the repair. Integrate all concurrent source edits before
 the final suite; unset caller harness overrides and verify an unchanged source fingerprint.
+When a provider quota outage interrupts a repair or active runs, recover through *Quota reset recovery* once quota resets.
 
 A run reports a fault it cannot fix with `autopilot fault <KEY> "<what fails>; proof: …;
 fix: …"`, and the line `autopilot fault <KEY>: …` reaches this session through the inbox.
@@ -299,6 +311,16 @@ the run session as a link, `[<KEY> run](agterm://session/<session_id>)`
 (`sadensmol-agterm` → *Session links*); the `session_id` of the run is in
 `<settings>/autopilot.db`
 (`sqlite3 <settings>/autopilot.db "select session_id from run where issue_key='<KEY>'"`).
+
+The service also puts a fault line into the inbox when a run hits `loop_cap` and moves to
+`blocked` (`autopilot fault <KEY>: <loop> loop ran <count> times (cap <cap>) on <from> -> <to>
+and blocked the run; proof: <base>/run; …`). Investigate why the run looped on your own:
+read `run/run-log.md`, `run/reviewer-*.md` and `run/gate-*.txt` under `<base>/run`. Fix any
+systemic defect you find (service, skill, test, or rule — test-first, fix, deploy), then
+resume the run autonomously with `autopilot resume <KEY>` and send concise guidance with
+`autopilot tell <KEY> "<what changed or how to proceed>"`. Escalate to the owner only for a
+genuine product decision or after the 2-resume safety cap is exhausted with no fixable root
+cause.
 
 The service also puts a fault line into the inbox when the deploy of a merged run is stuck
 after one rerun of its failed CI jobs (`feed.md` → *Deploy recovery*). The run session is
@@ -709,15 +731,20 @@ Run `post-deploy-done <handoff-id>` only after actual delivery. Page-only or cod
 
 ### Resume a blocked run
 
-A run is `blocked` when one of its loops passed the cap. Only the owner resumes it, and
-only from this session.
+A run is `blocked` when one of its loops passed `loop_cap`. The service automatically sends
+a fault line to `auto main`'s inbox (*Faults*). Only this session runs `autopilot resume`:
 
-1. `autopilot resume <KEY>`. The service restores the phase before the block, resets the
-   gate and review loop counts. It posts nothing to the thread. Then it wakes the run session: it
-   types `autopilot resumed <KEY>: continue the run` into the session id it stored at the
-   run start, the same way it types its PR pointer. A session that is gone starts again. After 2 resumes it refuses and tells
-   the owner to cancel. Report a refusal as it is.
-2. The answer `resumed, but cannot wake its session <id>` means the run is resumed and
+1. Investigate why the run looped on your own by reading `run/run-log.md`, `run/reviewer-*.md`
+   and `run/gate-*.txt` under `<base>/run`. Fix any systemic defect (service, skill, test, or
+   rule — test-first, fix, deploy) before resuming. Escalate to the owner only for a genuine
+   product decision or after the 2-resume safety cap is exhausted with no fixable root cause.
+2. Run `autopilot resume <KEY>`, and follow it with `autopilot tell <KEY> "<guidance>"` when
+   the run needs direction on what changed or how to proceed. The service restores the phase
+   before the block, resets the gate and review loop counts, posts nothing to the thread, and
+   wakes the run session with `autopilot resumed <KEY>: continue the run` through its inbox
+   (starting a gone session again). After 2 resumes it refuses and tells the owner to cancel.
+   Report a refusal as it is.
+3. The answer `resumed, but cannot wake its session <id>` means the run is resumed and
    the session did not get the line. Report it as it is. Never look for the run session by
    its name: use only the stored id.
 

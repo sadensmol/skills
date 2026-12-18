@@ -3153,6 +3153,37 @@ func (s *ResourceTestSuite) TestARunTheLaneWokeGetsItsQAStepEvenWhenTheMemoryDro
 	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code, "the woken run gets the step it was woken for")
 }
 
+// fails when a woken QA run leaves phase qa via status without calling Enter and its stale grant still blocks another waiting QA run.
+func (s *ResourceTestSuite) TestLeavingQAWithoutStartingAStepReleasesTheLaneGrant() {
+	for _, phase := range []string{"review", "implementing", "pr", "blocked"} {
+		s.Run(phase, func() {
+			child := new(ResourceTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			child.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
+			for _, key := range []domain.IssueKey{oldRunKey, newRunKey} {
+				child.Require().NoError(child.runs.SetPhase(child.Ctx, key, "qa", child.Clock.Now()))
+				child.Require().NoError(child.runs.SetPause(child.Ctx, key, domain.PauseParked, nil, child.Clock.Now()))
+				child.Require().NoError(child.runs.SetPauseHit(child.Ctx, key, child.Clock.Now()))
+			}
+			child.tick(calmDevice)
+			child.Require().Equal(domain.PauseNone, child.pauses()[oldRunKey])
+			child.Require().Equal(domain.PauseParked, child.pauses()[newRunKey])
+			child.Require().NoError(child.newStatus(child.guard, 3).Move(child.Ctx, oldRunKey, phase))
+
+			child.tick(calmDevice)
+
+			child.Equal(domain.PauseNone, child.pauses()[newRunKey])
+			child.Equal([]string{
+				"ACM-1: autopilot resumed ACM-1: continue the run",
+				"ACM-3: autopilot resumed ACM-3: continue the run",
+			}, child.waker.lines)
+			child.Equal(socket.CodeOK, child.enterQA(newRunKey).Code)
+		})
+	}
+}
+
 func (s *ResourceTestSuite) TestARunningQAStepIsNotCountedTwiceAgainstTheFreeMemory() {
 	// the gate's 1 GiB is already out of the available memory; what is left covers one more step, not two
 	tight := domain.Resources{MemTotal: 10 * gib, MemAvailable: 3*gib + 400<<20, Load1: 1, CPUs: 4}

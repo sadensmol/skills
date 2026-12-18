@@ -37,7 +37,26 @@ grep -q 'hook.py.* pre-invocation' "$CFG/hooks.json" && grep -q '"matcher": "run
 want="$(find "$REPO/agents" -name '*.md' | wc -l | tr -d ' ')"; got="$(ls "$CFG/agents" | wc -l | tr -d ' ')"
 [ "$want" = "$got" ] && ok "one subagent per agents/*.md ($got)" || bad "subagent count" "want $want got $got"
 grep -q '^subagent: true' "$CFG/agents/quality.md" && grep -q '^mainAgent: false' "$CFG/agents/quality.md" \
-  && grep -q '^tools: \[view_file' "$CFG/agents/quality.md" && ok "subagent frontmatter has subagent, mainAgent, tools" || bad "subagent frontmatter"
+  && grep -q '^tools: \[' "$CFG/agents/quality.md" && ok "subagent frontmatter has subagent, mainAgent, tools" || bad "subagent frontmatter"
+# prevents subagent startup crashes from unregistered or retired agy tool names such as call_mcp_tool
+python3 - "$CFG/agents" <<'PY' \
+  && ok "subagent frontmatter tools match agy 1.5 registry" || bad "subagent frontmatter tools"
+import pathlib, re, sys
+valid = {"read_file", "write_file", "edit_file", "run_command", "manage_task", "search_web", "send_message"}
+required = {"read_file", "write_file", "edit_file", "run_command", "manage_task", "send_message"}
+files = sorted(pathlib.Path(sys.argv[1]).glob("*.md"))
+assert files, "no generated agents"
+for path in files:
+    head = path.read_text().split("---", 2)[1]
+    m = re.search(r"^tools:\s*\[([^\]]*)\]\s*$", head, re.M)
+    assert m, f"{path.name}: missing tools line"
+    tools = [t.strip() for t in m.group(1).split(",") if t.strip()]
+    bad = [t for t in tools if t not in valid]
+    missing = sorted(required - set(tools))
+    if bad or missing:
+        print(f"{path.name}: invalid={bad} missing={missing}", file=sys.stderr)
+        sys.exit(1)
+PY
 grep -q '^effort:' "$CFG/agents/quality.md" && bad "drops keys agy does not know" || ok "drops keys agy does not know"
 want="$(ls "$REPO"/commands/*.md | wc -l | tr -d ' ')"; got="$(ls "$AGY_HOME/$NS-commands" | wc -l | tr -d ' ')"
 [ "$want" = "$got" ] && ok "one command skill per commands/*.md ($got)" || bad "command count" "want $want got $got"

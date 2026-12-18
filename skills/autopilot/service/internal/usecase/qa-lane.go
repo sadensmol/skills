@@ -80,6 +80,11 @@ type lanePlan struct {
 	sample  domain.Resources
 }
 
+type laneGrant struct {
+	at    time.Time
+	phase domain.Phase
+}
+
 // Enter lets the run move into phase qa or start a red proof or gate when the device has the memory for it. The
 // caller holds the lane decision until it calls the returned func, once the step is on record. A refused run waits
 // with its session open: its session gets exit 76 and the resume line once the memory is there.
@@ -139,7 +144,11 @@ func (w *ResourceWatch) Enter(ctx context.Context, key domain.IssueKey) (func(),
 		}
 	}
 	// grants survive ordinary sample changes; critical memory and owner tests still take precedence.
-	_, granted := w.grants[key]
+	grant, granted := w.grants[key]
+	if granted && run.Phase != grant.phase {
+		delete(w.grants, key)
+		granted = false
+	}
 	why, err := w.blocked(ctx, plan, key)
 	if err != nil {
 		return nil, err
@@ -383,8 +392,8 @@ func (w *ResourceWatch) plan(ctx context.Context) (lanePlan, error) {
 	running := w.d.Steps.Running()
 	now := w.d.Now()
 	for _, run := range p.active {
-		granted, ok := w.grants[run.IssueKey]
-		if ok && now.Sub(granted) > grantTimeout {
+		grant, ok := w.grants[run.IssueKey]
+		if ok && (now.Sub(grant.at) > grantTimeout || run.Phase != grant.phase || run.Pause.WaitsForLane()) {
 			delete(w.grants, run.IssueKey)
 			ok = false
 		}
@@ -621,7 +630,7 @@ func (w *ResourceWatch) balanceLane(ctx context.Context) (bool, error) {
 			if run.Pause == domain.PauseTest && run.Phase != qaPhase {
 				return true, nil
 			}
-			w.grants[run.IssueKey] = w.d.Now()
+			w.grants[run.IssueKey] = laneGrant{at: w.d.Now(), phase: run.Phase}
 			p.holders = append(p.holders, run)
 			acted = true
 			continue

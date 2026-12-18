@@ -4,11 +4,10 @@ You are in the Antigravity CLI (`agy`). This file answers the capability contrac
 `harness/README.md`. The CLI itself (install, update, sign-in, quota, headless runs) is the
 `sadensmol-antigravity` skill.
 
-Its tool surface is: `view_file`, `list_dir`, `find_by_name`, `grep_search`, `write_to_file`,
-`replace_file_content`, `multi_replace_file_content`, `run_command`, `manage_task`,
-`ask_question`, `invoke_subagent`, `send_message`, `manage_subagents`, `define_subagent`,
-`schedule`, `run_workflow`, `search_web`, `read_url_content`, `call_mcp_tool`, and the
-`browser_*` tools. Anything a skill asks for that is not on that list does not exist here — do
+Its tool surface is: `read_file`, `write_file`, `edit_file`, `run_command`, `manage_task`,
+`update_steps`, `ask_question`, `invoke_subagent`, `send_message`, `manage_subagents`,
+`define_subagent`, `schedule`, `run_workflow`, `search_web`, `swarm`, configured MCP tools,
+and the `browser_*` tools. Anything a skill asks for that is not on that list does not exist here — do
 not simulate it, say so and take the stated fallback.
 
 ## Global config locations
@@ -32,7 +31,7 @@ runs the commit secret scan and, in a pair pane (`PAIR_BASE`, `PAIR_ROLE`), the 
 ## load-skill
 
 There is no skill tool. The skill list in your context gives each skill's name, description
-and `SKILL.md` path. To load a skill, **read that `SKILL.md` with `view_file` and follow it** —
+and `SKILL.md` path. To load a skill, **read that `SKILL.md` with `read_file` and follow it** —
 here that is what invoking a skill means, and it is not optional when a skill names another
 one. Skill ids are flat and namespace-prefixed (`sadensmol-programming-go`). The user can also
 type `/<skill-name>`; the short commands from `commands/` arrive as skills of the same name.
@@ -134,8 +133,7 @@ child's own children and deletes their branched workspaces, so integrate their e
 
 ## write-file
 
-A native file write is `write_to_file`, or `replace_file_content` / `multi_replace_file_content`
-on a file that exists. A file written by `run_command` is no native write.
+A native file write is `write_file`, or `edit_file` on a file that exists. A file written by `run_command` is no native write.
 
 ## isolate-work
 

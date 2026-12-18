@@ -44,6 +44,8 @@ type ControlQueueData struct {
 	ClaudeTokens func(session string) (int, error)
 	// AntigravityTokens reads the context size of an agy conversation; nil leaves an agy control room as it is.
 	AntigravityTokens func(conversation string) (int, error)
+	// QuotaReady checks whether Antigravity quota has reset before typing into a 429-stopped control room.
+	QuotaReady func(ctx context.Context, model string) (bool, error)
 	// Tick is the pause between two looks for lines that wait with no waiter.
 	Tick time.Duration
 	Now  func() time.Time
@@ -108,6 +110,9 @@ func (q *ControlQueue) Take(ctx context.Context) (string, error) {
 
 func (q *ControlQueue) sort() {
 	priority := func(l controlLine) domain.ProjectPriority {
+		if q.d.Projects == nil || l.project == "" {
+			return domain.ProjectNormal
+		}
 		load, _ := q.d.Projects.Project(l.project)
 		return load.Priority
 	}
@@ -164,7 +169,12 @@ func (q *ControlQueue) Pump(ctx context.Context) {
 	if state.Status == controlBusy && now.Sub(oldest.at) < busyWait {
 		return
 	}
-	woke, err := typeLine(ctx, q.d.Sessions, control, controlWakeLine)
+	woke, err := typeLine(ctx, typeLineData{
+		sessions:   q.d.Sessions,
+		sessionID:  control,
+		line:       controlWakeLine,
+		quotaReady: q.d.QuotaReady,
+	})
 	if err != nil {
 		log.Error().Ctx(ctx).Err(err).Msg("cannot type the wake line into the control room")
 		return

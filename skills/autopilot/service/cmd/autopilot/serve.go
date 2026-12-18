@@ -23,9 +23,10 @@ import (
 	"github.com/slack-go/slack"
 	"github.com/slack-go/slack/socketmode"
 
+	"github.com/sadensmol/autopilot/internal/agterm"
+	"github.com/sadensmol/autopilot/internal/antigravity"
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/domain"
-	"github.com/sadensmol/autopilot/internal/agterm"
 	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	controllertestpage "github.com/sadensmol/autopilot/internal/controller/testpage"
@@ -127,11 +128,19 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbChannelHistory, socket.NewChannelHistoryHandler(poster, registry))
 	linearClient := linear.NewClient(linear.DefaultEndpoint, settings.LinearAPIKey, nil)
 	agtermClient := agterm.New("agtermctl", agtermSocket)
+	var quotaGate atomic.Pointer[usecase.QuotaWatch]
+	quotaReady := func(ctx context.Context, model string) (bool, error) {
+		if w := quotaGate.Load(); w != nil {
+			return w.Ready(ctx, model)
+		}
+		return true, nil
+	}
 	// the control room's waiter takes the lines of a higher project first, one at a time: nothing is typed into it
 	controlQueue := usecase.NewControlQueue(usecase.ControlQueueData{
 		AgtermWorkspace: registry.AgtermWorkspace,
 		Sessions:        agtermClient,
 		Projects:        projects,
+		QuotaReady:      quotaReady,
 		ClaudeTokens: func(session string) (int, error) {
 			return transcript.ClaudeTokens(claudeProjects(), session)
 		},
@@ -160,10 +169,11 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbPostDeploy, socket.NewPostDeployHandler(postDeploy, false))
 	mux.Register(socket.VerbPostDeployDone, socket.NewPostDeployHandler(postDeploy, true))
 	runInbox := usecase.NewRunInbox(usecase.RunInboxData{
-		Runs:     repository.NewRun(db),
-		Sessions: agtermClient,
-		Tick:     controlQueueTick,
-		Now:      timeNow,
+		Runs:       repository.NewRun(db),
+		Sessions:   agtermClient,
+		QuotaReady: quotaReady,
+		Tick:       controlQueueTick,
+		Now:        timeNow,
 	})
 	inboxCtx, stopInbox := context.WithCancel(ctx)
 	inboxDone := make(chan struct{})
@@ -234,12 +244,40 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Asks:         repository.NewAsk(db),
 		Guard:        asks,
 		Waker:        starter,
+		Verdicts:     repository.NewVerdict(db),
+		Review:       nativeActivity().VerifyReview,
+		Git:          git.New(),
+		Control:      controlQueue,
 		Voice:        speech,
 		Audio:        poster,
 		VoiceReplies: voiceReplies,
 		Now:          timeNow,
 	})
 	steps := socket.NewSteps()
+	quotaWatch := usecase.NewQuotaWatch(usecase.QuotaWatchData{
+		AgtermWorkspace: registry.AgtermWorkspace,
+		Runs:            repository.NewRun(db),
+		Steps:           steps,
+		Sessions:        agtermClient,
+		Control:         controlQueue,
+		Waker:           starter,
+		Usage: func(ctx context.Context) (antigravity.Quota, error) {
+			return antigravity.Usage(ctx, "")
+		},
+		Tick:  quotaTick,
+		Now:   timeNow,
+		Sleep: sleepContext,
+	})
+	quotaGate.Store(quotaWatch)
+	quotaCtx, stopQuota := context.WithCancel(ctx)
+	quotaDone := make(chan error, 1)
+	go func() { quotaDone <- quotaWatch.Run(quotaCtx) }()
+	defer func() {
+		stopQuota()
+		if err := <-quotaDone; err != nil && !errors.Is(err, context.Canceled) {
+			log.Error().Err(err).Msg("quota watch stopped with an error")
+		}
+	}()
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("cannot find the home folder for the test slot: %w", err)
@@ -922,6 +960,8 @@ const (
 	remindTick = time.Minute
 	// controlQueueTick is the pause between two looks at the control room for the next queued line.
 	controlQueueTick = 3 * time.Second
+	// quotaTick is the pause between two checks for Antigravity sessions stopped on quota exhaustion.
+	quotaTick = 30 * time.Second
 	// resourceTick is one minute, the window of the load average that the resource watch reads.
 	resourceTick = time.Minute
 	// meterTick is how often the memory is read while a QA step or a test is measured alone.

@@ -77,7 +77,12 @@ func (q *ControlQueue) Trim(ctx context.Context) {
 	if tokens < trimTokens {
 		return
 	}
-	typed, err := typeLine(ctx, q.d.Sessions, control, line)
+	typed, err := typeLine(ctx, typeLineData{
+		sessions:   q.d.Sessions,
+		sessionID:  control,
+		line:       line,
+		quotaReady: q.d.QuotaReady,
+	})
 	if err != nil {
 		log.Error().Ctx(ctx).Err(err).Msg("cannot compact the control room")
 		return
