@@ -1,6 +1,11 @@
 package engine_test
 
 import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -135,4 +140,112 @@ func (s *PairSuite[K, V]) TestSub() {
 func TestTestMatchesJUnit_MultiSegmentNodeRejectsMismatches(t *testing.T) {
 	assert.False(t, engine.TestMatchesJUnit("a > b > c > d", "src/x.test.ts > b > d"))
 	assert.False(t, engine.TestMatchesJUnit("other > adds", "src/x.test.ts > calc > adds"))
+}
+
+func runGitInDir(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Kim Tester", "GIT_AUTHOR_EMAIL=kim@example.test",
+		"GIT_COMMITTER_NAME=Kim Tester", "GIT_COMMITTER_EMAIL=kim@example.test",
+		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "git %v: %s", args, out)
+	return strings.TrimSpace(string(out))
+}
+
+func writeTestFile(t *testing.T, path, body string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte(body), 0o644))
+}
+
+func TestCheckWork_RoleQARejectsMissingAndAmbiguousOwnedTests(t *testing.T) {
+	const (
+		calcFile  = "internal/calc/calc_test.go"
+		otherFile = "internal/other/other_test.go"
+		dupJSFile = "src/dup.test.ts"
+		calcBase  = "package calc_test\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {}\n"
+		otherBase = "package other_test\n\nimport \"testing\"\n\nfunc TestKeep(t *testing.T) {}\n"
+		dupJSBase = "test(\"dup\", () => { expect(1).toBe(1); });\ntest(\"dup\", () => { expect(2).toBe(2); });\n"
+	)
+
+	cases := []struct {
+		name         string
+		manifest     string
+		mutate       func(t *testing.T, repo string)
+		wantContains string
+	}{
+		{
+			name:     "missing owned test on changed file",
+			manifest: `{"files":[],"tests":[{"file":"internal/calc/calc_test.go","name":"TestMissing"}]}`,
+			mutate: func(t *testing.T, repo string) {
+				writeTestFile(t, filepath.Join(repo, calcFile), "package calc_test\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) { t.Log(\"edited\") }\n")
+			},
+			wantContains: "TestMissing",
+		},
+		{
+			name:     "ambiguous owned test on changed file",
+			manifest: `{"files":[],"tests":[{"file":"src/dup.test.ts","name":"dup"}]}`,
+			mutate: func(t *testing.T, repo string) {
+				writeTestFile(t, filepath.Join(repo, dupJSFile), "test(\"dup\", () => { expect(3).toBe(3); });\ntest(\"dup\", () => { expect(4).toBe(4); });\n")
+			},
+			wantContains: "dup",
+		},
+		{
+			name:     "missing owned test on unchanged file",
+			manifest: `{"files":[],"tests":[{"file":"internal/calc/calc_test.go","name":"TestAdd"}],"supplementary_tests":[{"file":"internal/other/other_test.go","name":"TestGhost"}]}`,
+			mutate: func(t *testing.T, repo string) {
+				writeTestFile(t, filepath.Join(repo, calcFile), "package calc_test\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) { t.Log(\"valid edit\") }\n")
+			},
+			wantContains: "TestGhost",
+		},
+		{
+			name:     "ambiguous owned test on unchanged file",
+			manifest: `{"files":[],"tests":[{"file":"internal/calc/calc_test.go","name":"TestAdd"}],"supplementary_tests":[{"file":"src/dup.test.ts","name":"dup"}]}`,
+			mutate: func(t *testing.T, repo string) {
+				writeTestFile(t, filepath.Join(repo, calcFile), "package calc_test\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) { t.Log(\"valid edit\") }\n")
+			},
+			wantContains: "dup",
+		},
+		{
+			name:     "deleted changed owned test file",
+			manifest: `{"files":[],"tests":[{"file":"internal/calc/calc_test.go","name":"TestAdd"}]}`,
+			mutate: func(t *testing.T, repo string) {
+				require.NoError(t, os.Remove(filepath.Join(repo, calcFile)))
+			},
+			wantContains: calcFile,
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			base := t.TempDir()
+			repo := filepath.Join(base, "repo")
+			require.NoError(t, os.MkdirAll(repo, 0o755))
+			runGitInDir(t, repo, "init", "--quiet", "-b", "main")
+			writeTestFile(t, filepath.Join(repo, calcFile), calcBase)
+			writeTestFile(t, filepath.Join(repo, otherFile), otherBase)
+			writeTestFile(t, filepath.Join(repo, dupJSFile), dupJSBase)
+			runGitInDir(t, repo, "add", ".")
+			runGitInDir(t, repo, "commit", "--quiet", "-m", "initial")
+			head := runGitInDir(t, repo, "rev-parse", "HEAD")
+
+			writeTestFile(t, filepath.Join(engine.RunFolder(base), "qa-tests.json"), tt.manifest)
+			tt.mutate(t, repo)
+
+			problems, err := engine.CheckWork(context.Background(), engine.WorkData{
+				Repo:  repo,
+				Base:  base,
+				SHA:   head,
+				Role:  engine.RoleQA,
+				Zones: []string{"internal/**", "src/**"},
+			})
+
+			require.NoError(t, err)
+			require.NotEmpty(t, problems)
+			assert.Contains(t, strings.Join(problems, "\n"), tt.wantContains)
+		})
+	}
 }
