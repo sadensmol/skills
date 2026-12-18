@@ -97,18 +97,36 @@ type IWakeSessions interface {
 	Type(ctx context.Context, sessionID, text string) error
 }
 
+type typeLineData struct {
+	sessions   IWakeSessions
+	sessionID  string
+	line       string
+	model      string
+	quotaReady func(ctx context.Context, model string) (bool, error)
+}
+
 // recheck immediately before typing: the session can become busy or acquire an owner draft after the caller's read.
-func typeLine(ctx context.Context, sessions IWakeSessions, sessionID, line string) (bool, error) {
-	screen, err := sessions.Text(ctx, sessionID)
+func typeLine(ctx context.Context, d typeLineData) (bool, error) {
+	screen, err := d.sessions.Text(ctx, d.sessionID)
 	if err != nil {
 		return false, err
 	}
 	if !agterm.Idle(screen) {
-		log.Debug().Ctx(ctx).Msgf("session %s has no idle empty input: no wake line", sessionID)
+		log.Debug().Ctx(ctx).Msgf("session %s has no idle empty input: no wake line", d.sessionID)
 		return false, nil
 	}
-	for _, keys := range []string{line, "\r"} {
-		if err := sessions.Type(ctx, sessionID, keys); err != nil {
+	if d.quotaReady != nil && agterm.AntigravityQuotaExhausted(screen) {
+		ready, err := d.quotaReady(ctx, d.model)
+		if err != nil {
+			return false, err
+		}
+		if !ready {
+			log.Debug().Ctx(ctx).Msgf("session %s hit quota exhaustion and quota has not reset: no wake line", d.sessionID)
+			return false, nil
+		}
+	}
+	for _, keys := range []string{d.line, "\r"} {
+		if err := d.sessions.Type(ctx, d.sessionID, keys); err != nil {
 			return false, err
 		}
 	}

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -12,6 +14,9 @@ import (
 
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/engine"
+	"github.com/sadensmol/autopilot/internal/git"
+	"github.com/sadensmol/autopilot/internal/transcript"
 )
 
 const (
@@ -55,7 +60,11 @@ type StatusData struct {
 	Asks    IOpenAsks
 	Guard   IRunGuard
 	// Waker wakes the run session on a resume.
-	Waker IRunWaker
+	Waker    IRunWaker
+	Verdicts IPROpenVerdicts
+	Review   func(context.Context, transcript.ReviewData) (domain.NativeAudit, error)
+	Git      *git.Git
+	Control  IControlRoom
 	// Voice, Audio and VoiceReplies speak the next post of a run that owes a voice answer.
 	Voice        IVoice
 	Audio        IAudioSlack
@@ -115,6 +124,9 @@ func (s *Status) Move(ctx context.Context, key domain.IssueKey, phase string) er
 		return fmt.Errorf("cannot set phase of run %s: %w", key, err)
 	}
 	loop, capped := closedLoop(string(run.Phase), phase)
+	if string(run.Phase) == "review" && phase == "implementing" && s.isVerifiedCatchUpMerge(ctx, run) {
+		loop, capped = "", false
+	}
 	count := 0
 	if loop != "" {
 		if count, err = s.d.Runs.IncLoop(ctx, key, loop, s.d.Now()); err != nil {
@@ -122,7 +134,7 @@ func (s *Status) Move(ctx context.Context, key domain.IssueKey, phase string) er
 		}
 	}
 	if capped && count > s.d.LoopCap {
-		return s.block(ctx, run, loop, count, askOpen)
+		return s.block(ctx, blockData{run: run, to: phase, loop: loop, count: count, askOpen: askOpen})
 	}
 	if !askOpen {
 		s.mirror().setOrLog(ctx, run, phase)
@@ -130,18 +142,98 @@ func (s *Status) Move(ctx context.Context, key domain.IssueKey, phase string) er
 	return nil
 }
 
+type blockData struct {
+	run     domain.Run
+	to      string
+	loop    domain.Loop
+	count   int
+	askOpen bool
+}
+
 // block stops a run whose loop passed the cap. The phase becomes blocked even while an ask is open:
 // the ask keeps Linear blocked, and when it closes it restores the status of the phase, which is blocked.
-func (s *Status) block(ctx context.Context, run domain.Run, loop domain.Loop, count int, askOpen bool) error {
-	if err := s.d.Runs.SetPhase(ctx, run.IssueKey, blockedPhase, s.d.Now()); err != nil {
-		return fmt.Errorf("cannot block run %s: %w", run.IssueKey, err)
+func (s *Status) block(ctx context.Context, d blockData) error {
+	if err := s.d.Runs.SetPhase(ctx, d.run.IssueKey, blockedPhase, s.d.Now()); err != nil {
+		return fmt.Errorf("cannot block run %s: %w", d.run.IssueKey, err)
 	}
-	if !askOpen {
-		s.mirror().setOrLog(ctx, run, blockedPhase)
+	if s.d.Control != nil {
+		runDir := engine.RunFolder(d.run.WorktreeBase)
+		fault := fmt.Sprintf(
+			"autopilot fault %s: %s loop ran %d times (cap %d) on %s -> %s and blocked the run; proof: %s; fix: inspect the run log and reports under %s, fix the root cause (service, skill, or run), and run autopilot resume %s (or cancel if unrecoverable)",
+			d.run.IssueKey, d.loop, d.count, s.d.LoopCap, d.run.Phase, d.to, runDir, runDir, d.run.IssueKey,
+		)
+		if err := s.d.Control.Send(ctx, d.run.Product, fault); err != nil {
+			log.Error().Ctx(ctx).Err(err).Msgf("cannot send loop_cap fault of run %s to the control room", d.run.IssueKey)
+		}
+	}
+	if !d.askOpen {
+		s.mirror().setOrLog(ctx, d.run, blockedPhase)
 	}
 	line := fmt.Sprintf("⛔ %s is stuck: the %s loop ran %d times, the cap is %d. Resume it from the control room when it is fixed.",
-		run.IssueKey, loop, count, s.d.LoopCap)
-	return s.postLine(ctx, run, line)
+		d.run.IssueKey, d.loop, d.count, s.d.LoopCap)
+	return s.postLine(ctx, d.run, line)
+}
+
+func (s *Status) isVerifiedCatchUpMerge(ctx context.Context, run domain.Run) bool {
+	if s.d.Verdicts == nil || s.d.Review == nil || s.d.Git == nil || run.WorktreeBase == "" {
+		return false
+	}
+	project, ok := s.d.Registry.Project(run.Product)
+	if !ok {
+		return false
+	}
+	reports, err := filepath.Glob(filepath.Join(engine.RunFolder(run.WorktreeBase), "reviewer-*.md"))
+	if err != nil || len(reports) == 0 {
+		return false
+	}
+	behind := false
+	for _, repo := range project.Repos {
+		dir := filepath.Join(run.WorktreeBase, repo.Name)
+		info, err := os.Stat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !info.IsDir() {
+			return false
+		}
+		state, err := s.d.Git.BaseState(ctx, dir, repo.DefaultBranch)
+		if err != nil {
+			return false
+		}
+		verdict, err := s.d.Verdicts.Latest(ctx, run.IssueKey, repo.Name)
+		hasVerdict := true
+		if errors.Is(err, domain.ErrNotFound) {
+			hasVerdict = false
+		} else if err != nil {
+			return false
+		}
+		if !state.Ahead && !hasVerdict {
+			continue
+		}
+		if !hasVerdict || !verdict.Passed() || verdict.SHA != state.Head {
+			return false
+		}
+		passedReview := false
+		for i := len(reports) - 1; i >= 0; i-- {
+			if _, err := s.d.Review(ctx, transcript.ReviewData{
+				Run:     run,
+				Report:  reports[i],
+				Repo:    repo.Name,
+				SHA:     state.Head,
+				Verdict: "PASS",
+			}); err == nil {
+				passedReview = true
+				break
+			}
+		}
+		if !passedReview {
+			return false
+		}
+		if !state.BaseIsAncestor {
+			behind = true
+		}
+	}
+	return behind
 }
 
 // closedLoop names the loop a move from one phase to another closes, and whether the loop has a cap.

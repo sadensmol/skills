@@ -30,8 +30,9 @@ type IRunInboxSessions interface {
 }
 
 type RunInboxData struct {
-	Runs     IRunInboxRuns
-	Sessions IRunInboxSessions
+	Runs       IRunInboxRuns
+	Sessions   IRunInboxSessions
+	QuotaReady func(ctx context.Context, model string) (bool, error)
 	// Tick is the pause between two looks for lines that wait with no waiter.
 	Tick time.Duration
 	Now  func() time.Time
@@ -154,7 +155,13 @@ func (b *RunInbox) wake(ctx context.Context, run domain.Run) error {
 		(harness == harnessAntigravity && !agterm.AntigravityReady(screen)) {
 		return nil
 	}
-	woke, err := typeLine(ctx, b.d.Sessions, run.SessionID, fmt.Sprintf(runWakeLine, run.IssueKey))
+	woke, err := typeLine(ctx, typeLineData{
+		sessions:   b.d.Sessions,
+		sessionID:  run.SessionID,
+		line:       fmt.Sprintf(runWakeLine, run.IssueKey),
+		model:      run.Model,
+		quotaReady: b.d.QuotaReady,
+	})
 	if err != nil {
 		return err
 	}

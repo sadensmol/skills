@@ -141,8 +141,10 @@ The same run-worktree restriction applies to `manual-policy-refresh`.
 | `run <KEY>` | run engine | `references/run.md`, then `testing.md`, `feed.md`, `linear-protocol.md` |
 | `PR feedback on <url>: run the follow-up loop; <causes>` | run engine | `references/run.md` → *PR follow-up* |
 | `autopilot resumed <KEY>: continue the run` (the owner's resume, or the end of a resource pause) | run engine | `references/run.md` → *Continue after a pause* |
+| `autopilot quota reset <KEY>: continue the run …` (after provider quota resets) | run engine | `references/run.md` → *Recover after a quota reset* |
 | `autopilot restarted <KEY>: continue the run` | run engine | `references/run.md` → *Inputs and setup*, step 9 |
 | `autopilot owner message on <KEY>: …` | run engine | `references/run.md` → *Owner message* |
+| `autopilot quota reset: …` (after provider quota resets, from the inbox of `auto main`) | control room: quota reset recovery | `references/control-room.md` → *Quota reset recovery* |
 | `autopilot fault <KEY>: <text>` (a run's fault, from the inbox of `auto main`) | control room: fault | `references/control-room.md` → *Faults* |
 | `autopilot test expiry fault <repo>: …` (a default-branch test whose stop failed) | control room: fault | `references/control-room.md` → *Test lifetime*, then *Faults* |
 | `autopilot test startup fault <test>: …` (a requested test waiting for safe startup resources) | control room: fault | `references/control-room.md` → *PR preview and test stop*, then *Faults* |
