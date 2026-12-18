@@ -2,7 +2,10 @@ package tests
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -896,4 +899,98 @@ func (s *WorkTestSuite) TestQACheckValidatesOwnedTestsOnUnchangedFiles() {
 
 	s.Equal(1, code)
 	s.Contains(errOut, "TestMissing")
+}
+
+// fails when work check rejects a legacy []string IncomingQA merge receipt or accepts invalid IncomingQA JSON
+func (s *WorkTestSuite) TestMergeHandoffIncomingQAReceiptCompatibility() {
+	cases := map[string]struct {
+		incomingQA string
+		qaManifest string
+		wantCode   int
+		wantErr    string
+	}{
+		"legacy array registered": {
+			incomingQA: `["src/a/qa_test.go","src/a/incoming-helper.json"]`,
+			qaManifest: `{"files":["src/a/qa_test.go"],"supplementary_files":["src/a/incoming-helper.json"]}`,
+		},
+		"legacy array missing file": {
+			incomingQA: `["src/a/qa_test.go","src/a/incoming-helper.json"]`,
+			qaManifest: `{"files":["src/a/qa_test.go"]}`,
+			wantCode:   1,
+			wantErr:    "incoming QA ownership is missing: src/a/incoming-helper.json",
+		},
+		"legacy array blocks proof escalation": {
+			incomingQA: `["src/a/qa_test.go","src/a/incoming-helper.json"]`,
+			qaManifest: `{"files":["src/a/qa_test.go","src/a/incoming-helper.json"]}`,
+			wantCode:   1,
+			wantErr:    "new incoming QA file must be supplementary: src/a/incoming-helper.json",
+		},
+		"legacy empty array": {
+			incomingQA: `[]`,
+			qaManifest: `{"files":["src/a/qa_test.go"]}`,
+		},
+		"new object format": {
+			incomingQA: `{"Files":["src/a/qa_test.go","src/a/incoming-helper.json"],"Tests":[]}`,
+			qaManifest: `{"files":["src/a/qa_test.go"],"supplementary_files":["src/a/incoming-helper.json"]}`,
+		},
+		"null incoming qa rejected": {
+			incomingQA: `null`,
+			qaManifest: `{"files":["src/a/qa_test.go"]}`,
+			wantCode:   1,
+			wantErr:    "lacks verified incoming QA ownership",
+		},
+		"invalid number rejected": {
+			incomingQA: `123`,
+			qaManifest: `{"files":["src/a/qa_test.go"]}`,
+			wantCode:   1,
+			wantErr:    "cannot parse merge baseline",
+		},
+		"invalid string rejected": {
+			incomingQA: `"src/a/qa_test.go"`,
+			qaManifest: `{"files":["src/a/qa_test.go"]}`,
+			wantCode:   1,
+			wantErr:    "cannot parse merge baseline",
+		},
+		"invalid array element rejected": {
+			incomingQA: `[123]`,
+			qaManifest: `{"files":["src/a/qa_test.go"]}`,
+			wantCode:   1,
+			wantErr:    "cannot parse merge baseline",
+		},
+	}
+
+	for name, tc := range cases {
+		s.Run(name, func() {
+			s.SetupTest()
+			s.mergeConflict()
+			s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["src/a/qa_test.go"]}`)
+			code, out, errOut := s.mergeHandoff()
+			s.Require().Equal(0, code, errOut)
+			origToken := strings.TrimPrefix(strings.TrimSpace(out), "work baseline ")
+
+			raw, err := os.ReadFile(filepath.Join(s.runDir(), "work-merge", fmt.Sprintf("%s.json", origToken)))
+			s.Require().NoError(err)
+			var doc map[string]json.RawMessage
+			s.Require().NoError(json.Unmarshal(raw, &doc))
+			doc["IncomingQA"] = json.RawMessage(tc.incomingQA)
+			rewritten, err := json.Marshal(doc)
+			s.Require().NoError(err)
+
+			gitDir := s.git("rev-parse", "--absolute-git-dir")
+			key, err := os.ReadFile(filepath.Join(gitDir, "autopilot-work-merge.key"))
+			s.Require().NoError(err)
+			mac := hmac.New(sha256.New, key)
+			mac.Write(rewritten)
+			token := hex.EncodeToString(mac.Sum(nil))
+			s.write(filepath.Join(s.runDir(), "work-merge", fmt.Sprintf("%s.json", token)), string(rewritten))
+			s.write(filepath.Join(s.runDir(), "qa-tests.json"), tc.qaManifest)
+
+			gotCode, _, gotErr := s.checkMergeQA(token, "src/a/**")
+
+			s.Equal(tc.wantCode, gotCode, gotErr)
+			if tc.wantErr != "" {
+				s.Contains(gotErr, tc.wantErr)
+			}
+		})
+	}
 }

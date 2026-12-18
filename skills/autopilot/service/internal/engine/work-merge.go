@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -49,6 +50,25 @@ type mergeWorkState struct {
 type incomingMergeOwnership struct {
 	Files []string
 	Tests []QATest
+}
+
+func (in *incomingMergeOwnership) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		var files []string
+		if err := json.Unmarshal(trimmed, &files); err != nil {
+			return fmt.Errorf("cannot parse legacy incoming QA list: %w", err)
+		}
+		*in = incomingMergeOwnership{Files: files}
+		return nil
+	}
+	type raw incomingMergeOwnership
+	var parsed raw
+	if err := json.Unmarshal(trimmed, &parsed); err != nil {
+		return fmt.Errorf("cannot parse incoming QA ownership: %w", err)
+	}
+	*in = incomingMergeOwnership(parsed)
+	return nil
 }
 
 func (in *incomingMergeOwnership) allFiles() []string {

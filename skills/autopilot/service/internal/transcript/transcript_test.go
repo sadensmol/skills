@@ -826,3 +826,74 @@ func TestNativeReviewPASSBindsAnnotatedReportAndNonblockingExplanation(t *testin
 		}
 	}
 }
+
+func TestNativeClaudeAuditsResolveSymlinkedProjectsRootAndRejectInnerSymlinks(t *testing.T) {
+	// fails when a symlinked home prefix before ClaudeProjects breaks auditBytes, or when symlinks inside projects bypass it
+	cases := map[string]struct {
+		relocate func(projects string) string
+		wantErr  string
+	}{
+		"symlinked parent prefix": {},
+		"symlinked project directory": {
+			relocate: func(projects string) string { return filepath.Join(projects, "project") },
+			wantErr:  "without symlinks",
+		},
+		"symlinked coordinator transcript": {
+			relocate: func(projects string) string { return filepath.Join(projects, "project", "coordinator.jsonl") },
+			wantErr:  "bounded regular file",
+		},
+		"symlinked subagents directory": {
+			relocate: func(projects string) string { return filepath.Join(projects, "project", "coordinator", "subagents") },
+			wantErr:  "without symlinks",
+		},
+		"symlinked child transcript": {
+			relocate: func(projects string) string {
+				return filepath.Join(projects, "project", "coordinator", "subagents", "agent-child-0.jsonl")
+			},
+			wantErr: "bounded regular file",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			reports := []string{filepath.Join(base, "qa.json"), filepath.Join(base, "reviewer.json")}
+			bodies := []string{"QA audit", "Reviewer audit"}
+			for i, path := range reports {
+				require.NoError(t, os.WriteFile(path, []byte(bodies[i]), 0o600))
+			}
+			fx := tests.NewNativeAuditFixture(t, tests.NativeAuditFixtureData{Base: base, Reports: reports, Bodies: bodies, Harness: "claude"})
+
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			realClaude := filepath.Join(root, "secure", ".claude")
+			realProjects := filepath.Join(realClaude, "projects")
+			require.NoError(t, os.MkdirAll(realClaude, 0o755))
+			require.NoError(t, os.Rename(fx.Activity.ClaudeProjects, realProjects))
+
+			home := filepath.Join(root, "home")
+			require.NoError(t, os.MkdirAll(home, 0o755))
+			require.NoError(t, os.Symlink(realClaude, filepath.Join(home, ".claude")))
+
+			if tc.relocate != nil {
+				target := tc.relocate(realProjects)
+				moved := filepath.Join(root, "outside", filepath.Base(target))
+				require.NoError(t, os.MkdirAll(filepath.Dir(moved), 0o755))
+				require.NoError(t, os.Rename(target, moved))
+				require.NoError(t, os.Symlink(moved, target))
+			}
+
+			fx.Activity.ClaudeProjects = filepath.Join(home, ".claude", "projects")
+
+			audits, err := fx.Activity.VerifyAudits(t.Context(), transcript.AuditData{Run: fx.Run, Reports: reports})
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, audits, 2)
+		})
+	}
+}

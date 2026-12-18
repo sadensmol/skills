@@ -62,24 +62,29 @@ and never open a remote window (`window remote open`) or any other window: the c
 as it is. Plain ssh carries only data the box cannot read from the Mac, and the script's status reads.
 
 **Every box session shows on the Mac, also after agterm restarts (MUST FOLLOW).** A quit or restart of agterm
-drops every attached box session from the Mac, while they keep running in the box. `remote` writes
-`<registry>/autopilot/remote-session.json` (`box_alias`, `box_session_id`, `after`: the calling session), starts
-`scripts/follow.sh` in the background, and adds an `on app.launched` line to agterm's `hooks.conf` that runs
-`scripts/reattach.sh`, which starts the follower again. The follower attaches every live session of the box
-workspace that no Mac row shows: run sessions at the end of the workspace, companions under their parent's
-row. It closes a Mac row whose box session ended, and never touches a box session. An attach selects its row,
-and the sidebar unfolds to show it, so the follower leaves a folded workspace alone (no attach, no close) and
-gives a folded row no new companion until the owner unfolds it. One follower runs per
-workspace (`follow.lock`); it logs to `<registry>/autopilot/follow.log` and stops when agterm stops. When box
-sessions are missing on the Mac, run `bash <this-skill-dir>/scripts/reattach.sh`. Never open the remote window
-for it.
+drops every attached box session from the Mac, while they keep running in the box. `remote` stops any stale
+follower (`follow.sh --stop`), writes `<registry>/autopilot/remote-session.json` (`box_alias`, `box_session_id`,
+`after`: the calling session, `window_id`: the target Mac window), immediately attaches every already-live session
+of the box workspace in that window (top-level runs first, then companions), starts `scripts/follow.sh` in the
+background, and adds an `on app.launched` line to agterm's `hooks.conf` that runs `scripts/reattach.sh`, which
+replaces any stale follower and starts a fresh one. The follower targets `window_id` (or whichever open window
+holds `auto main`), passes `--window` on every tree, attach, close and select call, attaches top-level sessions
+directly into that window's workspace (`--workspace`) and companions under their parent once the parent is shown,
+and logs failed attach errors to `<registry>/autopilot/follow.log`. It closes a Mac row whose box session ended,
+and never touches a box session. An attach selects its row, and the sidebar unfolds to show it, so the follower
+leaves a folded workspace in the target window alone (no attach, no close) and gives a folded row no new companion
+until the owner unfolds it. One follower runs per workspace (`follow.lock`) and stops when agterm stops. When
+`auto main` starts inside the box and `agtermctl zmx list` shows live box run sessions stuck at `0 clients` while
+`auto main` has a client, `auto main` sends a `scripts/host-request.sh` request so the Mac parent repairs
+`follow.sh` / runs `bash <this-skill-dir>/scripts/reattach.sh` — never tell the owner to run Mac commands, and
+never open the remote window for it.
 
-**The Mac row of `auto main` owns every box row (MUST FOLLOW).** When the owner closes that row while agterm
-runs, the follower closes the other rows of the box workspace on the Mac, writes `"closed": true` to
-`remote-session.json` and stops. Nothing opens a box session on the Mac again, not after an agterm restart
-either, until the owner runs `/autopilot remote`, which writes the file anew. The box sessions keep running
-in the box. An agterm quit writes no flag, so the next start shows every box session again. When `auto main`
-ended in the box, the follower closes the rows and stops.
+**The Mac row of `auto main` owns every box row (MUST FOLLOW).** When the owner closes that row across every open
+window while agterm runs, the follower closes the other rows of the box workspace on the Mac, writes `"closed": true`
+to `remote-session.json` and stops. Focusing another window never hides `auto main` or writes `"closed": true`.
+Nothing opens a box session on the Mac again, not after an agterm restart either, until the owner runs `/autopilot remote`,
+which writes the file anew. The box sessions keep running in the box. An agterm quit writes no flag, so the next
+start shows every box session again. When `auto main` ended in the box, the follower closes the rows and stops.
 A box session marked `"ended": true` is gone: it never counts as the running `auto main`.
 
 ## Remote

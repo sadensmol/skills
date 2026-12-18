@@ -116,7 +116,10 @@ First do *Find the local data* in `SKILL.md`. It gives `<workspace>`, `<settings
     first, show its last log lines and stop.
 11. **Start the inbox waiter** (*Inbox*): `autopilot inbox wait` as a `run-background-shell`
     with no timeout.
-12. **Report** in two lines: the service runs, the number of active runs
+12. **Verify active run sessions in the remote box.** When running inside the box (`autopilot-disk` is on `PATH`):
+    - Read `autopilot runs` and `agtermctl tree --json`. Confirm every working, unpaused active run (`phase` not `pr`, `blocked`, `done`, or `canceled`) has a live box session; recover or restart any missing one through the service.
+    - Check `agtermctl zmx list` for live box run sessions. When `auto main` has a client and any live run session stays at `0 clients`, send one `bash <this-skill-dir>/scripts/host-request.sh` request to the Mac parent asking it to inspect `follow.log` and repair `follow.sh` / run `reattach.sh` (`references/remote.md` → *Host requests*). Never tell the owner to run Mac commands.
+13. **Report** in two lines: the service runs, the number of active runs
     (`autopilot runs`), and the verbs of *Verbs*.
 
 After the start, the session stays the control room. When the subagent reports that the
@@ -195,8 +198,9 @@ Its native completion notification wakes the control room without typing into th
 When it fires, restart the timer at once. Then do one short check:
 
 1. Read `autopilot runs` once.
-2. A run is stuck when it shows no meaningful progress for ten minutes and has no valid wait (*Run health*, step 2).
-   Recover each stuck run with *Run health* and *Dependency resolution and handoff closure*.
+2. A run is stuck when it shows no meaningful progress for ten minutes and has no valid wait (*Run health*, step 2),
+   or when it stays `blocked` with no open ask, no open Linear blocker, and resumes below the cap.
+   Recover each stuck or unhandled `blocked` run with *Run health*, *Resume a blocked run*, and *Dependency resolution and handoff closure*.
 3. Release a handoff whose release condition cleared, and verify the same worker starts.
 4. Nothing is stuck or cleared: end the turn. Do not read logs, reports or files for a healthy run.
 
@@ -217,8 +221,13 @@ The scan runs each minute. Ten minutes without meaningful progress triggers a na
 nudge. Two attempts, five minutes apart, precede control-room escalation. Unchanged native
 shell records trigger a read-only liveness audit after thirty minutes; they never justify
 killing a command. Unresolved faults receive reminders at least thirty minutes apart;
-failed delivery retries use the recovery cooldown. Meaningful progress or a verified valid
-wait resolves the fault, not inbox receipt. Active service proofs and valid pauses keep their existing protection.
+failed delivery retries use the recovery cooldown. A `blocked` run with no open ask, no open
+Linear blocker, and resumes below the cap also re-escalates to the control room every thirty
+minutes until investigated and resumed or canceled. Separately, the service polls served Linear
+teams for unstarted (`Backlog` and `Todo`) issues with no existing run, no open `issue_wait`,
+and no open or canceled Linear blockers, and starts them automatically in scheduling order.
+Meaningful progress or a verified valid wait resolves the fault, not inbox receipt. Active
+service proofs and valid pauses keep their existing protection.
 The service logs each scan's active, inspected and per-run checked/waiting/failed states.
 
 1. Read `autopilot runs`. Match each run to its recorded session id, phase and pause reason.
@@ -732,7 +741,9 @@ Run `post-deploy-done <handoff-id>` only after actual delivery. Page-only or cod
 ### Resume a blocked run
 
 A run is `blocked` when one of its loops passed `loop_cap`. The service automatically sends
-a fault line to `auto main`'s inbox (*Faults*). Only this session runs `autopilot resume`:
+a fault line to `auto main`'s inbox (*Faults*) and re-escalates every 30 minutes while the run
+stays `blocked` with no open ask, no open Linear blocker, and resumes below the 2-resume cap.
+Only this session runs `autopilot resume`:
 
 1. Investigate why the run looped on your own by reading `run/run-log.md`, `run/reviewer-*.md`
    and `run/gate-*.txt` under `<base>/run`. Fix any systemic defect (service, skill, test, or

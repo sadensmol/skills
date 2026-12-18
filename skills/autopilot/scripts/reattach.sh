@@ -11,7 +11,10 @@ index="$HOME/.agents/sadensmol-workspaces.json"
 [ -f "$index" ] || exit 0
 
 while IFS= read -r base; do
-  [ -f "$base/.workspace/autopilot/remote-session.json" ] || continue
+  sf="$base/.workspace/autopilot/remote-session.json"
+  [ -f "$sf" ] || continue
+  [ "$(jq -r '.closed // false' "$sf" 2>/dev/null)" != true ] || continue
+  bash "$here/follow.sh" --stop "$base"
   nohup bash "$here/follow.sh" "$base" >> "$base/.workspace/autopilot/follow.log" 2>&1 < /dev/null &
   echo "reattach: the follower of $base runs (pid $!)"
 done < <(jq -r '.[]' "$index")

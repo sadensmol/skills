@@ -6,6 +6,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/sadensmol/autopilot/internal/controller/socket"
+	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/linear"
 	"github.com/sadensmol/autopilot/internal/usecase"
 )
@@ -79,4 +80,20 @@ func (s *RelateTestSuite) TestWrongKindAndSameIssueAreRefused() {
 	s.Equal(socket.CodeError, s.relate("ACM-10", "duplicates", "ACM-9").Code)
 	s.Equal(socket.CodeError, s.relate("ACM-10", "related", "ACM-10").Code)
 	s.Empty(s.relations())
+}
+
+func (s *RelateTestSuite) TestBlockedByNotifiesOnBlockCallbackAndRelatedDoesNot() {
+	// ensures StallWatch blocker cache is invalidated when autopilot relate adds a blocked-by relation
+	var notified []domain.IssueKey
+	rel := usecase.NewRelation(linear.NewClient(s.linear.URL(), "k", nil))
+	rel.OnBlock(func(key domain.IssueKey) { notified = append(notified, key) })
+	handler := socket.NewRelateHandler(rel)
+
+	resp := handler(s.Ctx, socket.Request{Verb: socket.VerbRelate, Key: "ACM-10", Text: "related", After: []string{"ACM-9"}})
+	s.Equal(socket.CodeOK, resp.Code, resp.Error)
+	s.Empty(notified)
+
+	resp = handler(s.Ctx, socket.Request{Verb: socket.VerbRelate, Key: "ACM-10", Text: "blocked-by", After: []string{"ACM-9"}})
+	s.Equal(socket.CodeOK, resp.Code, resp.Error)
+	s.Equal([]domain.IssueKey{"ACM-10"}, notified)
 }

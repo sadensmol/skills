@@ -145,7 +145,7 @@ func parseAgySteps(body []byte) ([]agyStep, error) {
 	scanner := bufio.NewScanner(bytes.NewReader(body))
 	scanner.Buffer(make([]byte, 64*1024), auditLimit)
 	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
+		line := bytes.TrimSpace(bytes.TrimLeft(scanner.Bytes(), "\x00"))
 		if len(line) == 0 {
 			continue
 		}

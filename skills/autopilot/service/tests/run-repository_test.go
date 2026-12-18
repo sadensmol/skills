@@ -40,7 +40,7 @@ func (s *RunRepositoryTestSuite) TestCreateAndFind() {
 	s.Require().NoError(err)
 	s.Equal(domain.Run{
 		IssueKey: "ACM-1", Product: "widgets", ChannelID: "C1", RequestTS: "10.1", ThreadTS: "10.1",
-		Phase: domain.Phase("planning"), CreatedAt: s.Clock.Now(),
+		Phase: domain.Phase("planning"), CreatedAt: s.Clock.Now(), UpdatedAt: s.Clock.Now(),
 	}, run)
 
 	byRequest, err := s.runs.FindByRequest(s.Ctx, "C1", "10.1")

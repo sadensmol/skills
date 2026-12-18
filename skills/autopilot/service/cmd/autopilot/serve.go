@@ -565,7 +565,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Runs:   repository.NewRun(db),
 		Now:    timeNow,
 	})))
-	mux.Register(socket.VerbRelate, socket.NewRelateHandler(usecase.NewRelation(linearClient)))
+	relation := usecase.NewRelation(linearClient)
+	mux.Register(socket.VerbRelate, socket.NewRelateHandler(relation))
 	mux.Register(socket.VerbFix, socket.NewFixHandler(usecase.NewFixMerge(usecase.FixMergeData{
 		Registry: registry,
 		GH:       ghClient,
@@ -698,6 +699,26 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			log.Error().Err(err).Msg("the wait check stopped with an error")
 		}
 	}()
+	boardWatch := usecase.NewBoardWatch(usecase.BoardWatchData{
+		Linear:     linearClient,
+		Runs:       repository.NewRun(db),
+		Waits:      repository.NewWait(db),
+		Starter:    intake,
+		Projects:   registry.Projects,
+		Priorities: projects,
+		Tick:       waitTick,
+		Now:        timeNow,
+		Sleep:      sleepContext,
+	})
+	boardCtx, stopBoard := context.WithCancel(ctx)
+	boardDone := make(chan error, 1)
+	go func() { boardDone <- boardWatch.Run(boardCtx) }()
+	defer func() {
+		stopBoard()
+		if err := <-boardDone; err != nil && !errors.Is(err, context.Canceled) {
+			log.Error().Err(err).Msg("the board watch stopped with an error")
+		}
+	}()
 	marks := usecase.NewTestMarks(usecase.TestMarksData{
 		Workspace: registry.AgtermWorkspace,
 		Slots:     testSlots,
@@ -768,6 +789,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			}
 			return false, nil
 		},
+		Blockers:       linearClient.BlockersOf,
 		Tick:           stallTick,
 		Quiet:          stallQuiet,
 		Recovery:       5 * time.Minute,
@@ -775,6 +797,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:            timeNow,
 		Sleep:          sleepContext,
 	})
+	relation.OnBlock(func(key domain.IssueKey) { stallWatch.InvalidateBlockers(key) })
 	stallCtx, stopStall := context.WithCancel(ctx)
 	stallDone := make(chan error, 1)
 	go func() { stallDone <- stallWatch.Run(stallCtx) }()

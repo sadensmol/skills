@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -47,6 +48,9 @@ func agyInbox(brain, conversation string) ([]agyMessage, error) {
 		body, err := auditBytes(filepath.Join(dir, entry.Name()))
 		if err != nil {
 			return nil, err
+		}
+		if len(bytes.Trim(body, "\x00")) == 0 {
+			continue
 		}
 		var message agyMessage
 		if err := json.Unmarshal(body, &message); err != nil {
@@ -174,7 +178,11 @@ func (a Activity) antigravityAudit(ctx context.Context, d nativeAuditData) (doma
 	if !agyID.MatchString(coordinator) {
 		return domain.NativeAudit{}, errors.New("invalid native coordinator id")
 	}
-	body, err := auditBytes(agyTranscriptPath(a.AntigravityBrain, coordinator))
+	brain, err := filepath.EvalSymlinks(a.AntigravityBrain)
+	if err != nil {
+		return domain.NativeAudit{}, fmt.Errorf("cannot resolve native brain folder: %w", err)
+	}
+	body, err := auditBytes(agyTranscriptPath(brain, coordinator))
 	if err != nil {
 		return domain.NativeAudit{}, err
 	}
@@ -182,7 +190,7 @@ func (a Activity) antigravityAudit(ctx context.Context, d nativeAuditData) (doma
 	if err != nil {
 		return domain.NativeAudit{}, err
 	}
-	children, err := agyChildren(a.AntigravityBrain, coordinator)
+	children, err := agyChildren(brain, coordinator)
 	if err != nil {
 		return domain.NativeAudit{}, err
 	}
@@ -190,7 +198,7 @@ func (a Activity) antigravityAudit(ctx context.Context, d nativeAuditData) (doma
 	if err != nil {
 		return domain.NativeAudit{}, err
 	}
-	inbox, err := agyInbox(a.AntigravityBrain, coordinator)
+	inbox, err := agyInbox(brain, coordinator)
 	if err != nil {
 		return domain.NativeAudit{}, err
 	}
@@ -206,7 +214,7 @@ func (a Activity) antigravityAudit(ctx context.Context, d nativeAuditData) (doma
 			continue
 		}
 		child := mission.child.ConversationID
-		childBody, err := auditBytes(agyTranscriptPath(a.AntigravityBrain, child))
+		childBody, err := auditBytes(agyTranscriptPath(brain, child))
 		if err != nil {
 			return domain.NativeAudit{}, err
 		}
@@ -220,8 +228,8 @@ func (a Activity) antigravityAudit(ctx context.Context, d nativeAuditData) (doma
 		}
 		var notices []agyMessage
 		for _, message := range inbox {
-			if message.Sender == child && message.Recipient == coordinator && message.Source.Tool.ConversationID == child &&
-				message.Source.Tool.ToolCall.Name == agySend && message.Source.Tool.StepIndex == work.send.step.Index &&
+			if work.send.result != nil && message.Sender == child && message.Recipient == coordinator && message.Source.Tool.ConversationID == child &&
+				message.Source.Tool.ToolCall.Name == agySend && message.Source.Tool.StepIndex == work.send.result.Index &&
 				message.Content == work.send.call.arg("Message") && !message.Timestamp.Before(start) {
 				notices = append(notices, message)
 			}

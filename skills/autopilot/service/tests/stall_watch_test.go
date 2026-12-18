@@ -16,6 +16,7 @@ import (
 
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/linear"
 	"github.com/sadensmol/autopilot/internal/proc"
 	"github.com/sadensmol/autopilot/internal/usecase"
 	"github.com/sadensmol/autopilot/internal/transcript"
@@ -34,6 +35,7 @@ const (
 type stallFakes struct {
 	mu       sync.Mutex
 	runs     []domain.Run
+	loops    map[domain.IssueKey]map[domain.Loop]int
 	text     string
 	cpu      time.Duration
 	running  []domain.IssueKey
@@ -50,6 +52,12 @@ type stallFakes struct {
 }
 
 func (f *stallFakes) ListActive(context.Context) ([]domain.Run, error) { return f.runs, nil }
+func (f *stallFakes) Loops(_ context.Context, key domain.IssueKey) (map[domain.Loop]int, error) {
+	if f.loops == nil || f.loops[key] == nil {
+		return map[domain.Loop]int{}, nil
+	}
+	return f.loops[key], nil
+}
 func (f *stallFakes) Text(context.Context, string) (string, error)     { return f.text, nil }
 func (f *stallFakes) Under(context.Context, string) ([]int, error)     { return []int{11, 12}, nil }
 func (f *stallFakes) Tools(context.Context, string) ([]int, error)     { return f.tools, nil }
@@ -235,7 +243,13 @@ func TestStallWatch_ARunThatWaitsByDesignNeverStartsAgain(t *testing.T) {
 		"it asked the owner":         func(f *stallFixture) { f.fakes.askOpen = true },
 		"resource freeze":           func(f *stallFixture) { f.fakes.runs[0].Pause = domain.PauseFrozen },
 		"owner test pause":          func(f *stallFixture) { f.fakes.runs[0].Pause = domain.PauseTest },
-		"dependency wait":           func(f *stallFixture) { f.fakes.runs[0].Phase = "blocked" },
+		"dependency wait": func(f *stallFixture) {
+			f.fakes.runs[0].Phase = "blocked"
+			f.data.Blockers = func(context.Context, []string) (map[string][]linear.IssueRef, error) {
+				return map[string][]linear.IssueRef{string(stallKey): {{Key: "ACM-1", StateType: "started"}}}, nil
+			}
+			f.watch = usecase.NewStallWatch(f.data)
+		},
 		"owner document approval": func(f *stallFixture) {
 			f.data.Waiting = func(domain.Run) (bool, error) { return true, nil }
 			f.watch = usecase.NewStallWatch(f.data)
@@ -779,4 +793,221 @@ func TestStallWatch_AdministrativeAcknowledgementsCannotConfirmRecovery(t *testi
 			require.Len(t, f.fakes.faults, 1)
 		})
 	}
+}
+
+func TestStallWatch_OpenLinearBlockerTreatsActiveRunAsWaitingAndResetsFaults(t *testing.T) {
+	// prevents false health nudges and escalations when an active run waits on an open Linear blocked-by relation
+	t.Parallel()
+	const blockerKey = "ACM-163"
+
+	t.Run("open blocker states suppress nudges and escalations", func(t *testing.T) {
+		t.Parallel()
+		for _, stateType := range []string{"triage", "backlog", "unstarted", "started"} {
+			t.Run(stateType, func(t *testing.T) {
+				t.Parallel()
+				f := newStallFixture(t)
+				f.fakes.runs[0].Phase = "planning"
+				f.data.Blockers = func(_ context.Context, keys []string) (map[string][]linear.IssueRef, error) {
+					return map[string][]linear.IssueRef{
+						string(stallKey): {{Key: blockerKey, StateType: stateType}},
+					}, nil
+				}
+				f.watch = usecase.NewStallWatch(f.data)
+				f.look(0)
+				f.look(stallQuiet * 3)
+				require.Empty(t, f.fakes.nudged)
+				require.Empty(t, f.fakes.faults)
+			})
+		}
+	})
+
+	t.Run("closed blockers and agent items.json blocked state alone do not suppress nudges", func(t *testing.T) {
+		t.Parallel()
+		cases := map[string][]linear.IssueRef{
+			"completed blocker": {{Key: blockerKey, StateType: linear.StateCompleted}},
+			"canceled blocker":  {{Key: blockerKey, StateType: linear.StateCanceled}},
+			"items.json only":   {},
+		}
+		for name, refs := range cases {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				f := newStallFixture(t)
+				f.fakes.runs[0].Phase = "planning"
+				require.NoError(t, os.WriteFile(filepath.Join(f.base, "run", "items.json"), []byte(`{"state":"blocked"}`), 0o644))
+				f.data.Blockers = func(_ context.Context, keys []string) (map[string][]linear.IssueRef, error) {
+					return map[string][]linear.IssueRef{string(stallKey): refs}, nil
+				}
+				f.watch = usecase.NewStallWatch(f.data)
+				f.look(0)
+				f.look(stallQuiet)
+				require.Equal(t, []domain.IssueKey{stallKey}, f.fakes.nudged)
+			})
+		}
+	})
+
+	t.Run("becoming blocked resolves an escalated fault and starts a fresh quiet window once unblocked", func(t *testing.T) {
+		t.Parallel()
+		f := newStallFixture(t)
+		var refs []linear.IssueRef
+		f.data.BlockerTTL = 5 * time.Minute
+		f.data.Blockers = func(_ context.Context, keys []string) (map[string][]linear.IssueRef, error) {
+			return map[string][]linear.IssueRef{string(stallKey): refs}, nil
+		}
+		f.watch = usecase.NewStallWatch(f.data)
+		f.look(0)
+		f.look(stallQuiet)
+		f.look(5 * time.Minute)
+		f.look(5 * time.Minute)
+		require.Len(t, f.fakes.faults, 1)
+
+		refs = []linear.IssueRef{{Key: blockerKey, StateType: "started"}}
+		f.look(30 * time.Minute)
+		require.Len(t, f.fakes.faults, 1, "an open blocker must stop the due reminder and reset fault state")
+		require.Len(t, f.fakes.nudged, 2)
+
+		refs = []linear.IssueRef{{Key: blockerKey, StateType: linear.StateCompleted}}
+		f.look(5 * time.Minute)
+		f.look(stallQuiet - time.Second)
+		require.Len(t, f.fakes.nudged, 2)
+		f.look(time.Second)
+		require.Len(t, f.fakes.nudged, 3)
+		require.Contains(t, f.fakes.lines[2], "health check 1")
+		require.Len(t, f.fakes.faults, 1)
+	})
+}
+
+func TestStallWatch_LinearBlockerCacheBatchesSkipsLocalWaitsAndRespectsTTLAndErrorGrace(t *testing.T) {
+	// prevents per-tick Linear storms and false escalations during brief Linear outages while bounding stale grace
+	t.Parallel()
+	const (
+		secondKey  domain.IssueKey = "ACM-10"
+		waitingKey domain.IssueKey = "ACM-11"
+		blockerKey                 = "ACM-163"
+		defaultTTL                 = 5 * time.Minute
+	)
+	f := newStallFixture(t)
+	second := f.fakes.runs[0]
+	second.IssueKey = secondKey
+	second.WorktreeBase = t.TempDir()
+	waiting := f.fakes.runs[0]
+	waiting.IssueKey = waitingKey
+	waiting.Phase = "pr"
+	waiting.WorktreeBase = t.TempDir()
+	f.fakes.runs = append(f.fakes.runs, second, waiting)
+
+	var calls [][]string
+	var queryErr error
+	f.data.Blockers = func(_ context.Context, keys []string) (map[string][]linear.IssueRef, error) {
+		copied := append([]string(nil), keys...)
+		calls = append(calls, copied)
+		if queryErr != nil {
+			return nil, queryErr
+		}
+		return map[string][]linear.IssueRef{
+			string(stallKey):  {{Key: blockerKey, StateType: "started"}},
+			string(secondKey): {{Key: blockerKey, StateType: "started"}},
+		}, nil
+	}
+	f.watch = usecase.NewStallWatch(f.data)
+
+	f.look(0)
+	require.Len(t, calls, 1)
+	require.ElementsMatch(t, []string{string(stallKey), string(secondKey)}, calls[0])
+
+	f.look(defaultTTL - time.Second)
+	require.Len(t, calls, 1, "cache must avoid querying Linear within BlockerTTL")
+	require.Empty(t, f.fakes.nudged)
+
+	queryErr = errors.New("linear timeout")
+	f.look(time.Second)
+	require.Len(t, calls, 2, "cache must refresh once BlockerTTL expires")
+	require.Empty(t, f.fakes.nudged)
+	require.Empty(t, f.fakes.faults, "a Linear blocker error must retain cached waiting state within stale grace")
+
+	f.look(defaultTTL - time.Second)
+	require.Empty(t, f.fakes.nudged)
+	require.Empty(t, f.fakes.faults)
+
+	f.look(time.Second)
+	f.look(stallQuiet)
+	require.ElementsMatch(t, []domain.IssueKey{stallKey, secondKey}, f.fakes.nudged, "stale grace must expire at 2 * BlockerTTL")
+	require.Empty(t, f.fakes.faults)
+}
+
+func TestStallWatch_InvalidateBlockersForcesImmediateRequery(t *testing.T) {
+	// prevents waiting up to BlockerTTL after autopilot relate adds a blocked-by relation
+	t.Parallel()
+	const blockerKey = "ACM-163"
+	f := newStallFixture(t)
+	var refs []linear.IssueRef
+	queries := 0
+	f.data.Blockers = func(_ context.Context, keys []string) (map[string][]linear.IssueRef, error) {
+		queries++
+		return map[string][]linear.IssueRef{string(stallKey): refs}, nil
+	}
+	f.watch = usecase.NewStallWatch(f.data)
+
+	f.look(0)
+	require.Equal(t, 1, queries)
+
+	refs = []linear.IssueRef{{Key: blockerKey, StateType: "started"}}
+	f.watch.InvalidateBlockers(stallKey)
+
+	f.look(time.Minute)
+	require.Equal(t, 2, queries)
+	f.look(stallQuiet * 2)
+	require.Empty(t, f.fakes.nudged)
+	require.Empty(t, f.fakes.faults)
+}
+
+func TestStallWatch_BlockedRunWithoutAskOrBlockerReEscalates(t *testing.T) {
+	// prevents a loop-cap blocked run from sitting unhandled when the initial fault was missed
+	t.Parallel()
+	f := newStallFixture(t)
+	f.fakes.runs[0].Phase = "blocked"
+	f.fakes.runs[0].PreviousPhase = "implementing"
+
+	f.look(0)
+	require.Empty(t, f.fakes.faults)
+
+	f.look(29 * time.Minute)
+	require.Empty(t, f.fakes.faults)
+
+	f.look(time.Minute)
+	require.Len(t, f.fakes.faults, 1)
+	require.Contains(t, f.fakes.faults[0], "autopilot fault ACM-9:")
+	require.Contains(t, f.fakes.faults[0], "autopilot resume ACM-9")
+	require.Empty(t, f.fakes.nudged)
+
+	f.look(29 * time.Minute)
+	require.Len(t, f.fakes.faults, 1)
+
+	f.look(time.Minute)
+	require.Len(t, f.fakes.faults, 2)
+
+	t.Run("persisted UpdatedAt escalates on first scan after restart", func(t *testing.T) {
+		r := newStallFixture(t)
+		r.fakes.runs[0].Phase = "blocked"
+		r.fakes.runs[0].PreviousPhase = "implementing"
+		r.fakes.runs[0].UpdatedAt = r.now.Add(-2 * time.Hour)
+
+		r.look(0)
+		require.Len(t, r.fakes.faults, 1)
+		require.Contains(t, r.fakes.faults[0], "autopilot resume ACM-9")
+	})
+
+	t.Run("exhausted resumes stay waiting without spamming faults", func(t *testing.T) {
+		r := newStallFixture(t)
+		r.fakes.runs[0].Phase = "blocked"
+		r.fakes.runs[0].PreviousPhase = "implementing"
+		r.fakes.runs[0].UpdatedAt = r.now.Add(-2 * time.Hour)
+		r.fakes.loops = map[domain.IssueKey]map[domain.Loop]int{
+			stallKey: {domain.LoopResume: 2},
+		}
+
+		r.look(0)
+		r.look(time.Hour)
+		require.Empty(t, r.fakes.faults)
+		require.Empty(t, r.fakes.nudged)
+	})
 }
