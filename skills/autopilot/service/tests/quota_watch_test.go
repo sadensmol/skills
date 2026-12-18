@@ -113,7 +113,7 @@ func (w *recordedWaker) keys() []domain.IssueKey {
 
 // fails when exhausted quota still types wake lines into 429-stopped agy sessions.
 func TestQuotaGate_ExhaustedQuotaSuppressesPrematureWakeTyping(t *testing.T) {
-	now := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	ready := false
 	checks := 0
 	gate := func(context.Context, string) (bool, error) {
