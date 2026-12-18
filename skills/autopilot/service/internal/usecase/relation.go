@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/rs/zerolog/log"
 
@@ -27,11 +28,19 @@ type IRelationLinear interface {
 
 // Relation marks in Linear how two issues belong together.
 type Relation struct {
-	linear IRelationLinear
+	linear  IRelationLinear
+	mu      sync.Mutex
+	onBlock func(domain.IssueKey)
 }
 
 func NewRelation(linear IRelationLinear) *Relation {
 	return &Relation{linear: linear}
+}
+
+func (r *Relation) OnBlock(fn func(domain.IssueKey)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.onBlock = fn
 }
 
 // RelationData says that issue Key is Kind (blocked-by or related) issue Other.
@@ -72,6 +81,12 @@ func (r *Relation) Set(ctx context.Context, d RelationData) error {
 	}
 	if err := r.linear.Block(ctx, other.ID, issue.ID); err != nil {
 		return fmt.Errorf("cannot mark %s as blocked by %s: %w", issue.Key, other.Key, err)
+	}
+	r.mu.Lock()
+	onBlock := r.onBlock
+	r.mu.Unlock()
+	if onBlock != nil {
+		onBlock(domain.IssueKey(issue.Key))
 	}
 	log.Info().Ctx(ctx).Msgf("%s is blocked by %s", issue.Key, other.Key)
 	return nil

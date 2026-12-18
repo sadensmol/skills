@@ -56,6 +56,7 @@ type Run struct {
 	LastPostAt    time.Time
 	EndedAt       time.Time
 	CreatedAt     time.Time
+	UpdatedAt     time.Time
 	IssueCreatedAt time.Time
 	Pause         Pause
 	// PauseHit is set when a step of the paused run was refused: its session then waits for a line to go on.

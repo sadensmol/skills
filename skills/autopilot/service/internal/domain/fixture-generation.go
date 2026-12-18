@@ -22,7 +22,7 @@ func (r Run) FixtureCompletionMatches(current Run, admitted bool) bool {
 	for _,run:=range []Run{r,current} {
 		if len(run.PausedPIDs)!=0 || run.Pause!=PauseNone && !(admitted && run.Pause==PauseStep) { return false }
 	}
-	current.LastPostAt,current.Priority,current.IssueCreatedAt=r.LastPostAt,r.Priority,r.IssueCreatedAt
+	current.LastPostAt,current.UpdatedAt,current.Priority,current.IssueCreatedAt=r.LastPostAt,r.UpdatedAt,r.Priority,r.IssueCreatedAt
 	current.Pause,current.PauseHit,current.PausedPIDs=r.Pause,r.PauseHit,r.PausedPIDs
 	return reflect.DeepEqual(r,current)
 }

@@ -12,7 +12,7 @@ import (
 )
 
 const runColumns = `issue_key, product, channel_id, request_ts, thread_ts, card_ts, session_id, agent_session, worktree_base,
-phase, previous_phase, last_post_at, ended_at, created_at, pause, pause_hit, paused_pids, priority, issue_created_at, provider, model, harness`
+phase, previous_phase, last_post_at, ended_at, created_at, updated_at, pause, pause_hit, paused_pids, priority, issue_created_at, provider, model, harness`
 
 type Run struct {
 	db *sql.DB
@@ -509,9 +509,9 @@ type rowScanner interface {
 func scanRun(row rowScanner) (domain.Run, error) {
 	var run domain.Run
 	var lastPostAt, endedAt, issueCreatedAt sql.NullString
-	var createdAt, pausedPIDs string
+	var createdAt, updatedAt, pausedPIDs string
 	err := row.Scan(&run.IssueKey, &run.Product, &run.ChannelID, &run.RequestTS, &run.ThreadTS, &run.CardTS, &run.SessionID,
-		&run.AgentSession, &run.WorktreeBase,&run.Phase, &run.PreviousPhase, &lastPostAt, &endedAt, &createdAt,
+		&run.AgentSession, &run.WorktreeBase, &run.Phase, &run.PreviousPhase, &lastPostAt, &endedAt, &createdAt, &updatedAt,
 		&run.Pause, &run.PauseHit, &pausedPIDs, &run.Priority, &issueCreatedAt, &run.Provider, &run.Model, &run.Harness)
 	if err != nil {
 		return domain.Run{}, err
@@ -529,6 +529,9 @@ func scanRun(row rowScanner) (domain.Run, error) {
 		return domain.Run{}, err
 	}
 	if run.CreatedAt, err = parseTime(createdAt); err != nil {
+		return domain.Run{}, err
+	}
+	if run.UpdatedAt, err = parseTime(updatedAt); err != nil {
 		return domain.Run{}, err
 	}
 	if run.IssueCreatedAt, err = parseOptionalTime(issueCreatedAt); err != nil {

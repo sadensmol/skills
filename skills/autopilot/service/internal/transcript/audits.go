@@ -424,7 +424,9 @@ func claudeAuditMission(records []claudeAuditRecord, d claudeAuditMissionData) (
 
 func (a Activity) claudeAudit(ctx context.Context, d nativeAuditData) (domain.NativeAudit, error) {
 	if !regexp.MustCompile(`^[A-Za-z0-9_-]+$`).MatchString(d.run.AgentSession) { return domain.NativeAudit{}, errors.New("invalid native coordinator id") }
-	paths, err := filepath.Glob(filepath.Join(a.ClaudeProjects, "*", fmt.Sprintf("%s.jsonl", d.run.AgentSession)))
+	projects, err := filepath.EvalSymlinks(a.ClaudeProjects)
+	if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot resolve native projects folder: %w", err) }
+	paths, err := filepath.Glob(filepath.Join(projects, "*", fmt.Sprintf("%s.jsonl", d.run.AgentSession)))
 	if err != nil || len(paths) != 1 { return domain.NativeAudit{}, errors.New("native coordinator transcript is missing or ambiguous") }
 	body, err := auditBytes(paths[0])
 	if err != nil { return domain.NativeAudit{}, err }

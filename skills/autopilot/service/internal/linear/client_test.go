@@ -2,10 +2,12 @@ package linear_test
 
 import (
 	"context"
-	"errors"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -403,4 +405,185 @@ func TestCheckStart(t *testing.T) {
 		require.ErrorIs(t, err, domain.ErrNotFound)
 		require.Contains(t, err.Error(), "ZZZ")
 	})
+}
+
+func TestBlockersOf(t *testing.T) {
+	// fails when batched BlockersOf skips chunking, leaks non-blocks relations, drops missing issues, or misclassifies open blocker states
+	t.Run("empty keys makes no request", func(t *testing.T) {
+		c, fake := newClient(t)
+		got, err := c.BlockersOf(t.Context(), nil)
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		require.Empty(t, got)
+		require.Empty(t, fake.Requests())
+	})
+
+	t.Run("batches keys, filters only blocks relations, and classifies open state", func(t *testing.T) {
+		var mu sync.Mutex
+		var queries []string
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				OperationName string         `json:"operationName"`
+				Query         string         `json:"query"`
+				Variables     map[string]any `json:"variables"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+				return
+			}
+			mu.Lock()
+			queries = append(queries, req.Query)
+			mu.Unlock()
+			require.Equal(t, "BlockersOf", req.OperationName)
+			require.Equal(t, "ABC-1", req.Variables["k0"])
+			require.Equal(t, "ABC-2", req.Variables["k1"])
+			require.Equal(t, "ABC-3", req.Variables["k2"])
+			data := m{
+				"i0": m{
+					"identifier": "ABC-1",
+					"inverseRelations": m{
+						"nodes": []m{
+							{"type": "blocks", "issue": m{"identifier": "ABC-10", "title": "Started", "state": m{"name": "In Progress", "type": "started"}}},
+							{"type": "blocks", "issue": m{"identifier": "ABC-11", "title": "Done", "state": m{"name": "Done", "type": linear.StateCompleted}}},
+							{"type": "blocks", "issue": m{"identifier": "ABC-12", "title": "Canceled", "state": m{"name": "Canceled", "type": linear.StateCanceled}}},
+							{"type": "related", "issue": m{"identifier": "ABC-13", "title": "Related", "state": m{"name": "Todo", "type": "unstarted"}}},
+							{"type": "duplicate", "issue": m{"identifier": "ABC-14", "title": "Dup", "state": m{"name": "Todo", "type": "unstarted"}}},
+							{"type": "blocks", "issue": nil},
+						},
+					},
+				},
+				"i1": m{
+					"identifier":       "ABC-2",
+					"inverseRelations": m{"nodes": []m{}},
+				},
+				"i2": nil,
+			}
+			if err := json.NewEncoder(w).Encode(m{"data": data}); err != nil {
+				t.Error(err)
+			}
+		}))
+		defer server.Close()
+
+		c := linear.NewClient(server.URL, testKey, nil)
+		got, err := c.BlockersOf(t.Context(), []string{"ABC-1", "ABC-2", "ABC-3"})
+		require.NoError(t, err)
+		require.Len(t, queries, 1)
+		require.Contains(t, queries[0], "inverseRelations")
+		require.Equal(t, map[string][]linear.IssueRef{
+			"ABC-1": {
+				{Key: "ABC-10", Title: "Started", State: "In Progress", StateType: "started"},
+				{Key: "ABC-11", Title: "Done", State: "Done", StateType: linear.StateCompleted},
+				{Key: "ABC-12", Title: "Canceled", State: "Canceled", StateType: linear.StateCanceled},
+			},
+			"ABC-2": {},
+		}, got)
+
+		openCases := map[string]bool{
+			"triage":              true,
+			"backlog":             true,
+			"unstarted":           true,
+			"started":             true,
+			linear.StateCompleted: false,
+			linear.StateCanceled:  false,
+		}
+		for stateType, wantOpen := range openCases {
+			require.Equal(t, wantOpen, (linear.IssueRef{StateType: stateType}).Open(), stateType)
+		}
+	})
+
+	t.Run("chunks more than 20 keys into separate requests", func(t *testing.T) {
+		c, fake := newClient(t)
+		const total = 25
+		keys := make([]string, 0, total)
+		for i := range total {
+			keys = append(keys, fmt.Sprintf("ABC-%d", i+1))
+		}
+		fake.On("BlockersOf", func(vars map[string]any) tests.LinearReply {
+			data := m{}
+			for i := range len(vars) {
+				key := vars[fmt.Sprintf("k%d", i)].(string)
+				data[fmt.Sprintf("i%d", i)] = m{
+					"identifier": key,
+					"inverseRelations": m{
+						"nodes": []m{
+							{"type": "blocks", "issue": m{"identifier": fmt.Sprintf("BLK-%s", key), "title": "Blocker", "state": m{"name": "Todo", "type": "unstarted"}}},
+						},
+					},
+				}
+			}
+			return tests.LinearReply{Data: data}
+		})
+
+		got, err := c.BlockersOf(t.Context(), keys)
+		require.NoError(t, err)
+		reqs := fake.Requests()
+		require.Len(t, reqs, 2)
+		require.Len(t, reqs[0].Variables, 20)
+		require.Len(t, reqs[1].Variables, 5)
+		require.Len(t, got, total)
+		for _, key := range keys {
+			require.Equal(t, []linear.IssueRef{{Key: fmt.Sprintf("BLK-%s", key), Title: "Blocker", State: "Todo", StateType: "unstarted"}}, got[key])
+		}
+	})
+}
+
+func TestUnstartedIssuesParsesPriorityCreatedAtProjectAndBlockers(t *testing.T) {
+	t.Parallel()
+	fake := tests.NewFakeLinear(t)
+	c := linear.NewClient(fake.URL(), "fake-key", nil)
+	const createdAt = "2026-12-10T12:30:00Z"
+
+	fake.On("UnstartedIssues", func(vars map[string]any) tests.LinearReply {
+		filter, _ := vars["filter"].(map[string]any)
+		team, _ := filter["team"].(map[string]any)
+		teamKey, _ := team["key"].(map[string]any)
+		require.Equal(t, "ACM", teamKey["eq"])
+		state, _ := filter["state"].(map[string]any)
+		stateType, _ := state["type"].(map[string]any)
+		require.Equal(t, []any{"backlog", "unstarted"}, stateType["in"])
+		return tests.LinearReply{Data: map[string]any{
+			"issues": map[string]any{
+				"nodes": []any{
+					map[string]any{
+						"identifier": "ACM-10",
+						"title":      "Prune tests",
+						"priority":   2,
+						"createdAt":  createdAt,
+						"project":    map[string]any{"name": "app"},
+						"state":      map[string]any{"name": "Backlog", "type": "backlog"},
+						"inverseRelations": map[string]any{
+							"nodes": []any{
+								map[string]any{
+									"type": "blocks",
+									"issue": map[string]any{
+										"identifier": "ACM-5",
+										"title":      "Gate change",
+										"state":      map[string]any{"name": "Done", "type": "completed"},
+									},
+								},
+								map[string]any{
+									"type": "related",
+									"issue": map[string]any{
+										"identifier": "ACM-6",
+										"title":      "Related",
+										"state":      map[string]any{"name": "Todo", "type": "unstarted"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}}
+	})
+
+	got, err := c.UnstartedIssues(t.Context(), "ACM")
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	require.Equal(t, "ACM-10", got[0].Key)
+	require.Equal(t, "app", got[0].Project)
+	require.Equal(t, linear.StateBacklog, got[0].StateType)
+	require.Equal(t, 2, got[0].Priority)
+	require.Equal(t, "2026-12-10T12:30:00Z", got[0].CreatedAt.Format("2006-01-02T15:04:05Z"))
+	require.Equal(t, []linear.IssueRef{{Key: "ACM-5", Title: "Gate change", State: "Done", StateType: "completed"}}, got[0].Blockers)
 }

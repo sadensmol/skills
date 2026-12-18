@@ -318,10 +318,12 @@ for g in "$W"/*/.git; do
 done
 echo "   ${#mirrors[@]} mirrored repos, $projects project repos, $chosen chosen repos, ${#copies[@]} copied skills"
 [ "${#new_repos[@]}" = 0 ] || echo "   ${#new_repos[@]} repos of the workspace folder are new: the box session asks which to check out"
+tar_flags=()
+[ "$(uname -s)" != Darwin ] || tar_flags=(--no-xattrs --no-mac-metadata)
 if [ "${#copies[@]}" -gt 0 ]; then
-  COPYFILE_DISABLE=1 tar -C "$skills_source" -chf "$data/copies.tar" --no-xattrs --no-mac-metadata "${copies[@]}"
+  COPYFILE_DISABLE=1 tar -C "$skills_source" -chf "$data/copies.tar" ${tar_flags[@]+"${tar_flags[@]}"} "${copies[@]}"
 fi
-COPYFILE_DISABLE=1 tar -cf "$data/workspace.tar" -C "$W" --no-xattrs --no-mac-metadata \
+COPYFILE_DISABLE=1 tar -cf "$data/workspace.tar" -C "$W" ${tar_flags[@]+"${tar_flags[@]}"} \
   --exclude '*.bak' --exclude '*.bak-*' --exclude '.workspace/autopilot/autopilot.db*' \
   --exclude '.workspace/autopilot/*.sock*' --exclude '.workspace/autopilot/supervise.*' \
   --exclude '.workspace/autopilot/remote.yaml' --exclude '.workspace/autopilot/remote-session.json' \
@@ -342,13 +344,14 @@ box_session_id() {
 # showing it); prints the local session id
 attach() {
   local local_id
-  local_id="$(L tree --json | jq -r --arg r "$1" '[.. | objects | select(.remoteSessionID? == $r) | .id] | first // empty')"
+  local_id="$(L tree --json --window "$AGTERM_WINDOW_ID" | jq -r --arg r "$1" --arg h "$alias" \
+    '[.. | objects | select(.remoteSessionID? == $r and (.remoteHost // $h) == $h) | .id] | first // empty')"
   if [ -z "$local_id" ]; then
     local_id="$(L zmx attach "$alias" "$1" --window "$AGTERM_WINDOW_ID" --json | jq -r '.result.id')"
     [ -n "$local_id" ] && [ "$local_id" != null ] || die "cannot attach the box session $1"
-    L session move --after "$AGTERM_SESSION_ID" --target "$local_id" >/dev/null
+    L session move --after "$AGTERM_SESSION_ID" --target "$local_id" --window "$AGTERM_WINDOW_ID" >/dev/null
   fi
-  L session select --target "$local_id" >/dev/null
+  L session select --target "$local_id" --window "$AGTERM_WINDOW_ID" >/dev/null
   printf '%s' "$local_id"
 }
 
@@ -356,8 +359,8 @@ attach() {
 failed_name="autopilot remote: not ready"
 for old in $(B "$bctl tree --json" | jq -r --arg ws "$ws" --arg n "$failed_name" \
     '.result.tree.workspaces[]? | select(.name == $ws) | .sessions[]? | select(.name == $n) | .id'); do
-  for row in $(L tree --json | jq -r --arg r "$old" '.. | objects | select(.remoteSessionID? == $r) | .id'); do
-    L session close --target "$row" >/dev/null 2>&1 || true
+  for row in $(L tree --json --window "$AGTERM_WINDOW_ID" | jq -r --arg r "$old" '.. | objects | select(.remoteSessionID? == $r) | .id'); do
+    L session close --target "$row" --window "$AGTERM_WINDOW_ID" >/dev/null 2>&1 || true
   done
   B "$bctl session close --target $old" >/dev/null 2>&1 || true
 done
@@ -398,8 +401,9 @@ echo "   shown here as agterm://session/$local_id"
 # follow.sh closes every row of the box workspace when the session of remote-session.json ends
 session_file="$W/.workspace/autopilot/remote-session.json"
 record_main() {
-  (umask 077; jq -n --arg a "$alias" --arg r "$1" --arg after "$AGTERM_SESSION_ID" \
-    '{box_alias: $a, box_session_id: $r, after: $after}' > "$session_file")
+  (umask 077; jq -n --arg a "$alias" --arg r "$1" --arg after "$AGTERM_SESSION_ID" --arg w "$AGTERM_WINDOW_ID" \
+    '{box_alias: $a, box_session_id: $r, after: $after, window_id: $w}' > "$session_file.tmp") \
+    && mv "$session_file.tmp" "$session_file"
 }
 [ "$mode" != switch ] || record_main "$rid"
 
@@ -453,7 +457,7 @@ for _ in $(seq 1440); do
         fi
         # agterm-server's agent hooks go into ~/.claude, which is on the open disk now
         "$ctl" server install "$alias" >/dev/null 2>&1 || echo "   note: agterm-server's agent hooks are still incomplete"
-        COPYFILE_DISABLE=1 tar -C "$data" --no-xattrs --no-mac-metadata -cf - . | B "tar -C $inc -xf - --warning=no-unknown-keyword --no-same-owner && touch $inc/ready" \
+        COPYFILE_DISABLE=1 tar -C "$data" ${tar_flags[@]+"${tar_flags[@]}"} -cf - . | B "tar -C $inc -xf - --warning=no-unknown-keyword --no-same-owner && touch $inc/ready" \
           || die "cannot send the data to the box"
         echo "   data sent"
         sent=1
@@ -480,26 +484,69 @@ case "$s" in
   done) ;;
   failed)
     B "$bctl session rename '$failed_name' --target $rid" >/dev/null 2>&1 || true
-    L session rename "$failed_name" --target "$local_id" >/dev/null 2>&1 || true
+    L session rename "$failed_name" --target "$local_id" --window "$AGTERM_WINDOW_ID" >/dev/null 2>&1 || true
     die "the box session \"$failed_name\" shows what is NOT READY: fix it, then run /autopilot remote again" ;;
   gone) die "the box session \"$name\" ended before it finished" ;;
   *) die "the box session \"$name\" did not finish within 2 hours" ;;
 esac
 B "rm -rf $inc \$HOME/.autopilot-remote-*" || true
 if grep -q '^harness:' "$remote_file"; then
-  sed -i '' "s/^harness:.*/harness: \"$harness\"/" "$remote_file"
+  tmp="$(mktemp "$remote_file.XXXXXX")"
+  sed "s/^harness:.*/harness: \"$harness\"/" "$remote_file" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$remote_file"
 else
   printf 'harness: "%s"\n' "$harness" >> "$remote_file"
 fi
 if [ "$mode" = sync ]; then
-  L session close --target "$local_id" >/dev/null 2>&1 || true
+  L session close --target "$local_id" --window "$AGTERM_WINDOW_ID" >/dev/null 2>&1 || true
   local_id="$(attach "$main_id")"
 else
   main_id="$rid"
-  [ "$mode" != switch ] || L session rename "auto main" --target "$local_id" >/dev/null 2>&1 || true
+  [ "$mode" != switch ] || L session rename "auto main" --target "$local_id" --window "$AGTERM_WINDOW_ID" >/dev/null 2>&1 || true
 fi
-# follow.sh shows every session of the box workspace here, now and after each start of agterm (reattach.sh)
+# stop any stale follower before updating remote-session.json and attaching live sessions
+bash "$here/follow.sh" --stop "$W"
 record_main "$main_id"
+# attach already-live box sessions (top-level runs first, then companions) immediately in this window
+attach_live_sessions() {
+  local box mac live shown wid rid parent lid attach_out attach_rc err attached=0
+  local err_file="$data/attach.err"
+  local ws_args=()
+  box="$(B "$bctl tree --json" 2>/dev/null || true)"
+  [ -n "$box" ] || return 0
+  mac="$(L tree --json --window "$AGTERM_WINDOW_ID" 2>/dev/null || true)"
+  [ -n "$mac" ] || return 0
+  wid="$(jq -r --arg n "$ws" '[.result.tree.workspaces[]? | select(.name == $n) | .id] | first // empty' <<<"$mac")"
+  shown="$(jq -r --arg h "$alias" '.. | objects | select(.remoteSessionID? != null and (.remoteHost // $h) == $h)
+    | "\(.id) \(.remoteSessionID)"' <<<"$mac")"
+  if ! awk -v r="$main_id" '$2 == r {f=1; exit} END {exit !f}' <<<"$shown"; then
+    shown="${shown:+$shown$'\n'}$local_id $main_id"
+  fi
+  live="$(jq -r --arg ws "$ws" '[.result.tree.workspaces[]? | select(.name == $ws) | .sessions[]?
+    | select((.ended // false) | not)] | sort_by(.parent != null) | .[] | "\(.id) \(.parent // "-")"' <<<"$box")"
+  while read -r rid parent; do
+    [ -n "$rid" ] || continue
+    [ "$rid" = "$main_id" ] && continue
+    awk -v r="$rid" '$2 == r {f=1; exit} END {exit !f}' <<<"$shown" && continue
+    [ "$parent" != - ] && ! awk -v r="$parent" '$2 == r {f=1; exit} END {exit !f}' <<<"$shown" && continue
+    ws_args=()
+    [ "$parent" = - ] && [ -n "$wid" ] && ws_args=(--workspace "$wid")
+    attach_rc=0
+    attach_out="$(L zmx attach "$alias" "$rid" --window "$AGTERM_WINDOW_ID" ${ws_args[@]+"${ws_args[@]}"} --json 2>"$err_file")" || attach_rc=$?
+    lid="$(jq -r '.result.id // empty' <<<"$attach_out" 2>/dev/null || true)"
+    if [ "$attach_rc" -ne 0 ] || [ -z "$lid" ] || [ "$lid" = null ]; then
+      err="$(tr '\n' ' ' < "$err_file" | sed 's/ *$//')"
+      [ -n "$err" ] || err="$(jq -r '.error // empty' <<<"$attach_out" 2>/dev/null || true)"
+      echo "   note: cannot attach box session $rid${err:+: $err}" >&2
+      continue
+    fi
+    shown="${shown:+$shown$'\n'}$lid $rid"
+    attached=1
+    echo "   attached live box session $rid as agterm://session/$lid"
+  done <<<"$live"
+  [ "$attached" = 0 ] || L session select --target "$local_id" --window "$AGTERM_WINDOW_ID" >/dev/null 2>&1 || true
+}
+attach_live_sessions
+# follow.sh shows every session of the box workspace here, now and after each start of agterm (reattach.sh)
 nohup bash "$here/follow.sh" "$W" >> "$W/.workspace/autopilot/follow.log" 2>&1 < /dev/null &
 echo "   every session of the box workspace is shown here as it starts (follow.sh, pid $!)"
 echo "== auto main runs in the box"

@@ -1,6 +1,7 @@
 package transcript_test
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -194,7 +195,7 @@ func newAgyAudit(t *testing.T) *agyAudit {
 		}
 		writeJSON(t, filepath.Join(brain, agyCoordinator, ".system_generated", "messages", fmt.Sprintf("msg-%d.json", i)), map[string]any{
 			"id": fmt.Sprintf("msg-%d", i), "recipient": agyCoordinator, "sender": child, "timestamp": "2026-12-17T11:00:05.5Z", "content": verdict,
-			"sourceMetadata": map[string]any{"tool": map[string]any{"conversationId": child, "stepIndex": 3, "toolCall": map[string]any{"name": "send_message"}}},
+			"sourceMetadata": map[string]any{"tool": map[string]any{"conversationId": child, "stepIndex": 4, "toolCall": map[string]any{"name": "send_message"}}},
 		})
 	}
 	return a
@@ -277,6 +278,13 @@ func TestNativeAntigravityAuditsRejectAnIncompleteMission(t *testing.T) {
 		"verdict never reached the coordinator": func(t *testing.T, a *agyAudit) {
 			require.NoError(t, os.Remove(filepath.Join(a.brain, agyCoordinator, ".system_generated", "messages", "msg-0.json")))
 		},
+		// fails when inbox sourceMetadata.tool.stepIndex matches the planner call step instead of the GENERIC tool result step
+		"verdict notice cites planner step instead of tool result step": func(t *testing.T, a *agyAudit) {
+			path := filepath.Join(a.brain, agyCoordinator, ".system_generated", "messages", "msg-0.json")
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, []byte(strings.Replace(string(data), `"stepIndex":4`, `"stepIndex":3`, 1)), 0o644))
+		},
 		"work after the verdict": func(t *testing.T, a *agyAudit) {
 			a.children[qa] = append(a.children[qa],
 				agyStepLine(t, 5, "PLANNER_RESPONSE", "DONE", "2026-12-17T11:00:06Z", "", []map[string]any{{"name": "run_command", "args": map[string]any{"CommandLine": "rm -rf ."}}}))
@@ -293,6 +301,177 @@ func TestNativeAntigravityAuditsRejectAnIncompleteMission(t *testing.T) {
 			_, err := a.verify(t)
 
 			require.Error(t, err)
+		})
+	}
+}
+
+func TestNativeAntigravityAuditsResolveSymlinkedBrainRootAndRejectInnerSymlinks(t *testing.T) {
+	// fails when a symlinked home prefix before AntigravityBrain breaks auditBytes, or when symlinks inside brain bypass it
+	const qa = "c0ffee00-0000-4000-8000-000000000100"
+	cases := map[string]struct {
+		relocate func(brain string) string
+		wantErr  string
+	}{
+		"symlinked parent prefix": {},
+		"symlinked coordinator conversation": {
+			relocate: func(brain string) string { return filepath.Join(brain, agyCoordinator) },
+			wantErr:  "without symlinks",
+		},
+		"symlinked coordinator transcript": {
+			relocate: func(brain string) string {
+				return filepath.Join(brain, agyCoordinator, ".system_generated", "logs", "transcript_full.jsonl")
+			},
+			wantErr: "bounded regular file",
+		},
+		"symlinked inbox directory": {
+			relocate: func(brain string) string { return filepath.Join(brain, agyCoordinator, ".system_generated", "messages") },
+			wantErr:  "without symlinks",
+		},
+		"symlinked inbox message": {
+			relocate: func(brain string) string {
+				return filepath.Join(brain, agyCoordinator, ".system_generated", "messages", "msg-0.json")
+			},
+			wantErr: "bounded regular file",
+		},
+		"symlinked child conversation": {
+			relocate: func(brain string) string { return filepath.Join(brain, qa) },
+			wantErr:  "without symlinks",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := newAgyAudit(t)
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			require.NoError(t, err)
+			realGemini := filepath.Join(root, "secure", ".gemini")
+			realBrain := filepath.Join(realGemini, "antigravity-cli", "brain")
+			require.NoError(t, os.MkdirAll(filepath.Dir(realBrain), 0o755))
+			require.NoError(t, os.Rename(a.brain, realBrain))
+			a.brain = realBrain
+			a.write(t)
+
+			home := filepath.Join(root, "home")
+			require.NoError(t, os.MkdirAll(home, 0o755))
+			require.NoError(t, os.Symlink(realGemini, filepath.Join(home, ".gemini")))
+
+			if tc.relocate != nil {
+				target := tc.relocate(realBrain)
+				moved := filepath.Join(root, "outside", filepath.Base(target))
+				require.NoError(t, os.MkdirAll(filepath.Dir(moved), 0o755))
+				require.NoError(t, os.Rename(target, moved))
+				require.NoError(t, os.Symlink(moved, target))
+			}
+
+			activity := transcript.Activity{AntigravityBrain: transcript.AntigravityBrain(home)}
+			run := domain.Run{Harness: domain.HarnessAntigravity, AgentSession: agyCoordinator, WorktreeBase: a.base}
+
+			audits, err := activity.VerifyAudits(t.Context(), transcript.AuditData{Run: run, Reports: a.reports})
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, audits, 2)
+		})
+	}
+}
+
+func TestNativeAntigravityAuditsTolerateCrashZeroedFilesAndRejectCorruptJSON(t *testing.T) {
+	// fails when ext4 crash-zeroed inbox/transcript bytes break audit verification or when non-NUL corrupt JSON slips past
+	const reviewer = "c0ffee00-0000-4000-8000-000000000101"
+	nuls := bytes.Repeat([]byte{0}, 1960)
+	cases := map[string]struct {
+		mutate  func(t *testing.T, a *agyAudit)
+		wantErr string
+	}{
+		"empty 0-byte inbox message skipped": {
+			mutate: func(t *testing.T, a *agyAudit) {
+				require.NoError(t, os.WriteFile(filepath.Join(a.brain, agyCoordinator, ".system_generated", "messages", "crash-empty.json"), nil, 0o644))
+			},
+		},
+		"all-NUL inbox message skipped": {
+			mutate: func(t *testing.T, a *agyAudit) {
+				require.NoError(t, os.WriteFile(filepath.Join(a.brain, agyCoordinator, ".system_generated", "messages", "crash-nul.json"), nuls, 0o644))
+			},
+		},
+		"malformed inbox message fails": {
+			mutate: func(t *testing.T, a *agyAudit) {
+				require.NoError(t, os.WriteFile(filepath.Join(a.brain, agyCoordinator, ".system_generated", "messages", "corrupt.json"), []byte("{corrupt"), 0o644))
+			},
+			wantErr: "cannot decode native message corrupt.json",
+		},
+		"whitespace-only inbox message fails": {
+			mutate: func(t *testing.T, a *agyAudit) {
+				require.NoError(t, os.WriteFile(filepath.Join(a.brain, agyCoordinator, ".system_generated", "messages", "spaces.json"), []byte("   \n"), 0o644))
+			},
+			wantErr: "cannot decode native message spaces.json",
+		},
+		"all-NUL transcript tail without newline skipped": {
+			mutate: func(t *testing.T, a *agyAudit) {
+				path := filepath.Join(a.brain, reviewer, ".system_generated", "logs", "transcript_full.jsonl")
+				data, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(path, append(data, nuls...), 0o644))
+			},
+		},
+		"leading-NUL resumed append transcript step decoded": {
+			mutate: func(t *testing.T, a *agyAudit) {
+				path := filepath.Join(a.brain, reviewer, ".system_generated", "logs", "transcript_full.jsonl")
+				data, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(path, append(append([]byte(nil), nuls...), data...), 0o644))
+			},
+		},
+		"non-NUL corrupt transcript line fails": {
+			mutate: func(t *testing.T, a *agyAudit) {
+				path := filepath.Join(a.brain, reviewer, ".system_generated", "logs", "transcript_full.jsonl")
+				data, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(path, append(data, []byte("{corrupt\n")...), 0o644))
+			},
+			wantErr: "cannot decode agy transcript step",
+		},
+		"leading-NUL corrupt transcript line fails": {
+			mutate: func(t *testing.T, a *agyAudit) {
+				path := filepath.Join(a.brain, reviewer, ".system_generated", "logs", "transcript_full.jsonl")
+				data, err := os.ReadFile(path)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(path, append(data, append(append([]byte(nil), nuls...), []byte("{corrupt\n")...)...), 0o644))
+			},
+			wantErr: "cannot decode agy transcript step",
+		},
+		"trailing-NUL after valid JSON transcript line fails": {
+			mutate: func(t *testing.T, a *agyAudit) {
+				path := filepath.Join(a.brain, reviewer, ".system_generated", "logs", "transcript_full.jsonl")
+				data, err := os.ReadFile(path)
+				require.NoError(t, err)
+				nl := bytes.IndexByte(data, '\n')
+				require.Greater(t, nl, 0)
+				mutated := append(append([]byte(nil), data[:nl]...), 0)
+				mutated = append(mutated, data[nl:]...)
+				require.NoError(t, os.WriteFile(path, mutated, 0o644))
+			},
+			wantErr: "cannot decode agy transcript step",
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			a := newAgyAudit(t)
+			a.write(t)
+			tc.mutate(t, a)
+
+			activity := transcript.Activity{AntigravityBrain: a.brain}
+			run := domain.Run{Harness: domain.HarnessAntigravity, AgentSession: agyCoordinator, WorktreeBase: a.base}
+
+			audits, err := activity.VerifyAudits(t.Context(), transcript.AuditData{Run: run, Reports: a.reports})
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, audits, 2)
 		})
 	}
 }

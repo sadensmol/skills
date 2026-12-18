@@ -17,20 +17,24 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/engine"
+	"github.com/sadensmol/autopilot/internal/linear"
 	"github.com/sadensmol/autopilot/internal/transcript"
 )
 
 var heavyFolders = []string{".git", "node_modules", ".venv", "venv", "vendor", "target", "build", "dist", "__pycache__", ".gradle", ".cache", ".scratch", ".opencode", ".claude", ".agterm"}
 
 const (
-	stallFileLimit = 50000
-	stallBusyQuiet = 30 * time.Minute
+	stallFileLimit     = 50000
+	stallBusyQuiet     = 30 * time.Minute
 	stallFaultReminder = 30 * time.Minute
-	stallReportLimit = 1 << 20
+	stallReportLimit   = 1 << 20
+	stallBlockerTTL    = 5 * time.Minute
 )
 
 type IStallRuns interface {
 	ListActive(ctx context.Context) ([]domain.Run, error)
+	Loops(ctx context.Context, key domain.IssueKey) (map[domain.Loop]int, error)
 }
 
 type IStallSteps interface {
@@ -49,6 +53,8 @@ type StallWatchData struct {
 	Control      IControlRoom
 	Progress     func(context.Context, domain.Run) (transcript.Progress, error)
 	Waiting      func(domain.Run) (bool, error)
+	Blockers     func(context.Context, []string) (map[string][]linear.IssueRef, error)
+	BlockerTTL   time.Duration
 	Tick         time.Duration
 	Quiet        time.Duration
 	Recovery     time.Duration
@@ -59,9 +65,17 @@ type StallWatchData struct {
 }
 
 type StallWatch struct {
-	d    StallWatchData
-	mu   sync.Mutex
-	seen map[domain.IssueKey]*stallState
+	d           StallWatchData
+	mu          sync.Mutex
+	seen        map[domain.IssueKey]*stallState
+	blockersMu  sync.Mutex
+	blockers    map[domain.IssueKey]blockerState
+	blockersGen uint64
+}
+
+type blockerState struct {
+	blocked   bool
+	checkedAt time.Time
 }
 
 type stallState struct {
@@ -87,7 +101,27 @@ func NewStallWatch(d StallWatchData) *StallWatch {
 	if d.CheckTimeout <= 0 {
 		d.CheckTimeout = 15 * time.Second
 	}
-	return &StallWatch{d: d, seen: map[domain.IssueKey]*stallState{}}
+	if d.BlockerTTL <= 0 {
+		d.BlockerTTL = stallBlockerTTL
+	}
+	return &StallWatch{
+		d:        d,
+		seen:     map[domain.IssueKey]*stallState{},
+		blockers: map[domain.IssueKey]blockerState{},
+	}
+}
+
+func (w *StallWatch) InvalidateBlockers(keys ...domain.IssueKey) {
+	w.blockersMu.Lock()
+	defer w.blockersMu.Unlock()
+	w.blockersGen++
+	if len(keys) == 0 {
+		clear(w.blockers)
+		return
+	}
+	for _, key := range keys {
+		delete(w.blockers, domain.IssueKey(strings.ToUpper(string(key))))
+	}
 }
 
 func (w *StallWatch) Run(ctx context.Context) error {
@@ -113,53 +147,166 @@ func (w *StallWatch) Tick(ctx context.Context) error {
 	running := w.d.Steps.Running()
 	now := w.d.Now()
 	watched := map[domain.IssueKey]bool{}
+	watchedUpper := map[domain.IssueKey]bool{}
 	summary := make([]string, len(runs))
-	var checks sync.WaitGroup
+	type watchItem struct {
+		index int
+		run   domain.Run
+		last  *stallState
+	}
+	items := make([]watchItem, 0, len(runs))
 	for n, run := range runs {
 		if watched[run.IssueKey] {
 			continue
 		}
 		watched[run.IssueKey] = true
+		watchedUpper[domain.IssueKey(strings.ToUpper(string(run.IssueKey)))] = true
 		last := w.seen[run.IssueKey]
 		if last == nil {
 			last = &stallState{}
 			w.seen[run.IssueKey] = last
 		}
-		checks.Add(1)
+		items = append(items, watchItem{index: n, run: run, last: last})
+	}
+	active := make([]bool, len(items))
+	var waitChecks sync.WaitGroup
+	for i, item := range items {
+		waitChecks.Add(1)
 		go func() {
-			defer checks.Done()
+			defer waitChecks.Done()
 			checkCtx, stop := context.WithTimeout(ctx, w.d.CheckTimeout)
 			defer stop()
-			summary[n] = fmt.Sprintf("%s:checked", run.IssueKey)
-			waits, err := w.waits(checkCtx, run, running)
+			waits, err := w.waits(checkCtx, item.run, running)
 			if err != nil {
-				summary[n] = fmt.Sprintf("%s:failed", run.IssueKey)
-				log.Warn().Ctx(checkCtx).Err(err).Msgf("cannot tell whether run %s waits", run.IssueKey)
-				w.failed(ctx, run, last, now)
+				summary[item.index] = fmt.Sprintf("%s:failed", item.run.IssueKey)
+				log.Warn().Ctx(checkCtx).Err(err).Msgf("cannot tell whether run %s waits", item.run.IssueKey)
+				w.failed(ctx, item.run, item.last, now)
 				return
 			}
 			if waits {
-				summary[n] = fmt.Sprintf("%s:waiting", run.IssueKey)
-				*last = stallState{}
+				summary[item.index] = fmt.Sprintf("%s:waiting", item.run.IssueKey)
+				*item.last = stallState{}
 				return
 			}
-			if err := w.look(checkCtx, run, last, now); err != nil {
-				summary[n] = fmt.Sprintf("%s:failed", run.IssueKey)
-				log.Warn().Ctx(checkCtx).Err(err).Msgf("cannot watch the progress of run %s", run.IssueKey)
-				w.failed(ctx, run, last, now)
+			active[i] = true
+		}()
+	}
+	waitChecks.Wait()
+	candidates := make([]watchItem, 0, len(items))
+	candidateKeys := make([]domain.IssueKey, 0, len(items))
+	for i, item := range items {
+		if active[i] {
+			candidates = append(candidates, item)
+			candidateKeys = append(candidateKeys, item.run.IssueKey)
+		}
+	}
+	blocked := w.checkBlockers(ctx, candidateKeys, now)
+	var lookChecks sync.WaitGroup
+	for _, item := range candidates {
+		if blocked[item.run.IssueKey] {
+			summary[item.index] = fmt.Sprintf("%s:waiting", item.run.IssueKey)
+			*item.last = stallState{}
+			continue
+		}
+		lookChecks.Add(1)
+		go func() {
+			defer lookChecks.Done()
+			checkCtx, stop := context.WithTimeout(ctx, w.d.CheckTimeout)
+			defer stop()
+			if item.run.Phase == blockedPhase {
+				waiting, err := w.lookBlocked(checkCtx, item.run, item.last, now)
+				if err != nil {
+					summary[item.index] = fmt.Sprintf("%s:failed", item.run.IssueKey)
+					log.Warn().Ctx(checkCtx).Err(err).Msgf("cannot check blocked run %s", item.run.IssueKey)
+					w.failed(ctx, item.run, item.last, now)
+				} else if waiting {
+					summary[item.index] = fmt.Sprintf("%s:waiting", item.run.IssueKey)
+					*item.last = stallState{}
+				} else {
+					summary[item.index] = fmt.Sprintf("%s:checked", item.run.IssueKey)
+					item.last.failedSince = time.Time{}
+				}
+				return
+			}
+			summary[item.index] = fmt.Sprintf("%s:checked", item.run.IssueKey)
+			if err := w.look(checkCtx, item.run, item.last, now); err != nil {
+				summary[item.index] = fmt.Sprintf("%s:failed", item.run.IssueKey)
+				log.Warn().Ctx(checkCtx).Err(err).Msgf("cannot watch the progress of run %s", item.run.IssueKey)
+				w.failed(ctx, item.run, item.last, now)
 			} else {
-				last.failedSince = time.Time{}
+				item.last.failedSince = time.Time{}
 			}
 		}()
 	}
-	checks.Wait()
+	lookChecks.Wait()
 	log.Info().Ctx(ctx).Msgf("run health scan: active=%d inspected=%d runs=%s", len(runs), len(watched), strings.Join(slices.DeleteFunc(summary, func(s string) bool { return s == "" }), ","))
 	for key := range w.seen {
 		if !watched[key] {
 			delete(w.seen, key)
 		}
 	}
+	w.blockersMu.Lock()
+	for key := range w.blockers {
+		if !watchedUpper[key] {
+			delete(w.blockers, key)
+		}
+	}
+	w.blockersMu.Unlock()
 	return nil
+}
+
+func (w *StallWatch) checkBlockers(ctx context.Context, keys []domain.IssueKey, now time.Time) map[domain.IssueKey]bool {
+	blocked := map[domain.IssueKey]bool{}
+	if w.d.Blockers == nil || len(keys) == 0 {
+		return blocked
+	}
+	w.blockersMu.Lock()
+	startGen := w.blockersGen
+	var stale []domain.IssueKey
+	var staleStrings []string
+	for _, key := range keys {
+		norm := domain.IssueKey(strings.ToUpper(string(key)))
+		if entry, ok := w.blockers[norm]; ok && now.Sub(entry.checkedAt) < w.d.BlockerTTL {
+			blocked[key] = entry.blocked
+			continue
+		}
+		stale = append(stale, key)
+		staleStrings = append(staleStrings, string(key))
+	}
+	w.blockersMu.Unlock()
+	if len(stale) == 0 {
+		return blocked
+	}
+	blockCtx, stop := context.WithTimeout(ctx, w.d.CheckTimeout)
+	refsByKey, err := w.d.Blockers(blockCtx, staleStrings)
+	stop()
+	if err != nil {
+		log.Warn().Ctx(blockCtx).Err(err).Msgf("cannot read Linear blockers for %d active run(s)", len(stale))
+		w.blockersMu.Lock()
+		for _, key := range stale {
+			norm := domain.IssueKey(strings.ToUpper(string(key)))
+			if entry, ok := w.blockers[norm]; ok && now.Sub(entry.checkedAt) < 2*w.d.BlockerTTL {
+				blocked[key] = entry.blocked
+			}
+		}
+		w.blockersMu.Unlock()
+		return blocked
+	}
+	w.blockersMu.Lock()
+	for _, key := range stale {
+		norm := domain.IssueKey(strings.ToUpper(string(key)))
+		refs := refsByKey[string(key)]
+		if refs == nil {
+			refs = refsByKey[string(norm)]
+		}
+		isBlocked := slices.ContainsFunc(refs, linear.IssueRef.Open)
+		blocked[key] = isBlocked
+		if w.blockersGen == startGen {
+			w.blockers[norm] = blockerState{blocked: isBlocked, checkedAt: now}
+		}
+	}
+	w.blockersMu.Unlock()
+	return blocked
 }
 
 func (w *StallWatch) failed(ctx context.Context, run domain.Run, last *stallState, now time.Time) {
@@ -180,8 +327,10 @@ func (w *StallWatch) failed(ctx context.Context, run domain.Run, last *stallStat
 }
 
 func (w *StallWatch) waits(ctx context.Context, run domain.Run, running []domain.IssueKey) (bool, error) {
-	if run.SessionID == "" || run.WorktreeBase == "" || !run.EndedAt.IsZero() || slices.Contains(idlePhases, run.Phase) ||
-		run.Pause != domain.PauseNone || slices.Contains(running, run.IssueKey) {
+	if !run.EndedAt.IsZero() || run.Pause != domain.PauseNone || slices.Contains(running, run.IssueKey) {
+		return true, nil
+	}
+	if run.Phase != blockedPhase && (run.SessionID == "" || run.WorktreeBase == "" || slices.Contains(idlePhases, run.Phase)) {
 		return true, nil
 	}
 	_, err := w.d.Asks.FindOpen(ctx, run.IssueKey)
@@ -194,6 +343,43 @@ func (w *StallWatch) waits(ctx context.Context, run domain.Run, running []domain
 	if w.d.Waiting != nil {
 		return w.d.Waiting(run)
 	}
+	return false, nil
+}
+
+func (w *StallWatch) lookBlocked(ctx context.Context, run domain.Run, last *stallState, now time.Time) (bool, error) {
+	loops, err := w.d.Runs.Loops(ctx, run.IssueKey)
+	if err != nil {
+		return false, fmt.Errorf("cannot read the loops of blocked run %s: %w", run.IssueKey, err)
+	}
+	resumes := loops[domain.LoopResume]
+	if resumes >= maxResumes {
+		return true, nil
+	}
+	since := run.UpdatedAt
+	if since.IsZero() {
+		if last.since.IsZero() {
+			last.since = now
+			return false, nil
+		}
+		since = last.since
+	}
+	reminder := max(stallFaultReminder, w.d.Recovery)
+	if now.Sub(since) < reminder {
+		return false, nil
+	}
+	if !last.escalatedAt.IsZero() && now.Sub(last.escalatedAt) < reminder {
+		return false, nil
+	}
+	runDir := engine.RunFolder(run.WorktreeBase)
+	line := fmt.Sprintf(
+		"autopilot fault %s: run has been blocked for %s (previous phase %s, resumes %d/%d) with no open ask or blocker; proof: %s; fix: inspect the run log and reports under %s, fix any root cause, and run autopilot resume %s (or cancel if unrecoverable)",
+		run.IssueKey, now.Sub(since).Round(time.Minute), run.PreviousPhase, resumes, maxResumes, runDir, runDir, run.IssueKey,
+	)
+	if err := w.d.Control.Send(ctx, run.Product, line); err != nil {
+		return false, fmt.Errorf("cannot escalate blocked run %s: %w", run.IssueKey, err)
+	}
+	last.escalatedAt = now
+	log.Warn().Ctx(ctx).Msgf("run %s stayed blocked for %s with no ask or blocker: queued a control-room fault", run.IssueKey, now.Sub(since).Round(time.Minute))
 	return false, nil
 }
 
