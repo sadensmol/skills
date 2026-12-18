@@ -282,7 +282,7 @@ func (r *gateRun) run(ctx context.Context) {
 		dirs := headDirs
 		dirs.Base = compare
 		dirs.Baseline = run.Duration
-		return mutationCheck(ctx, det, dirs, compare, r.sha)
+		return mutationCheck(ctx, det, dirs, compare, r.sha, r.testRel)
 	}
 }
 

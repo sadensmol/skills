@@ -280,8 +280,9 @@ Only this parent session runs the handoff command and keeps its token, never a s
    exactly as Git generated them, including conflict markers and clean imports. Neither
    subagent stages. This also supports an existing merge with product resolutions already
    in working files, provided protected content and the index still match Git's merge.
-2. Independently check the incoming work's QA manifest for this repo, including both
-   lists, helpers, fixtures and regression files. Do not use the builder's report as its
+2. Independently check the incoming work's QA manifest for this repo, including all four
+   ownership lists (`files`, `supplementary_files`, `tests`, `supplementary_tests`), helpers,
+   fixtures and regression files. Do not use the builder's report as its
    ownership source. Give that manifest path directly to the handoff command below.
    **Start no QA mission before the parent captures the receipt**, including a
    manifest-only mission: an early QA product edit could become part of the builder baseline.
@@ -308,8 +309,9 @@ Only this parent session runs the handoff command and keeps its token, never a s
 4. Only now continue QA with a `verify` mission, the checked incoming ownership source
    and that token. QA registers all incoming-owned files and helpers in the current
    manifest, then resolves protected conflicts and corrects fixtures in its write zone.
-   New imports go under `supplementary_files`; existing entries keep their list. QA keeps
-   all assertions and both ownership lists. It never reads or changes baseline receipts
+   New whole-file imports go under `supplementary_files` and new per-test imports go under
+   `supplementary_tests`; existing entries keep their list. QA keeps all assertions and all
+   four ownership lists. It never reads or changes baseline receipts
    or their private key.
    After the mission, check against the post-builder baseline, not the old commit alone:
 
@@ -382,7 +384,8 @@ After gate PASS, continue at *Review* below with the same reviewer. All ordinary
    (`testing.md` → *Red proof*). Classify new red refs, real retained refs, human cases and
    required pending integrations explicitly (`testing.md` → *Proof classes*). Planning
    validation accepts pending integrations so available implementation work can proceed.
-   When all criteria are manual and both QA file lists are empty, skip the tests commit.
+   When all criteria are manual and all four QA ownership lists (`files`,
+   `supplementary_files`, `tests`, `supplementary_tests`) are empty, skip the tests commit.
    Run `autopilot red` at the current clean HEAD for a manual-only acceptance checkpoint.
    Keep every human obligation; no automated red proof exists on that path.
    A separate QA-only upstream fixture-maintenance run may instead use `testing.md` → *Explicit fixture-migration acceptance*.

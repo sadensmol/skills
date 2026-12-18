@@ -86,9 +86,29 @@ func (g *Gate) manualScope(ctx context.Context, d ManualPolicyData) (domain.Manu
 		}
 	}
 	evidence := map[string]string{}
-	files := append(slices.Clone(d.Previous.QAFiles), qa.Files...)
-	files = append(files, qa.SupplementaryFiles...)
-	for _, claim := range d.Previous.CriteriaTests { if claim.File != "" { files = append(files, claim.File) } }
+	wholeFiles := append(slices.Clone(d.Previous.QAFiles), qa.Files...)
+	wholeFiles = append(wholeFiles, qa.SupplementaryFiles...)
+	perTestByFile := map[string][]string{}
+	for _, claim := range d.Previous.CriteriaTests {
+		if claim.File == "" {
+			continue
+		}
+		if claim.OwnedTest == "" {
+			wholeFiles = append(wholeFiles, claim.File)
+			continue
+		}
+		perTestByFile[claim.File] = append(perTestByFile[claim.File], claim.OwnedTest)
+	}
+	isWhole := func(file string) bool {
+		return slices.ContainsFunc(wholeFiles, func(w string) bool { return engine.SameFile(w, file) })
+	}
+	files := slices.Clone(wholeFiles)
+	for file := range perTestByFile {
+		if !isWhole(file) {
+			files = append(files, file)
+		}
+	}
+	slices.Sort(files)
 	for _, file := range files {
 		if _, exists := evidence[file]; exists { continue }
 		if file == "." || !fs.ValidPath(file) { return domain.ManualPolicyChange{}, fmt.Errorf("%w: scope evidence %q is not a repo-relative file", ErrRefused, file) }
@@ -101,7 +121,9 @@ func (g *Gate) manualScope(ctx context.Context, d ManualPolicyData) (domain.Manu
 		}
 		originalTree, err := gitRaw(ctx, d.Checkout, "ls-tree", "-z", d.Previous.TestsSHA, "--", file)
 		if err != nil { return domain.ManualPolicyChange{}, fmt.Errorf("cannot read original scope evidence entry %s: %w", file, err) }
-		if tree != originalTree { return domain.ManualPolicyChange{}, fmt.Errorf("%w: scope evidence %s changed since the original proof", ErrRefused, file) }
+		if isWhole(file) && tree != originalTree {
+			return domain.ManualPolicyChange{}, fmt.Errorf("%w: scope evidence %s changed since the original proof", ErrRefused, file)
+		}
 		index, err := gitRaw(ctx, d.Checkout, "ls-files", "--stage", "-z", "--", file)
 		if err != nil { return domain.ManualPolicyChange{}, fmt.Errorf("cannot read scope evidence index %s: %w", file, err) }
 		if index != fmt.Sprintf("%s %s 0\t%s\x00", fields[0], fields[2], file) { return domain.ManualPolicyChange{}, fmt.Errorf("%w: scope evidence %s has a changed or missing index entry", ErrRefused, file) }
@@ -119,7 +141,15 @@ func (g *Gate) manualScope(ctx context.Context, d ManualPolicyData) (domain.Manu
 		if err != nil { return domain.ManualPolicyChange{}, fmt.Errorf("cannot bind scope evidence %s: %w", file, err) }
 		original, err := exec.CommandContext(ctx, "git", "-C", d.Checkout, "show", "--no-textconv", fmt.Sprintf("%s:%s", d.Previous.TestsSHA, file)).Output()
 		if err != nil { return domain.ManualPolicyChange{}, fmt.Errorf("cannot read original evidence %s: %w", file, err) }
-		if !bytes.Equal(body, original) { return domain.ManualPolicyChange{}, fmt.Errorf("%w: frozen evidence %s changed since the original proof", ErrRefused, file) }
+		if isWhole(file) {
+			if !bytes.Equal(body, original) { return domain.ManualPolicyChange{}, fmt.Errorf("%w: frozen evidence %s changed since the original proof", ErrRefused, file) }
+		} else {
+			for _, ownedTest := range perTestByFile[file] {
+				if err := engine.VerifyOwnedTestUnchanged(file, string(original), string(body), ownedTest); err != nil {
+					return domain.ManualPolicyChange{}, fmt.Errorf("%w: frozen QA test %s in %s changed since the original proof: %v", ErrRefused, ownedTest, file, err)
+				}
+			}
+		}
 		working, err := os.ReadFile(filepath.Join(d.Checkout, filepath.FromSlash(file)))
 		if err != nil { return domain.ManualPolicyChange{}, fmt.Errorf("cannot recheck working evidence %s: %w", file, err) }
 		if !bytes.Equal(working, body) { return domain.ManualPolicyChange{}, fmt.Errorf("%w: working scope evidence %s differs from its committed proof bytes", ErrRefused, file) }

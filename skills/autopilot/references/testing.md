@@ -62,8 +62,9 @@ merge, and freezes the incoming paths in the authenticated receipt.
 
 The parent captures the baseline before **any** QA mission, including metadata-only work.
 QA then registers incoming tests and helpers and resolves files under that same baseline.
-Every incoming path must enter final ownership, even if unchanged. New imports go under
-`supplementary_files`; existing entries cannot be dropped or moved between lists. The
+Every incoming whole-file or per-test entry must enter final ownership, even if unchanged.
+New whole-file imports go under `supplementary_files` and new per-test imports go under
+`supplementary_tests`; existing entries cannot be dropped or moved between lists. The
 check uses the receipt's frozen incoming list, not a later edit of the source manifest.
 QA's work check uses its token, so preexisting product resolutions do not count as QA edits. Both
 roles keep the index unchanged; only the parent stages and commits after both checks pass.
@@ -75,7 +76,7 @@ This changes no red-proof or gate rule: corrected proof files still need a red r
 
 ## Proof classes
 
-The existing CLI commands stay the same. An all-manual table with empty QA file lists uses `autopilot red` on the current HEAD as an explicit manual-only acceptance checkpoint.
+The existing CLI commands stay the same. An all-manual table with all four QA ownership lists (`files`, `supplementary_files`, `tests`, `supplementary_tests`) empty uses `autopilot red` on the current HEAD as an explicit manual-only acceptance checkpoint.
 It needs no tests commit and claims no automated red proof. Keep all human obligations and existing regression/build checks.
 It cannot replace a stored automated or pending proof. New automated evidence needs its own proof in QA.
 `criteria check` validates the planning table;
@@ -83,18 +84,21 @@ it does not prove tests or declare a pending integration complete. Legacy test r
 no `proof` field still require assertion-red proof. Do not drop or rename criteria or tests.
 
 - **New automated behavior:** use existing `tests` refs with omitted `proof` or `"proof":"red"`.
-  Their files/helpers belong to `qa-tests.json.files`. Every selected JUnit case must fail
+  Register per-test red tests inside shared feature test files in `qa-tests.json.tests`, and
+  whole QA-owned files or helpers in `qa-tests.json.files`. Every selected JUnit case must fail
   by assertion on the red base and pass on head. An input-bearing red group needs its own
   edge/negative test; a retained or human case cannot substitute for it.
 - **Retained behavior:** add `"proof":"retained"` to real existing test refs, with the same
   `id`, `level`, `kind`, `file`, `junit_name` fields. Supply a happy case and, for inputs,
-  an edge/negative case. Register files and QA helpers under supplementary ownership.
+  an edge/negative case. Register retained tests inside shared feature test files in
+  `supplementary_tests`, and whole retained files or QA helpers in `supplementary_files`.
   The service runs the untouched baseline independently, requires each selected case to
-  pass, and refuses absent or changed retained files. The head must keep those files
-  unchanged and pass those cases too. Retained refs count as no new red proof.
-  Retained-only helpers use supplementary ownership. Any QA helper also used by red
-  tests belongs in `files`, even when it already exists on the base, so red immutability
-  covers changes to that helper too.
+  pass, and refuses absent or changed files (for `supplementary_files`) or changed retained
+  tests or non-test file envelopes (for `supplementary_tests`). The head must keep those
+  protected files or tests/envelopes unchanged and pass those cases too. Retained refs count
+  as no new red proof. Retained-only helpers use `supplementary_files`. Any QA helper also
+  used by red tests belongs in `files`, even when it already exists on the base, so red
+  immutability covers changes to that helper too.
 - **Human-only checks:** keep `manual`, truthful `has_inputs`, and no automated `tests`.
   Add `manual_cases`, for example:
 
@@ -147,7 +151,7 @@ It is an opt-in acceptance checkpoint, never assertion-red evidence or a general
 Keep the downstream run's original red and retained proofs unchanged until the real upstream merge.
 
 The maintenance commit must be one clean commit directly on the pinned current default branch.
-All non-QA blobs must remain identical. Keep `qa-tests.json.files` empty.
+All non-QA blobs must remain identical. Keep `qa-tests.json.files`, `tests`, and `supplementary_tests` empty.
 Register every changed test and helper in `supplementary_files`, with its exact tracked spelling.
 All owned files must exist as regular, non-executable files at both revisions.
 Use test filenames, test directories, or existing QA helpers under `src/qa/**`, including package-prefixed paths such as `web/src/qa/**`.
@@ -167,7 +171,7 @@ No stored proof may exist for this repo.
 1. The coordinator calls `autopilot status <KEY> qa` directly from `planning`.
    The native status path permits this before red proof; normal pause and QA-lane guards still apply.
 2. QA takes a `fixture-migrate` mission, not an ordinary assertion-red `tests` mission.
-   Register every existing test/helper under supplementary ownership and write the explicit fixture criteria.
+   Keep `files`, `tests`, and `supplementary_tests` empty, register every existing test/helper in `supplementary_files`, and write the explicit fixture criteria.
    Change only existing QA files inside the exact mission zones. Preserve all testcase identities, assertions, and expectations.
    Run `criteria check` and hand over the normal work report, without a red command.
 3. The coordinator runs `work check` with role `qa`, baseline `<before>`, and the exact QA zones.
@@ -410,8 +414,8 @@ Without source flags, `manual-policy-refresh` retains its existing all-manual-on
 
 ### All-manual acceptance checkpoint
 
-When every criterion is explicitly manual, keep the valid table and both QA file lists empty:
-`{"files":[],"supplementary_files":[]}`. Each criterion needs a nonempty `manual` summary
+When every criterion is explicitly manual, keep the valid table and all four QA ownership lists empty:
+`{"files":[],"supplementary_files":[],"tests":[],"supplementary_tests":[]}`. Each criterion needs a nonempty `manual` summary
 and concrete `manual_cases`. Keep truthful `has_inputs`; actual inputs need happy and
 edge/negative human checks. No criterion may have automated refs or a `pending` reason.
 

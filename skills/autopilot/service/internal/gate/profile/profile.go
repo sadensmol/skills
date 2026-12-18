@@ -379,19 +379,12 @@ func (p *Profile) applyOverrides(overrides map[string]string) error {
 }
 
 // Probe runs each pinned tool once, which also fetches it. A failure is ErrCouldNotRun.
+// Mutation tools are probed lazily inside Mutation so they never block tests, red proofs, or non-critical changes.
 func (p Profile) Probe(ctx context.Context, d Dirs) error {
 	for i, pr := range p.probes {
 		step := fmt.Sprintf("probe %s", pr.tool)
 		if err := p.runStep(ctx, d, step, fmt.Sprintf("probe-%d", i), pr.command); err != nil {
 			return err
-		}
-	}
-	if len(p.CriticalModules) > 0 {
-		for i, pr := range p.mutationProbes {
-			step := fmt.Sprintf("probe %s", pr.tool)
-			if err := p.runStep(ctx, d, step, fmt.Sprintf("probe-mutation-%d", i), pr.command); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -495,12 +488,8 @@ func (p Profile) StabilityTests(ctx context.Context, d Dirs, files []string) (Te
 		var paths []string
 		for _, file := range files {
 			rel, ok := repoPath(d.Repo, file)
-			if !ok || !exists(filepath.Join(d.Repo, rel)) {
+			if !ok || !exists(filepath.Join(d.Repo, rel)) || !isNodeTestFile(rel) {
 				return p.CountTests(ctx, d)
-			}
-			base := path.Base(rel)
-			if !nodeSourceExt[path.Ext(rel)] || (!strings.Contains(base, ".test.") && !strings.Contains(base, ".spec.")) {
-				continue
 			}
 			if !selected[rel] {
 				selected[rel] = true
@@ -522,6 +511,26 @@ func (p Profile) StabilityTests(ctx context.Context, d Dirs, files []string) (Te
 	default:
 		return p.CountTests(ctx, d)
 	}
+}
+
+func isNodeTestFile(rel string) bool {
+	ext := path.Ext(rel)
+	if !nodeSourceExt[ext] {
+		return false
+	}
+	base := path.Base(rel)
+	stem := strings.TrimSuffix(base, ext)
+	if strings.Contains(base, ".test.") || strings.Contains(base, ".spec.") ||
+		stem == "test" || strings.HasPrefix(stem, "test-") ||
+		strings.HasSuffix(stem, "_test") || strings.HasSuffix(stem, "-test") {
+		return true
+	}
+	for _, seg := range strings.Split(path.Dir(rel), "/") {
+		if seg == "test" || seg == "tests" || seg == "__tests__" {
+			return true
+		}
+	}
+	return false
 }
 
 func parseCriticalModules(value string) ([]string, error) {
@@ -665,6 +674,14 @@ func (p Profile) Mutation(ctx context.Context, d Dirs, files []string) (Mutation
 	}
 	if err != nil {
 		return Mutation{}, err
+	}
+	if p.mutate == "" {
+		for i, pr := range p.mutationProbes {
+			step := fmt.Sprintf("probe %s", pr.tool)
+			if err := p.runStep(ctx, d, step, fmt.Sprintf("probe-mutation-%d", i), pr.command); err != nil {
+				return Mutation{}, err
+			}
+		}
 	}
 
 	box := p.Floors.MutationTimeout + time.Duration(p.baselineRuns)*d.Baseline

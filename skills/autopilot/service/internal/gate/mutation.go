@@ -13,7 +13,7 @@ import (
 
 // mutationCheck is check (e): runs mutation testing on changed files matching critical modules as a non-blocking
 // diagnostic. No matching critical module, no mutable code, or no viable mutant is n/a.
-func mutationCheck(ctx context.Context, det Detected, dirs profile.Dirs, compare, sha string) domain.CheckResult {
+func mutationCheck(ctx context.Context, det Detected, dirs profile.Dirs, compare, sha, testRel string) domain.CheckResult {
 	files, err := changedFiles(ctx, dirs.Repo, compare, sha)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -21,7 +21,7 @@ func mutationCheck(ctx context.Context, det Detected, dirs profile.Dirs, compare
 		}
 		return domain.CheckResult{Name: CheckMutation, Status: domain.CheckDiagnostic, Detail: fmt.Sprintf("could not run mutation: %s", err)}
 	}
-	files = filterCriticalFiles(files, det.CriticalModules)
+	files = filterCriticalFilesInDir(files, det.CriticalModules, testRel)
 	if len(files) == 0 {
 		return domain.CheckResult{Name: CheckMutation, Status: domain.CheckNotApplicable, Detail: "no changed file in critical modules"}
 	}
@@ -49,20 +49,39 @@ func mutationCheck(ctx context.Context, det Detected, dirs profile.Dirs, compare
 }
 
 func filterCriticalFiles(files, modules []string) []string {
+	return filterCriticalFilesInDir(files, modules, "")
+}
+
+func filterCriticalFilesInDir(files, modules []string, testRel string) []string {
 	if slices.Contains(modules, "*") {
 		return files
 	}
+	cleanRel := ""
+	if strings.TrimSpace(testRel) != "" {
+		c := strings.TrimSuffix(strings.TrimPrefix(filepath.ToSlash(filepath.Clean(testRel)), "./"), "/")
+		if c != "" && c != "." {
+			cleanRel = c
+		}
+	}
 	var matched []string
 	for _, f := range files {
-		clean := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(f)), "./")
+		subPath := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(f)), "./")
+		repoPath := subPath
+		if cleanRel != "" {
+			repoPath = fmt.Sprintf("%s/%s", cleanRel, subPath)
+		}
 		for _, mod := range modules {
-			if clean == mod || strings.HasPrefix(clean, mod+"/") {
+			if matchesCriticalPrefix(repoPath, mod) || matchesCriticalPrefix(subPath, mod) {
 				matched = append(matched, f)
 				break
 			}
 		}
 	}
 	return matched
+}
+
+func matchesCriticalPrefix(candidate, mod string) bool {
+	return candidate == mod || strings.HasPrefix(candidate, fmt.Sprintf("%s/", mod))
 }
 
 // changedFiles lists the files in dir that the change since its merge base with compare adds or modifies, relative

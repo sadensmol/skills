@@ -97,6 +97,9 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 		}
 		return domain.RedBase{}, nil, false, fmt.Errorf("%w: no criterion test of run/criteria.json is in a QA test file of %s at %s", ErrRefused, d.Checkout, sha)
 	}
+	if err := verifyOwnedTestsExtractable(ctx, d.Checkout, sha, tests); err != nil {
+		return domain.RedBase{}, nil, false, fmt.Errorf("%w: %v", ErrRefused, err)
+	}
 	base := d.Previous.BaseSHA
 	boxCtx, cancel := context.WithTimeout(ctx, g.d.Timeout)
 	defer cancel()
@@ -538,6 +541,43 @@ func changedQAFiles(ctx context.Context, checkout, from, to string, files []stri
 	return splitZ(raw), nil
 }
 
+func verifyOwnedTestsExtractable(ctx context.Context, checkout, sha string, tests []domain.CriterionTest) error {
+	bodies := map[string]string{}
+	checked := map[string]bool{}
+	var problems []string
+	for _, ct := range tests {
+		if ct.OwnedTest == "" || ct.Requirement != "" {
+			continue
+		}
+		key := fmt.Sprintf("%s\x00%s", strings.ToLower(ct.File), ct.OwnedTest)
+		if checked[key] {
+			continue
+		}
+		checked[key] = true
+		body, ok := bodies[ct.File]
+		if !ok {
+			var err error
+			body, err = gitRaw(ctx, checkout, "show", fmt.Sprintf("%s:%s", sha, ct.File))
+			if err != nil {
+				problems = append(problems, fmt.Sprintf("cannot read %s at %s: %v", ct.File, sha, err))
+				continue
+			}
+			bodies[ct.File] = body
+		}
+		if _, err := engine.ExtractTest(ct.File, body, ct.OwnedTest); err != nil {
+			problems = append(problems, fmt.Sprintf("owned QA test %q in %s: %v", ct.OwnedTest, ct.File, err))
+			continue
+		}
+		if _, err := engine.FileEnvelope(ct.File, body); err != nil {
+			problems = append(problems, fmt.Sprintf("shared QA test file %s: %v", ct.File, err))
+		}
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("per-test QA ownership at %s:\n  - %s", sha, strings.Join(problems, "\n  - "))
+	}
+	return nil
+}
+
 func verifyOwnedTestUnchanged(ctx context.Context, checkout, from, to, file, ownedTest string) error {
 	beforeFile, err := gitRaw(ctx, checkout, "show", fmt.Sprintf("%s:%s", from, file))
 	if err != nil {
@@ -547,16 +587,5 @@ func verifyOwnedTestUnchanged(ctx context.Context, checkout, from, to, file, own
 	if err != nil {
 		return fmt.Errorf("cannot read %s at %s: %w", file, to, err)
 	}
-	beforeBlock, err := engine.ExtractTest(file, beforeFile, ownedTest)
-	if err != nil {
-		return err
-	}
-	afterBlock, err := engine.ExtractTest(file, afterFile, ownedTest)
-	if err != nil {
-		return err
-	}
-	if beforeBlock != afterBlock {
-		return fmt.Errorf("test body changed")
-	}
-	return nil
+	return engine.VerifyOwnedTestUnchanged(file, beforeFile, afterFile, ownedTest)
 }

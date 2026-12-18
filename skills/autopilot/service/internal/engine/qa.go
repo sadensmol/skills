@@ -92,6 +92,14 @@ func loadQATestManifest(path string) (QATests, error) {
 		if slices.ContainsFunc(q.Tests, func(r QATest) bool { return SameQATest(r, t) }) {
 			return QATests{}, fmt.Errorf("%s: test %q in %q is in both tests and supplementary_tests", path, t.Name, t.File)
 		}
+		if slices.ContainsFunc(q.Files, func(f string) bool { return SameFile(f, t.File) }) {
+			return QATests{}, fmt.Errorf("%s: file %q is in both files and supplementary_tests", path, t.File)
+		}
+	}
+	for _, t := range q.Tests {
+		if slices.ContainsFunc(q.SupplementaryFiles, func(f string) bool { return SameFile(f, t.File) }) {
+			return QATests{}, fmt.Errorf("%s: file %q is in both supplementary_files and tests", path, t.File)
+		}
 	}
 	return q, nil
 }

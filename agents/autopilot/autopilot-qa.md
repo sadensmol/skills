@@ -176,8 +176,9 @@ report file. Read also:
    them, and you never commit. The run session commits your files after this mission and
    runs `autopilot red <KEY> --repo <repo> --sha <that commit>` for each repo you list.
    When the service refuses, the run session continues you with its reasons.
-   **All criteria are manual, with no automated refs or pending integrations, and both
-   QA file lists are empty:** hand over that command with the current clean HEAD instead.
+   **All criteria are manual, with no automated refs or pending integrations, and all four
+   QA ownership lists (`files`, `supplementary_files`, `tests`, `supplementary_tests`) are
+   empty:** hand over that command with the current clean HEAD instead.
    The service records a manual-only acceptance checkpoint; it executes no tests there.
    Request no tests commit, empty commit or fake failure. Keep every manual summary,
    concrete happy/adversarial case and truthful input flag. A later checkpoint keeps
@@ -249,7 +250,8 @@ corrections to proof files still use the `re-prove red` verdict below.
    without a `re-prove red` round. Supplementary additions need the full gate, not a red re-proof.
    Never add a skip, only, todo or expected-failure marker. You may delete, merge or rename a
    non-red-proof test in your zone following `sadensmol-tests` (keep its *Never prune these* list)
-   by recording every removed base test's `junit_name` and `reason` in `<base>/run/deleted-tests.json`.
+   by recording every removed base test in `<base>/run/deleted-tests.json` using
+   `{"deletions":[{"junit_name":"...","reason":"..."}]}`.
 5. **Check the table** for each changed repo:
 
    ```bash
@@ -278,9 +280,10 @@ corrections to proof files still use the `re-prove red` verdict below.
 ## Rules for every mission
 
 - Follow `sadensmol-autopilot` → *Planning stays active* for model-only planning; request local test execution admission separately.
-- Change only test files in your zone, plus `criteria.json`, `qa-tests.json` and your report under
-  `<base>/run/`. A needed change outside your zone goes under *Risks*. A code fix goes back to
-  the builder through your report.
+- Change only test files in your zone, plus `criteria.json`, `qa-tests.json`,
+  `deleted-tests.json` (when removing base tests) and your report under `<base>/run/`. A needed
+  change outside your zone goes under *Risks*. A code fix goes back to the builder through your
+  report.
 - Never commit, stage, stash, push, rebase or open a pull request.
 - No machine-level changes: no global installs, no dotfile or global config edits.
   Gitignored local environments are fine.
@@ -299,8 +302,8 @@ name code by `file:line` and never copy it. Sections:
 - `### Verdict` (verify) — `re-prove red` after a correction round; else `ready for gate` when
   nothing is blocking, or `fail`.
 - `### Summary` — 2–3 sentences.
-- `### Files Modified` — every test file you wrote or corrected, plus `criteria.json` and
-  `qa-tests.json`. `none` when you changed nothing.
+- `### Files Modified` — every test file you wrote or corrected, plus `criteria.json`,
+  `qa-tests.json`, and `deleted-tests.json` (when written). `none` when you changed nothing.
 - `### Earlier failures` (verify) — each as `RESOLVED` or `OPEN` with evidence, or `first run`.
 - `### Disputes` (verify) — each disputed test: kept or corrected, and why, or `none`.
 - `### Criteria` (verify) — every `AC<n>`: `PASS` with red/retained labels and test ids,

@@ -738,6 +738,56 @@ func (s *GateTestSuite) TestManualPolicyRefreshArchivesBothPoliciesAndEnablesNat
 	s.Require().ErrorIs(err, gate.ErrRefused)
 }
 
+func (s *GateTestSuite) TestMixedManualScopeCorrection_PerTestOwnershipAllowsSiblingEditRejectsOwnedEdit() {
+	s.mixedProofSetup()
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(`{
+		"files": [],
+		"supplementary_files": [],
+		"tests": [
+			{"file": "tests/add_test.stub", "name": "TestAdd"},
+			{"file": "tests/add_test.stub", "name": "TestAddRejectsNegative"}
+		],
+		"supplementary_tests": [
+			{"file": "tests/old_test.stub", "name": "TestOld"},
+			{"file": "tests/old_test.stub", "name": "TestOld2"}
+		]
+	}`), 0o600))
+	s.commitQA(qaTestsAdded+"acme.add TestSibling pass\n", nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+
+	// Builder edits an independent sibling test in the shared per-test file.
+	impl := implFiles()
+	impl[addTestFile] = qaTestsAdded + "acme.add TestSibling pass\nacme.add TestBuilderAdded pass\n"
+	head := s.commit("builder adds sibling test", impl)
+
+	store := repository.NewAsk(s.DB)
+	s.uc = usecase.NewGate(usecase.GateData{OwnerAsks: store, Guard: usecase.NewAsk(usecase.AskData{}), Registry: s.registry,
+		Runs: s.runs, Verdicts: s.verdicts, Checker: gate.New(gate.Data{Detect: s.stub.Detect, Timeout: gateTimeout}), Now: s.Clock.Now})
+	ask, err := store.Create(s.Ctx, repository.CreateAskData{IssueKey: gateKey, Question: "Scope?", Now: s.Clock.Now()})
+	s.Require().NoError(err)
+	s.Require().NoError(store.Answer(s.Ctx, ask.ID, domain.AskAnswer{Text: "Keep original scope.", By: domain.AnsweredBySlack}, s.Clock.Now()))
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "issue.md"), []byte("Original scope.\n"), 0o600))
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "scope-proposal.md"), []byte("# Scope\n"), 0o600))
+	patch := `{"changes":[{"criterion_id":"AC2","field":"manual","before":"Owner checks the actual pictures","after":"Owner checks the requested pictures"}]}`
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "scope-corrections.json"), []byte(patch), 0o600))
+
+	d := usecase.ManualPolicyRefreshData{Key: gateKey, Repo: gateRepo, SHA: head, Reason: "Clarify manual scope", OwnerAsk: ask.ID,
+		QAProposal: "run/scope-proposal.md", Corrections: "run/scope-corrections.json"}
+	preview, err := s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().NoError(err)
+	s.Len(preview.Receipt, 64)
+
+	// Editing the QA-owned test in the shared file must be refused.
+	tampered := s.commit("tamper owned test", map[string]string{
+		addTestFile: "acme.add TestAdd pass\nacme.add TestAddRejectsNegative needs:src/add.txt\nacme.add TestSibling pass\n",
+	})
+	d.SHA = tampered
+	_, err = s.uc.RefreshManualPolicy(s.Ctx, d)
+	s.Require().ErrorIs(err, gate.ErrRefused)
+	s.Contains(err.Error(), "TestAdd")
+}
+
 func (s *GateTestSuite) TestMixedManualScopeCorrectionNativePreviewPreservesProof() {
 	head, ask := s.scopeCorrectionSetup(true)
 	before, err := s.runs.Repos(s.Ctx, gateKey)
@@ -2484,13 +2534,16 @@ func (s *GateTestSuite) useManualQARepo() {
 }
 
 func (s *GateTestSuite) TestGate_ManualQARepoSkipsMutation() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
 	s.useManualQARepo()
 	head := s.provenRed(map[string]string{".stub/mutation.json": `{"killed":1,"survived":9}`})
 
 	verdict := s.runGate(head)
 
 	s.True(verdict.Passed(), "%+v", verdict.Checks)
-	s.Equal(domain.CheckNotApplicable, checkOf(verdict, gate.CheckMutation).Status)
+	mut := checkOf(verdict, gate.CheckMutation)
+	s.Equal(domain.CheckNotApplicable, mut.Status)
+	s.Equal("skipped: the owner tests this repo by hand", mut.Detail)
 	s.Empty(s.stub.MutationFiles())
 }
 
@@ -2550,7 +2603,45 @@ func (s *GateTestSuite) TestGate_RunsInTheTestDirOfTheRepo() {
 	s.Contains(checkOf(verdict, gate.CheckTestCount).Detail, "5 tests on the head, 3 on main")
 }
 
+func (s *GateTestSuite) TestGate_SubfolderRepoMatchesRepoRelativeCriticalModules() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"dir": "svc", "critical_modules": "svc/src"}
+	s.uc = s.newGate(gateTimeout)
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	s.mainSHA = s.commit("move the code to svc", map[string]string{
+		oldTestFile: "", "src/core.txt": "",
+		"svc/" + oldTestFile: "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n",
+		"svc/src/core.txt":   "core\n",
+	})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "-B", "kim/acm-11", "main")
+	qaFile := "svc/" + addTestFile
+	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
+		{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
+			{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: qaFile, JUnitName: testAdd},
+			{ID: "T2", Level: engine.LevelUnit, Kind: engine.KindNegative, File: qaFile, JUnitName: testAddNeg},
+		}},
+	}})
+	s.writeQATests(qaFile)
+	s.qaSHA = s.commit("qa tests", map[string]string{qaFile: qaTestsAdded})
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	impl := map[string]string{}
+	for rel, content := range implFiles() {
+		impl["svc/"+rel] = content
+	}
+	head := s.commit("implementation", impl)
+
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	mut := checkOf(verdict, gate.CheckMutation)
+	s.Equal(domain.CheckDiagnostic, mut.Status, mut.Detail)
+	s.Equal([][]string{{"src/add.txt"}}, s.stub.MutationFiles())
+}
+
 func (s *GateTestSuite) TestGate_NothingMutableIsNotApplicable() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
+	s.uc = s.newGate(gateTimeout)
 	files := implFiles()
 	delete(files, ".stub/mutation.json")
 	s.commitQA(qaTestsAdded, nil)
@@ -2561,7 +2652,36 @@ func (s *GateTestSuite) TestGate_NothingMutableIsNotApplicable() {
 	verdict := s.runGate(head)
 
 	s.True(verdict.Passed(), "%+v", verdict.Checks)
-	s.Equal(domain.CheckNotApplicable, checkOf(verdict, gate.CheckMutation).Status)
+	mut := checkOf(verdict, gate.CheckMutation)
+	s.Equal(domain.CheckNotApplicable, mut.Status)
+	s.Equal("no mutable code in the changed files", mut.Detail)
+	s.Len(s.stub.MutationFiles(), 1)
+}
+
+func (s *GateTestSuite) TestRed_RefusesUnextractableOrAmbiguousOwnedTest() {
+	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
+		{ID: "AC1", Text: "adds two numbers", HasInputs: false, Tests: []engine.TestRef{
+			{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
+		}},
+	}})
+	body, err := json.Marshal(engine.QATests{
+		Files: []string{},
+		Tests: []engine.QATest{{File: addTestFile, Name: "TestAdd"}},
+	})
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), body, 0o644))
+	// Ambiguous duplicate TestAdd in addTestFile matches TestMatchesJUnit but fails ExtractTest.
+	sha := s.commit("ambiguous owned test", map[string]string{
+		addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAdd needs:src/other.txt\n",
+	})
+
+	_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, sha)
+
+	s.Require().ErrorIs(err, gate.ErrRefused)
+	s.Contains(err.Error(), "ambiguous")
+	repos, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Empty(repos)
 }
 
 func (s *GateTestSuite) TestMutation_TimeboxHitFails() {
@@ -2732,6 +2852,7 @@ func (s *GateTestSuite) TestGate_TimeBoxFailsAndRemovesWorktrees() {
 }
 
 func (s *GateTestSuite) TestGate_ManualQARepoTimeBoxLeavesMutationNotApplicable() {
+	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
 	s.useManualQARepo()
 	head := s.provenRed(map[string]string{".stub/sleep": "x\n"})
 	s.uc = s.newGate(time.Second)
@@ -2739,7 +2860,9 @@ func (s *GateTestSuite) TestGate_ManualQARepoTimeBoxLeavesMutationNotApplicable(
 	verdict := s.runGate(head)
 
 	s.False(verdict.Passed())
-	s.Equal(domain.CheckNotApplicable, checkOf(verdict, gate.CheckMutation).Status)
+	mut := checkOf(verdict, gate.CheckMutation)
+	s.Equal(domain.CheckNotApplicable, mut.Status)
+	s.Equal("skipped: the owner tests this repo by hand", mut.Detail)
 	s.Equal(domain.CheckFail, checkOf(verdict, gate.CheckTestCount).Status)
 }
 
@@ -3659,6 +3782,8 @@ func (s *GateTestSuite) fixtureSetup(change string) usecase.FixtureAcceptanceDat
 	case "claimed product": headFiles["src/core.txt"] = "changed product\n"; qa.SupplementaryFiles = append(qa.SupplementaryFiles, "src/core.txt")
 	case "unowned helper": qa.SupplementaryFiles = qa.SupplementaryFiles[:1]
 	case "protected red": qa.Files = []string{oldTestFile}; qa.SupplementaryFiles = []string{"tests/fixture.json"}
+	case "per-test proof": qa.Tests = []engine.QATest{{File: oldTestFile, Name: "TestOld"}}; qa.SupplementaryFiles = []string{"tests/fixture.json"}
+	case "per-test supplementary": qa.SupplementaryTests = []engine.QATest{{File: oldTestFile, Name: "TestOld"}}; qa.SupplementaryFiles = []string{"tests/fixture.json"}
 	case "retained substitution": c.Criteria[0].Tests[0].Proof = "retained"
 	case "pending": c.Criteria[0].Pending = "Required integration"
 	}
@@ -3748,7 +3873,7 @@ func (s *GateTestSuite) TestFixtureAcceptanceUsesTwoNativeAuditorsAndKeepsTheWho
 }
 
 func (s *GateTestSuite) TestFixtureAcceptanceRefusesEveryTrustBoundaryChange() {
-	for _, change := range []string{"missing baseline", "wrong baseline", "dirty tree", "product change", "claimed product", "unowned helper", "protected red", "retained substitution", "pending", "removed test", "renamed test", "duplicate testcase", "skipped test", "skip marker", "head fails", "baseline fails", "missing audit", "caller roles only", "stale audit", "missing assertions", "missing expectations", "missing later assertions", "negative audit", "custom command", "inherited filter", "old proof"} {
+	for _, change := range []string{"missing baseline", "wrong baseline", "dirty tree", "product change", "claimed product", "unowned helper", "protected red", "per-test proof", "per-test supplementary", "retained substitution", "pending", "removed test", "renamed test", "duplicate testcase", "skipped test", "skip marker", "head fails", "baseline fails", "missing audit", "caller roles only", "stale audit", "missing assertions", "missing expectations", "missing later assertions", "negative audit", "custom command", "inherited filter", "old proof"} {
 		scenario := s.proofScenarioParallel
 		if change == "inherited filter" {
 			scenario = s.proofScenario
