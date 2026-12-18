@@ -13,9 +13,7 @@
 #      commands that are not in a git repo, the router routes files) once the session reports `connected`.
 # A workspace has one remote, so it takes no host: the box comes from .workspace/autopilot/remote.yaml, else
 # from --alias, else from the one `# autopilot-remote` block of ~/.ssh/config, which remote setup writes.
-# The harness is --harness, else the one the box already uses (OpenCode or Antigravity), else the caller's own.
-# The Google provider runs on Antigravity: an OpenCode caller on google-ai-plan gets an Antigravity box, unless it
-# asks for OpenCode with --harness opencode. An `agy` caller gets an Antigravity box.
+# The harness is --harness, else the caller's own (harness.sh: claude, opencode or antigravity).
 # An OpenCode caller of an OpenCode box gives the box its provider (provider.sh); another caller keeps the box's.
 # --force moves .workspace/ in again (the box keeps a backup). Last line: `AUTO_MAIN=<local session id>`.
 set -euo pipefail
@@ -37,8 +35,6 @@ done
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 case "$harness" in ""|claude|opencode|antigravity) ;; *) die "--harness must be claude, opencode or antigravity" ;; esac
-# only --harness opencode keeps an OpenCode box on the Google provider; every other way there goes to Antigravity
-asked="$harness"
 ctl="${AGTERMCTL:-agtermctl}"
 command -v "$ctl" >/dev/null || die "agtermctl is not on PATH"
 [ -n "${AGTERM_SESSION_ID:-}" ] && [ -n "${AGTERM_WINDOW_ID:-}" ] || die "run it in an agterm session"
@@ -66,19 +62,12 @@ if [ -f "$remote_file" ]; then
   [ -z "$alias" ] || [ "$alias" = "$had" ] || die "this workspace already has the remote $had: remove $remote_file to move it"
   alias="$had"
   host="$(yaml_value ssh_host)"
-  # a box on OpenCode or Antigravity stays there, whichever harness asks for it
-  case "$(yaml_value harness)" in opencode|antigravity) [ -n "$harness" ] || harness="$(yaml_value harness)" ;; esac
 fi
 [ -n "$harness" ] || harness="$(bash "$here/harness.sh")" || exit 1
 provider="" model=""
 if [ "$harness" = opencode ] && [ -n "${OPENCODE_SESSION_ID:-}" ]; then
   provider="$(bash "$here/provider.sh")" || exit 1
   model="$(bash "$here/provider.sh" --model)" || exit 1
-fi
-# the Google provider runs on Antigravity by default: OpenCode keeps it only when --harness opencode asked for it
-if [ "$harness" = opencode ] && [ "$provider" = google-ai-plan ] && [ "$asked" != opencode ]; then
-  echo "== the caller runs on the Google provider: the box runs Antigravity (--harness opencode keeps OpenCode)"
-  harness=antigravity provider="" model=""
 fi
 agent_home="$HOME/.claude" skills_source="$HOME/.claude/skills"
 case "$harness" in

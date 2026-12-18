@@ -209,7 +209,6 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		ControlProvider:  func() (string, error) { return controlProvider(settingsDir) },
 		ControlModel:     func() (string, error) { return controlModel(settingsDir) },
 		SignedIn:         opencode.SignedIn,
-		GoogleHarness:    func() (string, error) { return googleHarness(settingsDir) },
 		AntigravityBrain: antigravityBrain(),
 	})
 	defer func() {

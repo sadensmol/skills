@@ -24,6 +24,15 @@ cleanup() {
 
 is_open() { mountpoint -q "$MNT"; }
 
+owner_user_systemctl() {
+  local uid
+  uid="$(id -u "$OWNER" 2>/dev/null || true)"
+  [ -n "$uid" ] && [ -S "/run/user/$uid/bus" ] || return 1
+  runuser -u "$OWNER" -- env "XDG_RUNTIME_DIR=/run/user/$uid" \
+    "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" \
+    systemctl --user "$@"
+}
+
 open_disk() {
   if is_open; then echo "the disk is already open"; return 0; fi
   [ -t 0 ] || { echo "autopilot-disk: open needs a terminal for the passphrase" >&2; exit 2; }
@@ -57,14 +66,27 @@ open_disk() {
   done
   install -d -m 0710 "$MNT/docker"
   systemctl start containerd docker
+  if owner_user_systemctl is-enabled --quiet autopilot-watch.service 2>/dev/null; then
+    owner_user_systemctl start autopilot-watch.service 2>/dev/null || true
+  fi
   echo "the disk is open"
 }
 
 close_disk() {
+  # stop the watchdog before killing /secure holders so systemd --user does not respawn it during umount
+  owner_user_systemctl stop autopilot-watch.service 2>/dev/null || true
   systemctl stop docker.socket docker containerd 2>/dev/null || true
   if is_open; then
-    fuser -km "$MNT" 2>/dev/null || true
-    umount "$MNT"
+    local i
+    for i in $(seq 10); do
+      fuser -km "$MNT" 2>/dev/null || true
+      umount "$MNT" 2>/dev/null && break
+      sleep 0.5
+    done
+    if is_open; then
+      fuser -vm "$MNT" >&2 || true
+      umount "$MNT"
+    fi
   fi
   if [ -e "/dev/mapper/$NAME" ] || dmsetup info "$NAME" >/dev/null 2>&1; then cryptsetup close "$NAME"; fi
   for loop in $(losetup -j "$IMG" | cut -d: -f1); do losetup -d "$loop"; done

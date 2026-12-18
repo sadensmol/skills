@@ -193,9 +193,6 @@ type RunStarterData struct {
 	SignedIn func(ctx context.Context, provider string) error
 	// Providers reads the per-role model table; nil is opencode.LoadProviders.
 	Providers func() (opencode.Providers, error)
-	// GoogleHarness is the harness of a run on the Google provider of OpenCode: antigravity, or opencode when the
-	// owner pinned it. Nil is antigravity.
-	GoogleHarness func() (string, error)
 	// AntigravityBrain is the folder of the agy conversations; a run session resumes only a conversation found there.
 	AntigravityBrain string
 	// EnsureAgy finds the script that installs, updates and checks agy; nil is antigravity.EnsureScript.
@@ -220,9 +217,6 @@ func NewRunStarter(d RunStarterData) *RunStarter {
 	}
 	if d.Providers == nil {
 		d.Providers = opencode.LoadProviders
-	}
-	if d.GoogleHarness == nil {
-		d.GoogleHarness = func() (string, error) { return harnessAntigravity, nil }
 	}
 	if d.EnsureAgy == nil {
 		d.EnsureAgy = antigravity.EnsureScript
@@ -332,11 +326,8 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 		}
 	}
 	if harness == harnessOpenCode {
-		if harness, err = s.recordProvider(ctx, &run, resumed != ""); err != nil {
+		if err := s.recordProvider(ctx, &run, resumed != ""); err != nil {
 			return err
-		}
-		if harness == harnessAntigravity {
-			resumed = ""
 		}
 	}
 	var profile opencode.Profile
@@ -395,76 +386,47 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	return nil
 }
 
-// recordProvider records the OpenCode provider and model of the run, and returns the harness the run takes from an
-// OpenCode control room: OpenCode, or Antigravity for a run on the Google provider unless the owner pinned OpenCode
-// for it. A run takes the provider of the control room at its first OpenCode start and keeps it: a resume or a revive
-// never switches it. A run that has an OpenCode conversation from before the provider record ran on the owner's
-// config, openai, and keeps it, also in a later fresh session.
-func (s *RunStarter) recordProvider(ctx context.Context, run *domain.Run, resumes bool) (string, error) {
+// recordProvider records the OpenCode provider and model of the run. A run takes the provider of the control room at
+// its first OpenCode start and keeps it: a resume or a revive never switches it. A run that has an OpenCode
+// conversation from before the provider record ran on the owner's config, openai, and keeps it, also in a later fresh
+// session.
+func (s *RunStarter) recordProvider(ctx context.Context, run *domain.Run, resumes bool) error {
 	if run.Provider == "" {
 		provider := opencode.ProviderOpenAI
 		if !resumes {
 			var err error
 			if provider, err = s.d.ControlProvider(); err != nil {
-				return "", fmt.Errorf("cannot read the OpenCode provider of the control room: %w", err)
+				return fmt.Errorf("cannot read the OpenCode provider of the control room: %w", err)
 			}
 			if provider == "" {
 				provider = opencode.ProviderOpenAI
 			}
 		}
-		harness, err := s.providerHarness(provider)
+		providers, err := s.providers(provider)
 		if err != nil {
-			return "", err
+			return err
 		}
-		// a run on agy reads no OpenCode model table
-		if harness == harnessOpenCode {
-			providers, err := s.providers(provider)
-			if err != nil {
-				return "", err
-			}
-			if err := providers.Check(provider); err != nil {
-				return "", err
-			}
+		if err := providers.Check(provider); err != nil {
+			return err
 		}
 		if err := s.d.Runs.SetProvider(ctx, run.IssueKey, provider, s.d.Now()); err != nil {
-			return "", fmt.Errorf("cannot store the OpenCode provider of run %s: %w", run.IssueKey, err)
+			return fmt.Errorf("cannot store the OpenCode provider of run %s: %w", run.IssueKey, err)
 		}
 		run.Provider = provider
 	}
 	if run.Model == "" && !resumes && s.d.ControlModel != nil {
 		model, err := s.d.ControlModel()
 		if err != nil {
-			return "", fmt.Errorf("cannot read the OpenCode model of the control room: %w", err)
+			return fmt.Errorf("cannot read the OpenCode model of the control room: %w", err)
 		}
 		if model != "" && strings.HasPrefix(model, fmt.Sprintf("%s/", run.Provider)) {
 			if err := s.d.Runs.SetModel(ctx, run.IssueKey, model, s.d.Now()); err != nil {
-				return "", fmt.Errorf("cannot store the OpenCode model of run %s: %w", run.IssueKey, err)
+				return fmt.Errorf("cannot store the OpenCode model of run %s: %w", run.IssueKey, err)
 			}
 			run.Model = model
 		}
 	}
-	return s.providerHarness(run.Provider)
-}
-
-// providerHarness is the harness of a run on an OpenCode provider: Antigravity runs the Google provider unless the
-// owner pinned OpenCode for it.
-func (s *RunStarter) providerHarness(provider string) (string, error) {
-	if provider != opencode.ProviderGoogle {
-		return harnessOpenCode, nil
-	}
-	harness, err := s.d.GoogleHarness()
-	if err != nil {
-		return "", fmt.Errorf("cannot read the harness of the Google provider: %w", err)
-	}
-	return harness, nil
-}
-
-// runHarness is the harness that a run belongs in, beside a control room that runs control.
-func (s *RunStarter) runHarness(control string, run domain.Run) (string, error) {
-	if control != harnessOpenCode {
-		return control, nil
-	}
-	return s.providerHarness(run.Provider)
+	return nil
 }
 
 // openCodeProfile is the profile of the run's OpenCode session, on the provider and model that recordProvider kept.
@@ -720,9 +682,8 @@ func (s *RunStarter) ReviveStuck(ctx context.Context, products map[string]config
 	}()
 }
 
-// closeForeign closes the run sessions that run another harness than the one their run belongs in beside the control
-// room, so each run goes on in that harness: a working run at once, another run when a line arrives for it. A run on
-// the Google provider belongs in Antigravity beside an OpenCode control room.
+// closeForeign closes the run sessions that run another harness than the control room, so each run goes on in
+// auto main's harness: a working run at once, another run when a line arrives for it.
 func (s *RunStarter) closeForeign(ctx context.Context, runs []domain.Run) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -740,20 +701,15 @@ func (s *RunStarter) closeForeign(ctx context.Context, runs []domain.Run) {
 		if run.SessionID == "" {
 			continue
 		}
-		want, err := s.runHarness(room, run)
-		if err != nil {
-			log.Warn().Ctx(ctx).Err(err).Msgf("cannot select the harness of run %s", run.IssueKey)
-			continue
-		}
 		have, err := s.d.Sessions.Harness(ctx, run.SessionID)
-		if err != nil || have == want {
+		if err != nil || have == room {
 			continue
 		}
 		if err := s.d.Sessions.Close(ctx, run.SessionID); err != nil {
 			log.Error().Ctx(ctx).Err(err).Msgf("cannot close the %s session of run %s", have, run.IssueKey)
 			continue
 		}
-		log.Info().Ctx(ctx).Msgf("closed the %s session of run %s: it belongs in %s", have, run.IssueKey, want)
+		log.Info().Ctx(ctx).Msgf("closed the %s session of run %s: it belongs in %s", have, run.IssueKey, room)
 	}
 }
 

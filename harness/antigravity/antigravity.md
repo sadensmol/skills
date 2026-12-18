@@ -155,7 +155,9 @@ Read the file; do not paste it into the reply.
 Hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), which is how the
 router reaches you each turn and how a `git commit` is secret-scanned. `schedule` sets a one-shot
 timer or a cron job that wakes you with a prompt. Plan mode is a launch setting (`--mode plan`).
-`agy usage` shows the plan quota.
+`agy usage` shows the plan quota. `statusline.py` renders task mode, model, context %, effort,
+5-hour and weekly quota limits with reset times, and remote device stats on Linux or over SSH
+(`AGY_STATUSLINE_DEVICE=1|0` forces them on or off).
 
 ## Not here at all
 

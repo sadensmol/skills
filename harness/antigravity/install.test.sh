@@ -6,6 +6,7 @@ HERE="$(cd "$(dirname "$0")" && pwd -P)"
 REPO="$(cd "$HERE/../.." && pwd -P)"
 INSTALL="$HERE/install.sh"
 HOOK="$HERE/hook.py"
+STATUS="$HERE/statusline.py"
 pass=0 fail=0
 ok()  { pass=$((pass+1)); echo "  ok   $1"; }
 bad() { fail=$((fail+1)); echo "  FAIL $1${2:+ — $2}"; }
@@ -17,6 +18,7 @@ export HOME="$T/home" AGY_HOME="$T/home/.gemini"
 mkdir -p "$HOME"
 NS="$(python3 -c "import json;print(json.load(open('$REPO/.claude-plugin/marketplace.json'))['name'])")"
 CFG="$AGY_HOME/config"
+SET="$AGY_HOME/antigravity-cli/settings.json"
 run() { sh "$INSTALL" --no-cli "$@" > "$T/out" 2>&1; }
 
 echo "install.sh"
@@ -63,24 +65,29 @@ want="$(ls "$REPO"/commands/*.md | wc -l | tr -d ' ')"; got="$(ls "$AGY_HOME/$NS
 grep -q '^name: task$' "$AGY_HOME/$NS-commands/task/SKILL.md" && ! grep -q '\$ARGUMENTS' "$AGY_HOME/$NS-commands/task/SKILL.md" \
   && ok "command skill is named after the file and has no \$ARGUMENTS" || bad "command skill shape"
 [ "$(readlink "$AGY_HOME/GEMINI.md")" = "$REPO/instructions/AGENTS.md" ] && ok "GEMINI.md -> instructions/AGENTS.md" || bad "GEMINI.md link"
+[ "$(jget "$SET" "d['statusLine']['type']")" = "command" ] && jget "$SET" "d['statusLine']['command']" | grep -q "statusline.py" \
+  && ok "settings.json sets statusLine to statusline.py" || bad "settings.json statusLine" "$(cat "$SET" 2>/dev/null)"
 
 # 2. idempotent
-cp "$CFG/skills.json" "$T/s1"; cp "$CFG/hooks.json" "$T/h1"; run
-cmp -s "$CFG/skills.json" "$T/s1" && cmp -s "$CFG/hooks.json" "$T/h1" && ok "a second run changes nothing" || bad "idempotent"
+cp "$CFG/skills.json" "$T/s1"; cp "$CFG/hooks.json" "$T/h1"; cp "$SET" "$T/set1"; run
+cmp -s "$CFG/skills.json" "$T/s1" && cmp -s "$CFG/hooks.json" "$T/h1" && cmp -s "$SET" "$T/set1" && ok "a second run changes nothing" || bad "idempotent"
 
-# 3. the user's own entries, hooks and agents survive
-python3 - "$CFG" <<'PY'
+# 3. the user's own entries, hooks, settings and agents survive
+python3 - "$CFG" "$SET" <<'PY'
 import json, sys
-c = sys.argv[1]
+c, st = sys.argv[1], sys.argv[2]
 s = json.load(open(c + "/skills.json")); s["entries"].insert(0, {"path": "/opt/mine"}); json.dump(s, open(c + "/skills.json", "w"))
 h = json.load(open(c + "/hooks.json")); h["my-lint"] = {"PostToolUse": []}; json.dump(h, open(c + "/hooks.json", "w"))
+cfg = json.load(open(st)); cfg["colorScheme"] = "tokyo night"; cfg["statusLine"] = {"type": "command", "command": "~/old.sh"}; json.dump(cfg, open(st, "w"))
 open(c + "/agents/mine.md", "w").write("---\nname: mine\ndescription: x\n---\nbody\n")
 PY
 run
 jget "$CFG/skills.json" "[e['path'] for e in d['entries']]" | grep -q "/opt/mine" && ok "keeps the user's skills.json entry" || bad "user skills entry"
 jget "$CFG/hooks.json" "sorted(d)" | grep -q "my-lint" && ok "keeps the user's hook" || bad "user hook"
+[ "$(jget "$SET" "d.get('colorScheme')")" = "tokyo night" ] && jget "$SET" "d['statusLine']['command']" | grep -q "statusline.py" \
+  && ok "keeps user settings.json keys and updates statusLine" || bad "user settings.json"
 [ -f "$CFG/agents/mine.md" ] && ok "keeps the user's own subagent" || bad "user agent"
-[ -f "$CFG/skills.json.bak" ] && [ -f "$CFG/hooks.json.bak" ] && ok "backs up skills.json and hooks.json" || bad "backups"
+[ -f "$CFG/skills.json.bak" ] && [ -f "$CFG/hooks.json.bak" ] && [ -f "$SET.bak" ] && ok "backs up skills.json, hooks.json and settings.json" || bad "backups"
 
 # 4. a moved clone leaves no stale entry; stale generated files go
 python3 - "$CFG" "$NS" <<'PY'
@@ -112,9 +119,11 @@ rm "$AGY_HOME/GEMINI.md"; echo mine > "$AGY_HOME/GEMINI.md"; run
 
 # 7. --dry-run writes nothing; broken JSON is refused
 rm -rf "$AGY_HOME"; sh "$INSTALL" --no-cli --dry-run > "$T/out" 2>&1; rc=$?
-[ $rc -eq 0 ] && [ ! -e "$AGY_HOME" ] && grep -q '"hooks.json"' "$T/out" && ok "--dry-run prints the plan and writes nothing" || bad "--dry-run" "rc=$rc"
+[ $rc -eq 0 ] && [ ! -e "$AGY_HOME" ] && grep -q '"hooks.json"' "$T/out" && grep -q '"settings.json.statusLine"' "$T/out" && ok "--dry-run prints the plan and writes nothing" || bad "--dry-run" "rc=$rc"
 mkdir -p "$CFG"; echo '{broken' > "$CFG/hooks.json"; run; rc=$?
 [ $rc -ne 0 ] && [ "$(cat "$CFG/hooks.json")" = '{broken' ] && ok "refuses an unparseable hooks.json" || bad "broken hooks.json" "rc=$rc"
+rm -f "$CFG/hooks.json"; mkdir -p "$AGY_HOME/antigravity-cli"; echo '{broken' > "$SET"; run; rc=$?
+[ $rc -ne 0 ] && [ "$(cat "$SET")" = '{broken' ] && ok "refuses an unparseable settings.json" || bad "broken settings.json" "rc=$rc"
 sh "$INSTALL" --bogus >/dev/null 2>&1; [ $? -eq 2 ] && ok "unknown argument exits 2" || bad "unknown argument"
 
 echo "hook.py"
@@ -204,6 +213,62 @@ turn | grep -q "name: $NS-router" && ok "the next user input is a user turn agai
 calls_before="$(wc -l < "$PB/calls")"
 echo '{"invocationNum":0,"lastUserInput":"x","conversationId":"q"}' | AGY_HOOK_PAIR_PY="$FP" H pre-invocation >/dev/null
 [ "$(wc -l < "$PB/calls")" = "$calls_before" ] && ok "no pair call without PAIR_BASE and PAIR_ROLE" || bad "pair without env"
+
+echo "statusline.py"
+plain() { python3 -c "import re, sys; sys.stdout.write(re.sub(r'\x1b\[[0-9;]*m', '', sys.stdin.read()))"; }
+SL() { TZ=UTC AGY_STATUSLINE_DEVICE="${AGY_STATUSLINE_DEVICE:-0}" python3 -I "$STATUS"; }
+
+W="$T/wt"
+mkdir -p "$W/.worktrees/pair/.pair" "$W/.worktrees/old/.pair" "$W/.worktrees/single/repo" "$W/.worktrees/none"
+printf '{"stage":"impl","claude_session":{"writer":"w1","reviewer":"r1"}}\n' > "$W/.worktrees/pair/.pair/config.json"
+printf '{"claude_session":{"writer":"w2"}}\n' > "$W/.worktrees/old/.pair/config.json"
+printf '{"stage":"plan"}\n' > "$W/.worktrees/single/.task-stage"
+
+got="$(printf '{"conversation_id":"x","cwd":"/tmp","model":{"id":"Gemini 4 Neon (High)","display_name":"Gemini 4 Neon (High)","effort":"high"},"context_window":{"used_percentage":41.6}}' | SL | plain)"
+[ "$got" = "Main · Gemini 4 Neon · 42% · high" ] && ok "model strips duplicate effort suffix and rounds context" || bad "model/context/effort" "$got"
+
+got="$(printf '{"conversation_id":"r1","cwd":"%s/.worktrees/pair","model":{"display_name":"Gemini 4 Neon"}}' "$W" | SL | plain)"
+[ "$got" = "Review · Gemini 4 Neon" ] && ok "pair reviewer id renders Review" || bad "pair reviewer" "$got"
+
+got="$(printf '{"conversation_id":"","cwd":"%s/.worktrees/pair","model":{"display_name":"Gemini 4 Neon"}}' "$W" | PAIR_ROLE=reviewer SL | plain)"
+[ "$got" = "Review · Gemini 4 Neon" ] && ok "PAIR_ROLE renders Review before first conversation id" || bad "PAIR_ROLE review" "$got"
+
+got="$(printf '{"conversation_id":"w1","cwd":"%s/.worktrees/pair","model":{"display_name":"Gemini 4 Neon"}}' "$W" | SL | plain)"
+[ "$got" = "Main · Gemini 4 Neon" ] && ok "pair writer in impl renders Main" || bad "pair writer impl" "$got"
+
+got="$(printf '{"conversation_id":"w2","cwd":"%s/.worktrees/old","model":{"display_name":"Gemini 4 Carbon"}}' "$W" | SL | plain)"
+[ "$got" = "Planning · Gemini 4 Carbon" ] && ok "pair without stage renders Planning" || bad "pair no stage" "$got"
+
+got="$(printf '{"conversation_id":"z","cwd":"%s/.worktrees/single/repo","model":{"display_name":"Gemini 4 Carbon"}}' "$W" | SL | plain)"
+[ "$got" = "Planning · Gemini 4 Carbon" ] && ok "single session below worktree base renders Planning" || bad "single plan" "$got"
+
+got="$(printf '{"conversation_id":"z","cwd":"%s/.worktrees/none","model":{"display_name":"Gemini 4 Neon"},"cycle_mode":"plan","sandbox":{"enabled":true}}' "$W" | SL | plain)"
+[ "$got" = "Main · Gemini 4 Neon · plan · sandbox" ] && ok "cycle_mode and sandbox render when active" || bad "cycle_mode/sandbox" "$got"
+
+got="$(printf '{"cwd":"/tmp","model":{"id":"Gemini 4 Neon (High)","display_name":"Gemini 4 Neon (High)","effort":"high"},"quota":{"gemini-5h":{"remaining_fraction":0.861,"reset_time":"2026-12-17T19:29:22Z"},"gemini-weekly":{"remaining_fraction":0.698,"reset_time":"2026-12-24T09:29:22Z"},"3p-5h":{"remaining_fraction":1},"3p-weekly":{"remaining_fraction":1}}}' | SL | plain)"
+[ "$got" = "Main · Gemini 4 Neon · high · 5h 86% left ↻ 19:29 · wk 70% left ↻ Thu 09:29" ] && ok "Gemini model picks gemini 5h and weekly limits with reset times" || bad "gemini quota" "$got"
+
+got="$(printf '{"cwd":"/tmp","model":{"id":"claude-opus-5-5","display_name":"Claude Opus 5.5"},"quota":{"gemini-5h":{"remaining_fraction":0.5,"reset_time":"2026-12-17T19:29:22Z"},"3p-5h":{"remaining_fraction":1},"3p-weekly":{"remaining_fraction":0.9,"reset_time":"2026-12-24T09:29:22Z"}}}' | SL | plain)"
+[ "$got" = "Main · Claude Opus 5.5 · 5h 100% left · wk 90% left ↻ Thu 09:29" ] && ok "Claude model picks 3p buckets and omits missing reset clock" || bad "3p quota" "$got"
+
+D="$T/dev"
+mkdir -p "$D/proc" "$D/sys/devices/platform/gpu.0"
+printf '3.00 2.00 1.00 1/100 42\n' > "$D/proc/loadavg"
+printf 'processor\t: 0\nprocessor\t: 1\nprocessor\t: 2\nprocessor\t: 3\n' > "$D/proc/cpuinfo"
+printf 'MemTotal:        1000 kB\nMemAvailable:      80 kB\n' > "$D/proc/meminfo"
+printf '420\n' > "$D/sys/devices/platform/gpu.0/load"
+raw_dev="$(printf '{"cwd":"/tmp","model":{"display_name":"Gemini 4 Neon"}}' | AGY_STATUSLINE_DEVICE=1 AGY_STATUSLINE_ROOT="$D" SL)"
+dev="$(printf '%s' "$raw_dev" | plain)"
+case "$dev" in
+  "Main · Gemini 4 Neon · cpu 75% gpu 42% mem 92% disk "*%) ok "remote device stats show cpu, gpu, mem and disk" ;;
+  *) bad "remote device stats" "$dev" ;;
+esac
+printf '%s' "$raw_dev" | grep -q $'\033\[33m75%\033\[0m' && printf '%s' "$raw_dev" | grep -q $'\033\[31m92%\033\[0m' \
+  && ok "device stats color 70%+ yellow and 90%+ red" || bad "device stat colors" "$raw_dev"
+got="$(printf '{"cwd":"/nowhere","model":{"display_name":"Gemini 4 Neon"}}' | AGY_STATUSLINE_DEVICE=1 AGY_STATUSLINE_ROOT="$D/none" SL 2>&1 | plain)"
+[ "$got" = "Main · Gemini 4 Neon" ] && ok "unreadable device paths omit stats with no error" || bad "missing device paths" "$got"
+got="$(printf 'not json' | SL 2>&1 | plain)"; rc=$?
+[ $rc -eq 0 ] && [ "$got" = "Main · ?" ] && ok "malformed stdin still exits 0" || bad "malformed statusline stdin" "rc=$rc got=$got"
 
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

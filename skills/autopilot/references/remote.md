@@ -6,12 +6,11 @@ the calling one, attached to agterm-server in the box. The box image is
 built from `remote/` in this skill; it holds no secret. Logins, workspaces and the box's own Docker data
 live on an encrypted disk inside the box, opened with a passphrase that only the owner types.
 
-**The harness of the box.** `remote --harness opencode` starts the box on OpenCode,
-`--harness antigravity` on Antigravity (the `agy` CLI), and `--harness claude` on Claude Code, from any caller.
-Without the option, a box that uses OpenCode or Antigravity stays on it; else an OpenCode caller starts
-OpenCode, an `agy` caller starts Antigravity, and everything else is Claude Code. The Google provider runs on
-Antigravity: an OpenCode caller on `google-ai-plan` starts Antigravity, unless it gives `--harness opencode`. The
-owner's words ("start the remote on OpenCode", "on Antigravity", "on Google") mean the option. The image includes
+**The harness of the box.** Without `--harness`, `remote` always uses the caller's harness
+(`scripts/harness.sh`): an OpenCode caller starts OpenCode, an `agy` caller starts Antigravity,
+and a Claude Code caller starts Claude Code. `remote --harness opencode`, `--harness antigravity`,
+or `--harness claude` overrides the caller's harness from any caller. The owner's words ("start
+the remote on OpenCode", "on Antigravity", "on Google") mean the option. The image includes
 all three harnesses; a box without OpenCode 2 installs it (`@opencode/cli`), and a box with OpenCode 1 upgrades it, but only when no run is active; during a run the setup stops with a message. When `auto main` runs another harness, `remote`
 moves it: a box session `autopilot switch` prepares and checks everything first, then stops the
 old control room and becomes `auto main`. The old one keeps running when a check fails. The new

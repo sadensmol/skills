@@ -12,19 +12,15 @@ the hard gate. This skill tells a Claude Code, OpenCode or Antigravity session w
 **Keep the caller's harness (MUST FOLLOW).** Autopilot started in OpenCode uses OpenCode
 for its control room and its runs, here and in the remote box. Claude Code starts
 Claude Code. Antigravity (the `agy` CLI) starts Antigravity. Read the calling session, never
-the GUI-selected session. The service reads
-`auto main`: at its start it closes each run session that runs another harness, and the run
-goes on in the harness of `auto main`. `remote --harness opencode` (or `claude`, or `antigravity`)
-picks the harness of the box from any caller; a box on OpenCode or Antigravity stays there until
-another `--harness` moves it.
+the GUI-selected session. Without `--harness`, `remote` always uses the caller's harness and
+switches `auto main` when the box runs another harness; `remote --harness opencode` (or `claude`,
+or `antigravity`) overrides it from any caller. The service reads `auto main`: every run, task,
+and subagent uses `auto main`'s harness (never overridden by provider), and at start the service
+closes each run session that runs another harness so it goes on in `auto main`'s harness.
 `scripts/harness.sh` detects the caller's pane (`agy` is Antigravity). A pane that shows no program
 takes `AUTOPILOT_HARNESS`, else Antigravity when `ANTIGRAVITY_AGENT=1`. Remote startup transports
 that result as `AUTOPILOT_HARNESS`, because agterm-server may omit foreground argv. An older server
 without that marker keeps the existing Claude Code default. An unsupported program fails.
-
-**The Google provider runs on Antigravity (MUST FOLLOW).** A caller on the Google provider
-(`google-ai-plan` in OpenCode), or one that asks for Google, gets an Antigravity box or run.
-OpenCode on `google-ai-plan` stays only when the owner asks for OpenCode: `remote --harness opencode`.
 
 **Keep the caller's provider and model (MUST FOLLOW).** In OpenCode, autopilot also keeps the provider and model
 of the caller's / `auto main`'s session (`scripts/provider.sh`), here and in the box: the control room records them,

@@ -178,8 +178,6 @@ const (
 	agyTrustScreen = "Do you trust the contents of this project?\n> Yes, I trust this folder\n  No, exit\n        auto · Gemini 4 Neon · high\n"
 )
 
-// pinOpenCode is the owner's record that keeps the runs on the Google provider in OpenCode.
-func pinOpenCode() (string, error) { return "opencode", nil }
 
 type StartRunTestSuite struct {
 	// openCode is the OpenCode session that the run base has.
@@ -1039,7 +1037,6 @@ func (s *StartRunTestSuite) TestStart_OpenCodeRunTakesTheProviderOfTheControlRoo
 			child.writeFake("tree.json", treeServerLive)
 			var signedIn []string
 			child.starter = child.newStarterWith(func(d *usecase.RunStarterData) {
-				d.GoogleHarness = pinOpenCode
 				d.ControlProvider = func() (string, error) { return c.control, nil }
 				d.SignedIn = func(_ context.Context, provider string) error {
 					signedIn = append(signedIn, provider)
@@ -1077,7 +1074,6 @@ func (s *StartRunTestSuite) TestStart_GoogleRunWithoutTheSignInIsStuckAndStartsN
 	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
 	s.writeFake("tree.json", treeServerLive)
 	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
-		d.GoogleHarness = pinOpenCode
 		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
 		d.SignedIn = func(context.Context, string) error {
 			return errors.New("OpenCode is not signed in to google-ai-plan here")
@@ -1109,7 +1105,6 @@ func (s *StartRunTestSuite) TestStart_GoogleRunWithoutTheModelTableStartsNoSessi
 	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
 	s.writeFake("tree.json", treeServerLive)
 	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
-		d.GoogleHarness = pinOpenCode
 		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
 		d.SignedIn = func(context.Context, string) error { return nil }
 		d.Providers = func() (opencode.Providers, error) { return nil, errors.New("the per-role model table is missing") }
@@ -1168,7 +1163,6 @@ func (s *StartRunTestSuite) TestRevive_KeepsTheProviderOfTheRunWhenTheControlRoo
 			child.writeFake("tree.json", treeServerLive)
 			control := c.first
 			child.starter = child.newStarterWith(func(d *usecase.RunStarterData) {
-				d.GoogleHarness = pinOpenCode
 				d.ControlProvider = func() (string, error) { return control, nil }
 				d.SignedIn = func(context.Context, string) error { return nil }
 			})
@@ -1194,7 +1188,6 @@ func (s *StartRunTestSuite) TestStart_KeepsControlRoomsExplicitModelAndPreserves
 	s.writeFake("tree.json", treeServerLive)
 	controlModel := "google-ai-plan/gemini-4-hydrogen#high"
 	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
-		d.GoogleHarness = pinOpenCode
 		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
 		d.ControlModel = func() (string, error) { return controlModel, nil }
 		d.SignedIn = func(context.Context, string) error { return nil }
@@ -1223,7 +1216,6 @@ func (s *StartRunTestSuite) TestRevive_OpenCodeRunFromBeforeTheProviderRecordKee
 	s.writeFake("tree.json", treeServerLive)
 	s.openCode = "ses_old"
 	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
-		d.GoogleHarness = pinOpenCode
 		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
 		d.SignedIn = func(context.Context, string) error { return nil }
 	})
@@ -1646,42 +1638,25 @@ func (s *StartRunTestSuite) writeAgyConversation(conversation string) {
 	s.Require().NoError(os.WriteFile(filepath.Join(dir, "transcript_full.jsonl"), []byte(`{"step_index":0,"type":"USER_INPUT"}`+"\n"), 0o644))
 }
 
-func (s *StartRunTestSuite) TestStart_GoogleRunOfAnOpenCodeControlRoomStartsInAntigravity() {
-	cases := map[string]struct {
-		model string
-		want  string
-	}{
-		"control room model":    {model: "google-ai-plan/gemini-4-carbon#high", want: "gemini-4-carbon-high"},
-		"no control room model": {want: "gemini-4-neon-high"},
-	}
-	for name, c := range cases {
-		s.Run(name, func() {
-			child := new(StartRunTestSuite)
-			child.SetT(s.T())
-			child.SetupTest()
-			defer child.TearDownTest()
-			child.T().Setenv("AUTOPILOT_HARNESS", "opencode")
-			child.writeFake("tree.json", treeServerLive)
-			child.starter = child.newStarterWith(func(d *usecase.RunStarterData) {
-				d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
-				d.ControlModel = func() (string, error) { return c.model, nil }
-				d.SignedIn = func(context.Context, string) error { return errors.New("no OpenCode sign-in check for agy") }
-				d.Providers = func() (opencode.Providers, error) { return nil, errors.New("no OpenCode model table for agy") }
-			})
+// fails when an OpenCode control room on google-ai-plan starts a run in another harness
+func (s *StartRunTestSuite) TestStart_GoogleRunOfAnOpenCodeControlRoomStaysInOpenCode() {
+	s.T().Setenv("AUTOPILOT_HARNESS", "opencode")
+	s.writeFake("tree.json", treeServerLive)
+	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.ControlProvider = func() (string, error) { return "google-ai-plan", nil }
+		d.ControlModel = func() (string, error) { return "google-ai-plan/gemini-4-carbon#high", nil }
+		d.SignedIn = func(context.Context, string) error { return nil }
+	})
 
-			child.Require().NoError(child.start())
+	s.Require().NoError(s.start())
 
-			news := child.callsOf("session", "new")
-			child.Require().Len(news, 1)
-			child.Equal(child.agyCommand(c.want, "", "/autopilot run ACM-7"), news[0][len(news[0])-1])
-			child.Equal("--cwd", news[0][8])
-			child.Equal(child.base(), news[0][9])
-			run := child.stored()
-			child.Equal("antigravity", run.Harness)
-			child.Equal("google-ai-plan", run.Provider)
-			child.Empty(run.AgentSession, "agy names its conversation only after the start")
-		})
-	}
+	news := s.callsOf("session", "new")
+	s.Require().Len(news, 1)
+	allowAll := `OPENCODE_CONFIG_CONTENT='\''{"permissions":[{"action":"*","resource":"*","effect":"allow"}]}'\''`
+	s.Equal(`zsh -lic 'AUTOPILOT_HARNESS=opencode `+allowAll+` autopilot opencode --provider google-ai-plan --model '\''google-ai-plan/gemini-4-carbon#high'\'' --prompt '\''/autopilot run ACM-7'\'''`, news[0][len(news[0])-1])
+	run := s.stored()
+	s.Equal("opencode", run.Harness)
+	s.Equal("google-ai-plan", run.Provider)
 }
 
 func (s *StartRunTestSuite) TestStart_AntigravityControlRoomStartsAgyRuns() {
@@ -1781,33 +1756,18 @@ func (s *StartRunTestSuite) TestRevive_AntigravityRunResumesItsConversationWhile
 	}
 }
 
-func (s *StartRunTestSuite) TestReviveStuck_AgyRunOnTheGoogleProviderStaysBesideAnOpenCodeControlRoom() {
-	cases := map[string]struct {
-		pin    func() (string, error)
-		closed int
-	}{
-		"google runs in agy":               {closed: 0},
-		"owner pinned OpenCode for google": {pin: pinOpenCode, closed: 1},
-	}
-	for name, c := range cases {
-		s.Run(name, func() {
-			child := new(StartRunTestSuite)
-			child.SetT(s.T())
-			child.SetupTest()
-			defer child.TearDownTest()
-			child.Require().NoError(child.start())
-			child.Require().NoError(child.runs.SetPhase(child.Ctx, "ACM-7", "pr", child.Clock.Now()))
-			child.Require().NoError(child.runs.SetProvider(child.Ctx, "ACM-7", "google-ai-plan", child.Clock.Now()))
-			mixed := strings.Replace(treeRealized, `"id":"ctl-1"`, `"id":"ctl-1","foreground":["opencode"]`, 1)
-			child.writeFake("tree.json", strings.Replace(mixed, `"id":"sess-1"`, `"id":"sess-1","foreground":["agy","-i","/autopilot run ACM-7"]`, 1))
-			child.starter = child.newStarterWith(func(d *usecase.RunStarterData) { d.GoogleHarness = c.pin })
+// fails when a run session in another harness than auto main is left open
+func (s *StartRunTestSuite) TestReviveStuck_AgyRunIsClosedBesideAnOpenCodeControlRoom() {
+	s.Require().NoError(s.start())
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, "ACM-7", "pr", s.Clock.Now()))
+	s.Require().NoError(s.runs.SetProvider(s.Ctx, "ACM-7", "google-ai-plan", s.Clock.Now()))
+	mixed := strings.Replace(treeRealized, `"id":"ctl-1"`, `"id":"ctl-1","foreground":["opencode"]`, 1)
+	s.writeFake("tree.json", strings.Replace(mixed, `"id":"sess-1"`, `"id":"sess-1","foreground":["agy","-i","/autopilot run ACM-7"]`, 1))
 
-			child.starter.ReviveStuck(child.Ctx, map[string]config.Project{"C1": child.product})
-			child.starter.Wait()
+	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+	s.starter.Wait()
 
-			child.Len(child.callsOf("session", "close"), c.closed)
-		})
-	}
+	s.Len(s.callsOf("session", "close"), 1)
 }
 
 func (s *StartRunTestSuite) TestReviveStuck_LiveAgySessionAtItsPrompt_GetsTheContinueLineInItsInbox() {

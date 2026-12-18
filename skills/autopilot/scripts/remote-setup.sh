@@ -92,9 +92,11 @@ tar -C "$box" -cf - "${box_files[@]}" \
   | H "timeout 3600 docker build -q --build-arg IMAGE_HASH=$(box_image_hash) -t autopilot-remote:local - >/dev/null"
 
 echo "== starting the box"
-# a running box closes its disk first: recreating it must not leave the disk open in the host kernel
+# a running box closes its disk first: recreating it must not leave the disk open in the host kernel;
+# stream the new script so upgrades from an older image get the current close logic
 if H 'docker ps -q --filter name=^autopilot-remote$ | grep -q .'; then
-  H 'docker exec autopilot-remote /usr/local/sbin/autopilot-disk close' >/dev/null || die "cannot close the disk of the running box"
+  H 'docker exec -i autopilot-remote bash -s -- close' < "$box/autopilot-disk" >/dev/null \
+    || die "cannot close the disk of the running box"
 fi
 H "AUTOPILOT_REMOTE_PORT=$port AUTOPILOT_REMOTE_APP_PORT=$app_port AUTOPILOT_REMOTE_PAGE_PORT=$page_port docker compose -f - up -d --remove-orphans" <<<"$compose"
 for _ in $(seq 60); do

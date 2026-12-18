@@ -182,8 +182,7 @@ own provider login in the remote box. The remote image includes both CLIs.
 
 Antigravity runs:
 
-- A run on the Google provider runs in `agy`, also beside an OpenCode control room on that provider. To keep such
-  runs in OpenCode, write `opencode` into `<settings>/google-harness`; a missing file, or `antigravity`, means `agy`.
+- A run pane starts in `agy` when `auto main` runs `agy`, matching `auto main`'s harness for every run and subagent.
 - A run pane starts `agy` in the run folder, after `sh skills/antigravity/scripts/ensure-agy.sh --require-login`. The
   service finds that script in the skills repository that holds its program; set `AUTOPILOT_ENSURE_AGY` to its path
   when the program lives elsewhere. The model is the run's recorded model, else `gemini-4-neon-high`.

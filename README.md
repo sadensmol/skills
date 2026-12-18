@@ -45,7 +45,8 @@ body. All three harnesses read that format, so the same folder serves all of the
 │   ├── antigravity/
 │   │   ├── antigravity.md            injected by the PreInvocation hook
 │   │   ├── hook.py                   the hooks: router, commit secret scan, pair and autopilot
-│   │   ├── install.sh                installs/updates agy, writes skills.json, hooks.json,
+│   │   ├── statusline.py             status line: task mode, model, context %, effort, limits/resets, remote device use
+│   │   ├── install.sh                installs/updates agy, writes skills.json, hooks.json, settings.json,
 │   │   │                             GEMINI.md, generates the commands and agents
 │   │   └── install.test.sh           its checks; hermetic, no agy needed
 │   └── opencode/
@@ -205,6 +206,9 @@ Everything it writes is under `~/.gemini`:
   `harness/antigravity/antigravity.md` at the start of every user turn, the commit secret scan,
   the pair-mode and autopilot hooks of the Claude Code plugin (adapted to `agy`'s payloads), and
   the conversation id in `$AGY_SESSION_FILE` for a launcher that set it.
+- `antigravity-cli/settings.json` sets `statusLine` to `harness/antigravity/statusline.py`, keeping
+  every other key: task mode, model, context %, effort, 5-hour and weekly quota limits with reset
+  times, and remote device stats on Linux or over SSH (`AGY_STATUSLINE_DEVICE=1|0`).
 
 Re-run it after adding an agent or a command, or after moving the clone. `--dry-run` prints
 the plan; `--no-cli` leaves the CLI alone. The `sadensmol-antigravity` skill covers the CLI
@@ -310,10 +314,12 @@ installer wrote there stays unused; remove it by hand. After writing, it asks
 restores the backups and exits 1. Only the config file is checked this way: OpenCode does not
 list `cli.json` there.
 
-Both harnesses show remote device statistics on Linux and in SSH sessions: host, CPU, GPU, memory,
-and working-folder disk use. They refresh every 15 seconds and omit unavailable metrics.
+All three harnesses show remote device statistics on Linux and in SSH sessions: CPU, GPU, memory,
+and working-folder disk use, omitting unavailable metrics (Claude Code and OpenCode refresh every
+15 seconds; Antigravity updates on each status line refresh).
 CPU means one-minute load divided by cores. GPU use comes from Jetson sysfs or `nvidia-smi`.
-Force the display on or off with `CLAUDE_STATUSLINE_DEVICE=1|0` or `OPENCODE_STATUSLINE_DEVICE=1|0`.
+Force the display on or off with `CLAUDE_STATUSLINE_DEVICE=1|0`, `OPENCODE_STATUSLINE_DEVICE=1|0`,
+or `AGY_STATUSLINE_DEVICE=1|0`.
 OpenCode uses the existing prompt TUI plugin. After editing its source, run `npm ci`, `npm run build`,
 and `npm test` in `harness/opencode/tui/codex-resets`, then restart OpenCode.
 
