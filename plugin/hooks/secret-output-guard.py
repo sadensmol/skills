@@ -8,9 +8,9 @@ not match, so the guard allows a command that names one of them only in a form t
 no values:
 
 - the key-path printer of this guard: `python3 -I <this file> --keys FILE` (or `-` for stdin);
-- `jq` with only `keys`, `paths` or `empty` as its filter, `wc`, `grep -c|-q|-l` (that flag first and alone),
+- `wc`, `grep -c|-q|-l` (that flag first and alone),
   each with a fixed set of flags that take no value, and no wrapper or `VAR=` prefix (`cut -d= -f1` is not
-  one: it prints a whole JSON line that has no `=`);
+  one: it prints a whole JSON line that has no `=`; nor is `jq`, which loads `~/.jq` definitions);
 - a command that never prints file content: `ls`, `stat`, `test`, `chmod`, `rm`, …, and `cp`, `mv` or `ln`
   between protected names only (a backup);
 - a database query on `credential` that selects only `integration_id`, `active`, the
@@ -48,7 +48,7 @@ HIDING = re.compile(r"\$\(|`|<\(|>\(|\beval\b|\b(?:ba|z|da)?sh\s+-\w*c\b|\bxargs
 ME = Path(__file__).resolve()
 REASON = ("⛔ guard: this command can print secret-bearing config ({what}). A filter such as "
           "`grep -v token` still prints every other value. Print key names only: "
-          f"`python3 -I {ME} --keys <file>` (or `… | python3 -I {ME} --keys -`), or `jq 'keys'`.")
+          f"`python3 -I {ME} --keys <file>` (or `… | python3 -I {ME} --keys -`).")
 
 
 def stages(command: str) -> list[list[str]]:
@@ -95,7 +95,7 @@ PROTECTED_NAME = re.compile(r"(?:opencode\.jsonc?|auth\.json)(?:\.(?:bak|backup|
 FLAGS = {
     "ls": "-[lahdF1R]+", "stat": "-[L]+", "test": "-[efdsrwx]", "[": "-[efdsrwx]", "chmod": "-[R]+", "rm": "-[f]+",
     "touch": "-[c]+", "mkdir": "-[p]+", "readlink": "-[fn]+", "realpath": "-[e]+", "file": "-[bL]+", "du": "-[hsk]+",
-    "wc": "-[lcwm]+", "cp": "-[fp]+", "mv": "-[f]+", "ln": "-[sf]+", "jq": "-[rceM]+",
+    "wc": "-[lcwm]+", "cp": "-[fp]+", "mv": "-[f]+", "ln": "-[sf]+",
 }
 
 
@@ -121,12 +121,6 @@ def key_only(stage: str) -> bool:
             PROTECTED_NAME.fullmatch(Path(a).name) and ".." not in Path(a).parts for a in paths)
     if name == "python3":
         return len(args) == 4 and args[0] == "-I" and Path(args[1]).resolve() == ME and args[2] == "--keys"
-    if name == "jq":
-        # as jq reads it: the first positional is the program, every later one an input file
-        positional = [a for a in args if not a.startswith("-")]
-        return flags_ok(name, args) and bool(positional) and positional[0].strip() in (
-            "keys", "keys_unsorted", "paths", "empty", "[paths]") and all(
-            PROTECTED_NAME.fullmatch(Path(a).name) for a in positional[1:])
     if name == "grep":
         # `grep -c|-q|-l PATTERN FILE…`: the count flag first, no other option, so no option value hides a flag
         return len(args) >= 2 and re.fullmatch(r"-[cql]", args[0]) is not None and not any(

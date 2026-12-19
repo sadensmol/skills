@@ -62,6 +62,8 @@ REFUSED = [
     "export PATH=/tmp/evil; ls auth.json",
     "jq keys /tmp/x.json opencode.json",
     "jq keys opencode.json /tmp/notes",
+    "jq 'keys' ~/.config/opencode/opencode.json",
+    "cat opencode.json | jq keys",
     "sqlite3 opencode.db \"select integration_id from credential where 1=0 union select value from credential\"",
     # the credential table of OpenCode's database
     "sqlite3 ~/.local/share/opencode/opencode.db 'select value from credential'",
@@ -70,9 +72,6 @@ REFUSED = [
 ALLOWED = [
     f"python3 -I {ME} --keys ~/.config/opencode/opencode.jsonc",
     f"opencode debug config | python3 -I {ME} --keys -",
-    "jq 'keys' ~/.config/opencode/opencode.json",
-    "jq empty opencode.json",
-    "cat opencode.json | jq keys",
     "grep -c provider opencode.json",
     "wc -l auth.json",
     "ls -l ~/.local/share/opencode/auth.json",

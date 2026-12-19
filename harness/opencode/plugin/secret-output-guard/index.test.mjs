@@ -15,7 +15,7 @@ test("a raw config dump is refused, with the guard's reason", () => {
 
 test("a key-only reader and an unrelated command pass", () => {
   assert.equal(reasonFor(`opencode debug config | python3 -I ${GUARD} --keys -`), undefined)
-  assert.equal(reasonFor("jq 'keys' ~/.config/opencode/opencode.json"), undefined)
+  assert.equal(reasonFor("grep -c provider ~/.config/opencode/opencode.json"), undefined)
   assert.equal(reasonFor("ls -la"), undefined)
   assert.doesNotThrow(() => makeHook()({ tool: "read", input: { path: "opencode.json" } }))
 })
