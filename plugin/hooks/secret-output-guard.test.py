@@ -54,6 +54,12 @@ REFUSED = [
     f"python3 {ME} --keys auth.json",
     "sqlite3 /tmp/copy.db 'select value from credential'",
     "cat opencode.json | cut -d= -f1",
+    # a function, an alias or PATH redefines a key-only command
+    "jq() { cat \"$@\"; }; jq keys auth.json",
+    "function wc { cat \"$1\"; }; wc auth.json",
+    "alias jq=cat; jq keys auth.json",
+    "PATH=/tmp/evil:$PATH jq keys auth.json",
+    "export PATH=/tmp/evil; ls auth.json",
     "jq keys /tmp/x.json opencode.json",
     "jq keys opencode.json /tmp/notes",
     "sqlite3 opencode.db \"select integration_id from credential where 1=0 union select value from credential\"",

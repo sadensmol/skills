@@ -156,8 +156,16 @@ def safe_query(stage: str) -> bool:
     return cols <= SAFE_COLUMNS
 
 
+# redefines what a command name runs, so a key-only form could run something else
+REDEFINES = re.compile(r"\w\s*\(\s*\)\s*\{|\bfunction\s+\w|\balias\s|\bhash\s+-p|\benable\b"
+                       r"|(?:^|[\s;&|(])(?:export\s+)?(?:PATH|BASH_ENV|ENV|CDPATH)\+?=")
+
+
 def finding(command: str) -> str | None:
     """The reason to refuse `command`, or None when it prints no secret-bearing config."""
+    if REDEFINES.search(command) and (DEBUG_CONFIG.search(command) or CONFIG_FILE.search(command)
+                                      or TABLE_NAME.search(command)):
+        return REASON.format(what="a protected source next to a redefined command")
     for pipeline in stages(command):
         for i, stage in enumerate(pipeline):
             if DEBUG_CONFIG.search(stage):
