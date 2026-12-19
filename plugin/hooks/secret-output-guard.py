@@ -16,8 +16,12 @@ no values:
 - a database query on `credential` that selects only `integration_id`, `active`, the
   `time_*` columns or `count(*)`.
 
-A protected name inside `sh -c`, `eval`, a command substitution or an interpreter is refused:
-any stage that names it must itself be one of the forms above.
+A protected name inside `sh -c`, `eval`, a command substitution or an interpreter is refused.
+A command that names a protected source is checked whole: every stage must be one of the forms above or
+a plain `cd`, so no function, alias, assignment, `source` or `read` can change what an allowed form runs.
+
+The guard reads the command text. It stops an accidental print of values, not a deliberate one: a name
+split across variables, or a program written by an earlier command, is out of its reach.
 
 Modes:
   --pretooluse   Claude Code hook: JSON payload on stdin, exit 2 with the reason.
@@ -150,36 +154,51 @@ def safe_query(stage: str) -> bool:
     return cols <= SAFE_COLUMNS
 
 
-# redefines what a command name runs, so a key-only form could run something else
-REDEFINES = re.compile(r"\w\s*\(\s*\)\s*\{|\bfunction\s+\w|\balias\s|\bhash\s+-p|\benable\b"
-                       r"|(?:^|[\s;&|(])(?:export\s+)?(?:PATH|BASH_ENV|ENV|CDPATH)\+?=")
+def names_source(stage: str, command: str) -> str | None:
+    """What protected source `stage` names, or None."""
+    if DEBUG_CONFIG.search(stage):
+        return "`opencode debug config`"
+    if CONFIG_FILE.search(stage):
+        return "an OpenCode config or auth file"
+    if TABLE_NAME.search(stage) and (DATABASE.search(command) or re.search(r"\bsqlite3\b", stage)):
+        return "the OpenCode credential table"
+    return None
+
+
+def plain_cd(stage: str) -> bool:
+    """`cd` with at most one directory and no option."""
+    w = words(stage)
+    return bool(w) and w[0] == "cd" and len(w) <= 2 and not any(a.startswith("-") for a in w[1:])
 
 
 def finding(command: str) -> str | None:
-    """The reason to refuse `command`, or None when it prints no secret-bearing config."""
-    if REDEFINES.search(command) and (DEBUG_CONFIG.search(command) or CONFIG_FILE.search(command)
-                                      or TABLE_NAME.search(command)):
-        return REASON.format(what="a protected source next to a redefined command")
-    for pipeline in stages(command):
+    """The reason to refuse `command`, or None when it prints no secret-bearing config.
+
+    A command that names a protected source is checked whole: every stage of every segment must be one of the
+    allowed forms or a plain `cd`. A function, alias, assignment, `source`, `read` or `declare` beside it could
+    change what an allowed form runs, so none may appear."""
+    pipelines = stages(command)
+    named = [w for p in pipelines for st in p if (w := names_source(st, command))]
+    if not named:
+        return None
+    for pipeline in pipelines:
         for i, stage in enumerate(pipeline):
-            if DEBUG_CONFIG.search(stage):
-                what = "`opencode debug config`"
-            elif CONFIG_FILE.search(stage):
-                what = "an OpenCode config or auth file"
-            elif TABLE_NAME.search(stage) and (DATABASE.search(command) or re.search(r"\bsqlite3\b", stage)):
-                what = "the OpenCode credential table"
-                if not HIDING.search(stage) and safe_query(stage):
-                    continue
-                return REASON.format(what=what)
-            else:
+            what = names_source(stage, command)
+            if what is None:
+                if HIDING.search(stage) or not (key_only(stage) or plain_cd(stage)):
+                    return REASON.format(what=f"{named[0]} beside another command")
                 continue
             if HIDING.search(stage):
                 return REASON.format(what=what)
+            if what == "the OpenCode credential table":
+                if safe_query(stage):
+                    continue
+                return REASON.format(what=what)
             if key_only(stage):
                 continue
-            # the source is piped into a key-only last stage, with nothing that prints in between
+            # the source is piped into key-only stages only, with nothing that prints in between
             rest = pipeline[i + 1:]
-            if rest and all(key_only(s) and not HIDING.search(s) for s in rest) and plain_source(stage):
+            if rest and all(key_only(st) and not HIDING.search(st) for st in rest) and plain_source(stage):
                 continue
             return REASON.format(what=what)
     return None
