@@ -1,47 +1,71 @@
 #!/usr/bin/env python3
-"""PreToolUse guard: a shell command that prints secret-bearing config is refused.
+"""PreToolUse guard: a shell command that can print secret-bearing config is refused.
 
-The OpenCode resolved config (`opencode debug config`) and the config files
-`opencode.json`, `opencode.jsonc` and `auth.json` hold provider and MCP tokens.
-A filter such as `grep -v token` still prints every value it does not match, so
-the only allowed reader is one that prints no values: a pipe into `python3`
-(a key-only parser), `jq` with `keys` / `paths` / `empty`, `cut -d= -f1`, `wc`,
-or `grep -c` / `-q` / `-l`.
+The OpenCode resolved config (`opencode debug config`), the config files `opencode.json`,
+`opencode.jsonc` and `auth.json`, and the `credential` table of OpenCode's database hold
+provider and MCP tokens. A filter such as `grep -v token` still prints every value it does
+not match, so the guard allows a command that names one of them only in a form that prints
+no values:
+
+- the key-path printer of this guard: `python3 <this file> --keys FILE` (or `-` for stdin);
+- `jq` with only `keys`, `paths` or `empty` as its filter, `wc`, `grep -c|-q|-l`, `cut -d= -f1`;
+- a command that never prints file content: `ls`, `stat`, `test`, `chmod`, `rm`, …, and `cp`, `mv` or `ln`
+  between protected names only (a backup);
+- a database query on `credential` that selects only `integration_id`, `active`, the
+  `time_*` columns or `count(*)`.
+
+A protected name inside `sh -c`, `eval`, a command substitution or an interpreter is refused:
+any stage that names it must itself be one of the forms above.
 
 Modes:
   --pretooluse   Claude Code hook: JSON payload on stdin, exit 2 with the reason.
   --check        Other harnesses: the command on stdin, exit 2 with the reason.
+  --keys FILE    Print the key paths of a JSON or JSONC file (`-` reads stdin), never a value.
 On any error the guard allows the call: it must never break normal work.
 """
 from __future__ import annotations
 
 import json
 import re
+import shlex
 import sys
+from pathlib import Path
 
 DEBUG_CONFIG = re.compile(r"\bopencode\s+debug\s+config\b")
-CONFIG_FILE = re.compile(r"(?:^|[\s/'\"=])(?:opencode\.jsonc?|auth\.json)\b")
-READER = re.compile(r"^\s*(?:sudo\s+)?(cat|head|tail|less|more|bat|grep|rg|sed|awk|jq|strings|xxd|od)\b")
-SAFE_STAGE = re.compile(
-    r"^\s*(?:python3?\b|jq\b.*\b(?:keys|paths|empty)\b|cut\s+-d\s*=?\s*['\"]?=['\"]?\s+-f\s*1\b|wc\b|grep\s+-[a-zA-Z]*[cql])")
-REASON = ("⛔ guard: this command prints secret-bearing config ({what}). A filter such as "
-          "`grep -v token` still prints every other value. Parse it and print key names only, "
-          "e.g. pipe into `python3 -c '…print(sorted(keys))'` or `jq 'keys'`.")
+CONFIG_FILE = re.compile(r"(?:opencode\.jsonc?|auth\.json)\b")
+DATABASE = re.compile(r"opencode\.db\b|\bopencode\s+debug\s+paths\b")
+TABLE_NAME = re.compile(r"\bcred" + r"ential\b", re.I)
+SAFE_COLUMNS = {"integration_id", "active", "time_created", "time_updated", "count(*)"}
+# never print the content of a file they name
+QUIET = {"ls", "stat", "test", "[", "chmod", "chown", "rm", "touch", "mkdir",
+         "readlink", "realpath", "file", "du", "dirname", "basename", "mktemp"}
+# copy a file: allowed only between protected names (a backup), so no copy escapes the guard
+COPY = {"cp", "mv", "ln"}
+# hide another command, so the stage that names a protected source cannot be judged
+HIDING = re.compile(r"\$\(|`|<\(|>\(|\beval\b|\b(?:ba|z|da)?sh\s+-\w*c\b|\bxargs\b|\bexec\b|\bsource\b|(?:^|\s)\.\s")
+ME = Path(__file__).resolve()
+REASON = ("⛔ guard: this command can print secret-bearing config ({what}). A filter such as "
+          "`grep -v token` still prints every other value. Print key names only: "
+          f"`python3 -I {ME} --keys <file>` (or `… | python3 -I {ME} --keys -`), or `jq 'keys'`.")
 
 
 def stages(command: str) -> list[list[str]]:
-    """The pipeline stages of each `;`/`&&`/`||` segment, in order. Quoted text never splits."""
+    """The pipeline stages of each `;`/`&&`/`||`/`&` segment. Quotes and backslash escapes never split."""
     out, pipeline, cur, quote, i = [], [], "", "", 0
     while i < len(command):
         ch = command[i]
+        if ch == "\\" and quote != "'" and i + 1 < len(command):
+            cur += command[i:i + 2]
+            i += 2
+            continue
         if quote:
             quote = "" if ch == quote else quote
         elif ch in "'\"":
             quote = ch
-        elif command.startswith(("&&", "||"), i) or ch in ";\n":
+        elif command.startswith(("&&", "||"), i) or ch in ";\n&":
             out.append(pipeline + [cur])
             pipeline, cur = [], ""
-            i += 2 if ch in "&|" else 1
+            i += 2 if command.startswith(("&&", "||"), i) else 1
             continue
         elif ch == "|":
             pipeline.append(cur)
@@ -51,7 +75,68 @@ def stages(command: str) -> list[list[str]]:
         cur += ch
         i += 1
     out.append(pipeline + [cur])
-    return out
+    return [[s for s in p if s.strip()] for p in out]
+
+
+def words(stage: str) -> list[str]:
+    """The words of a stage, quotes removed, with leading `sudo`, `env` and `VAR=value` dropped."""
+    try:
+        w = shlex.split(stage, comments=False)
+    except ValueError:
+        return []
+    while w and (w[0] in ("sudo", "env", "command", "nohup", "time") or re.match(r"^[A-Za-z_]\w*=", w[0])):
+        w = w[1:]
+    return w
+
+
+def key_only(stage: str) -> bool:
+    """A stage that reads config but prints no value."""
+    w = words(stage)
+    if not w:
+        return False
+    name = Path(w[0]).name
+    if re.search(r"[<>]", stage):
+        return False
+    if name in QUIET:
+        return True
+    if name in COPY:
+        paths = [a for a in w[1:] if not a.startswith("-")]
+        return len(paths) >= 2 and all(CONFIG_FILE.search(a) for a in paths)
+    if name in ("python3", "python"):
+        args = [a for a in w[1:] if a != "-I"]
+        return len(args) == 3 and Path(args[0]).resolve() == ME and args[1] == "--keys"
+    if name == "jq":
+        filters = [a for a in w[1:] if not a.startswith("-") and not CONFIG_FILE.search(a)]
+        return len(filters) == 1 and filters[0].strip() in ("keys", "keys_unsorted", "paths", "empty", "[paths]")
+    if name == "wc":
+        return True
+    if name in ("grep", "rg"):
+        return any(re.fullmatch(r"-[a-zA-Z]*[cql][a-zA-Z]*", a) for a in w[1:])
+    if name == "cut":
+        return re.search(r"-d\s*['\"]?=['\"]?\s*-f\s*1(?:\s|$)", stage) is not None
+    return False
+
+
+def plain_source(stage: str) -> bool:
+    """`opencode debug config` or `cat FILE`, with no redirection that could print or copy it elsewhere."""
+    w = words(stage)
+    return bool(w) and Path(w[0]).name in ("opencode", "cat") and not re.search(r"[<>]", stage)
+
+
+def safe_query(stage: str) -> bool:
+    """Exactly `sqlite3 [-readonly] DB 'SELECT <safe columns> FROM credential [WHERE …]'`: one statement, no
+    dot-command, no other option."""
+    w = words(stage)
+    if not w or Path(w[0]).name != "sqlite3":
+        return False
+    args = [a for a in w[1:] if a != "-readonly"]
+    if len(args) != 2 or args[0].startswith("-"):
+        return False
+    m = re.fullmatch(r"\s*select\s+(.+?)\s+from\s+credential(?:\s+where\s+[^;]*)?;?\s*", args[1], re.I | re.S)
+    if not m:
+        return False
+    cols = {c.strip().lower() for c in m.group(1).split(",")}
+    return cols <= SAFE_COLUMNS
 
 
 def finding(command: str) -> str | None:
@@ -60,18 +145,86 @@ def finding(command: str) -> str | None:
         for i, stage in enumerate(pipeline):
             if DEBUG_CONFIG.search(stage):
                 what = "`opencode debug config`"
-            elif CONFIG_FILE.search(stage) and READER.match(stage):
+            elif CONFIG_FILE.search(stage):
                 what = "an OpenCode config or auth file"
+            elif DATABASE.search(command) and TABLE_NAME.search(stage):
+                what = "the OpenCode credential table"
+                if not HIDING.search(stage) and safe_query(stage):
+                    continue
+                return REASON.format(what=what)
             else:
                 continue
-            if SAFE_STAGE.match(stage) or any(SAFE_STAGE.match(s) for s in pipeline[i + 1:]):
+            if HIDING.search(stage):
+                return REASON.format(what=what)
+            if key_only(stage):
+                continue
+            # the source is piped into a key-only last stage, with nothing that prints in between
+            rest = pipeline[i + 1:]
+            if rest and all(key_only(s) and not HIDING.search(s) for s in rest) and plain_source(stage):
                 continue
             return REASON.format(what=what)
     return None
 
 
+def key_paths(data, prefix: str = "") -> list[str]:
+    """The paths of every key in `data`, never a value."""
+    out = []
+    if isinstance(data, dict):
+        for k, v in data.items():
+            path = f"{prefix}.{k}" if prefix else str(k)
+            out.append(path)
+            out.extend(key_paths(v, path))
+    elif isinstance(data, list):
+        for i, v in enumerate(data):
+            out.extend(key_paths(v, f"{prefix}[{i}]"))
+    return out
+
+
+def strip_jsonc(text: str) -> str:
+    """JSONC without comments and trailing commas; strings are kept as they are."""
+    out, i, quote = [], 0, False
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            out.append(ch)
+            if ch == "\\" and i + 1 < len(text):
+                out.append(text[i + 1])
+                i += 1
+            elif ch == '"':
+                quote = False
+        elif ch == '"':
+            quote = True
+            out.append(ch)
+        elif text.startswith("//", i):
+            while i < len(text) and text[i] != "\n":
+                i += 1
+            continue
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            i = len(text) if end < 0 else end + 2
+            continue
+        else:
+            out.append(ch)
+        i += 1
+    return re.sub(r",(\s*[}\]])", r"\1", "".join(out))
+
+
+def print_keys(source: str) -> int:
+    text = sys.stdin.read() if source == "-" else Path(source).read_text()
+    try:
+        data = json.loads(strip_jsonc(text))
+    except ValueError:
+        sys.stderr.write("not JSON or JSONC: no keys printed\n")
+        return 1
+    for path in key_paths(data):
+        print(path)
+    return 0
+
+
 def main() -> int:
     mode = sys.argv[1] if len(sys.argv) > 1 else "--pretooluse"
+    if mode == "--keys":
+        return print_keys(sys.argv[2] if len(sys.argv) > 2 else "-")
     try:
         raw = sys.stdin.read()
         if mode == "--check":

@@ -11,6 +11,7 @@ spec = importlib.util.spec_from_file_location("guard", HERE / "secret-output-gua
 guard = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guard)
 
+ME = str((HERE / "secret-output-guard.py").resolve())
 REFUSED = [
     "opencode debug config 2>&1 | head -c 600",
     "opencode debug config | grep -vE '(token|secret|key)'",
@@ -18,16 +19,49 @@ REFUSED = [
     "grep -viE '(token|secret)' ~/.config/opencode/opencode.jsonc",
     "head -50 ~/.local/share/opencode/auth.json",
     "cd x && cat opencode.json | grep -v apiKey",
+    # an interpreter, a wrapper or a substitution hides what is printed
+    "cat auth.json | python3 -c 'print(open(0).read())'",
+    "opencode debug config | python3 -c 'import sys;print(sys.stdin.read())'",
+    "python3 -c 'print(open(\"opencode.json\").read())'",
+    "bash -c 'cat auth.json'",
+    "eval \"cat auth.json\"",
+    "echo $(cat auth.json)",
+    "ls `cat auth.json`",
+    "xargs cat <<< auth.json",
+    "cat < auth.json",
+    "cat opencode.json > /tmp/x; cat /tmp/x",
+    "jq . opencode.json",
+    "jq '.provider' opencode.json",
+    # a copy to an unprotected name, code after the key printer, a second statement or a dot-command
+    "cp auth.json /tmp/a.txt",
+    "ln -s ~/.local/share/opencode/auth.json /tmp/a",
+    f"python3 -c 'print(open(\"auth.json\").read())' {ME} --keys auth.json",
+    f"python3 {ME} --keys auth.json -c x",
+    "sqlite3 opencode.db 'select integration_id from credential; select value from credential'",
+    "sqlite3 opencode.db -cmd 'select value from credential' 'select count(*) from credential'",
+    "sqlite3 opencode.db '.dump credential'",
+    # the credential table of OpenCode's database
+    "sqlite3 ~/.local/share/opencode/opencode.db 'select value from credential'",
+    "sqlite3 \"$(opencode debug paths db)\" 'select * from credential'",
 ]
 ALLOWED = [
-    "opencode debug config | python3 -c 'import json,sys;print(sorted(json.load(sys.stdin)))'",
+    f"python3 -I {ME} --keys ~/.config/opencode/opencode.jsonc",
+    f"opencode debug config | python3 -I {ME} --keys -",
     "jq 'keys' ~/.config/opencode/opencode.json",
     "jq empty opencode.json",
+    "cat opencode.json | jq keys",
     "grep -c provider opencode.json",
+    "wc -l auth.json",
+    "ls -l ~/.local/share/opencode/auth.json",
+    "cp opencode.jsonc opencode.jsonc.bak",
+    "chmod 600 auth.json",
     "sh harness/opencode/install.sh",
     "git diff harness/opencode/install.sh",
     "ls ~/.config/opencode/",
     "echo done",
+    "sqlite3 -readonly \"$(opencode debug paths db)\" 'select id from session_v2 limit 3'",
+    "sqlite3 opencode.db 'select integration_id, active from credential'",
+    "sqlite3 opencode.db 'select count(*) from credential'",
 ]
 failed = 0
 for command in REFUSED:
@@ -57,6 +91,18 @@ for i, (got, want) in enumerate(checks):
     if got != want:
         print(f"FAIL exit check {i}: got {got}, want {want}")
         failed += 1
+# --keys prints every key path of JSON or JSONC and never a value
+jsonc = '{\n  // a comment with "quotes"\n  "provider": {"openai": {"apiKey": "sk-SECRET-1", "url": "http://x//y"}},\n  "mcp": [{"token": "SECRET-2"},],\n}\n'
+keys = subprocess.run([sys.executable, "-I", ME, "--keys", "-"], input=jsonc, capture_output=True, text=True)
+want = "provider\nprovider.openai\nprovider.openai.apiKey\nprovider.openai.url\nmcp\nmcp[0].token\n"
+checks.append((keys.stdout == want and "SECRET" not in keys.stdout + keys.stderr, True))
+bad = subprocess.run([sys.executable, "-I", ME, "--keys", "-"], input="plain text SECRET-3", capture_output=True, text=True)
+checks.append((bad.returncode == 1 and "SECRET" not in bad.stdout + bad.stderr, True))
+for i, (got, want) in enumerate(checks[-2:]):
+    if got is not True:
+        print(f"FAIL --keys check {i}: {keys.stdout!r} {keys.stderr!r}")
+        failed += 1
+
 total = len(REFUSED) + len(ALLOWED) + len(checks)
 print(f"{total - failed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

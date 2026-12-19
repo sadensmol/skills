@@ -10,10 +10,11 @@ test("the guard file exists where the plugin looks for it", () => {
 test("a raw config dump is refused, with the guard's reason", () => {
   assert.match(reasonFor("opencode debug config | grep -v token"), /secret-bearing config/)
   assert.throws(() => makeHook()({ tool: "shell", input: { command: "cat ~/.config/opencode/opencode.json" } }), /guard/)
+  assert.match(reasonFor("cat auth.json | python3 -c 'print(open(0).read())'"), /secret-bearing config/)
 })
 
 test("a key-only reader and an unrelated command pass", () => {
-  assert.equal(reasonFor("opencode debug config | python3 -c 'import json,sys;print(sorted(json.load(sys.stdin)))'"), undefined)
+  assert.equal(reasonFor(`opencode debug config | python3 -I ${GUARD} --keys -`), undefined)
   assert.equal(reasonFor("jq 'keys' ~/.config/opencode/opencode.json"), undefined)
   assert.equal(reasonFor("ls -la"), undefined)
   assert.doesNotThrow(() => makeHook()({ tool: "read", input: { path: "opencode.json" } }))
