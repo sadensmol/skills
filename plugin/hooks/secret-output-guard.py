@@ -55,23 +55,29 @@ REASON = ("⛔ guard: this command can print secret-bearing config ({what}). A f
           f"`python3 -I {ME} --keys <file>` (or `… | python3 -I {ME} --keys -`).")
 
 
-def stages(command: str) -> list[list[str]]:
+def stages(command: str, dropped: list[str] | None = None) -> list[list[str]]:
     """The pipeline stages of each `;`/`&&`/`||`/`&` segment. Quotes and backslash escapes never split; a
-    comment is dropped, as the shell drops it."""
+    comment is dropped, as the shell drops it, and added to `dropped`."""
     out, pipeline, cur, quote, i = [], [], "", "", 0
+    word_start = True  # as the shell reads it: after an unquoted, unescaped blank or metacharacter
     while i < len(command):
         ch = command[i]
         if ch == "\\" and quote != "'" and i + 1 < len(command):
             cur += command[i:i + 2]
             i += 2
+            word_start = False
             continue
+        if not quote and ch == "#" and word_start:
+            # a comment runs to the end of the line; a quote in it opens nothing
+            end = command.find("\n", i)
+            end = len(command) if end < 0 else end
+            if dropped is not None:
+                dropped.append(command[i:end])
+            i = end
+            continue
+        word_start = not quote and ch in " \t\n;&|()<>"
         if quote:
             quote = "" if ch == quote else quote
-        elif ch == "#" and (not cur or cur[-1] in " \t(){}"):
-            # a comment runs to the end of the line; a quote in it opens nothing
-            while i < len(command) and command[i] != "\n":
-                i += 1
-            continue
         elif ch in "'\"":
             quote = ch
         elif command.startswith(("&&", "||"), i) or ch in ";\n&":
@@ -183,7 +189,12 @@ def finding(command: str) -> str | None:
     A command that names a protected source is checked whole: every stage of every segment must be one of the
     allowed forms or a plain `cd`. A function, alias, assignment, `source`, `read` or `declare` beside it could
     change what an allowed form runs, so none may appear."""
-    pipelines = stages(command)
+    dropped: list[str] = []
+    pipelines = stages(command, dropped)
+    # fail closed: a protected name in a dropped comment is refused, should the shell read it as code
+    for comment in dropped:
+        if what := names_source(comment, command):
+            return REASON.format(what=f"{what} after a `#`")
     named = [w for p in pipelines for st in p if (w := names_source(st, command))]
     if not named:
         return None

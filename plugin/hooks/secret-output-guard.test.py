@@ -71,6 +71,12 @@ REFUSED = [
     # a quote inside a comment must not hide the next line
     "ls #'\ncat auth.json #'",
     "wc -l auth.json # '\ncat auth.json",
+    # a `#` inside a word starts no comment
+    "echo ${#x}; cat auth.json",
+    "ls {#; cat auth.json",
+    "ls a\\ #; cat auth.json",
+    "ls x#'\n' ; cat auth.json #'",
+    "ls # then cat auth.json",
     "jq keys /tmp/x.json opencode.json",
     "jq keys opencode.json /tmp/notes",
     "jq 'keys' ~/.config/opencode/opencode.json",
