@@ -207,6 +207,9 @@ provider (`openai` or `google`) is chosen once, when the pair or the session is 
 uses it. **Google runs on Antigravity (the user's decision):** `--provider google` starts
 the role in `agy` instead of OpenCode, so a Claude Code writer gets an Antigravity
 reviewer. OpenCode on Google stays reachable only by name: `--provider google-opencode`.
+`--provider claude` makes the reviewer Claude Code, also beside a Claude Code writer. **A
+Claude Code reviewer runs `claude-opus-5-5`, effort `high`, in every stage (the user's
+decision)**; the Claude Code column above is for the writer and the single session.
 Before an OpenCode Google session is created, `pair.py` checks that `opencode auth list`
 has a `google-ai-plan` sign-in; without one it stops with the `opencode auth login
 google-ai-plan` hint and never falls back to OpenAI. It also checks that the OpenCode server

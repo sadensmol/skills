@@ -1634,8 +1634,8 @@ class ProviderTests(PairTestCase):
                 r = self.run_pair(*argv, "--provider", "anthropic")
                 self.assertEqual(r.returncode, 1)
                 self.assertEqual(r.stderr.strip(),
-                                 "pair.py: unknown provider anthropic: use openai, google or "
-                                 "google-opencode")
+                                 "pair.py: unknown provider anthropic: use openai, google, "
+                                 "claude or google-opencode")
         self.assertFalse((self.base_dir / ".pair").exists())
         self.assertFalse((self.base_dir / ".task-stage").exists())
 
@@ -3447,7 +3447,7 @@ class StageTests(PairTestCase):
             ("POST", "/api/session/ses_writer/model", {"model": {
                 "providerID": "openai", "id": "gpt-6.1-sol", "variant": "high"}})])
         start = (base / ".pair/reviewer-start.sh").read_text()
-        self.assertIn(f"--resume {REVIEWER_ID} --model claude-opus-5-5 --effort medium ", start)
+        self.assertIn(f"--resume {REVIEWER_ID} --model claude-opus-5-5 --effort high ", start)
         self.assertNotIn("agent", self.cfg()["roles"]["reviewer"])
 
     def test_stage_needs_the_conversation_of_a_claude_writer(self):
@@ -3682,7 +3682,7 @@ class StageTests(PairTestCase):
         sid = cfg["claude_session"]["reviewer"]
         self.assertNotEqual(sid, REVIEWER_ID)
         start = (base / ".pair/reviewer-start.sh").read_text()
-        self.assertIn(f"--session-id {sid} --model claude-opus-5-5 --effort medium ", start)
+        self.assertIn(f"--session-id {sid} --model claude-opus-5-5 --effort high ", start)
         first = start.rstrip("\n").rsplit(" \"", 1)[1].rstrip("\"")
         # the router hooks skip it, and the reviewer pair hook never forwards it
         self.assertTrue(pair.FRESH_PROMPT_RE.match(first), first)
@@ -3703,7 +3703,7 @@ class StageTests(PairTestCase):
         self.assertEqual(self.stage(base, "impl").returncode, 0)
         self.assertEqual(self.new_commands()[-1],
                          "zsh -lc 'opencode --auto --session ses_created1'")
-        self.assertIn(f"--resume {sid} --model claude-opus-5-5 --effort medium ",
+        self.assertIn(f"--resume {sid} --model claude-opus-5-5 --effort high ",
                       (base / ".pair/reviewer-start.sh").read_text())
 
     def test_fresh_of_a_single_claude_session(self):
@@ -5020,13 +5020,65 @@ class AntigravityPairTests(PairTestCase):
                 self.assertEqual("opencode_provider" in self.cfg(base), has_opencode)
         self.assertFalse((self.root / "auth.log").exists())
 
-    def test_a_pair_never_has_one_kind_twice(self):
-        for kind in ("claude", "opencode", "antigravity"):
+    def test_only_claude_runs_twice_in_a_pair(self):
+        for kind in ("opencode", "antigravity"):
             with self.subTest(kind=kind):
                 r = self.init("--writer", kind, "--reviewer", kind)
                 self.assertEqual(r.returncode, 1)
                 self.assertIn(f"another agent kind than the {kind} writer", r.stderr)
                 self.assertFalse((self.base_dir / ".pair").exists())
+        r = self.init("--writer", "claude", "--reviewer", "claude")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.cfg()["roles"], {"writer": {"kind": "claude"},
+                                               "reviewer": {"kind": "claude"}})
+
+    def test_the_claude_provider_gives_every_writer_a_claude_reviewer(self):
+        self.signed_in()  # no OpenCode role: no sign-in check may run
+        for n, writer in enumerate(("claude", "opencode", "antigravity")):
+            with self.subTest(writer=writer):
+                base = self.root / f"claude{n}"
+                base.mkdir()
+                if writer == "opencode":
+                    self.serve_opencode()
+                r = self.init("--writer", writer, "--provider", "claude", base=base)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                cfg = self.cfg(base)
+                self.assertEqual(cfg["roles"]["reviewer"], {"kind": "claude"})
+                for role in ("writer", "reviewer"):
+                    self.assertEqual(
+                        (base / f".pair/claude-{role}-settings.json").exists(),
+                        cfg["roles"][role]["kind"] == "claude")
+                self.assertEqual("opencode_provider" in cfg, writer == "opencode")
+
+    def test_the_claude_provider_refuses_another_reviewer_and_an_opencode_writer_session(self):
+        r = self.init("--writer", "claude", "--reviewer", "opencode", "--provider", "claude")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("leave out --reviewer opencode", r.stderr)
+        self.assertFalse((self.base_dir / ".pair").exists())
+        r = self.run_pair("opencode-args", "--base", str(self.base_dir), "--provider", "claude")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("sets no OpenCode provider", r.stderr)
+        self.assertFalse((self.base_dir / ".task-stage").exists())
+        self.assertEqual(self.init("--writer", "claude", "--reviewer", "antigravity").returncode, 0)
+        r = self.init("--writer", "claude", "--provider", "claude")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("started with the antigravity reviewer", r.stderr)
+
+    def test_a_claude_reviewer_of_a_claude_writer_starts_on_opus_high_in_every_stage(self):
+        self.assertEqual(self.init("--writer", "claude", "--provider", "claude").returncode, 0)
+        self.split_tree(["claude"])
+        base = self.base_dir.resolve()
+        for stage in ("plan", "impl"):
+            with self.subTest(stage=stage):
+                cfg = self.cfg()
+                cfg["stage"] = stage
+                (base / ".pair/config.json").write_text(json.dumps(cfg))
+                r = self.run_pair("launch", "--base", str(base), "--session", "SID-1")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                start = (base / ".pair/reviewer-start.sh").read_text()
+                self.assertIn("--model claude-opus-5-5 --effort high ", start)
+                self.assertIn(f"--settings {base}/.pair/claude-reviewer-settings.json ", start)
+                self.assertIn("--disallowedTools Edit Write NotebookEdit", start)
 
     def test_a_reinit_keeps_the_reviewer_and_refuses_another(self):
         self.assertEqual(self.init("--writer", "claude", "--reviewer", "antigravity").returncode, 0)

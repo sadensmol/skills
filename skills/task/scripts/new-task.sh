@@ -10,13 +10,13 @@ set -euo pipefail
 # reads it and passes --product. A re-open finds the repo in the existing worktree,
 # and a branch whose key prefix is a repo name still resolves from its key.
 
-# Usage: new-task.sh <branch-name> --product <project> [--base <base>]... [--harness claude|antigravity] [--pair [--provider openai|google|google-opencode] | --single]
+# Usage: new-task.sh <branch-name> --product <project> [--base <base>]... [--harness claude|antigravity] [--pair [--provider openai|google|claude|google-opencode] | --single]
 #        new-task.sh <branch-name> --print-command
-#        new-task.sh <branch-name> --open [--harness claude|antigravity] [--pair [--provider openai|google|google-opencode] | --single]
+#        new-task.sh <branch-name> --open [--harness claude|antigravity] [--pair [--provider openai|google|claude|google-opencode] | --single]
 #
 # `--provider` is the provider of the pair's OpenCode reviewer (pair.py init): openai, the
-# default; google, which runs that reviewer in agy instead; or google-opencode, OpenCode on
-# Google. A pair that recorded one keeps it when the flag is left out.
+# default; google, which runs that reviewer in agy instead; claude, a Claude Code reviewer
+# (Opus, effort high); or google-opencode, OpenCode on Google. A pair that recorded one keeps it when the flag is left out.
 #
 # `--harness` is the agent of the task session: claude or antigravity (agy). Without it:
 # TASK_HARNESS (set by `pair.py stage` and `fresh`), else the writer a pair recorded, else
@@ -66,7 +66,7 @@ while [ $# -gt 0 ]; do
     --harness=*)
       HARNESS="${1#*=}"; shift ;;
     --provider)
-      [ $# -ge 2 ] || { echo "ERROR: --provider needs openai, google or google-opencode"; exit 1; }
+      [ $# -ge 2 ] || { echo "ERROR: --provider needs openai, google, claude or google-opencode"; exit 1; }
       PROVIDER_ARGS=(--provider "$2"); shift 2 ;;
     --provider=*)
       PROVIDER_ARGS=(--provider "${1#*=}"); shift ;;
@@ -87,12 +87,12 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "${#PROVIDER_ARGS[@]}" -gt 0 ] && [ "${PAIR}" != 1 ]; then
-  echo "ERROR: --provider chooses the OpenCode provider of a pair: add --pair"; exit 1
+  echo "ERROR: --provider chooses the reviewer provider of a pair: add --pair"; exit 1
 fi
 if [ -z "${BRANCH_NAME}" ]; then
-  echo "Usage: new-task.sh <branch-name> --product <project> [--base <base>]... [--harness claude|antigravity] [--pair [--provider openai|google|google-opencode] | --single]"
+  echo "Usage: new-task.sh <branch-name> --product <project> [--base <base>]... [--harness claude|antigravity] [--pair [--provider openai|google|claude|google-opencode] | --single]"
   echo "       new-task.sh <branch-name> --print-command"
-  echo "       new-task.sh <branch-name> --open [--harness claude|antigravity] [--pair [--provider openai|google|google-opencode] | --single]"
+  echo "       new-task.sh <branch-name> --open [--harness claude|antigravity] [--pair [--provider openai|google|claude|google-opencode] | --single]"
   exit 1
 fi
 case "${HARNESS}" in

@@ -8,10 +8,12 @@ brief). A liaison subagent reads only `../pair-liaison.md`; a thread reviewer re
 **writer** (driver, the only agent that edits) in the left pane, a read-only **reviewer**
 of another agent kind (navigator) in the right pane. The kinds are Claude Code, OpenCode
 and Antigravity (`agy`). A Claude Code writer gets an OpenCode reviewer, and an OpenCode or
-Antigravity writer gets a Claude Code reviewer, unless `pair.py init --reviewer` names
-another. A pair never runs one kind twice. The
-reviewer runs on the model of the task stage, as the writer does (`../SKILL.md` →
-*Stages*; the ids are in `MODELS` in `scripts/pair.py`). Without `--pair` nothing changes. Apart from the decision loop it is
+Antigravity writer gets a Claude Code reviewer, unless `pair.py init --reviewer` or
+`--provider claude` names another. Only Claude Code may run twice: a Claude Code writer with
+a Claude Code reviewer (`--provider claude`); each role keeps its own settings file and
+conversation. The reviewer runs on the model of the task stage, as the writer does, except a
+Claude Code reviewer: it runs `claude-opus-5-5`, effort `high`, in every stage (`../SKILL.md`
+→ *Stages*; the ids are in `MODELS` and `CLAUDE_REVIEWER_MODEL` in `scripts/pair.py`). Without `--pair` nothing changes. Apart from the decision loop it is
 the same task flow with two agents: the writer is seeded with `task plan` by the same
 rule as a solo session, every user gate is unchanged, and the plan gate opens only after
 the reviewer has answered on `PLAN.md`.
@@ -47,17 +49,20 @@ work (`pair.md` → *Idle*).
 
 ## Mechanics — `scripts/pair.py`
 
-- `--provider openai|google|google-opencode` (`init`, `launch`, `opencode-args`): the
+- `--provider openai|google|claude|google-opencode` (`init`, `launch`, `opencode-args`): the
   provider of the task's OpenCode role, stored as `opencode_provider` (`../SKILL.md` →
   *Stages*). `google` runs that role in Antigravity instead: `init --writer claude
-  --provider google` makes the reviewer an `agy` agent. Where the OpenCode role cannot
+  --provider google` makes the reviewer an `agy` agent. `claude` makes the reviewer Claude
+  Code for every writer kind and sets no OpenCode provider; it fails with one line together
+  with another `--reviewer`, in `opencode-args`, and in a `launch` of a pair whose reviewer is
+  not Claude Code. Where the OpenCode role cannot
   move (an OpenCode writer, `--reviewer opencode`, a pair that already has an OpenCode
   role, `opencode-args`), `google` fails with one line that names the escape:
   `google-opencode` is OpenCode on Google (`google-ai-plan`). Left out, the stored
   provider stays (a single session turned into a pair keeps its own), else `openai`. An
   unknown provider fails with one line before anything is written.
 - `init --reviewer claude|opencode|antigravity`: the reviewer kind of a new pair (default
-  above). A re-open keeps the recorded kinds and refuses other ones.
+  above). Only `claude` may equal the writer's kind. A re-open keeps the recorded kinds and refuses other ones.
 - `init`: create `.pair/` at the worktree base (cleanup removes it with the base), and
   the task's OpenCode config `.opencode/opencode.json` there: the `review` agent of the
   stage (`provider/model#variant`; read-only through `permissions: [edit deny]`, the
@@ -229,9 +234,10 @@ work (`pair.md` → *Idle*).
 `task switch --pair` / `task switch --single` apply to the selected worktree and run
 `new-task.sh <branch> --open --pair` or `--open --single` (`references/status.md` →
 *`switch`*). When `--pair` turns a worktree without `.pair/config.json` into a pair, ask the
-user once through `ask-user`: **pair with OpenAI** or **pair with Google**, unless the user
-already named one, and add `--provider openai|google` (`references/new.md` → *Pair
-provider*). Google pairs the writer with an Antigravity reviewer. An existing pair keeps its recorded provider. `task pair` enables pair mode for the current worktree: it runs `task switch
+user once through `ask-user`: **pair with OpenAI (OpenCode)**, **pair with Google (agy)** or
+**pair with Claude Code**, unless the user already named one, and add `--provider
+openai|google|claude` (`references/new.md` → *Pair provider*). Google pairs the writer with
+an Antigravity reviewer; Claude Code pairs it with a Claude Code reviewer. An existing pair keeps its recorded provider. `task pair` enables pair mode for the current worktree: it runs `task switch
 --pair` on it. Never `new <branch> --pair` on an existing worktree: the `new` path
 stashes and rebases every repo. All of them behave like this:
 

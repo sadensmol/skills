@@ -90,15 +90,19 @@ MODELS = {
              "antigravity": {"model": "gemini-4-neon-high"},
              "writer_agent": "main"},
 }
+# a Claude Code reviewer runs this in every stage (the user's decision)
+CLAUDE_REVIEWER_MODEL = {"model": "claude-opus-5-5", "effort": "high"}
 # the OpenCode provider of a task: chosen when the pair or the session is created, and kept
 # by every later launch, stage change, reviewer and thread of the task
 PROVIDERS = ("openai", "google")
 DEFAULT_PROVIDER = "openai"
 # the --provider values of the command line. `google` runs the OpenCode role of the pair on
 # Antigravity instead (the user's decision: Google models run in `agy`); `google-opencode`
-# is the explicit way to OpenCode on the google provider of the table.
-CLI_PROVIDERS = ("openai", "google", "google-opencode")
+# is the explicit way to OpenCode on the google provider of the table. `claude` makes the
+# reviewer Claude Code, also beside a Claude Code writer.
+CLI_PROVIDERS = ("openai", "google", "claude", "google-opencode")
 GOOGLE_ON_AGY = "google"
+CLAUDE_REVIEWER = "claude"
 GOOGLE_OPENCODE = "google-opencode"
 # the per-role OpenCode models of each provider (harness/opencode/provider-models.json):
 # a provider with "inherit" runs the user's own config and the stage models of MODELS
@@ -1845,7 +1849,7 @@ def stage_flags(base: Path, rec: dict, role: str, pair: bool) -> str:
         rec["claude_session"][role] = sid
     else:
         rec["claude_session"] = sid
-    model = MODELS[stage]["claude"]
+    model = CLAUDE_REVIEWER_MODEL if pair and role == "reviewer" else MODELS[stage]["claude"]
     flags = f"{flag} --model {model['model']} --effort {model['effort']}"
     if rec.get("fresh"):
         flags = " ".join(filter(None, (flags, fresh_claude_flags(base, role, pair))))
@@ -2084,30 +2088,39 @@ GOOGLE_RUNS_ON_AGY = ("the google provider runs on Antigravity (agy), not in Ope
                       f"or pass --provider {GOOGLE_OPENCODE} for OpenCode on Google")
 
 
-def cli_provider(value: str | None) -> tuple[str | None, bool]:
-    """A --provider value as (the OpenCode provider it sets, whether it asks for agy).
+CLAUDE_RUNS_NO_OPENCODE = ("the claude provider makes the reviewer Claude Code and sets no "
+                           "OpenCode provider: {fix}")
 
-    `google` runs the OpenCode role of the task on Antigravity instead, and sets no OpenCode
-    provider; `google-opencode` is the OpenCode google provider of the table."""
+
+def cli_provider(value: str | None) -> tuple[str | None, str | None]:
+    """A --provider value as (the OpenCode provider it sets, the reviewer kind it asks for).
+
+    `google` runs the OpenCode role of the task on Antigravity instead, and `claude` makes
+    the reviewer Claude Code; neither sets an OpenCode provider. `google-opencode` is the
+    OpenCode google provider of the table."""
     if value is None:
-        return None, False
+        return None, None
     if value not in CLI_PROVIDERS:
         raise PairError(f"unknown provider {value}: use {', '.join(CLI_PROVIDERS[:-1])} or "
                         f"{CLI_PROVIDERS[-1]}")
     if value == GOOGLE_ON_AGY:
-        return None, True
+        return None, "antigravity"
+    if value == CLAUDE_REVIEWER:
+        return None, "claude"
     if value == GOOGLE_OPENCODE:
-        return "google", False
-    return value, False
+        return "google", None
+    return value, None
 
 
-def pair_reviewer(writer: str, reviewer: str | None, on_agy: bool) -> str:
-    """The reviewer kind of a new pair: never the writer's kind. Left out, it is the other of
-    Claude Code and OpenCode, and Claude Code for an Antigravity writer. On agy (`--provider
-    google`) the OpenCode role of the pair runs in agy instead."""
+def pair_reviewer(writer: str, reviewer: str | None, moved: str | None) -> str:
+    """The reviewer kind of a new pair. Left out, it is the other of Claude Code and
+    OpenCode, and Claude Code for an Antigravity writer. On agy (`--provider google`) the
+    OpenCode role of the pair runs in agy instead; `--provider claude` makes the reviewer
+    Claude Code. Only Claude Code may run twice: each role keeps its own settings and
+    conversation."""
     chosen = reviewer or {"claude": "opencode", "opencode": "claude",
                           "antigravity": "claude"}[writer]
-    if on_agy:
+    if moved == "antigravity":
         if writer == "opencode":
             raise PairError(GOOGLE_RUNS_ON_AGY.format(
                 fix="start the writer with agy (--writer antigravity)"))
@@ -2115,7 +2128,11 @@ def pair_reviewer(writer: str, reviewer: str | None, on_agy: bool) -> str:
             if reviewer:
                 raise PairError(GOOGLE_RUNS_ON_AGY.format(fix="leave out --reviewer opencode"))
             chosen = "antigravity"
-    if chosen == writer:
+    elif moved == "claude":
+        if reviewer and reviewer != "claude":
+            raise PairError(CLAUDE_RUNS_NO_OPENCODE.format(fix=f"leave out --reviewer {reviewer}"))
+        chosen = "claude"
+    if chosen == writer and writer != "claude":
         raise PairError(f"the reviewer must be another agent kind than the {writer} writer")
     return chosen
 
@@ -2514,10 +2531,13 @@ def cmd_opencode_args(args: argparse.Namespace) -> int:
     base = Path(args.base).resolve()
     rec = load_record(base, args.single)
     record_launcher(rec, args)
-    provider, on_agy = cli_provider(args.provider)
-    if on_agy:
+    provider, moved = cli_provider(args.provider)
+    if moved == "antigravity":
         raise PairError(GOOGLE_RUNS_ON_AGY.format(
             fix="start the session with agy (new-task.sh --harness antigravity)"))
+    if moved == "claude":
+        raise PairError(CLAUDE_RUNS_NO_OPENCODE.format(
+            fix=f"pass --provider openai or {GOOGLE_OPENCODE} for the OpenCode writer"))
     if (args.single and not provider and not rec.get("opencode_provider")
             and (pair_dir(base) / "config.json").is_file()):
         # beside a pair, the single session of the same task follows its provider
@@ -3008,7 +3028,7 @@ def init_pair(base: Path, writer: str, provider: str | None = None,
     launcher opens the writer only after init succeeds. A pair without an OpenCode role
     (Claude Code with Antigravity) needs no OpenCode sign-in, plugin or overlay.
     """
-    wanted, on_agy = cli_provider(provider)
+    wanted, moved = cli_provider(provider)
     root = pair_dir(base)
     known = load_config(base) if (root / "config.json").is_file() else {}
     if known:
@@ -3017,11 +3037,11 @@ def init_pair(base: Path, writer: str, provider: str | None = None,
             raise PairError(f"this task was started with a {started} writer; "
                             "re-open it with the same agent")
         reviewer_kind = known["roles"]["reviewer"]["kind"]
-        if (reviewer or on_agy) and pair_reviewer(writer, reviewer, on_agy) != reviewer_kind:
+        if (reviewer or moved) and pair_reviewer(writer, reviewer, moved) != reviewer_kind:
             raise PairError(f"this task was started with the {reviewer_kind} reviewer; "
                             "re-open it with the same agents")
     else:
-        reviewer_kind = pair_reviewer(writer, reviewer, on_agy)
+        reviewer_kind = pair_reviewer(writer, reviewer, moved)
     has_opencode = "opencode" in (writer, reviewer_kind)
     # a single session turned into a pair keeps its provider too
     provider = (wanted or known.get("opencode_provider")
@@ -3294,10 +3314,15 @@ def bind_reviewer_session(base: Path, cfg: dict, reopen: bool, wait_seconds: flo
 def launch(base: Path, sid: str, reopen: bool, wait_seconds: float,
            provider: str | None = None) -> dict:
     cfg = load_config(base)
-    provider, on_agy = cli_provider(provider)
-    if on_agy and "opencode" in (cfg["roles"]["writer"]["kind"], cfg["roles"]["reviewer"]["kind"]):
+    provider, moved = cli_provider(provider)
+    if moved == "antigravity" and "opencode" in (cfg["roles"]["writer"]["kind"],
+                                                 cfg["roles"]["reviewer"]["kind"]):
         raise PairError(GOOGLE_RUNS_ON_AGY.format(
             fix="this pair has an OpenCode role, so start a new pair with --provider google"))
+    if moved == "claude" and cfg["roles"]["reviewer"]["kind"] != "claude":
+        raise PairError(CLAUDE_RUNS_NO_OPENCODE.format(
+            fix=f"this pair has the {cfg['roles']['reviewer']['kind']} reviewer, so start a "
+                "new pair with --provider claude"))
     before = cfg.get("opencode_provider") or DEFAULT_PROVIDER
     if (reopen and provider and provider != before and cfg.get("reviewer_resume")
             and cfg["roles"]["reviewer"]["kind"] == "opencode"):
@@ -4199,11 +4224,12 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument("--base", required=True)
     init.add_argument("--writer", choices=KINDS, required=True)
     init.add_argument("--reviewer", choices=KINDS,
-                      help="the reviewer kind, never the writer's (default: OpenCode for a "
-                           "Claude writer, Claude for an OpenCode or Antigravity writer)")
+                      help="the reviewer kind, never the writer's except Claude (default: "
+                           "OpenCode for a Claude writer, Claude for an OpenCode or "
+                           "Antigravity writer)")
     init.add_argument("--provider", help="openai (default), google (the OpenCode role runs on "
-                                         "Antigravity) or google-opencode; a re-init keeps "
-                                         "the stored one")
+                                         "Antigravity), claude (a Claude Code reviewer) or "
+                                         "google-opencode; a re-init keeps the stored one")
 
     brief_cmd = sub.add_parser("brief", help="print the start brief for a role")
     brief_cmd.add_argument("--base")
