@@ -482,6 +482,10 @@ reply (`session.execution.succeeded` or `…interrupted`), it failed
      reply: send one `QUESTION:` with what you wait for;
    - `IDLE: … <n> turns … restart-reviewer`, `ERROR: …` or `DOWN: …` → step 3.
    A reply clears the wait. A reviewer that works long sends no note: wait on.
+   A **Claude Code or Antigravity reviewer** gets one check too: while a reply is due,
+   the waiter checks every 60 s that the reviewer process and its `pair.py wait` are
+   alive. Three failed checks in a row write `DOWN: the reviewer is not running or not
+   listening` → step 3.
 2. **Threads.** The liaison's `thread wait` exits 9 (the reviewer subagent stopped without
    a reply) or 10 (it failed, or the server is down); the liaison nudges once on 9 and
    returns `unresponsive` on a second 9 or on 10 (`pair-liaison.md`).

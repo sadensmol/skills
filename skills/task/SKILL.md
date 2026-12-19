@@ -167,6 +167,13 @@ see commands. Use an agent branch when a unit needs independent reasoning. A bui
 test command or wait loop needs a shell process, not a new model context. Use
 `references/checks.md` for receipts, host-wide resource locks and completion delivery.
 
+**Wait without blocking (MUST FOLLOW).** Wait for CI, a deploy or a test run through the
+harness's background run and its completion notice. Never `sleep N; tail <log>` in the
+foreground: it blocks the session, and a long sleep is killed (exit 137). Every
+`agtermctl` call passes `--socket "$AGTERM_SOCKET"` as two words after the subcommand;
+never `${AGTERM_SOCKET:+--socket …}`, which zsh passes as one word. (Retro 2026-12-19:
+119 foreground sleeps, 12 killed; the socket form failed in 7 sessions.)
+
 **A branch is a fresh subagent with a written brief** — `spawn-subagent` as a
 `background-subagent`; its tool output stays out of the main context. It NEVER inherits
 the conversation: every turn of a forked lane re-reads the whole main context, which
@@ -661,8 +668,16 @@ bend it.
 - Only the answer to that `ask-user` question counts. A chat reply is never permission:
   not "go", "continue", "what are we waiting?", nor a yes to a plan that only contained
   the skip.
+- Exception: a message the user typed that names the guard and orders the skip is the
+  permission ("skip e2e", "merge with red", "merge it as is", `cleanup --force`). Do not
+  ask again. Quote the order in the report; in pair mode log it with `pair.py
+  user-decided`. (The user's choice, retro 2026-12-19: "bro i asked you no more e2e
+  runs. just merge it as is".)
 - No permission = the guard holds: stop and report it as `needs you`.
 - One permission covers one guard on one PR or check, never the next.
+- Dismissing a review is its own guard: ask before it. Permission to merge over a finding
+  does not cover the dismissal of the review that holds it. (The user's choice, retro
+  2026-12-19: three bot reviews were dismissed on PR 1858 without a question.)
 
 ## Pre-PR diff gate — the user sees the diff once, before any commit (MUST FOLLOW)
 

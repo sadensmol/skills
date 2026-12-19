@@ -36,6 +36,14 @@
             "timeout": 10
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/cleanup-notify.py\""
+          }
+        ]
       }
     ],
     "PreToolUse": [
@@ -49,6 +57,10 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/secret-output-guard.py\" --pretooluse"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/test-wrapper-guard.py\" --pretooluse"
           }
         ]
       },

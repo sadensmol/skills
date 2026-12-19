@@ -5,7 +5,9 @@
 2. A bypass of the secret scan: writing `.secret-scan-allow`, or `SECRET_SCAN_DISABLE`.
 
 A skip passes when the current turn (since the last message the user typed) holds an
-answered ask-user question. A chat reply never counts. On any error the hook allows
+answered ask-user question. For the merge, a typed order that names it also passes
+("merge with red", "merge it as is", "skip e2e"): the user's choice, retro 2026-12-19.
+Another chat reply never counts. On any error the hook allows
 the call: it must never break normal work.
 """
 from __future__ import annotations
@@ -20,15 +22,27 @@ from pathlib import Path
 ASK_USER_TOOLS = ("AskUserQuestion",)
 MERGE_RE = re.compile(r"\bgh\s+pr\s+merge\b")
 ALLOW_FILE = ".secret-scan-allow"
+MERGE_ORDER_RE = re.compile(
+    r"\bmerge\b[^.\n]{0,40}\b(as\s+is|anyway|with\s+red|even\s+(if|with)\s+red|red\s+(checks|tests))"
+    r"|\bskip\s+(the\s+)?e2e\b|\bno\s+more\s+e2e\b", re.I)
 READ_ONLY_RE = re.compile(r"^\s*(cat|less|head|tail|grep|rg|ls|wc|git\s+(diff|log|show|status))\b")
+
+
+def last_typed(transcript: str) -> str:
+    """The text of the message the user typed last; "" when none."""
+    return _scan(transcript)[1]
 
 
 def asked_this_turn(transcript: str) -> bool:
     """True when an ask-user question was answered after the user's last typed message."""
+    return _scan(transcript)[0]
+
+
+def _scan(transcript: str) -> tuple[bool, str]:
     try:
         lines = Path(transcript).read_text(encoding="utf-8").splitlines()
     except (OSError, ValueError):
-        return False
+        return False, ""
     asked_ids: set[str] = set()
     answered = False
     for raw in reversed(lines):
@@ -47,15 +61,15 @@ def asked_this_turn(transcript: str) -> bool:
                     if (isinstance(b, dict) and b.get("type") == "tool_result"
                             and not b.get("is_error")):
                         asked_ids.add(b.get("tool_use_id", ""))
-            if typed and not typed.startswith("<task-notification>"):
-                break
+            if typed and not typed.startswith(("<task-notification>", "[pair#")):
+                return answered, typed
             continue
         if entry.get("type") == "assistant" and isinstance(content, list):
             for b in content:
                 if (isinstance(b, dict) and b.get("type") == "tool_use"
                         and b.get("name") in ASK_USER_TOOLS and b.get("id") in asked_ids):
                     answered = True
-    return answered
+    return answered, ""
 
 
 def failing_checks(command: str) -> list[str]:
@@ -116,11 +130,13 @@ def main() -> int:
                      "first, naming the flagged lines; run it only after a yes.")
     if command and MERGE_RE.search(command):
         failed = failing_checks(command)
-        if failed and not asked_this_turn(transcript):
+        if failed and not asked_this_turn(transcript) \
+                and not MERGE_ORDER_RE.search(last_typed(transcript)):
             return block("⛔ guard: this PR has failing checks: " + ", ".join(failed[:8]) +
                          ". Merging with red checks is a guard skip. Ask the user through "
-                         "ask-user first, naming the checks and the risk. A chat reply is "
-                         "never permission.")
+                         "ask-user first, naming the checks and the risk. Only a typed "
+                         "order that names the merge ('merge with red', 'merge it as is') "
+                         "counts; another chat reply is never permission.")
     return 0
 
 

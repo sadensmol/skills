@@ -77,6 +77,7 @@ REFUSED = [
     "ls a\\ #; cat auth.json",
     "ls x#'\n' ; cat auth.json #'",
     "ls # then cat auth.json",
+    "ls \\\n#'\ncat auth.json #'",
     "jq keys /tmp/x.json opencode.json",
     "jq keys opencode.json /tmp/notes",
     "jq 'keys' ~/.config/opencode/opencode.json",

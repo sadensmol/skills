@@ -4570,6 +4570,35 @@ class PendingTests(PairTestCase):
         self.assertNotIn("pending", bus_state(self.base))
 
 
+class ProcessHealthTests(PairTestCase):
+    """The writer's wait finds a Claude Code or Antigravity reviewer that is gone."""
+
+    def setUp(self):
+        super().setUp()
+        self.base = make_base(self.base_dir, writer="claude", reviewer="antigravity")
+        self.env["PAIR_PROCESS_CHECK_SECONDS"] = "0.1"
+        self.env["PAIR_PROCESS_DOWN_CHECKS"] = "3"
+
+    def test_a_gone_reviewer_with_a_pending_question_wakes_the_writer_with_a_down_note(self):
+        r = self.run_pair("send", "--base", str(self.base), "--to", "reviewer", "--stdin",
+                          stdin="QUESTION: retry 3 or 5 times?")
+        # exit 3: no reviewer listens, so the message is queued; that is this case
+        self.assertEqual(r.returncode, 3, r.stderr)
+        proc = self.popen_pair("wait", "--base", str(self.base), "--role", "writer",
+                               "--timeout", "10")
+        out, _ = proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("[pair#2 pair] DOWN: the reviewer is not running or not listening", out)
+        self.assertIn(f"restart-reviewer --base {self.base.resolve()}", out)
+
+    def test_a_gone_reviewer_with_nothing_pending_writes_no_note(self):
+        proc = self.popen_pair("wait", "--base", str(self.base), "--role", "writer",
+                               "--timeout", "1")
+        proc.communicate(timeout=15)
+        self.assertEqual(proc.returncode, 4)
+        self.assertEqual(journal(self.base), [])
+
+
 class ReviewerHealthTests(PairTestCase):
     """The writer's wait turns the OpenCode reviewer's events into notes while a reply is due."""
 

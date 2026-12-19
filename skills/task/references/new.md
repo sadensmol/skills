@@ -113,6 +113,15 @@ or `origin/<base-branch>` when stacked — via `git fetch` + `git worktree add -
 changes; the source checkout is left untouched. An existing remote branch is preferred
 over a stale local copy; a local ref is the last resort.
 
+## Sibling tasks — check the overlap before the start (MUST FOLLOW)
+
+When the issue has a parent story with other open sibling tasks, list the packages each
+open sibling's plan or PR changes before you create the worktree. An overlap with this
+task's ticket → say it in one line at the start, and stack the task on that sibling's
+branch (`--base`, below) or start it after that sibling merges. Ask only when the order
+is not clear. (The user's choice, retro 2026-12-19: seven parallel Redline tasks on the
+same game-crash packages hit repeated merge conflicts and reviewer quota errors.)
+
 ## Base branch — a stacked task
 
 `--base` starts the task off another task's branch. Repeatable, in two forms:

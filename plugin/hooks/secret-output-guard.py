@@ -62,6 +62,10 @@ def stages(command: str, dropped: list[str] | None = None) -> list[list[str]]:
     word_start = True  # as the shell reads it: after an unquoted, unescaped blank or metacharacter
     while i < len(command):
         ch = command[i]
+        if ch == "\\" and quote != "'" and command.startswith("\n", i + 1):
+            # a line continuation: the shell removes both characters, and the word state stays
+            i += 2
+            continue
         if ch == "\\" and quote != "'" and i + 1 < len(command):
             cur += command[i:i + 2]
             i += 2

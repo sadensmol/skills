@@ -319,9 +319,13 @@ written once, after the code is final, and ship in the same diff and PR as the c
 
 1. **When:** at the end of §4, after the local code-review fixes, before §4a and §4b. Do not
    touch docs during implementation.
-2. **Find the docs with one agent:** run the `documentation` reviewer agent once over the
-   final diff of every repo (one session branch). Give it the hints of `PLAN.md` →
-   `## Documentation` and the workspace's doc map (**[hook]**). Its findings are the list.
+2. **Find the docs with a search first:** search the docs of every repo for the names the
+   final diff changes (endpoints, fields, flags, env keys, commands), plus the hints of
+   `PLAN.md` → `## Documentation` and the workspace's doc map (**[hook]**). The hits are
+   the list. Run the `documentation` reviewer agent once (one session branch) only when
+   the diff adds a new endpoint, service, config or user-facing behaviour, or the search
+   finds more than 5 docs. (The user's choice, retro 2026-12-19: the agent changed nothing
+   in 4 of 5 runs.)
 3. **Update every listed doc in one pass**, in plain words (`sadensmol-plan` → *Write
    simply*). Do not re-run the agent on the docs diff.
 4. **They go through the diff gate with the code** (§4b, one `review`, no per-file

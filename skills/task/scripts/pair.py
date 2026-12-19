@@ -202,6 +202,10 @@ LEGACY_LABEL_RE = re.compile(r"^Chat from (writer|reviewer)( \[t\d+\])?( \(user 
 IDLE_GRACE_SECONDS = float(os.environ.get("PAIR_IDLE_GRACE_SECONDS", "3"))
 # an OpenCode server that refuses its event stream this long is down
 DOWN_GRACE_SECONDS = float(os.environ.get("PAIR_DOWN_GRACE_SECONDS", "15"))
+# a Claude Code or Antigravity reviewer: how often the writer's wait checks it, and how many
+# failed checks in a row make it DOWN (retro 2026-12-19: writers waited 5 h and 11 h)
+PROCESS_CHECK_SECONDS = float(os.environ.get("PAIR_PROCESS_CHECK_SECONDS", "60"))
+PROCESS_DOWN_CHECKS = int(os.environ.get("PAIR_PROCESS_DOWN_CHECKS", "3"))
 SSE_RETRY_SECONDS = 2.0
 # the waiter re-checks the reviewer's events this often while the journal is quiet
 WATCH_SECONDS = 1.0
@@ -784,6 +788,41 @@ class ReviewerHealth:
             else:
                 pending[why] = True
             append_record(self.base, state, "pair", "writer", text)
+
+
+class ProcessHealth(ReviewerHealth):
+    """A Claude Code or Antigravity reviewer: DOWN when its process or its listener is gone.
+
+    It runs in the writer's waiter. While a writer message waits for a reply, it checks the
+    reviewer every PROCESS_CHECK_SECONDS; PROCESS_DOWN_CHECKS failed checks in a row write
+    one DOWN note, which wakes the writer.
+    """
+
+    def start(self, cfg: dict) -> None:
+        self.cfg = cfg
+        self.failed = 0
+        self.checked_at = time.monotonic()
+
+    def check(self) -> None:
+        now = time.monotonic()
+        if now - self.checked_at < PROCESS_CHECK_SECONDS:
+            return
+        self.checked_at = now
+        with bus_lock(self.base) as state:
+            waiting = bool(state.get("pending"))
+        if not waiting:
+            self.failed = 0
+            return
+        cfg = load_config(self.base)
+        if reviewer_alive(self.base, cfg) and waiter_alive(self.base, "reviewer"):
+            self.failed = 0
+            return
+        self.failed += 1
+        if self.failed >= PROCESS_DOWN_CHECKS:
+            self.failed = 0
+            self.note("down", f"DOWN: the reviewer is not running or not listening. Run "
+                              f"python3 {PAIR_PY} restart-reviewer --base {self.base}, send "
+                              "the open message again, and tell the user in one line.")
 
 
 def idle_text(base: Path, pending: dict) -> str:
@@ -1538,6 +1577,8 @@ def cmd_wait(args: argparse.Namespace) -> int:
     if role == "writer" and cfg["roles"]["reviewer"]["kind"] == "opencode" \
             and cfg["opencode"].get("session"):
         health = ReviewerHealth(base, cfg)
+    elif role == "writer" and cfg["roles"]["reviewer"]["kind"] in WAITER_KINDS:
+        health = ProcessHealth(base, cfg)
     try:
         with BusWatch(base) as watch:
             while True:

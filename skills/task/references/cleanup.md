@@ -17,11 +17,16 @@ commands:
   or `related_work=tracked` with the tracker links.
 - `related_prs=none` or `related_prs=verified` — every related PR is approved, merged
   (approved is not merged; "ready to merge" is not merged), and has only `SUCCESS` or
-  `SKIPPED` checks, including e2e, regression, deploy and other external checks.
+  `SKIPPED` checks, including e2e, regression, deploy and other external checks. A red
+  check the user allowed counts too; it is recorded as `tests=accepted-red`.
 - `commits=complete` — every change committed; every task worktree clean.
 - `tests=green` — local tests, CI/CD checks, e2e and regression runs, where they apply.
   `tests=followup` only where the workspace's `finish` hands the post-merge e2e run to a
   detached follow-up that notifies the user; record its log path in a comment.
+  `tests=accepted-red` when a check is red and the user allowed it: record the check name
+  and the user's quoted words. `tests=none` when no test applies (a docs-only change, or a
+  story task whose e2e gate the story's last task runs); record why. `tests=green` only
+  for checks that ran and passed. (The user's choice, retro 2026-12-19.)
 - `problems=none` or `problems=tracked` — every bug found is fixed or has a new tracker
   task; record each key/link (comments in the checklist).
 - `docs=updated` or `docs=none` — the docs step ran after the last code change and

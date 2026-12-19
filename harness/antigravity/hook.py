@@ -329,6 +329,14 @@ def on_pre_tool(p: dict) -> dict:
                                       {"tool_name": "Bash", "tool_input": {"command": command}}, cwd)
             if code == 2:
                 return {"decision": "deny", "reason": (err or out).strip()}
+        wrapper = PLUGIN_HOOKS / "test-wrapper-guard.py"
+        if wrapper.is_file():
+            command = (call.get("args") or {}).get("CommandLine", "")
+            code, out, err = run_hook([sys.executable, "-I", str(wrapper), "--pretooluse"],
+                                      {"tool_name": "Bash", "tool_input": {"command": command},
+                                       "cwd": cwd or ""}, cwd)
+            if code == 2:
+                return {"decision": "deny", "reason": (err or out).strip()}
     if name == "run_command" and COMMIT.search((call.get("args") or {}).get("CommandLine", "")):
         scanner = PLUGIN_HOOKS / "secret-scan.py"
         if scanner.is_file():
@@ -363,6 +371,9 @@ def on_stop(p: dict) -> dict:
     if pair_env():
         reasons.append(block_of(*pair("guard", payload, cwd)))
     reasons.append(block_of(*inbox_guard(payload, cwd)))
+    cleanup = PLUGIN_HOOKS / "cleanup-notify.py"
+    if cleanup.is_file():
+        reasons.append(block_of(*run_hook([sys.executable, "-I", str(cleanup)], payload, cwd)))
     sync = PLUGIN_HOOKS / "autopilot-skill-sync.sh"
     if sync.is_file():
         run_hook(["bash", str(sync)], payload, cwd)

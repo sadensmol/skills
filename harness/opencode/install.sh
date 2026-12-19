@@ -6,7 +6,7 @@
 # those two keys — `instructions` and `skills.paths` — the same ground the Claude
 # Code plugin covers with its UserPromptSubmit hook — and its own entries in the
 # server plugin list (plugin/task-decisions, plugin/quote-question,
-# plugin/provider-follow, plugin/secret-output-guard, as plugin directories). The list keeps the spelling the file already uses (`plugin` or
+# plugin/provider-follow, plugin/secret-output-guard, plugin/cleanup-notify, plugin/test-wrapper-guard, as plugin directories). The list keeps the spelling the file already uses (`plugin` or
 # `plugins`), else `plugins`. Everything else in the config (models, agents,
 # permissions, mcp) is yours and is left untouched unless --workspace-mcp
 # explicitly registers a workspace-selected server; it only migrates the known
@@ -96,6 +96,10 @@ PROVIDER_PLUGIN="$REPO/harness/opencode/plugin/provider-follow"
 [ -f "$PROVIDER_PLUGIN/index.js" ] || PROVIDER_PLUGIN=""
 GUARD_PLUGIN="$REPO/harness/opencode/plugin/secret-output-guard"
 [ -f "$GUARD_PLUGIN/index.js" ] || GUARD_PLUGIN=""
+CLEANUP_PLUGIN="$REPO/harness/opencode/plugin/cleanup-notify"
+[ -f "$CLEANUP_PLUGIN/index.js" ] || CLEANUP_PLUGIN=""
+WRAPPER_PLUGIN="$REPO/harness/opencode/plugin/test-wrapper-guard"
+[ -f "$WRAPPER_PLUGIN/index.js" ] || WRAPPER_PLUGIN=""
 
 CONFIG_NEW=0
 if [ -f "$CONFIG" ]; then
@@ -123,6 +127,8 @@ MERGED="$(jq \
   --arg quote "$QUOTE_PLUGIN" \
   --arg provider "$PROVIDER_PLUGIN" \
   --arg guard "$GUARD_PLUGIN" \
+  --arg cleanup "$CLEANUP_PLUGIN" \
+  --arg wrapper "$WRAPPER_PLUGIN" \
   --argjson servers "$WORKSPACE_MCPS" \
   '(.["$schema"] //= $schema)
     | if .agent.planner.mode == "subagent"
@@ -140,7 +146,9 @@ MERGED="$(jq \
    | ((if $decisions == "" then [] else ["file://" + $decisions] end)
       + (if $quote == "" then [] else ["file://" + $quote] end)
       + (if $provider == "" then [] else ["file://" + $provider] end)
-      + (if $guard == "" then [] else ["file://" + $guard] end)) as $ours
+      + (if $guard == "" then [] else ["file://" + $guard] end)
+      + (if $cleanup == "" then [] else ["file://" + $cleanup] end)
+      + (if $wrapper == "" then [] else ["file://" + $wrapper] end)) as $ours
    | def foreign: map(select((type == "string" and startswith("file://" + $harness)) | not));
      if ($ours | length) == 0 then .
      else .[$key] = (((.[$key] // []) | foreign) + $ours)
