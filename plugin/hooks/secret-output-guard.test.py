@@ -68,6 +68,9 @@ REFUSED = [
     ". /tmp/evil.sh; ls auth.json",
     "f() ( cat \"$1\" ); f auth.json",
     "echo done; ls auth.json",
+    # a quote inside a comment must not hide the next line
+    "ls #'\ncat auth.json #'",
+    "wc -l auth.json # '\ncat auth.json",
     "jq keys /tmp/x.json opencode.json",
     "jq keys opencode.json /tmp/notes",
     "jq 'keys' ~/.config/opencode/opencode.json",
@@ -91,6 +94,8 @@ ALLOWED = [
     "echo done",
     "cd ~/.config/opencode && ls -l opencode.json",
     "cd /tmp; wc -l auth.json",
+    "wc -l auth.json  # count the lines",
+    "grep -c a#b opencode.json",
     "sqlite3 -readonly \"$(opencode debug paths db)\" 'select id from session_v2 limit 3'",
     "sqlite3 opencode.db 'select integration_id, active from credential'",
     "sqlite3 opencode.db 'select count(*) from credential'",

@@ -56,7 +56,8 @@ REASON = ("⛔ guard: this command can print secret-bearing config ({what}). A f
 
 
 def stages(command: str) -> list[list[str]]:
-    """The pipeline stages of each `;`/`&&`/`||`/`&` segment. Quotes and backslash escapes never split."""
+    """The pipeline stages of each `;`/`&&`/`||`/`&` segment. Quotes and backslash escapes never split; a
+    comment is dropped, as the shell drops it."""
     out, pipeline, cur, quote, i = [], [], "", "", 0
     while i < len(command):
         ch = command[i]
@@ -66,6 +67,11 @@ def stages(command: str) -> list[list[str]]:
             continue
         if quote:
             quote = "" if ch == quote else quote
+        elif ch == "#" and (not cur or cur[-1] in " \t(){}"):
+            # a comment runs to the end of the line; a quote in it opens nothing
+            while i < len(command) and command[i] != "\n":
+                i += 1
+            continue
         elif ch in "'\"":
             quote = ch
         elif command.startswith(("&&", "||"), i) or ch in ";\n&":
