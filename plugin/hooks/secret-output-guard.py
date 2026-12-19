@@ -7,8 +7,9 @@ provider and MCP tokens. A filter such as `grep -v token` still prints every val
 not match, so the guard allows a command that names one of them only in a form that prints
 no values:
 
-- the key-path printer of this guard: `python3 <this file> --keys FILE` (or `-` for stdin);
-- `jq` with only `keys`, `paths` or `empty` as its filter, `wc`, `grep -c|-q|-l`, `cut -d= -f1`;
+- the key-path printer of this guard: `python3 -I <this file> --keys FILE` (or `-` for stdin);
+- `jq` with only `keys`, `paths` or `empty` as its filter, `wc`, `grep -c|-q|-l` (that flag first and alone),
+  `cut -d= -f1`; each with a fixed set of flags that take no value, and no wrapper or `VAR=` prefix;
 - a command that never prints file content: `ls`, `stat`, `test`, `chmod`, `rm`, …, and `cp`, `mv` or `ln`
   between protected names only (a backup);
 - a database query on `credential` that selects only `integration_id`, `active`, the
@@ -79,41 +80,56 @@ def stages(command: str) -> list[list[str]]:
 
 
 def words(stage: str) -> list[str]:
-    """The words of a stage, quotes removed, with leading `sudo`, `env` and `VAR=value` dropped."""
+    """The words of a stage, quotes removed. A wrapper or an environment prefix (`sudo`, `env`, `VAR=value`)
+    is kept, so a stage that has one is never judged key-only."""
     try:
-        w = shlex.split(stage, comments=False)
+        return shlex.split(stage, comments=False)
     except ValueError:
         return []
-    while w and (w[0] in ("sudo", "env", "command", "nohup", "time") or re.match(r"^[A-Za-z_]\w*=", w[0])):
-        w = w[1:]
-    return w
+
+
+# a protected file name, with an optional backup suffix
+PROTECTED_NAME = re.compile(r"(?:opencode\.jsonc?|auth\.json)(?:\.(?:bak|backup|orig|old|\d+))?")
+# the only flags each key-only command may have; none takes a value, so no flag reads another file
+FLAGS = {
+    "ls": "-[lahdF1R]+", "stat": "-[L]+", "test": "-[efdsrwx]", "[": "-[efdsrwx]", "chmod": "-[R]+", "rm": "-[f]+",
+    "touch": "-[c]+", "mkdir": "-[p]+", "readlink": "-[fn]+", "realpath": "-[e]+", "file": "-[bL]+", "du": "-[hsk]+",
+    "wc": "-[lcwm]+", "cp": "-[fp]+", "mv": "-[f]+", "ln": "-[sf]+", "jq": "-[rceM]+",
+}
+
+
+def flags_ok(name: str, args: list[str]) -> bool:
+    """Every option of `args` is a known flag of `name` that takes no value; `--` ends nothing here."""
+    allowed = FLAGS.get(name)
+    return all(not a.startswith("-") or (allowed is not None and re.fullmatch(allowed, a)) for a in args)
 
 
 def key_only(stage: str) -> bool:
     """A stage that reads config but prints no value."""
     w = words(stage)
-    if not w:
+    if not w or re.search(r"[<>]", stage):
         return False
-    name = Path(w[0]).name
-    if re.search(r"[<>]", stage):
-        return False
-    if name in QUIET:
-        return True
+    name, args = w[0], w[1:]
+    if "/" in name and name != str(ME):
+        name = Path(name).name if Path(name).parent.as_posix() in ("/bin", "/usr/bin") else ""
+    if name in QUIET or name == "wc":
+        return flags_ok(name, args)
     if name in COPY:
-        paths = [a for a in w[1:] if not a.startswith("-")]
-        return len(paths) >= 2 and all(CONFIG_FILE.search(a) for a in paths)
-    if name in ("python3", "python"):
-        args = [a for a in w[1:] if a != "-I"]
-        return len(args) == 3 and Path(args[0]).resolve() == ME and args[1] == "--keys"
+        paths = [a for a in args if not a.startswith("-")]
+        return flags_ok(name, args) and len(paths) >= 2 and all(
+            PROTECTED_NAME.fullmatch(Path(a).name) and ".." not in Path(a).parts for a in paths)
+    if name == "python3":
+        return len(args) == 4 and args[0] == "-I" and Path(args[1]).resolve() == ME and args[2] == "--keys"
     if name == "jq":
-        filters = [a for a in w[1:] if not a.startswith("-") and not CONFIG_FILE.search(a)]
-        return len(filters) == 1 and filters[0].strip() in ("keys", "keys_unsorted", "paths", "empty", "[paths]")
-    if name == "wc":
-        return True
-    if name in ("grep", "rg"):
-        return any(re.fullmatch(r"-[a-zA-Z]*[cql][a-zA-Z]*", a) for a in w[1:])
+        filters = [a for a in args if not a.startswith("-") and not CONFIG_FILE.search(a)]
+        return flags_ok(name, args) and len(filters) == 1 and filters[0].strip() in (
+            "keys", "keys_unsorted", "paths", "empty", "[paths]")
+    if name == "grep":
+        # `grep -c|-q|-l PATTERN FILE…`: the count flag first, no other option, so no option value hides a flag
+        return len(args) >= 2 and re.fullmatch(r"-[cql]", args[0]) is not None and not any(
+            a.startswith("-") for a in args[1:])
     if name == "cut":
-        return re.search(r"-d\s*['\"]?=['\"]?\s*-f\s*1(?:\s|$)", stage) is not None
+        return args in (["-d=", "-f1"], ["-d", "=", "-f1"], ["-d=", "-f", "1"], ["-d", "=", "-f", "1"])
     return False
 
 
@@ -147,7 +163,7 @@ def finding(command: str) -> str | None:
                 what = "`opencode debug config`"
             elif CONFIG_FILE.search(stage):
                 what = "an OpenCode config or auth file"
-            elif DATABASE.search(command) and TABLE_NAME.search(stage):
+            elif TABLE_NAME.search(stage) and (DATABASE.search(command) or re.search(r"\bsqlite3\b", stage)):
                 what = "the OpenCode credential table"
                 if not HIDING.search(stage) and safe_query(stage):
                     continue
