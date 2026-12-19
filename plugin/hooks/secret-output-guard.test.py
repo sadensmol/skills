@@ -53,6 +53,9 @@ REFUSED = [
     f"PYTHONPATH=/tmp python3 -I {ME} --keys auth.json",
     f"python3 {ME} --keys auth.json",
     "sqlite3 /tmp/copy.db 'select value from credential'",
+    "cat opencode.json | cut -d= -f1",
+    "jq keys /tmp/x.json opencode.json",
+    "jq keys opencode.json /tmp/notes",
     "sqlite3 opencode.db \"select integration_id from credential where 1=0 union select value from credential\"",
     # the credential table of OpenCode's database
     "sqlite3 ~/.local/share/opencode/opencode.db 'select value from credential'",

@@ -9,7 +9,8 @@ no values:
 
 - the key-path printer of this guard: `python3 -I <this file> --keys FILE` (or `-` for stdin);
 - `jq` with only `keys`, `paths` or `empty` as its filter, `wc`, `grep -c|-q|-l` (that flag first and alone),
-  `cut -d= -f1`; each with a fixed set of flags that take no value, and no wrapper or `VAR=` prefix;
+  each with a fixed set of flags that take no value, and no wrapper or `VAR=` prefix (`cut -d= -f1` is not
+  one: it prints a whole JSON line that has no `=`);
 - a command that never prints file content: `ls`, `stat`, `test`, `chmod`, `rm`, …, and `cp`, `mv` or `ln`
   between protected names only (a backup);
 - a database query on `credential` that selects only `integration_id`, `active`, the
@@ -121,15 +122,15 @@ def key_only(stage: str) -> bool:
     if name == "python3":
         return len(args) == 4 and args[0] == "-I" and Path(args[1]).resolve() == ME and args[2] == "--keys"
     if name == "jq":
-        filters = [a for a in args if not a.startswith("-") and not CONFIG_FILE.search(a)]
-        return flags_ok(name, args) and len(filters) == 1 and filters[0].strip() in (
-            "keys", "keys_unsorted", "paths", "empty", "[paths]")
+        # as jq reads it: the first positional is the program, every later one an input file
+        positional = [a for a in args if not a.startswith("-")]
+        return flags_ok(name, args) and bool(positional) and positional[0].strip() in (
+            "keys", "keys_unsorted", "paths", "empty", "[paths]") and all(
+            PROTECTED_NAME.fullmatch(Path(a).name) for a in positional[1:])
     if name == "grep":
         # `grep -c|-q|-l PATTERN FILE…`: the count flag first, no other option, so no option value hides a flag
         return len(args) >= 2 and re.fullmatch(r"-[cql]", args[0]) is not None and not any(
             a.startswith("-") for a in args[1:])
-    if name == "cut":
-        return args in (["-d=", "-f1"], ["-d", "=", "-f1"], ["-d=", "-f", "1"], ["-d", "=", "-f", "1"])
     return False
 
 
