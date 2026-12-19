@@ -243,7 +243,7 @@ func TestNativeAuditsRequireIndependentCompletedRoleInvocations(t *testing.T) {
 		for _, change := range []string{"valid", "caller role", "same child", "wrong parent", "missing completion", "failed write", "changed content", "stale final", "changed report", "pending child", "mixed final"} {
 			t.Run(fmt.Sprintf("%s/%s", harness, change), func(t *testing.T) {
 				t.Parallel()
-				base := t.TempDir()
+				base := physicalTempDir(t)
 				reports := []string{filepath.Join(base, "qa.json"), filepath.Join(base, "reviewer.json")}
 				bodies := []string{`{"verdict":"equivalent","audit":"QA inspects exact assertions"}`, `{"verdict":"equivalent","audit":"Reviewer independently inspects expectations"}`}
 				for i, path := range reports { require.NoError(t, os.WriteFile(path, []byte(bodies[i]), 0o600)) }
@@ -305,7 +305,7 @@ func TestNativeAuditsAllowAQuotedRequestBeforeTheUnquotedVerdict(t *testing.T) {
 		} {
 			t.Run(fmt.Sprintf("%s/%s", harness, name), func(t *testing.T) {
 				t.Parallel()
-				base := t.TempDir()
+				base := physicalTempDir(t)
 				reports := []string{filepath.Join(base, "qa.json"), filepath.Join(base, "reviewer.json")}
 				bodies := []string{"QA audit", "Reviewer audit"}
 				for i, path := range reports { require.NoError(t, os.WriteFile(path, []byte(bodies[i]), 0o600)) }
@@ -334,7 +334,7 @@ func TestNativeOpenCodeAuditsRejectStaleInvocationTimingAndAncestry(t *testing.T
 	for _, change := range []string{"late write", "old completion", "different child agent", "ambiguous coordinator", "missing original launch", "completed instant write"} {
 		t.Run(change, func(t *testing.T) {
 			t.Parallel()
-			base := t.TempDir()
+			base := physicalTempDir(t)
 			reports := []string{filepath.Join(base, "qa.json"), filepath.Join(base, "reviewer.json")}
 			bodies := []string{"QA audit", "Reviewer audit"}
 			for i, path := range reports { require.NoError(t, os.WriteFile(path, []byte(bodies[i]), 0o600)) }
@@ -378,7 +378,7 @@ func TestNativeOpenCodeAuditsBindOnlyTheWriteOfTheReport(t *testing.T) {
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			base := t.TempDir()
+			base := physicalTempDir(t)
 			reports := []string{filepath.Join(base, "qa.json"), filepath.Join(base, "reviewer.json")}
 			bodies := []string{"QA audit\n", "Reviewer audit\n"}
 			for i, report := range reports { require.NoError(t, os.WriteFile(report, []byte(bodies[i]), 0o600)) }
@@ -400,7 +400,7 @@ func TestNativeOpenCodeAuditsReadTheVerdictAsOpenCodeReportsIt(t *testing.T) {
 	for name, separator := range map[string]string{"blank line join": "\n\n", "plain join": ""} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			base := t.TempDir()
+			base := physicalTempDir(t)
 			reports := []string{filepath.Join(base, "qa.json"), filepath.Join(base, "reviewer.json")}
 			bodies := []string{"QA audit\n", "Reviewer audit\n"}
 			for i, report := range reports { require.NoError(t, os.WriteFile(report, []byte(bodies[i]), 0o600)) }
@@ -425,7 +425,7 @@ func TestNativeClaudeBackgroundAuditsRequireStampedCompletionNotices(t *testing.
 	for _, change := range []string{"valid", "copied text", "missing producer", "failed status", "wrong task", "wrong invocation", "wrong hash", "interim completion", "launch only", "retyped resume"} {
 		t.Run(change, func(t *testing.T) {
 			t.Parallel()
-			base := t.TempDir()
+			base := physicalTempDir(t)
 			reports := []string{filepath.Join(base, "qa.json"), filepath.Join(base, "reviewer.json")}
 			bodies := []string{"QA audit", "Reviewer audit"}
 			for i, path := range reports { require.NoError(t, os.WriteFile(path, []byte(bodies[i]), 0o600)) }
@@ -480,9 +480,16 @@ func writeNativeAuditRows(t *testing.T, path string, rows []map[string]any) {
 	require.NoError(t, os.WriteFile(path, []byte(out.String()), 0o600))
 }
 
+func physicalTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	return dir
+}
+
 func continuedNativeAudit(t *testing.T, harness string) (tests.NativeAuditFixture, transcript.AuditData) {
 	t.Helper()
-	base := t.TempDir()
+	base := physicalTempDir(t)
 	reports := []string{filepath.Join(base, "qa.json"), filepath.Join(base, "reviewer.json")}
 	bodies := []string{"Independent QA audit", "Independent reviewer audit"}
 	for i, path := range reports { require.NoError(t, os.WriteFile(path, []byte(bodies[i]), 0o600)) }
@@ -639,7 +646,7 @@ func TestNativeFullReviewsAuthenticateExistingMarkdownAndRejectSubstitutions(t *
 		for _, change := range []string{"valid", "lifecycle blocked FAIL", "wrong role", "wrong SHA", "copied report", "equivalence verdict", "mixed verdict", "incomplete report", "changed report", "blocked PASS"} {
 			t.Run(fmt.Sprintf("%s/%s", harness, change), func(t *testing.T) {
 				t.Parallel()
-				base := t.TempDir()
+				base := physicalTempDir(t)
 				paths := []string{filepath.Join(base, "qa.json"), filepath.Join(base, "audit.json")}
 				fx := tests.NewNativeAuditFixture(t, tests.NativeAuditFixtureData{Base:base, Reports:paths, Bodies:[]string{"QA", "Reviewer"}, Harness:harness})
 				path := filepath.Join(base, "reviewer.md")
@@ -677,7 +684,7 @@ func TestNativeOpenCodeBackgroundReviewBindsCompletionToCurrentContinuation(t *t
 	for _, change := range []string{"valid FAIL", "valid PASS", "current after earlier mission", "missing notice", "copied notice", "cross parent", "notice for another child", "wrong notice child", "wrong notice description", "wrong notice state", "wrong notice type", "notice before child completion", "missing notice time", "duplicate notice", "wrong role", "wrong child parent", "wrong directory", "missing original", "wrong original parent", "original message not assistant", "invocation message not assistant", "missing invocation message", "call names another child", "failed call", "failed child turn", "missing idle", "wrong SHA", "changed write", "write before mission", "edited report", "pending tool", "failed tool", "missing child completion", "contradictory verdict", "contradictory notice", "later continuation", "later invocation before delivery", "prior mission notice"} {
 		t.Run(change, func(t *testing.T) {
 			t.Parallel()
-			base := t.TempDir()
+			base := physicalTempDir(t)
 			fx := tests.NewNativeAuditFixture(t, tests.NativeAuditFixtureData{Base:base, Reports:[]string{filepath.Join(base,"qa.json"),filepath.Join(base,"old.json")}, Bodies:[]string{"QA", "Reviewer"}, Harness:"opencode"})
 			path := filepath.Join(base, "reviewer.md")
 			verdict, status, blocking := "FAIL", "blocked: immutable fixture correction requires the supported replacement lifecycle.", "B1 P1 tests/example_test.go:1: lost independent oracle; route qa-verify"
@@ -758,7 +765,7 @@ func TestNativeReviewPASSBindsAnnotatedReportAndNonblockingExplanation(t *testin
 		for _,change:=range []string{"legacy","generation note","blocking explanation","actual full shape","wrong generation","missing expected generation","duplicate generation","unknown metadata","wrong repo","wrong SHA","contradictory verdict","listed blocker","prose blocker","hidden blocker","negated prefix then blocker","blocked status","edited report","copied report","wrong role","wrong parent","pending tool","unfinished child","stale continuation"} {
 			t.Run(fmt.Sprintf("%s/%s",harness,change),func(t *testing.T) {
 				t.Parallel()
-				base:=t.TempDir()
+				base:=physicalTempDir(t)
 				fx:=tests.NewNativeAuditFixture(t,tests.NativeAuditFixtureData{Base:base,Reports:[]string{filepath.Join(base,"qa.json"),filepath.Join(base,"old.json")},Bodies:[]string{"QA","Reviewer"},Harness:harness})
 				path:=filepath.Join(base,"reviewer.md")
 				metadata:=fmt.Sprintf("\n\nGeneration: `%s`.\n",generation)

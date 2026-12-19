@@ -243,3 +243,7 @@ installed, go on with this skill alone.
   (`request-answer`, the answer `autopilot post` to an owner message, an `autopilot ask` in reply to one) is in
   the language of that message, also for a voice transcript. Short and plain in that language. The issue,
   comments, the run log, commits and the PR stay in English.
+- **Times and labels for the owner (MUST FOLLOW).** Every time in a text for the owner (chat, Slack) is in the
+  owner's timezone: the IANA name in the key `timezone` of `<registry>/settings.json`. The key is missing: ask the
+  owner once, write it, and go on. Never write UTC or a raw timestamp to the owner. The first time a reply uses an
+  internal label (`loop_cap`, `gate`, `lane`, a phase or pause name), say in a few plain words what it means.

@@ -13,6 +13,7 @@ What they do, the same jobs the Claude Code plugin and the pair settings do ther
 - router: at the start of each user turn (invocationNum 0), inject the full router, this
   harness's runtime file and the quote rule (the plugin's skill-activation.sh);
 - secret scan: deny a `git commit` with a staged finding (secret-scan.py --pretooluse);
+- secret output: deny a command that prints secret-bearing config (secret-output-guard.py);
 - session file: when the launcher set AGY_SESSION_FILE, keep the main conversation id in
   it, because `agy` cannot be started with a chosen id;
 - pair mode: when PAIR_BASE and PAIR_ROLE are set, run `pair.py user-prompt | guard |
@@ -320,6 +321,14 @@ def on_pre_invocation(p: dict) -> dict:
 def on_pre_tool(p: dict) -> dict:
     call = p.get("toolCall") or {}
     name, cwd = call.get("name"), p.get("cwd")
+    if name == "run_command":
+        guard = PLUGIN_HOOKS / "secret-output-guard.py"
+        if guard.is_file():
+            command = (call.get("args") or {}).get("CommandLine", "")
+            code, out, err = run_hook([sys.executable, "-I", str(guard), "--pretooluse"],
+                                      {"tool_name": "Bash", "tool_input": {"command": command}}, cwd)
+            if code == 2:
+                return {"decision": "deny", "reason": (err or out).strip()}
     if name == "run_command" and COMMIT.search((call.get("args") or {}).get("CommandLine", "")):
         scanner = PLUGIN_HOOKS / "secret-scan.py"
         if scanner.is_file():

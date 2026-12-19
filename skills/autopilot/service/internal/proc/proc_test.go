@@ -119,7 +119,7 @@ func TestToolsListsOnlyTheDetachedProcesses(t *testing.T) {
 			t.Logf("test shell ended: %v", err)
 		}
 	})
-	out, err := exec.Command("sh", "-c", fmt.Sprintf("cd %s && sleep 61 >/dev/null 2>&1 & echo $!", dir)).Output()
+	out, err := exec.Command("sh", "-c", fmt.Sprintf("cd %s || exit; sleep 61 >/dev/null 2>&1 & echo $!", dir)).Output()
 	if err != nil {
 		t.Fatal(err)
 	}

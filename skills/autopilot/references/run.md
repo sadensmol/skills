@@ -238,6 +238,9 @@ Task: <one or two lines>
 Failures: <item id: the failure, with its source path or verbatim when it has none, one per line>
 ```
 
+Read a report only at the path the worker's completion names or `run-log.md` records. Never
+compute `<n>` and read a report that may not exist yet.
+
 Skills to load (add `sadensmol-programming-<lang>` for each language of the repos):
 
 | Subagent | Skills |

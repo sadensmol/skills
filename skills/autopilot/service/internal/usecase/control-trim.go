@@ -16,6 +16,10 @@ const (
 	trimQuiet = 2 * time.Minute
 	// trimAgain is the pause between two compactions.
 	trimAgain = 10 * time.Minute
+	// trimGrowth is how much the context must grow after a compaction before the next one: the skill the control
+	// room reloads after a compaction is large, so without new work its context stays above trimTokens, and a
+	// compaction every trimAgain only reloads the skill again.
+	trimGrowth = 30_000
 	// openCodeCompact is the compaction command of OpenCode, which takes no text; agy's has the same name and is sent
 	// the same way, since agy documents no text for it.
 	openCodeCompact = "/compact"
@@ -30,6 +34,9 @@ type trimState struct {
 	session   string
 	idleSince time.Time
 	at        time.Time
+	// base is the context size first read after the last compaction; measured asks for that read.
+	base     int
+	measured bool
 }
 
 // Attend records the Claude Code session or the agy conversation that the control room's waiter runs in.
@@ -74,7 +81,11 @@ func (q *ControlQueue) Trim(ctx context.Context) {
 			return
 		}
 	}
-	if tokens < trimTokens {
+	if !q.trim.measured && !q.trim.at.IsZero() {
+		q.trim.base, q.trim.measured = tokens, true
+		return
+	}
+	if tokens < trimTokens || tokens < q.trim.base+trimGrowth {
 		return
 	}
 	typed, err := typeLine(ctx, typeLineData{
@@ -90,6 +101,8 @@ func (q *ControlQueue) Trim(ctx context.Context) {
 	if typed {
 		log.Info().Ctx(ctx).Msgf("compacted the control room: its context had %d tokens", tokens)
 		q.trim.at = now
+		q.trim.measured = false
+		q.trim.base = 0
 	}
 }
 

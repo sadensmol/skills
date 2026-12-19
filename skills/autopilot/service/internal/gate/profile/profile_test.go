@@ -691,7 +691,7 @@ func TestMutation_GoMutatesOnlyTheChangedLinesSinceTheBase(t *testing.T) {
 	args := filepath.Join(t.TempDir(), "args")
 	fakePath(t, map[string]string{
 		// go run puts its own folder first on PATH
-		"go":  fmt.Sprintf(`PATH=/go-run-bin:"$PATH"; echo "$@ env:$GIT_CONFIG_KEY_0 git:$(/usr/bin/timeout 3 git diff)" > %s`, args),
+		"go":  fmt.Sprintf(`PATH=/go-run-bin:"$PATH"; echo "$@ env:$GIT_CONFIG_KEY_0 git:$(git diff & p=$!; (/bin/sleep 3; kill $p) >/dev/null 2>&1 & k=$!; wait $p; kill $k)" > %s`, args),
 		"git": `echo "$@"`,
 	})
 	p, err := profile.Detect(repo, nil)

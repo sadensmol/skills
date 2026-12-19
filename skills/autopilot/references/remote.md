@@ -71,9 +71,8 @@ replaces any stale follower and starts a fresh one. The follower targets `window
 holds `auto main`), passes `--window` on every tree, attach, close and select call, attaches top-level sessions
 directly into that window's workspace (`--workspace`) and companions under their parent once the parent is shown,
 and logs failed attach errors to `<registry>/autopilot/follow.log`. It closes a Mac row whose box session ended,
-and never touches a box session. An attach selects its row, and the sidebar unfolds to show it, so the follower
-leaves a folded workspace in the target window alone (no attach, no close) and gives a folded row no new companion
-until the owner unfolds it. One follower runs per workspace (`follow.lock`) and stops when agterm stops. When
+and never touches a box session. It attaches every live box session, also into a folded workspace or under a
+folded row: the attach selects the row and the sidebar unfolds to show it. One follower runs per workspace (`follow.lock`) and stops when agterm stops. When
 `auto main` starts inside the box and `agtermctl zmx list` shows live box run sessions stuck at `0 clients` while
 `auto main` has a client, `auto main` sends a `scripts/host-request.sh` request so the Mac parent repairs
 `follow.sh` / runs `bash <this-skill-dir>/scripts/reattach.sh` — never tell the owner to run Mac commands, and

@@ -187,5 +187,5 @@ For each item, ask one question (the harness `ask-user` capability). It holds:
   alternative, `fix a different target`, and `skip`. Give a recommendation; never a bare menu.
 
 Do every part of the chosen action yourself (`instructions/AGENTS.md` → no hand-off), validate
-it, and update that row's *What changed* in the report page. Then ask the next question. A
-skipped item is dropped without comment. After the last one, give the updated table.
+it, and update that row's *What changed* in the report page: the same page, updated in place,
+never a second copy. Then ask the next question. A skipped item is dropped without comment. After the last one, give the updated table.

@@ -661,7 +661,9 @@ func (s *IntakeTestSuite) TestIntake_IssueFromATypedMessage_PostsTheAnswerAsText
 	s.Require().NoError(s.decideIssue(ids[0], usecase.IssueDecision{Title: "Add a health endpoint", Say: say}))
 
 	s.Contains(strings.Join(postTexts(s.plainPosts()), "\n"), say+"\nhttps://")
-	s.Never(func() bool { return len(s.slack.Uploads()) > 0 }, 300*time.Millisecond, 20*time.Millisecond)
+	// the condition may still run after Never returns, while the next test's SetupTest replaces s.slack
+	slack := s.slack
+	s.Never(func() bool { return len(slack.Uploads()) > 0 }, 300*time.Millisecond, 20*time.Millisecond)
 }
 
 func postTexts(posts []SlackPost) []string {

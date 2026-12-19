@@ -11,7 +11,7 @@ root="${AUTOPILOT_WATCH_ROOT:-$HOME/workspaces}"
 socket="${AUTOPILOT_WATCH_SOCKET:-$HOME/.local/state/agterm/agterm.sock}"
 tick="${AUTOPILOT_WATCH_TICK:-30}"
 need_session=3 need_supervisor=3 need_ping=10 start_grace=20
-export PATH="$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+export PATH="$HOME/.local/bin:/usr/local/bin:/usr/local/go/bin:/usr/bin:/bin"
 declare -A misses grace
 
 log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
@@ -75,6 +75,23 @@ start_session() { # <dir> <agterm workspace> <harness>
     --command "zsh -lc '$command'" >/dev/null && log "$2: started auto main again"
 }
 
+# fresh_binary <settings>: builds the service binary again when it is missing or older than its source (as the
+# start in references/control-room.md step 5 does), so a restart never brings back an old service. False when the
+# build fails. A config with no source folder keeps the binary there is.
+fresh_binary() {
+  local src head have dirty
+  src="$(sed -n 's/^ *source_dir: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' "$1/config.yaml" 2>/dev/null | head -n 1)"
+  [ -n "$src" ] && [ -d "$src" ] || return 0
+  head="$(git -C "$src" rev-parse --short HEAD 2>/dev/null || echo none)"
+  have="$("$src/bin/autopilot" version 2>/dev/null || echo missing)"
+  dirty="$(git -C "$src" status --porcelain -- . 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$have" != "$head" ] || [ "$dirty" != 0 ] || return 0
+  log "the binary is $have and the source $head with $dirty changed files: building it again"
+  make -C "$src" build >> "$1/watch-build.log" 2>&1 && return 0
+  log "the build failed, see $1/watch-build.log: the old binary is not started"
+  return 1
+}
+
 # The supervisor gets its own unit, so neither a restart of this watchdog nor the end of a session takes it down.
 start_supervisor() { # <dir> <settings> <agterm workspace> <harness> <session>
   systemd-run --user --quiet --collect --expand-environment=no --unit "autopilot-supervise-$3" --working-directory "$1" \
@@ -119,7 +136,7 @@ check() { # <dir>
     misses["$ws ping"]=0
     if [ "${grace[$ws]:-0}" -gt 0 ]; then
       grace[$ws]=$((grace[$ws] - 1))
-    elif miss "$ws supervisor" "$need_supervisor"; then
+    elif miss "$ws supervisor" "$need_supervisor" && fresh_binary "$settings"; then
       start_supervisor "$dir" "$settings" "$ws" "$harness" "$session"
     fi
     return
@@ -128,6 +145,8 @@ check() { # <dir>
   # the supervisor lives and the service does not answer: it starts, or it hangs
   if miss "$ws ping" "$need_ping"; then
     serve="$(pgrep -P "$pid" -f 'autopilot serve')" || return
+    # the supervisor starts the binary on disk again: make it the current one; a failed build still ends the hang
+    fresh_binary "$settings"
     log "$ws: the service does not answer: ending it, the supervisor starts it again"
     kill -KILL $serve
   fi

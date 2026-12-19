@@ -2,7 +2,8 @@
 """Read and update the workspace registry in <workspace folder>/.workspace/ (local, never committed):
 
   settings.json            the workspace: its name (key `company`), agterm workspace, Slack and
-                           Linear workspaces, the Linear statuses and default label
+                           Linear workspaces, the Linear statuses and default label, and the
+                           owner's timezone (key `timezone`, an IANA name; optional)
   projects/<project>.json  one file per project: slack_channel, linear_team, linear_project,
                            repos (each with how it deploys), and any project-only settings,
                            tokens and secrets
@@ -105,6 +106,18 @@ def save_project(product):
     return path
 
 
+def valid_timezone(zone):
+    """The owner's timezone, an IANA name such as Europe/Berlin."""
+    if not isinstance(zone, str) or not zone:
+        return False
+    try:
+        from zoneinfo import ZoneInfo
+        ZoneInfo(zone)
+    except Exception:
+        return False
+    return True
+
+
 def problems(reg):
     out = []
     for key in ("company", "agterm_workspace"):
@@ -126,6 +139,9 @@ def problems(reg):
     for key in AUTO_KEYS:
         if reg.get(key) is not None and not isinstance(reg.get(key), bool):
             out.append(f"key {key} must be true or false")
+    zone = reg.get("timezone")
+    if zone is not None and not valid_timezone(zone):
+        out.append("key timezone is not an IANA timezone name")
     products = reg.get("products", [])
     if not products:
         out.append(f"no project file in {projects_dir()}")

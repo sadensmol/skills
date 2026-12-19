@@ -45,6 +45,10 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/secret-scan.py\" --pretooluse"
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/secret-output-guard.py\" --pretooluse"
           }
         ]
       },

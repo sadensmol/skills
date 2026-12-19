@@ -141,6 +141,12 @@ hole otherwise reopens in the next session.
   a task leaves skill changes, end with one line: the skills have uncommitted changes. When the
   user says commit (or merge), do it then, with only the paths of this session (never
   `git add -A`), and list other sessions' dirty paths without touching them.
+- "Commit and merge" (or "commit and push") means the commit lands on `origin/main`: push it,
+  or merge its PR. Report the pushed SHA or the PR URL. A local-only commit or merge is
+  `not done:`. "Commit and merge all" (or "commit all") covers every dirty path of the repo, other
+  sessions' included, once the checks pass; without "all" only this session's paths.
+- Never edit `.secret-scan-allow` or another guard's configuration without the user's consent.
+  When a guard blocks a commit, ask first.
 - A skill never names a harness's tool. Write the intent (`fan out`, `run in the
   background`, `ask the user`) and let `harness/<harness>.md` translate it. When a harness
   gains or loses a capability, that file changes and no skill does.

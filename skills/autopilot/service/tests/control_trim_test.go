@@ -84,18 +84,34 @@ func TestControlTrim_OpenCodeWaitsForAQueuedCompaction(t *testing.T) {
 	require.Len(t, f.room.lines(), 1, "only the compaction before it was queued")
 }
 
-func TestControlTrim_LaterItCompactsAgain(t *testing.T) {
+func TestControlTrim_LaterItCompactsAgainOnceTheContextGrew(t *testing.T) {
 	f := newTrimFixture(t, claudeIdle)
+	f.tokens = 70_000
+	f.quiet(11 * time.Minute) // the first read after the compaction is its base
 
+	f.tokens = 100_000
 	f.quiet(11 * time.Minute)
 
 	require.Len(t, f.room.lines(), 2)
 }
 
+func TestControlTrim_TheReloadAfterACompactionDoesNotCompactAgain(t *testing.T) {
+	f := newTrimFixture(t, claudeIdle)
+	f.tokens = 80_000
+
+	for range 6 {
+		f.quiet(11 * time.Minute)
+	}
+
+	require.Len(t, f.room.lines(), 1, "a context that did not grow by trimGrowth is not compacted again")
+}
+
 func TestControlTrim_AMidSizeContextIsCompacted(t *testing.T) {
 	f := newTrimFixture(t, claudeIdle)
 	f.tokens = 70_000
+	f.quiet(11 * time.Minute)
 
+	f.tokens = 101_000
 	f.quiet(11 * time.Minute)
 
 	require.Len(t, f.room.lines(), 2)

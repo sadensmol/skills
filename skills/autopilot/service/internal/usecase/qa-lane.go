@@ -631,6 +631,10 @@ func (w *ResourceWatch) balanceLane(ctx context.Context) (bool, error) {
 				return true, nil
 			}
 			w.grants[run.IssueKey] = laneGrant{at: w.d.Now(), phase: run.Phase}
+			// the session that the resume starts again is part of the QA figure: its memory must count once
+			if _, metered := w.meters[meterKey{run: run.IssueKey}]; !metered && run.WorktreeBase != "" {
+				w.meters[meterKey{run: run.IssueKey}] = &meter{kind: domain.MemoryQA, repos: w.reposOf(ctx, run), base: run.WorktreeBase}
+			}
 			p.holders = append(p.holders, run)
 			acted = true
 			continue
@@ -672,14 +676,15 @@ func (w *ResourceWatch) makeRoom(ctx context.Context, p lanePlan, waiter domain.
 
 // startQAMeter measures the QA step of key by the memory of its own processes.
 func (w *ResourceWatch) startQAMeter(ctx context.Context, p lanePlan, key domain.IssueKey) {
-	if _, ok := w.meters[meterKey{run: key}]; ok {
+	if m, ok := w.meters[meterKey{run: key}]; ok {
+		m.started = true
 		return
 	}
 	i := slices.IndexFunc(p.active, func(r domain.Run) bool { return r.IssueKey == key })
 	if i < 0 || p.active[i].WorktreeBase == "" {
 		return
 	}
-	w.meters[meterKey{run: key}] = &meter{kind: domain.MemoryQA, repos: w.reposOf(ctx, p.active[i]), base: p.active[i].WorktreeBase}
+	w.meters[meterKey{run: key}] = &meter{kind: domain.MemoryQA, repos: w.reposOf(ctx, p.active[i]), base: p.active[i].WorktreeBase, started: true}
 }
 
 func (w *ResourceWatch) measure(ctx context.Context) {
@@ -824,7 +829,8 @@ func (w *ResourceWatch) endMeters(ctx context.Context, p lanePlan) {
 			continue
 		}
 		delete(w.meters, k)
-		if k.repo != "" || m.incomplete {
+		// a grant that never started its QA step measured only the session, which is no QA figure
+		if k.repo != "" || m.incomplete || !m.started {
 			continue
 		}
 		for _, repo := range m.repos {

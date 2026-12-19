@@ -97,12 +97,23 @@ type IWakeSessions interface {
 	Type(ctx context.Context, sessionID, text string) error
 }
 
+// QuotaStop is an idle session whose last turn stopped on a provider quota limit.
+type QuotaStop struct {
+	SessionID string
+	Limit     agterm.QuotaLimit
+	// Model is the model of a run session; it is empty for the control room.
+	Model string
+}
+
+// QuotaReady reports whether the quota limit a session stopped on has reset, so a wake line may be typed into it.
+type QuotaReady func(ctx context.Context, stop QuotaStop) (bool, error)
+
 type typeLineData struct {
 	sessions   IWakeSessions
 	sessionID  string
 	line       string
 	model      string
-	quotaReady func(ctx context.Context, model string) (bool, error)
+	quotaReady QuotaReady
 }
 
 // recheck immediately before typing: the session can become busy or acquire an owner draft after the caller's read.
@@ -115,13 +126,13 @@ func typeLine(ctx context.Context, d typeLineData) (bool, error) {
 		log.Debug().Ctx(ctx).Msgf("session %s has no idle empty input: no wake line", d.sessionID)
 		return false, nil
 	}
-	if d.quotaReady != nil && agterm.AntigravityQuotaExhausted(screen) {
-		ready, err := d.quotaReady(ctx, d.model)
+	if limit, exhausted := agterm.QuotaExhausted(screen); exhausted && d.quotaReady != nil {
+		ready, err := d.quotaReady(ctx, QuotaStop{SessionID: d.sessionID, Limit: limit, Model: d.model})
 		if err != nil {
 			return false, err
 		}
 		if !ready {
-			log.Debug().Ctx(ctx).Msgf("session %s hit quota exhaustion and quota has not reset: no wake line", d.sessionID)
+			log.Debug().Ctx(ctx).Msgf("session %s stopped on the %s quota limit, which has not reset: no wake line", d.sessionID, limit)
 			return false, nil
 		}
 	}

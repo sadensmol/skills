@@ -6,7 +6,7 @@
 # those two keys — `instructions` and `skills.paths` — the same ground the Claude
 # Code plugin covers with its UserPromptSubmit hook — and its own entries in the
 # server plugin list (plugin/task-decisions, plugin/quote-question,
-# plugin/provider-follow, as plugin directories). The list keeps the spelling the file already uses (`plugin` or
+# plugin/provider-follow, plugin/secret-output-guard, as plugin directories). The list keeps the spelling the file already uses (`plugin` or
 # `plugins`), else `plugins`. Everything else in the config (models, agents,
 # permissions, mcp) is yours and is left untouched unless --workspace-mcp
 # explicitly registers a workspace-selected server; it only migrates the known
@@ -94,6 +94,8 @@ QUOTE_PLUGIN="$REPO/harness/opencode/plugin/quote-question"
 [ -f "$QUOTE_PLUGIN/index.js" ] || QUOTE_PLUGIN=""
 PROVIDER_PLUGIN="$REPO/harness/opencode/plugin/provider-follow"
 [ -f "$PROVIDER_PLUGIN/index.js" ] || PROVIDER_PLUGIN=""
+GUARD_PLUGIN="$REPO/harness/opencode/plugin/secret-output-guard"
+[ -f "$GUARD_PLUGIN/index.js" ] || GUARD_PLUGIN=""
 
 CONFIG_NEW=0
 if [ -f "$CONFIG" ]; then
@@ -120,6 +122,7 @@ MERGED="$(jq \
   --arg decisions "$DECISIONS_PLUGIN" \
   --arg quote "$QUOTE_PLUGIN" \
   --arg provider "$PROVIDER_PLUGIN" \
+  --arg guard "$GUARD_PLUGIN" \
   --argjson servers "$WORKSPACE_MCPS" \
   '(.["$schema"] //= $schema)
     | if .agent.planner.mode == "subagent"
@@ -136,7 +139,8 @@ MERGED="$(jq \
    | (if has("plugins") then "plugins" elif has("plugin") then "plugin" else "plugins" end) as $key
    | ((if $decisions == "" then [] else ["file://" + $decisions] end)
       + (if $quote == "" then [] else ["file://" + $quote] end)
-      + (if $provider == "" then [] else ["file://" + $provider] end)) as $ours
+      + (if $provider == "" then [] else ["file://" + $provider] end)
+      + (if $guard == "" then [] else ["file://" + $guard] end)) as $ours
    | def foreign: map(select((type == "string" and startswith("file://" + $harness)) | not));
      if ($ours | length) == 0 then .
      else .[$key] = (((.[$key] // []) | foreign) + $ours)
@@ -177,10 +181,10 @@ OWN='def own: type == "string" and (startswith($repo + "/harness/") or startswit
      def mine(l): [(l // [])[] | select(own)];
      def other(l): [(l // [])[] | select(own | not)] | length;'
 report() { # report <label> <old-json-file> <new-json-file> <jq path expr>
-  jq -n -r --arg repo "$REPO" --arg router "$ROUTER" --arg skills "$SKILLS" --arg label "$1" \
+  jq -n -r --arg repo "$REPO" --arg router "$ROUTER" --arg skills "$SKILLS" --arg key "$1" \
     --slurpfile old "$2" --slurpfile new "$3" \
     "$OWN"' ($old[0] | '"$4"') as $o | ($new[0] | '"$4"') as $n
-     | "  \($label): ours before \(mine($o) | tojson), after \(mine($n) | tojson); other entries kept: \(other($n))"' 2>/dev/null \
+     | "  \($key): ours before \(mine($o) | tojson), after \(mine($n) | tojson); other entries kept: \(other($n))"' 2>/dev/null \
     || echo "  $1: not readable" >&2
 }
 

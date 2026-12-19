@@ -195,14 +195,15 @@ python3 -c 'import threading; threading.Event().wait(600); print("AUTOPILOT_CONT
 
 Keep exactly one timer and one independent inbox waiter. Record their current native job IDs.
 Its native completion notification wakes the control room without typing into the owner's input or posting to Slack.
-When it fires, restart the timer at once. Then do one short check:
+When it fires, restart the timer at once. Then do one short check in this session, with no subagent:
 
 1. Read `autopilot runs` once.
 2. A run is stuck when it shows no meaningful progress for ten minutes and has no valid wait (*Run health*, step 2),
    or when it stays `blocked` with no open ask, no open Linear blocker, and resumes below the cap.
    Recover each stuck or unhandled `blocked` run with *Run health*, *Resume a blocked run*, and *Dependency resolution and handoff closure*.
 3. Release a handoff whose release condition cleared, and verify the same worker starts.
-4. Nothing is stuck or cleared: end the turn. Do not read logs, reports or files for a healthy run.
+4. Nothing is stuck or cleared: end the turn with no chat text. Do not read logs, reports or files for a healthy run.
+   Write to the owner only what changed for them: a run recovered, blocked, finished, or stopped by quota.
 
 Never use a timer shorter than ten minutes. The service scans every run each minute without the model
 and sends a stalled run its own nudge (*Run health*). This check is the backstop.
@@ -212,6 +213,10 @@ After compaction or restoration, recover the recorded job IDs before starting an
 If the actual background capability fails, record its exact error and repair the timer.
 
 ## Run health (MUST FOLLOW)
+
+Tell the owner that a box session is open, running or restored only when `agtermctl zmx list`
+shows it with at least 1 client. Otherwise say that it runs on the box and is not attached to
+the Mac. A run record or a live process alone is not what the owner sees.
 
 The service checks every active run periodically, even when this session waits for inbox
 messages. Keep that watcher enabled in every harness. Do not depend on an owner asking for
@@ -303,6 +308,18 @@ code or the rule, see the new test pass, run `make test`, rebuild, restart the s
 run. Then report what was wrong and what you changed. Never ask the owner whether to fix a
 fault, and never answer a run's question for it: fix the rule that made it ask. Only the
 ask rule of `run.md` (*Ask the owner*) names what still needs the owner.
+
+Keep a fault fix small, so product tasks keep moving. Fix inline only what blocks a run, with the smallest
+change that unblocks it. File any other hardening as a work issue (*Work requests*), and autopilot runs it like
+any task. When an inline fix takes longer than 1 hour, tell the owner once what it is and why it blocks.
+
+A question about autopilot itself not working ("why is ABC-123 stuck?", "why is nothing running?", "why did it
+stop?") is a fault report, not a question. Find the cause, fix it and start what can run (*Run health*, *Resume a
+blocked run*), then answer with what you changed. Never answer it with an explanation alone.
+
+A harness mode that blocks the next action (a read-only plan mode, a denied permission) is the
+owner's to change. In the first reply that hits it, ask the owner once for the exact switch.
+Answer no later wake line with the same refusal until the owner makes the change.
 
 Keep a repair worker's objective and report obligation when adding context or preferences.
 An acknowledgement does not finish the repair. Integrate all concurrent source edits before

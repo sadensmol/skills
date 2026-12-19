@@ -158,6 +158,8 @@ timer or a cron job that wakes you with a prompt. Plan mode is a launch setting 
 `agy usage` shows the plan quota. `statusline.py` renders task mode, model, context %, effort,
 5-hour and weekly quota limits with reset times, and remote device stats on Linux or over SSH
 (`AGY_STATUSLINE_DEVICE=1|0` forces them on or off).
+The `run_command` sandbox blocks the agterm socket and outbound network such as `ssh`. Run
+`agtermctl`, `ssh` and the scripts that call them with `BypassSandbox: true` on the first try.
 
 ## Not here at all
 

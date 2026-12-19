@@ -2504,6 +2504,28 @@ func (s *ResourceTestSuite) TestARunEntersQABesideConfirmedRuntimeWhenTheMemoryC
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 }
 
+// fails when the restarted session of a run that the lane resumed beside an owner's test counts twice: once in the
+// available memory and once in its full QA figure, so its admission is refused and the run is parked again.
+func (s *ResourceTestSuite) TestAResumedRunBesideAnOwnersTestIsAdmittedOnceItsSessionStartsAgain() {
+	const sessionMB, availableMB = 400, 2400
+	s.projects.set(widgetsRepo, domain.MemoryQA, 1024)
+	s.ownerTest()
+	s.confirmOwnerReady()
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, oldRunKey, "qa", s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPause(s.Ctx, oldRunKey, domain.PauseTest, nil, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPauseHit(s.Ctx, oldRunKey, s.Clock.Now()))
+	s.tick(domain.Resources{MemTotal: 10 * gib, MemAvailable: availableMB << 20, Load1: 1, CPUs: 4})
+	s.Require().Equal([]string{"ACM-1: autopilot resumed ACM-1: continue the run"}, s.waker.lines)
+
+	s.device.memory[101], s.device.memory[102] = sessionMB/2<<20, sessionMB/2<<20
+	s.tick(domain.Resources{MemTotal: 10 * gib, MemAvailable: (availableMB - sessionMB) << 20, Load1: 1, CPUs: 4})
+	resp := s.enterQA(oldRunKey)
+
+	s.Equal(socket.CodeOK, resp.Code, resp.Error)
+	s.Equal(domain.PauseNone, s.pauses()[oldRunKey])
+	s.NotContains(s.closer.closed, "sess-ACM-1")
+}
+
 func (s *ResourceTestSuite) TestTheEndOfATestGivesTheMemoryBack() {
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	gate := s.runningGate(oldRunKey)

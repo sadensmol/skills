@@ -44,8 +44,8 @@ type ControlQueueData struct {
 	ClaudeTokens func(session string) (int, error)
 	// AntigravityTokens reads the context size of an agy conversation; nil leaves an agy control room as it is.
 	AntigravityTokens func(conversation string) (int, error)
-	// QuotaReady checks whether Antigravity quota has reset before typing into a 429-stopped control room.
-	QuotaReady func(ctx context.Context, model string) (bool, error)
+	// QuotaReady checks whether the quota limit of a stopped control room has reset before a wake line is typed.
+	QuotaReady QuotaReady
 	// Tick is the pause between two looks for lines that wait with no waiter.
 	Tick time.Duration
 	Now  func() time.Time

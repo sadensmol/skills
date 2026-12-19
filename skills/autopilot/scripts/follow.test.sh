@@ -282,7 +282,7 @@ else
   fail "failed attach logging" "log=[$(cat "$work/state/follow.log")] attaches=[$(cat "$work/state/attaches.log")]"
 fi
 
-# --- Test 5: fails when follow.sh attaches into a folded workspace on target window or checks collapsed on wrong window ---
+# --- Test 5: fails when a folded workspace on the target window blocks attaches (the owner wants every box session shown) ---
 reset_state
 write_two_windows true false true
 write_box_tree
@@ -290,10 +290,10 @@ cat > "$work/ws/.workspace/autopilot/remote-session.json" <<'JSON'
 {"box_alias":"box","box_session_id":"box-main","after":"caller","window_id":"win-main"}
 JSON
 AUTOPILOT_FOLLOW_POLL=0 AUTOPILOT_FOLLOW_TICKS=2 run_follow "$work/ws" > "$work/state/follow.log" 2>&1
-if [ "$(wc -l < "$work/state/attaches.log" | tr -d ' ')" = 0 ]; then
-  pass "folded workspace on target window blocks attaches"
+if grep -qx 'win-main|ws-ex|box-run1|loc-box-run1' "$work/state/attaches.log"; then
+  pass "folded workspace on target window still attaches every live box session"
 else
-  fail "folded target workspace guard" "attaches=[$(cat "$work/state/attaches.log")]"
+  fail "folded target workspace must not block attaches" "attaches=[$(cat "$work/state/attaches.log")]"
 fi
 
 reset_state
@@ -391,6 +391,10 @@ exit 0
 SH
 chmod +x "$work/bin/nohup"
 bash "$here/reattach.sh" > "$work/state/reattach.log" 2>&1
+for _ in $(seq 50); do
+  grep -q "follow.sh $work/ws" "$work/state/reattach-nohup.log" 2>/dev/null && break
+  sleep 0.1
+done
 rm -f "$work/bin/nohup"
 stale_alive2=0
 kill -0 "$stale_pid2" 2>/dev/null && stale_alive2=1

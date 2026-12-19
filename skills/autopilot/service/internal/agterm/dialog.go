@@ -128,6 +128,65 @@ func AntigravityQuotaExhausted(screen string) bool {
 	return slices.ContainsFunc(agyQuotaMarkers, func(m string) bool { return strings.Contains(last, m) })
 }
 
+// QuotaLimit is the provider limit that the last turn of an idle session stopped on.
+type QuotaLimit string
+
+const (
+	QuotaAntigravity QuotaLimit = "antigravity"
+	// QuotaOpenAIUsage is the usage limit of a ChatGPT plan, which the ChatGPT usage API knows the reset of.
+	QuotaOpenAIUsage QuotaLimit = "openai-usage"
+	// QuotaGoogleMonthly is the monthly allowance of a Google AI plan in third-party apps.
+	QuotaGoogleMonthly QuotaLimit = "google-monthly"
+)
+
+const openCodeOpenAIUsageMarker = "usage limit has been reached"
+
+var openCodeGoogleMonthlyMarker = regexp.MustCompile(`monthly [\p{L}\p{N} ]*allowance`)
+
+// QuotaExhausted reports the quota limit that the last turn of an idle agy or OpenCode screen stopped on.
+func QuotaExhausted(screen string) (QuotaLimit, bool) {
+	if AntigravityQuotaExhausted(screen) {
+		return QuotaAntigravity, true
+	}
+	if !strings.Contains(screen, openCodeFoot) || !Idle(screen) {
+		return "", false
+	}
+	// the error of a long message wraps over several rows
+	last := strings.Join(strings.Fields(strings.ToLower(openCodeLastTurn(screen))), " ")
+	switch {
+	case strings.Contains(last, openCodeOpenAIUsageMarker):
+		return QuotaOpenAIUsage, true
+	case openCodeGoogleMonthlyMarker.MatchString(last):
+		return QuotaGoogleMonthly, true
+	}
+	return "", false
+}
+
+// openCodeLastTurn returns the rows between the last message of the person and the input box of an OpenCode screen;
+// both are rows framed by the bar at the left edge.
+func openCodeLastTurn(screen string) string {
+	lines := strings.Split(screen, "\n")
+	framed := func(line string) bool {
+		at := strings.Index(line, openCodeBar)
+		return at >= 0 && strings.TrimSpace(line[:at]) == "" && at <= openCodeBarIndent
+	}
+	end := len(lines) - 1
+	for end >= 0 && !strings.HasPrefix(strings.TrimSpace(lines[end]), openCodeFoot) {
+		end--
+	}
+	for end > 0 && framed(lines[end-1]) {
+		end--
+	}
+	start := end
+	for start > 0 && !framed(lines[start-1]) {
+		start--
+	}
+	if start >= end {
+		return ""
+	}
+	return strings.Join(lines[start:end], "\n")
+}
+
 // AntigravityScreen reports whether the screen is agy's.
 func AntigravityScreen(screen string) bool {
 	_, _, ok := agyFoot(screen)
@@ -157,6 +216,9 @@ const (
 	inputRule    = "─"
 	openCodeBar  = "┃"
 	openCodeFoot = "╹▀"
+	// openCodeBarIndent is the widest indent of the bar that frames a message or the input box; a popup or a toast
+	// draws the same bar further right.
+	openCodeBarIndent = 4
 )
 
 var blockedInputMarkers = []string{"esc to interrupt", "esc interrupt", "esc to cancel", "enter to confirm"}

@@ -32,7 +32,7 @@ type IRunInboxSessions interface {
 type RunInboxData struct {
 	Runs       IRunInboxRuns
 	Sessions   IRunInboxSessions
-	QuotaReady func(ctx context.Context, model string) (bool, error)
+	QuotaReady QuotaReady
 	// Tick is the pause between two looks for lines that wait with no waiter.
 	Tick time.Duration
 	Now  func() time.Time

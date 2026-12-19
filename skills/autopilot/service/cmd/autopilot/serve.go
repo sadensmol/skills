@@ -129,9 +129,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	linearClient := linear.NewClient(linear.DefaultEndpoint, settings.LinearAPIKey, nil)
 	agtermClient := agterm.New("agtermctl", agtermSocket)
 	var quotaGate atomic.Pointer[usecase.QuotaWatch]
-	quotaReady := func(ctx context.Context, model string) (bool, error) {
+	quotaReady := func(ctx context.Context, stop usecase.QuotaStop) (bool, error) {
 		if w := quotaGate.Load(); w != nil {
-			return w.Ready(ctx, model)
+			return w.Ready(ctx, stop)
 		}
 		return true, nil
 	}
@@ -255,6 +255,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	steps := socket.NewSteps()
 	quotaWatch := usecase.NewQuotaWatch(usecase.QuotaWatchData{
 		AgtermWorkspace: registry.AgtermWorkspace,
+		Location:        registry.Timezone,
 		Runs:            repository.NewRun(db),
 		Steps:           steps,
 		Sessions:        agtermClient,
@@ -262,6 +263,18 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Waker:           starter,
 		Usage: func(ctx context.Context) (antigravity.Quota, error) {
 			return antigravity.Usage(ctx, "")
+		},
+		OpenAIReset: func(ctx context.Context) (time.Time, error) {
+			dbPath, err := openCodeDBPath()
+			if err != nil {
+				return time.Time{}, err
+			}
+			return opencode.OpenAIUsage{DB: dbPath, Endpoint: opencode.ChatGPTUsageURL, Client: http.DefaultClient}.Reset(ctx)
+		},
+		// a direct message reaches the owner when the control room is on the used-up provider
+		Alert: func(ctx context.Context, text string) error {
+			_, err := poster.Post(ctx, settings.Owner.SlackUserID, text)
+			return err
 		},
 		Tick:  quotaTick,
 		Now:   timeNow,

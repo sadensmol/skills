@@ -151,6 +151,8 @@ payload 'git commit -m x' | H pre-tool > "$T/h"
 [ "$(jget "$T/h" "d.get('decision')")" = deny ] && ok "a commit with a staged finding is denied" || bad "commit deny" "$(cat "$T/h")"
 (cd "$G" && git reset -q && printf 'clean\n' > ok.txt && git add ok.txt)
 [ "$(payload 'git commit -m x' | H pre-tool)" = "{}" ] && ok "a clean commit is allowed" || bad "clean commit"
+payload 'opencode debug config' | H pre-tool > "$T/h"
+[ "$(jget "$T/h" "d.get('decision')")" = deny ] && ok "a secret-bearing config dump is denied" || bad "config dump deny" "$(cat "$T/h")"
 
 # 10. AGY_SESSION_FILE keeps the main conversation id, never a subagent's
 SF="$T/sess/agy.session"

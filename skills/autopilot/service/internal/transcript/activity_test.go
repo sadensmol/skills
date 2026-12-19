@@ -71,7 +71,7 @@ func TestActivity_OpenCodeRestoredWorkersRequireNativeRunLineage(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			t.Parallel()
 			db, activity := activityStore(t)
-			base := t.TempDir()
+			base := physicalTempDir(t)
 			for _, session := range []tests.OpenCodeV2Session{
 				{ID: "original", Directory: base, Agent: "main", Created: 1},
 				{ID: "worker", Parent: "original", Directory: base, Agent: "autopilot-builder", Created: 2},

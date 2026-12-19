@@ -390,7 +390,7 @@ func (s *GateTestSuite) TestNativeCompletedGateReturnsToPlanningForTheNextRepo()
 	mux := socket.NewMux()
 	mux.Register(socket.VerbStatus, socket.PlanningStatus(watch, socket.PauseGuard(s.runs, guard, s.Clock.Now,
 		socket.QALane(watch, steps, s.runs, guard, s.Clock.Now, socket.NewStatusHandler(status)))))
-	path := filepath.Join(s.root, "planning.sock")
+	path := s.shortSocketPath("planning.sock")
 	server, err := socket.NewServer(path, mux)
 	s.Require().NoError(err)
 	ctx, cancel := context.WithCancel(s.Ctx)
@@ -797,7 +797,7 @@ func (s *GateTestSuite) TestMixedManualScopeCorrectionNativePreviewPreservesProo
 	proofRuns := len(s.stub.TestOuts())
 	mux := socket.NewMux()
 	mux.Register(socket.VerbManualPolicyRefresh, socket.NewManualPolicyHandler(s.uc))
-	path := filepath.Join(s.root, "scope-policy.sock")
+	path := s.shortSocketPath("scope-policy.sock")
 	server, err := socket.NewServer(path, mux)
 	s.Require().NoError(err)
 	ctx, cancel := context.WithCancel(s.Ctx)
@@ -861,7 +861,7 @@ func (s *GateTestSuite) scopeCorrectionSetup(includePending bool) (string, domai
 func (s *GateTestSuite) scopeNativeClient() (func(string, ...string) (int, string, string), func()) {
 	mux := socket.NewMux()
 	mux.Register(socket.VerbManualPolicyRefresh, socket.NewManualPolicyHandler(s.uc))
-	path := filepath.Join(s.root, "scope-native.sock")
+	path := s.shortSocketPath("scope-native.sock")
 	server, err := socket.NewServer(path, mux)
 	s.Require().NoError(err)
 	ctx, cancel := context.WithCancel(s.Ctx)
@@ -1463,7 +1463,7 @@ func (s *GateTestSuite) TestNativePRRevalidatesExistingGateWithItsTestProfile() 
 				mux.Register(socket.VerbPR, socket.NewPRHandler(open))
 				mux.Register(socket.VerbRed, socket.NewRedHandler(s.uc))
 				mux.Register(socket.VerbGate, socket.NewGateHandler(s.uc))
-				path := filepath.Join(s.root, "publication.sock")
+				path := s.shortSocketPath("publication.sock")
 				server, err := socket.NewServer(path, mux)
 				s.Require().NoError(err)
 				ctx, cancel := context.WithTimeout(s.Ctx, 20*time.Second)
@@ -2041,6 +2041,18 @@ func (s *GateTestSuite) proofScenario(name string, run func(*GateTestSuite)) {
 	})
 }
 
+func (s *GateTestSuite) shortSocketPath(name string) string {
+	dir, err := os.MkdirTemp("/tmp", "ap-gate-")
+	s.Require().NoError(err)
+	t := s.T()
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Errorf("cannot remove the socket folder: %v", err)
+		}
+	})
+	return filepath.Join(dir, name)
+}
+
 func (s *GateTestSuite) proofScenarioParallel(name string, run func(*GateTestSuite)) {
 	s.T().Run(name, func(t *testing.T) {
 		if os.Getenv("GOFLAGS") == "" && os.Getenv("PYTEST_ADDOPTS") == "" && os.Getenv("NODE_OPTIONS") == "" {
@@ -2412,7 +2424,7 @@ func (s *GateTestSuite) TestPythonStabilityGateThroughBothHarnessCLIs() {
 	})
 	mux := socket.NewMux()
 	mux.Register(socket.VerbGate, socket.NewGateHandler(s.uc))
-	path := filepath.Join(s.root, "stability.sock")
+	path := s.shortSocketPath("stability.sock")
 	server, err := socket.NewServer(path, mux)
 	s.Require().NoError(err)
 	ctx, cancel := context.WithCancel(s.Ctx)
@@ -4566,7 +4578,7 @@ exec %q "$@"
 			mux.Register(socket.VerbRed, socket.QALane(watch, steps, observedRuns, guard, s.Clock.Now, socket.NewRedHandler(s.uc)))
 			mux.Register(socket.VerbStatus, socket.QALane(watch, steps, observedRuns, guard, s.Clock.Now,
 				func(context.Context, socket.Request) socket.Response { return socket.Response{} }))
-			path := filepath.Join(s.root, "proof.sock")
+			path := s.shortSocketPath("proof.sock")
 			server, err := socket.NewServer(path, mux)
 			s.Require().NoError(err)
 			ctx, cancel := context.WithTimeout(s.Ctx, 20*time.Second)

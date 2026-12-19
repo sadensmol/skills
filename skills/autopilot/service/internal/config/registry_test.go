@@ -96,6 +96,8 @@ func registryCases() map[string]registryCase {
 		"text auto merge":           {project: func(p map[string]any) { p["auto_merge"] = "yes" }, wantErr: "key auto_merge must be true or false", wantFile: "blog.json"},
 		"text workspace auto merge": {settings: func(s map[string]any) { s["auto_merge"] = "yes" }, wantErr: "key auto_merge must be true or false", wantFile: "settings.json"},
 		"mixed-case products":       {settings: func(s map[string]any) { s["Products"] = []any{} }},
+		"owner timezone":            {settings: func(s map[string]any) { s["timezone"] = "Europe/Berlin" }},
+		"unknown timezone":          {settings: func(s map[string]any) { s["timezone"] = "Mars/Olympus" }, wantErr: "key timezone", wantFile: "settings.json"},
 		"manual deploy":             {project: func(p map[string]any) { repoOf(p)["deploy"] = map[string]any{"manual": "run make release"} }},
 		"check deploy with timeout": {project: func(p map[string]any) {
 			repoOf(p)["deploy"] = map[string]any{"check": "true", "timeout_minutes": 15}
@@ -200,6 +202,26 @@ func TestLoadRegistry(t *testing.T) {
 				t.Fatalf("error leaks a value: %v", err)
 			}
 		})
+	}
+}
+
+// fails when the owner's timezone is not read from settings.json, or a missing key is not UTC.
+func TestLoadRegistry_OwnerTimezone(t *testing.T) {
+	for zone, want := range map[string]string{"Europe/Berlin": "Europe/Berlin", "": "UTC"} {
+		tc := registryCase{settings: func(s map[string]any) {
+			if zone != "" {
+				s["timezone"] = zone
+			}
+		}}
+
+		reg, err := config.LoadRegistry(tc.write(t))
+
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if reg.Timezone.String() != want {
+			t.Fatalf("timezone %q: got %s, want %s", zone, reg.Timezone, want)
+		}
 	}
 }
 

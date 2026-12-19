@@ -51,6 +51,9 @@ type Registry struct {
 	AutoMerge bool
 	AutoFix   bool
 	AutoTest  bool
+	// Timezone is the owner's timezone, the IANA name of the key timezone; UTC when the key is missing. Every time
+	// the service writes to the owner is in it.
+	Timezone *time.Location
 }
 
 // Project is one project autopilot serves: its Slack channel, its Linear team and its repos.
@@ -274,6 +277,14 @@ func registryOf(o jsonObject) (Registry, error) {
 	}
 	if r.Linear.Team, err = lin.str("team"); err != nil {
 		return Registry{}, err
+	}
+	r.Timezone = time.UTC
+	if zone, err := o.str("timezone"); err != nil {
+		return Registry{}, err
+	} else if zone != "" {
+		if r.Timezone, err = time.LoadLocation(zone); err != nil {
+			return Registry{}, fmt.Errorf("key timezone of %s is not an IANA timezone name: %q", o.path, zone)
+		}
 	}
 	if r.AutoMerge, err = o.boolean(autoMergeKey, false); err != nil {
 		return Registry{}, err

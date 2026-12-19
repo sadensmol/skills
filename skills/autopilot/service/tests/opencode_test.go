@@ -53,6 +53,47 @@ func TestOpenCodeScreen_RecordedStates(t *testing.T) {
 	}
 }
 
+const (
+	openCodeOpenAIUsageError    = "     Error: The usage limit has been reached"
+	openCodeGoogleMonthlyError  = "     Error: You've reached your monthly Google AI\n     Ultra allowance in third-party apps. Switch to a Gemini API key or wait for it to reset."
+	openCodeRecordedReply       = "     + 1 thought"
+	openCodeRecordedUserMessage = "  ┃\n  ┃  Reply with"
+)
+
+// fails when an idle OpenCode session stopped on a plan limit is not told apart, or an older or drafted-over error is.
+func TestQuotaExhausted_OpenCodeScreens(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		screen string
+		file   string
+		limit  agterm.QuotaLimit
+	}{
+		"openai usage limit in the last turn":    {file: "idle.txt", screen: openCodeOpenAIUsageError, limit: agterm.QuotaOpenAIUsage},
+		"google monthly allowance in last turn":  {file: "idle.txt", screen: openCodeGoogleMonthlyError, limit: agterm.QuotaGoogleMonthly},
+		"limit error under a draft":              {file: "draft.txt", screen: openCodeOpenAIUsageError},
+		"turn with no error":                     {file: "idle.txt", screen: openCodeRecordedReply},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			screen := strings.Replace(recordedScreen(t, c.file), openCodeRecordedReply, c.screen, 1)
+
+			limit, exhausted := agterm.QuotaExhausted(screen)
+
+			assert.Equal(t, c.limit, limit)
+			assert.Equal(t, c.limit != "", exhausted)
+		})
+	}
+	t.Run("limit error of an earlier turn", func(t *testing.T) {
+		t.Parallel()
+		screen := strings.Replace(recordedScreen(t, "idle.txt"), openCodeRecordedUserMessage,
+			fmt.Sprintf("%s\n\n%s", openCodeOpenAIUsageError, openCodeRecordedUserMessage), 1)
+
+		_, exhausted := agterm.QuotaExhausted(screen)
+
+		assert.False(t, exhausted)
+	})
+}
+
 var openCodeDeviceScreen = fmt.Sprintf("%s%s    ctrl+p commands", `  ┃  compatible; do not stop the owner's test.; continue the run
   ┃
 

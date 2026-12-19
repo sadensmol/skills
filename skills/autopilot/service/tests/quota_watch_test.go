@@ -2,7 +2,9 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -116,7 +118,7 @@ func TestQuotaGate_ExhaustedQuotaSuppressesPrematureWakeTyping(t *testing.T) {
 	now := time.Now().UTC()
 	ready := false
 	checks := 0
-	gate := func(context.Context, string) (bool, error) {
+	gate := func(context.Context, usecase.QuotaStop) (bool, error) {
 		checks++
 		return ready, nil
 	}
@@ -274,7 +276,7 @@ func TestQuotaWatch_WaitsForResetAndWakesControlAndActiveRuns(t *testing.T) {
 	now = resetAt.Add(5 * time.Second)
 	require.NoError(t, watch.Tick(t.Context()))
 	require.Equal(t, 1, usageCalls, "cached until ResetAt + 10s")
-	ready, err := watch.Ready(t.Context(), "gemini-4-neon-high")
+	ready, err := watch.Ready(t.Context(), usecase.QuotaStop{SessionID: "sess-1", Limit: agterm.QuotaAntigravity, Model: "gemini-4-neon-high"})
 	require.NoError(t, err)
 	require.False(t, ready)
 	require.Equal(t, 1, usageCalls)
@@ -369,4 +371,135 @@ func TestQuotaWatch_ZeroResetTimeRechecksEveryMinute(t *testing.T) {
 	cancel()
 	require.NoError(t, err)
 	require.Contains(t, line, "autopilot quota reset:")
+}
+
+func openCodeStopScreen(t *testing.T, lastTurn string) string {
+	t.Helper()
+	return strings.Replace(recordedScreen(t, "idle.txt"), openCodeRecordedReply, lastTurn, 1)
+}
+
+func openCodeStoppedRun(t *testing.T, watch *usecase.QuotaWatch, screen string, now *time.Time) (*usecase.RunInbox, *runRoom) {
+	t.Helper()
+	run := domain.Run{IssueKey: inboxRunKey, SessionID: "sess-5", WorktreeBase: t.TempDir(), Phase: "implementing", Harness: domain.HarnessOpenCode}
+	room := &runRoom{harness: domain.HarnessOpenCode, screen: screen}
+	inbox := usecase.NewRunInbox(usecase.RunInboxData{
+		Runs:       inboxRuns{run: run},
+		Sessions:   room,
+		QuotaReady: watch.Ready,
+		Tick:       time.Second,
+		Now:        func() time.Time { return *now },
+	})
+	require.NoError(t, inbox.Put(run, "pending run line"))
+	return inbox, room
+}
+
+// fails when a wake line reaches an OpenCode session stopped on the OpenAI usage limit before its estimated reset.
+func TestQuotaWatch_OpenCodeUsageLimitHoldsWakeUntilEstimatedReset(t *testing.T) {
+	now := time.Date(2031, 3, 18, 9, 0, 0, 0, time.UTC)
+	resetAt := now.Add(3 * time.Hour)
+	resetReads := 0
+	watch := usecase.NewQuotaWatch(usecase.QuotaWatchData{
+		OpenAIReset: func(context.Context) (time.Time, error) {
+			resetReads++
+			return resetAt, nil
+		},
+		Now: func() time.Time { return now },
+	})
+	inbox, room := openCodeStoppedRun(t, watch, openCodeStopScreen(t, openCodeOpenAIUsageError), &now)
+
+	for _, at := range []time.Time{now.Add(2 * time.Minute), resetAt.Add(-time.Minute)} {
+		now = at
+		inbox.Pump(t.Context())
+	}
+	require.Empty(t, room.lines())
+
+	now = resetAt.Add(time.Minute)
+	inbox.Pump(t.Context())
+	inbox.Pump(t.Context())
+	require.Len(t, room.lines(), 1)
+	require.Equal(t, 1, resetReads)
+}
+
+// fails when an unreadable OpenAI reset does not hold the wake line for one hour.
+func TestQuotaWatch_OpenCodeUnreadableResetHoldsOneHour(t *testing.T) {
+	now := time.Date(2031, 3, 18, 9, 0, 0, 0, time.UTC)
+	watch := usecase.NewQuotaWatch(usecase.QuotaWatchData{
+		OpenAIReset: func(context.Context) (time.Time, error) { return time.Time{}, errors.New("no ChatGPT sign-in") },
+		Now:         func() time.Time { return now },
+	})
+	inbox, room := openCodeStoppedRun(t, watch, openCodeStopScreen(t, openCodeOpenAIUsageError), &now)
+	now = now.Add(2 * time.Minute)
+	stoppedAt := now
+
+	inbox.Pump(t.Context())
+	now = stoppedAt.Add(59 * time.Minute)
+	inbox.Pump(t.Context())
+	require.Empty(t, room.lines())
+
+	now = stoppedAt.Add(61 * time.Minute)
+	inbox.Pump(t.Context())
+	require.Len(t, room.lines(), 1)
+}
+
+// fails when the monthly allowance alert does not give the reset in the owner's timezone.
+func TestQuotaWatch_MonthlyAlertTimeIsInTheOwnersTimezone(t *testing.T) {
+	now := time.Date(2031, 3, 18, 9, 0, 0, 0, time.UTC)
+	berlin, err := time.LoadLocation("Europe/Berlin")
+	require.NoError(t, err)
+	var alerts []string
+	watch := usecase.NewQuotaWatch(usecase.QuotaWatchData{
+		Alert:    func(_ context.Context, text string) error { alerts = append(alerts, text); return nil },
+		Location: berlin,
+		Now:      func() time.Time { return now },
+	})
+	inbox, _ := openCodeStoppedRun(t, watch, openCodeStopScreen(t, openCodeGoogleMonthlyError), &now)
+
+	inbox.Pump(t.Context())
+
+	require.Len(t, alerts, 1)
+	require.Contains(t, alerts[0], "2031-04-01 02:00 CEST")
+}
+
+// fails when the monthly Google allowance does not hold the control room and runs until the next month, or alerts
+// the owner more than once.
+func TestQuotaWatch_OpenCodeMonthlyAllowanceHoldsUntilNextMonthAndAlertsOnce(t *testing.T) {
+	now := time.Date(2031, 3, 18, 9, 0, 0, 0, time.UTC)
+	var alerts []string
+	watch := usecase.NewQuotaWatch(usecase.QuotaWatchData{
+		Alert: func(_ context.Context, text string) error {
+			alerts = append(alerts, text)
+			return nil
+		},
+		Now: func() time.Time { return now },
+	})
+	stopped := openCodeStopScreen(t, openCodeGoogleMonthlyError)
+	ctrlRoom := &queuedRoom{status: "completed", screen: stopped}
+	queue := usecase.NewControlQueue(usecase.ControlQueueData{
+		AgtermWorkspace: "acme",
+		Sessions:        ctrlRoom,
+		Projects:        priorities{"blog": domain.ProjectNormal},
+		QuotaReady:      watch.Ready,
+		Tick:            time.Second,
+		Now:             func() time.Time { return now },
+	})
+	require.NoError(t, queue.Send(t.Context(), "blog", "pending request"))
+	inbox, room := openCodeStoppedRun(t, watch, stopped, &now)
+
+	for _, at := range []time.Time{now.Add(2 * time.Minute), time.Date(2031, 3, 31, 23, 59, 0, 0, time.UTC)} {
+		now = at
+		queue.Pump(t.Context())
+		inbox.Pump(t.Context())
+	}
+	require.Empty(t, ctrlRoom.lines())
+	require.Empty(t, room.lines())
+	require.Len(t, alerts, 1)
+	require.Contains(t, alerts[0], "Google AI")
+	require.Contains(t, alerts[0], "2031-04-01 00:00 UTC")
+
+	now = time.Date(2031, 4, 1, 0, 1, 0, 0, time.UTC)
+	queue.Pump(t.Context())
+	inbox.Pump(t.Context())
+	require.Len(t, ctrlRoom.lines(), 1)
+	require.Len(t, room.lines(), 1)
+	require.Len(t, alerts, 1)
 }

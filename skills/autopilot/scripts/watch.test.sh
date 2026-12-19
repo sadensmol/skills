@@ -41,6 +41,24 @@ looks 1; eq "$(count 'kill -KILL 999')" 1 "a service that hangs is ended for its
 reset; process="some other program"; echo 42 > "$s/supervise.pid"; looks 3
 eq "$(count systemd-run)" 1 "a reused pid is not the supervisor"
 
+# a restart builds an old binary first, and never starts it when the build fails
+src="$t/src"; mkdir -p "$src/bin"; printf '#!/bin/sh\necho "$version"\n' > "$src/bin/autopilot"; chmod +x "$src/bin/autopilot"
+printf 'service:\n  source_dir: "%s"\n' "$src" > "$s/config.yaml"
+export version=abc1234; changed="" build=0
+git() { case "$*" in *rev-parse*) echo abc1234 ;; *status*) [ -z "$changed" ] || echo "$changed" ;; esac; }
+make() { echo "make $*" >> "$calls"; return "$build"; }
+reset; process=""; looks 3
+eq "$(count make) $(count systemd-run)" "0 1" "a current binary starts with no build"
+version=0ld0000; reset; looks 3
+eq "$(count "make -C $src build") $(count systemd-run)" "1 1" "an old binary is built before the supervisor starts"
+version=abc1234 changed=" M x.go"; reset; looks 3
+eq "$(count make)" 1 "a changed source is built"
+changed="" version=0ld0000 build=1; reset; looks 3
+eq "$(count make) $(count systemd-run)" "1 0" "a failed build starts no old binary"
+build=0; reset; echo 42 > "$s/supervise.pid"; process="autopilot supervise --settings x"; looks 10
+eq "$(count make) $(count 'kill -KILL 999')" "1 1" "a hung service is ended after the binary is built"
+touch "$s/config.yaml"; : > "$s/config.yaml"; version=abc1234; unset -f git make
+
 # Antigravity: the control room starts as scripts/box-session.sh starts it, and resumes the recorded conversation
 # only while agy stores it
 echo antigravity > "$s/harness"; ping=0; HOME="$t/home"

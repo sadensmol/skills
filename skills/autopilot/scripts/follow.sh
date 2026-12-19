@@ -4,9 +4,8 @@
 #   settings.json `agterm_workspace`) that no Mac row in the target window shows is attached: a top-level one in
 #   that workspace on this Mac, a companion under the row of its parent. A Mac row whose box session ended or is
 #   gone from the box is closed; the box session itself is never touched. The selected session of the target window
-#   stays selected. While the workspace is folded in the target window nothing is attached or closed, and a folded
-#   row gets no new companion until it unfolds, because an attach selects its row and the sidebar unfolds to show
-#   it. remote.sh and reattach.sh start it; a lock keeps one follower per workspace (`--stop` stops an existing one
+#   stays selected. A folded workspace or row does not stop an attach: the sidebar unfolds to show the new row.
+#   remote.sh and reattach.sh start it; a lock keeps one follower per workspace (`--stop` stops an existing one
 #   cleanly). It stops when agterm stops answering.
 #   The Mac row of `auto main` (remote-session.json `box_session_id`) owns the follower. When the owner closes that
 #   row across every open window while agterm runs, the follower closes every other row of the box workspace here,
@@ -222,21 +221,13 @@ while :; do
     [ "$max_ticks" -le 0 ] || [ "$ticks" -lt "$max_ticks" ] || exit 0
     pause_for "$poll_sec"; continue
   fi
-  # zmx attach selects the new row, and the sidebar unfolds to show it: a folded workspace gets no attach and no
-  # close, and a folded row gets no new companion, until the owner unfolds it
-  if [ "$(jq -r --arg n "$ws" '[.result.tree.workspaces[]? | select(.name == $n) | .collapsed // false] | first // false' <<<"$mac")" = true ]; then
-    ticks=$((ticks + 1))
-    [ "$max_ticks" -le 0 ] || [ "$ticks" -lt "$max_ticks" ] || exit 0
-    pause_for "$poll_sec"; continue
-  fi
+  # every live box session is attached, also into a folded workspace or under a folded row: zmx attach selects
+  # the new row and the sidebar unfolds to show it, which the owner wants (all box sessions shown on the Mac)
   wid="$(jq -r --arg n "$ws" '[.result.tree.workspaces[]? | select(.name == $n) | .id] | first // empty' <<<"$mac")"
-  folded="$(jq -r --arg h "$alias" '.. | objects | select(.remoteSessionID? != null and (.remoteHost // $h) == $h
-    and (.collapsed // false)) | .remoteSessionID' <<<"$mac")"
   changed=0
   while read -r rid parent; do
     [ -n "$rid" ] || continue
     has_shown "$rid" "$shown" && continue
-    [ "$parent" != - ] && grep -qxF "$parent" <<<"$folded" && continue
     [ "$parent" != - ] && ! has_shown "$parent" "$shown" && continue
     ws_args=()
     [ "$parent" = - ] && [ -n "$wid" ] && ws_args=(--workspace "$wid")

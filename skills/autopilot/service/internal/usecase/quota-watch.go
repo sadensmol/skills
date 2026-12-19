@@ -22,6 +22,9 @@ const (
 	quotaResetGrace      = 10 * time.Second
 	quotaFallbackRecheck = time.Minute
 	quotaWakeCooldown    = 5 * time.Minute
+	// quotaUnknownResetHold holds the wake lines of a session whose limit has no readable reset time.
+	quotaUnknownResetHold = time.Hour
+	quotaMonthlyAlert     = "autopilot: the monthly Google AI plan allowance of OpenCode is used up. Runs and the control room on it are held until its estimated reset at %s."
 	quotaControlWakeLine = "autopilot quota reset: resume interrupted work, continue any interrupted subagents by their existing IDs, and audit all active runs"
 	quotaRunWakeLine     = "autopilot quota reset %s: continue the run; continue any interrupted subagent by its existing ID and check pending work"
 )
@@ -45,6 +48,12 @@ type QuotaWatchData struct {
 	Control         IControlRoom
 	Waker           IRunWaker
 	Usage           func(ctx context.Context) (antigravity.Quota, error)
+	// OpenAIReset estimates when the used-up OpenAI plan usage limit resets.
+	OpenAIReset func(ctx context.Context) (time.Time, error)
+	// Alert tells the owner on a channel that reaches them even when the control room is on the used-up provider.
+	Alert func(ctx context.Context, text string) error
+	// Location is the owner's timezone, for the times in an alert; UTC when nil.
+	Location *time.Location
 	Tick            time.Duration
 	Now             func() time.Time
 	Sleep           func(context.Context, time.Duration) error
@@ -63,12 +72,17 @@ type quotaTarget struct {
 }
 
 // QuotaWatch detects Antigravity sessions stopped on 429 quota exhaustion and wakes them once `agy usage --json`
-// reports remaining quota again.
+// reports remaining quota again. It also holds the wake lines of OpenCode sessions stopped on a plan limit until the
+// estimated reset of that limit.
 type QuotaWatch struct {
 	d         QuotaWatchData
 	mu        sync.Mutex
 	seen      map[string]quotaEntry
 	nextCheck map[string]time.Time
+	// holds is the estimated reset of the OpenCode limit each stopped session waits for.
+	holds map[string]time.Time
+	// alerted is the estimated reset the owner was last told of, per limit.
+	alerted map[agterm.QuotaLimit]time.Time
 }
 
 func NewQuotaWatch(d QuotaWatchData) *QuotaWatch {
@@ -82,6 +96,8 @@ func NewQuotaWatch(d QuotaWatchData) *QuotaWatch {
 		d:         d,
 		seen:      map[string]quotaEntry{},
 		nextCheck: map[string]time.Time{},
+		holds:     map[string]time.Time{},
+		alerted:   map[agterm.QuotaLimit]time.Time{},
 	}
 }
 
@@ -96,13 +112,83 @@ func (w *QuotaWatch) Run(ctx context.Context) error {
 	}
 }
 
-// Ready reports whether quota for model's family is currently available, honoring the ResetAt+10s exhaustion cache.
-func (w *QuotaWatch) Ready(ctx context.Context, model string) (bool, error) {
-	if w.d.Usage == nil {
-		return true, nil
+// Ready reports whether the quota limit a session stopped on has reset. Antigravity quota is read from agy, honoring
+// the ResetAt+10s exhaustion cache. An OpenCode session is held until the estimated reset of its limit and is then
+// released once; a session that stops on the limit again gets a new estimate.
+func (w *QuotaWatch) Ready(ctx context.Context, stop QuotaStop) (bool, error) {
+	now := w.d.Now()
+	if stop.Limit == agterm.QuotaAntigravity {
+		if w.d.Usage == nil {
+			return true, nil
+		}
+		var fetched *antigravity.Quota
+		return w.available(ctx, antigravity.QuotaFamily(stop.Model), now, &fetched)
 	}
-	var fetched *antigravity.Quota
-	return w.available(ctx, antigravity.QuotaFamily(model), w.d.Now(), &fetched)
+	w.mu.Lock()
+	until, held := w.holds[stop.SessionID]
+	if held && !now.Before(until) {
+		delete(w.holds, stop.SessionID)
+	}
+	w.mu.Unlock()
+	if held {
+		return !now.Before(until), nil
+	}
+	until = w.estimateReset(ctx, stop.Limit, now)
+	w.mu.Lock()
+	w.holds[stop.SessionID] = until
+	w.mu.Unlock()
+	log.Info().Ctx(ctx).Msgf("session %s stopped on the %s quota limit: its wake lines wait until %s", stop.SessionID, stop.Limit, until.UTC().Format(time.RFC3339))
+	return false, nil
+}
+
+func (w *QuotaWatch) estimateReset(ctx context.Context, limit agterm.QuotaLimit, now time.Time) time.Time {
+	if limit == agterm.QuotaGoogleMonthly {
+		utc := now.UTC()
+		resetAt := time.Date(utc.Year(), utc.Month()+1, 1, 0, 0, 0, 0, time.UTC)
+		w.alertOnce(ctx, limit, fmt.Sprintf(quotaMonthlyAlert, resetAt.In(w.location()).Format("2006-01-02 15:04 MST")), resetAt)
+		return resetAt.Add(quotaResetGrace)
+	}
+	if w.d.OpenAIReset == nil {
+		return now.Add(quotaUnknownResetHold)
+	}
+	resetAt, err := w.d.OpenAIReset(ctx)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the reset of the OpenAI usage limit: holding for %s", quotaUnknownResetHold)
+		return now.Add(quotaUnknownResetHold)
+	}
+	// a reset in the past means the read is stale: the session stopped on the limit after it
+	if !resetAt.After(now) {
+		return now.Add(quotaUnknownResetHold)
+	}
+	return resetAt.Add(quotaResetGrace)
+}
+
+// location is the owner's timezone.
+func (w *QuotaWatch) location() *time.Location {
+	if w.d.Location == nil {
+		return time.UTC
+	}
+	return w.d.Location
+}
+
+// alertOnce tells the owner of a used-up limit once per estimated reset.
+func (w *QuotaWatch) alertOnce(ctx context.Context, limit agterm.QuotaLimit, text string, resetAt time.Time) {
+	if w.d.Alert == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.alerted[limit].Equal(resetAt) {
+		w.mu.Unlock()
+		return
+	}
+	w.alerted[limit] = resetAt
+	w.mu.Unlock()
+	if err := w.d.Alert(ctx, text); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot tell the owner that the %s quota limit is used up", limit)
+		w.mu.Lock()
+		delete(w.alerted, limit)
+		w.mu.Unlock()
+	}
 }
 
 func (w *QuotaWatch) Tick(ctx context.Context) error {

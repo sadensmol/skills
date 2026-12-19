@@ -8,7 +8,7 @@
 #   Mac -> box: per repo, this Mac sends the files whose content, mode or kind differ from the box's working
 #   tree (uncommitted and unpushed work included) and the paths it removed; the box takes them into its working
 #   tree only and records the result as synced, so its Stop hook does not offer them back. A repo with box
-#   edits that are not synced yet is skipped. Then the box links the Mac's git-backed skills and commands,
+#   edits that are not synced yet, or with box commits this Mac lacks, is skipped. Then the box links the Mac's git-backed skills and commands,
 #   runs this skills repo's settings installer of the box's harness, and refreshes the plugins of every directory marketplace
 #   that got files. The owner commits and pushes on this Mac.
 # --mark-synced: record the box's state as synced and apply nothing to this Mac (the owner merged a conflict by
@@ -313,6 +313,11 @@ to_box_sync() {
     read -r head cur base < <(head -n 1 "$data/box.ls")
     if [ "$cur" != "$base" ]; then
       echo "   $name: the box has edits that are not synced yet, not sent: run /autopilot remote sync-skills"
+      failed=1; continue
+    fi
+    # a box with commits this Mac lacks has newer files: sending this Mac's would put the older ones back
+    if ! git -C "$top" merge-base --is-ancestor "$head" HEAD 2>/dev/null; then
+      echo "   $name: the box has commits this Mac lacks (box HEAD ${head:0:7}), not sent: pull on this Mac, then sync again"
       failed=1; continue
     fi
     mac_tree="$(tree_of "$top")"
