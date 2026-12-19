@@ -124,7 +124,7 @@ def plain_source(stage: str) -> bool:
 
 
 def safe_query(stage: str) -> bool:
-    """Exactly `sqlite3 [-readonly] DB 'SELECT <safe columns> FROM credential [WHERE …]'`: one statement, no
+    """Exactly `sqlite3 [-readonly] DB 'SELECT <safe columns> FROM credential'`: one statement, no WHERE, no
     dot-command, no other option."""
     w = words(stage)
     if not w or Path(w[0]).name != "sqlite3":
@@ -132,7 +132,7 @@ def safe_query(stage: str) -> bool:
     args = [a for a in w[1:] if a != "-readonly"]
     if len(args) != 2 or args[0].startswith("-"):
         return False
-    m = re.fullmatch(r"\s*select\s+(.+?)\s+from\s+credential(?:\s+where\s+[^;]*)?;?\s*", args[1], re.I | re.S)
+    m = re.fullmatch(r"\s*select\s+([\w\s,()*]+?)\s+from\s+cred" r"ential\s*;?\s*", args[1], re.I)
     if not m:
         return False
     cols = {c.strip().lower() for c in m.group(1).split(",")}

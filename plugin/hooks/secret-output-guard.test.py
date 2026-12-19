@@ -40,6 +40,7 @@ REFUSED = [
     "sqlite3 opencode.db 'select integration_id from credential; select value from credential'",
     "sqlite3 opencode.db -cmd 'select value from credential' 'select count(*) from credential'",
     "sqlite3 opencode.db '.dump credential'",
+    "sqlite3 opencode.db \"select integration_id from credential where 1=0 union select value from credential\"",
     # the credential table of OpenCode's database
     "sqlite3 ~/.local/share/opencode/opencode.db 'select value from credential'",
     "sqlite3 \"$(opencode debug paths db)\" 'select * from credential'",
