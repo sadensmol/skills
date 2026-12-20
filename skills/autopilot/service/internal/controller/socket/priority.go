@@ -31,7 +31,7 @@ func NewPriorityHandler(p IPriority) HandlerFunc {
 // IProjectPriorities reads and sets the project priorities.
 type IProjectPriorities interface {
 	Priorities() []config.ProjectLevel
-	SetPriority(channel string, priority domain.ProjectPriority) error
+	SetPriority(channel string, priority domain.ProjectPriority, changes ...config.PriorityChange) error
 }
 
 // NewProjectPriorityHandler lists each project with its priority, one line each; with Key and Text it first sets
@@ -41,15 +41,37 @@ func NewProjectPriorityHandler(projects IProjectPriorities) HandlerFunc {
 		if req.Key != "" {
 			priority, err := domain.ParseProjectPriority(req.Text)
 			if err == nil {
-				err = projects.SetPriority(req.Key, priority)
+				err = projects.SetPriority(req.Key, priority, config.PriorityChange{
+					AllowDowngrade: req.AllowDowngrade, Reason: req.Reason, Session: req.Session, RequestID: req.ID,
+				})
 			}
 			if err != nil {
 				return Response{Code: CodeError, Error: fmt.Sprintf("cannot set the project priority: %v", err)}
 			}
 		}
 		var b strings.Builder
-		for _, p := range projects.Priorities() {
+		levels := projects.Priorities()
+		problem := ""
+		for _, p := range levels {
 			fmt.Fprintf(&b, "%s\t%s\n", p.Project, p.Priority)
+			if p.Problem != "" {
+				problem = "one or more project policies are invalid; retained priorities appear below"
+			}
+		}
+		for _, p := range levels {
+			if p.Source != "" {
+				fmt.Fprintf(&b, "# %s source=%s", p.Project, p.Source)
+				if p.Pending {
+					b.WriteString(" pending publication: owner-authorized commit/push required")
+				}
+				if p.Problem != "" {
+					fmt.Fprintf(&b, " error=%s", p.Problem)
+				}
+				b.WriteByte('\n')
+			}
+		}
+		if problem != "" {
+			return Response{Code: CodeError, Output: b.String(), Error: problem}
 		}
 		return Response{Output: b.String()}
 	}

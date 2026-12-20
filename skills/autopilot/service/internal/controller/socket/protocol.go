@@ -109,6 +109,8 @@ type Option struct {
 
 // Request carries the arguments of every verb; each verb reads only its own fields.
 type Request struct {
+	AllowDowngrade bool `json:"allow_downgrade,omitempty"`
+	Reason string `json:"reason,omitempty"`
 	Generation string `json:"generation,omitempty"`
 	Receipt string `json:"receipt,omitempty"`
 	Review string `json:"review,omitempty"`

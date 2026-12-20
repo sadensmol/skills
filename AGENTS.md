@@ -11,6 +11,10 @@
 - Remove actionable Slack controls when a run ends; failed card updates must remain repairable without reopening work or discarding review details.
 - Never pause model-only planning in Claude Code or OpenCode except during a verified critical device emergency; reserve resources only for actual local execution and record its real phase.
 - Within equal project and issue priority, schedule by the tracker issue creation timestamp, oldest eligible issue first; never substitute issue numbers, phase, run-start, restart, or resume time.
+- Finish unfinished higher-priority projects before admitting lower-priority project execution; enforce this project barrier independently of spare capacity while preserving active proofs, owner tests, and model-only planning.
+- Preserve explicit project priorities across restart, migration, and synchronization; defaults or older replicas must not silently overwrite owner-set values.
+- Keep non-secret project Autopilot policy in the project's version-controlled `.autopilot/` directory; keep credentials, machine paths, and runtime state local.
+- An issue-specific priority request must not change another project's durable policy; require explicit project-change intent and audit every project-priority mutation.
 - Check every active session and dependency at the ten-minute stuck check and after events; immediately release cleared handoffs through native admission and verify the same worker starts or resolve the exact refusal.
 - Keep one native ten-minute control-room reminder beside the inbox waiter, never a faster one; on each wake recover stuck runs or cleared handoffs, else end the turn with no chat text and no subagent.
 - Clean the control-room context after each finished request: end the turn so the idle session is compacted, and do long work in a subagent.

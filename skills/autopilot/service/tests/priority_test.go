@@ -2,11 +2,15 @@ package tests
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/suite"
 
+	"github.com/sadensmol/autopilot/internal/config"
+	"github.com/sadensmol/autopilot/internal/controller/cli"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/linear"
@@ -100,4 +104,49 @@ func (s *PriorityTestSuite) TestKeyWithNoRunIsRefused() {
 
 	s.Equal(socket.CodeError, resp.Code)
 	s.Empty(s.setPriorityCalls())
+}
+
+func (s *CLISuite) TestProjectPriorityRequiresExplicitDowngradeInEveryHarness() {
+	const project = "widgets"
+	path := filepath.Join(s.workspace, "project.json")
+	s.Require().NoError(os.WriteFile(path, []byte(`{"priority":"highest","keep":"local"}`), 0o600))
+	store := config.NewProjectStore(config.Registry{Projects: []config.Project{
+		{SlackChannel: project, File: path, Priority: domain.ProjectHighest},
+	}})
+	handler := socket.NewProjectPriorityHandler(store)
+	requests := make(chan socket.Request, 16)
+	s.start(socket.HandlerFunc(func(ctx context.Context, request socket.Request) socket.Response {
+		requests <- request
+		return handler(ctx, request)
+	}))
+	for _, tc := range []struct {
+		harness string
+		sessionEnv string
+		session string
+	}{
+		{harness: "claude", sessionEnv: "CLAUDE_CODE_SESSION_ID", session: "claude-session"},
+		{harness: "opencode", sessionEnv: "OPENCODE_SESSION_ID", session: "ses_test"},
+		{harness: "antigravity", sessionEnv: "ANTIGRAVITY_CONVERSATION_ID", session: "agy-conversation"},
+	} {
+		s.Require().NoError(store.SetPriority(project, domain.ProjectHighest))
+		env := map[string]string{"AUTOPILOT_SOCKET": s.sockPath, "AUTOPILOT_HARNESS": tc.harness, tc.sessionEnv: tc.session}
+		code, _, errOut := s.cliRun(env, s.workspace, "project-priority", project, "normal")
+		s.Equal(cli.ExitError, code, errOut)
+		s.Contains(errOut, "--allow-downgrade")
+		s.Equal(domain.ProjectHighest, store.Priorities()[0].Priority)
+		s.Equal(tc.session, (<-requests).Session)
+		code, _, errOut = s.cliRun(env, s.workspace, "project-priority", project, "normal", "--allow-downgrade")
+		s.Equal(cli.ExitUsage, code, errOut)
+		code, _, errOut = s.cliRun(env, s.workspace, "project-priority", project, "normal", "--allow-downgrade", "--reason", "owner explicitly lowers this project")
+		s.Equal(cli.ExitOK, code, errOut)
+		authorized := <-requests
+		s.True(authorized.AllowDowngrade)
+		s.Equal("owner explicitly lowers this project", authorized.Reason)
+		s.Equal(tc.session, authorized.Session)
+		s.Equal(domain.ProjectNormal, store.Priorities()[0].Priority)
+		code, out, errOut := s.cliRun(env, s.workspace, "project-priority")
+		s.Equal(cli.ExitOK, code, errOut)
+		s.Contains(out, "widgets\tnormal")
+		s.Empty((<-requests).Key)
+	}
 }

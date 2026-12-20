@@ -18,15 +18,7 @@ import (
 // ErrLaneBusy refuses a QA or test step while the device has no memory for it.
 var ErrLaneBusy = errors.New("no memory for the QA step")
 
-// The QA lane decides by measured memory. Each repo has a measured peak of its QA steps (a run in phase qa, a red
-// proof or a gate) and of the owner's test, in its project file. A QA step starts when the available memory, less
-// the memory the other QA steps and the test hold and the memory kept free, covers its figure: light projects run
-// their QA steps side by side. A step alone on the device always starts. A repo with no figure yet counts as
-// unmeasuredQAMB until the service has measured the memory of its own processes, so it never holds the lane alone.
-// Only when memory is short does order count: project priority, issue priority, then tracker issue creation date.
-// A waiting run keeps its session. Running proofs finish before priority handoff; age alone also waits for an
-// unused grant to finish. An owner's test with no room parks
-// QA and development runs too. New QA waits for confirmed runtime readiness; inactive phases retain their normal trigger.
+// project completion precedes memory sharing; running proofs retain their admission through result storage.
 
 // IProjects are the project priorities and the measured memory figures of the repos.
 type IProjects interface {
@@ -143,7 +135,7 @@ func (w *ResourceWatch) Enter(ctx context.Context, key domain.IssueKey) (func(),
 			}
 		}
 	}
-	// grants survive ordinary sample changes; critical memory and owner tests still take precedence.
+	// grants survive ordinary samples, but not a higher unfinished project, critical memory or owner startup.
 	grant, granted := w.grants[key]
 	if granted && run.Phase != grant.phase {
 		delete(w.grants, key)
@@ -153,7 +145,7 @@ func (w *ResourceWatch) Enter(ctx context.Context, key domain.IssueKey) (func(),
 	if err != nil {
 		return nil, err
 	}
-	if granted && !plan.testing || why == "" {
+	if granted && !plan.testing && projectBarrier(plan.active, w.d.Projects, run) == "" || why == "" {
 		if run.Pause != domain.PauseNone {
 			if err := w.d.Runs.SetPause(ctx, key, domain.PauseNone, nil, w.d.Now()); err != nil {
 				return nil, fmt.Errorf("cannot record QA admission of run %s: %w", key, err)
@@ -164,7 +156,7 @@ func (w *ResourceWatch) Enter(ctx context.Context, key domain.IssueKey) (func(),
 		handedOff = true
 		return w.lane.Unlock, nil
 	}
-	if plan.testing { delete(w.grants, key) }
+	delete(w.grants, key)
 	if err := w.waitForLane(ctx, key); err != nil {
 		return nil, err
 	}
@@ -397,7 +389,7 @@ func (w *ResourceWatch) plan(ctx context.Context) (lanePlan, error) {
 			delete(w.grants, run.IssueKey)
 			ok = false
 		}
-		if ok || (!run.Pause.WaitsForLane() && (run.Phase == qaPhase || slices.Contains(running, run.IssueKey))) {
+		if slices.Contains(running, run.IssueKey) || ok || (!run.Pause.WaitsForLane() && run.Phase == qaPhase) {
 			p.holders = append(p.holders, run)
 		}
 	}
@@ -437,6 +429,16 @@ func runOrder(active []domain.Run, projects IControlProjects) func(a, b domain.R
 		if age := a.IssueCreatedAt.Compare(b.IssueCreatedAt); age != 0 { return age }
 		return strings.Compare(string(a.IssueKey), string(b.IssueKey))
 	}
+}
+
+func projectBarrier(active []domain.Run, projects IControlProjects, run domain.Run) string {
+	unfinished := slices.DeleteFunc(slices.Clone(active), func(candidate domain.Run) bool { return !candidate.EndedAt.IsZero() })
+	if len(unfinished) == 0 { return "" }
+	first := slices.MinFunc(unfinished, runOrder(unfinished, projects))
+	current, _ := projects.Project(run.Product)
+	selected, _ := projects.Project(first.Product)
+	if !selected.Priority.Before(current.Priority) { return "" }
+	return fmt.Sprintf("unfinished higher-priority project %s (%s) must complete first", first.Product, first.IssueKey)
 }
 
 // need is the QA figure of a run in MB: the sum over the repos it touched, or over its project's repos before it
@@ -524,6 +526,7 @@ func (w *ResourceWatch) blockedBy(ctx context.Context, p lanePlan, run domain.Ru
 	if p.testing && !w.testRuntimeReady(p) {
 		return fmt.Sprintf("the owner's test of %s is starting or its runtime memory is unverified", p.test.Repo)
 	}
+	if why := projectBarrier(p.active, w.d.Projects, run); why != "" { return why }
 	testFigure := w.testReservation(p)
 	if len(others) == 0 && !p.testing && len(ahead) == 0 {
 		return ""
@@ -589,6 +592,7 @@ func (w *ResourceWatch) balanceLane(ctx context.Context) (bool, error) {
 		if run.Phase != "planning" || run.Pause != domain.PauseLane {
 			continue
 		}
+		if projectBarrier(p.active, w.d.Projects, run) != "" { continue }
 		if w.d.Status == nil {
 			return false, fmt.Errorf("cannot reconcile the planning QA wait of run %s without status transitions", run.IssueKey)
 		}
@@ -613,10 +617,51 @@ func (w *ResourceWatch) balanceLane(ctx context.Context) (bool, error) {
 			return restored, err
 		}
 	}
+	acted := false
+	if w.d.Limits.Pressure(p.sample) != domain.PressureCritical {
+		for _, run := range slices.Backward(p.active) {
+			if !slices.Contains([]domain.Phase{"implementing", "qa", "review"}, run.Phase) ||
+				run.Pause.WaitsForLane() || run.Pause.Frozen() || slices.Contains(w.d.Steps.Running(), run.IssueKey) {
+				continue
+			}
+			why := projectBarrier(p.active, w.d.Projects, run)
+			if why == "" { continue }
+			if run.WorktreeBase == "" {
+				if run.Pause == domain.PauseNone {
+					if err := w.pauseStep(ctx, run.IssueKey, p.sample); err != nil { return acted, err }
+					acted = true
+				}
+				continue
+			}
+			tools, err := w.d.Processes.Execution(ctx, run.WorktreeBase)
+			if err != nil { return false, fmt.Errorf("cannot check the project handoff of run %s: %w", run.IssueKey, err) }
+			if len(tools) > 0 {
+				if run.Pause == domain.PauseNone {
+					if err := w.pauseStep(ctx, run.IssueKey, p.sample); err != nil { return acted, err }
+					acted = true
+				}
+				continue
+			}
+			if err := w.park(ctx, run.IssueKey, domain.PauseParked, why); err != nil { return acted, err }
+			acted = true
+		}
+		if acted {
+			p, err = w.plan(ctx)
+			if err != nil { return acted, err }
+			if !p.testing {
+				for _, run := range p.active {
+					if !slices.Contains([]domain.Phase{"implementing", "qa", "review"}, run.Phase) || run.Pause.WaitsForLane() { continue }
+					if run.Pause == domain.PauseStep && projectBarrier(p.active, w.d.Projects, run) == "" {
+						if err := w.resume(ctx, run.IssueKey, "it is first in the configured scheduling order"); err != nil { return acted, err }
+					}
+					break
+				}
+			}
+		}
+	}
 	if err := w.endTools(ctx, p.active, p.holders); err != nil {
 		return false, err
 	}
-	acted := false
 	var ahead []domain.Run
 	for i, run := range p.active {
 		if !slices.Contains(workPhases, run.Phase) || !run.Pause.WaitsForLane() || slices.ContainsFunc(p.holders, func(h domain.Run) bool { return h.IssueKey == run.IssueKey }) {
@@ -639,7 +684,7 @@ func (w *ResourceWatch) balanceLane(ctx context.Context) (bool, error) {
 			acted = true
 			continue
 		}
-		if len(ahead) == 0 && !p.testing {
+		if len(ahead) == 0 && !p.testing && projectBarrier(p.active, w.d.Projects, run) == "" {
 			if parked, err := w.makeRoom(ctx, p, run, p.active[i+1:]); err != nil || parked {
 				return true, err
 			}
@@ -660,6 +705,11 @@ func (w *ResourceWatch) makeRoom(ctx context.Context, p lanePlan, waiter domain.
 		}
 		pa, _ := w.d.Projects.Project(waiter.Product)
 		pb, _ := w.d.Projects.Project(run.Product)
+		if pa.Priority != pb.Priority && run.WorktreeBase != "" {
+			executing, err := w.d.Processes.Execution(ctx, run.WorktreeBase)
+			if err != nil { return false, fmt.Errorf("cannot protect the current project execution of %s: %w", run.IssueKey, err) }
+			if len(executing) > 0 { continue }
+		}
 		_, granted := w.grants[run.IssueKey]
 		if pa.Priority == pb.Priority && waiter.Priority == run.Priority && granted {
 			continue
@@ -896,6 +946,11 @@ func (w *ResourceWatch) endTools(ctx context.Context, active, holders []domain.R
 		if run.WorktreeBase == "" || slices.ContainsFunc(holders, func(h domain.Run) bool { return h.IssueKey == run.IssueKey }) {
 			continue
 		}
+		if run.Pause == domain.PauseStep && projectBarrier(active, w.d.Projects, run) != "" {
+			executing, err := w.d.Processes.Execution(ctx, run.WorktreeBase)
+			if err != nil { return fmt.Errorf("cannot protect the project handoff tools of %s: %w", run.IssueKey, err) }
+			if len(executing) > 0 { continue }
+		}
 		tools, err := w.d.Processes.Tools(ctx, run.WorktreeBase)
 		if err != nil {
 			return fmt.Errorf("cannot find the tools of run %s: %w", run.IssueKey, err)
@@ -918,6 +973,7 @@ func (w *ResourceWatch) restoreAfterTest(ctx context.Context, p lanePlan) (bool,
 		if run.Pause != domain.PauseTest || run.Phase == qaPhase {
 			continue
 		}
+		if run.Phase != "planning" && run.Phase != "todo" && projectBarrier(p.active, w.d.Projects, run) != "" { continue }
 		if !slices.Contains(workPhases, run.Phase) {
 			if err := w.d.Runs.SetPause(ctx, run.IssueKey, domain.PauseNone, nil, w.d.Now()); err != nil {
 				return restored, fmt.Errorf("cannot clear the test pause of inactive run %s: %w", run.IssueKey, err)

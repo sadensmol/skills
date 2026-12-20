@@ -517,6 +517,10 @@ of the project (`autopilot runs`, `request-issues`, `autopilot issue <KEY>` for 
   other work. `low`: the owner says that it can wait. The owner's own words win. An issue that waits has no run: set
   its priority after it starts.
 - Within equal project and issue priority, use `SKILL.md` → *Scheduling order*: oldest eligible task first, irrespective of phase.
+- Finish the highest unfinished project tier before lower-project local execution, even when memory is spare.
+  PR, dependency and technical waits retain the barrier; configured projects with no unfinished runs do not.
+  Preserve busy proofs through cleanup and result storage. Defer lower next steps at native safe checkpoints.
+  Keep model-only planning active across Claude Code, OpenCode and Antigravity without QA reservations.
   Pause newer eligible local execution first and start or resume older eligible work first.
 - `autopilot relate <KEY> blocked-by <KEY>` corrects an issue that waits already. A run that works goes on: never
   stop it to change the order.
@@ -592,7 +596,7 @@ Run each verb from this session only. Never run a control-room verb from a run w
 |---|---|
 | `status` | Check the supervisor: `kill -0 "$(cat <settings>/supervise.pid)"`. Then `autopilot ping`, `autopilot runs` and `autopilot project-priority`. Report in at most 6 lines, with the project priorities on one line. |
 | `runs` | `autopilot runs`. Each line is `<KEY>  <phase>  <project>  <project priority>`, and `paused (<pause>)` for a run that the resource watch holds: `step`, `frozen`, `lane` (waits for memory, session open), `parked` or `test` (session closed) (`run.md` → *Resource pause*). Show them as they are. |
-| `project-priority [<project> <level>]` | `autopilot project-priority` lists each project with its priority; `autopilot project-priority <project> <highest\|high\|normal\|low>` sets one in its project file and lists them all. `<project>` is the project's Slack channel. Use it when the owner asks to see or change a project priority. Report its answer. |
+| `project-priority [<project> <level>]` | `autopilot project-priority` lists priorities and their policy sources. The setter edits `.autopilot/config.json` in the registered primary/default-branch repository. A lowering requires `--allow-downgrade --reason "<nonsecret owner intent>"`. Use that opt-in only when the owner explicitly lowers that project. An issue-only priority request never authorizes changing another project's policy. Missing repository policy uses a visible legacy fallback; adoption preserves its explicit value. Report pending publication honestly: transfer requires an owner-authorized commit and push. |
 | `logs` | Show the last 40 lines of `<settings>/supervise.log` (or the number the owner gives). |
 | `start <KEY>` | `autopilot start <KEY>` starts a run on an existing issue with no Slack message of the owner. The service finds the project by the issue's team and Linear project, posts `▶️ <KEY> <title>: started from the control room.` in the project's channel and runs the issue in that line's thread. Use it when the owner asks a session to hand an issue to autopilot. A key that runs or ran already is refused. A start ends the wait of a waiting issue (*Work requests*). Report its answer. |
 | `priority <KEY> <level>` | `autopilot priority <KEY> <urgent\|high\|medium\|low\|none>` sets the Linear priority of a run's issue and of the run at once. Waiting execution follows project priority, issue priority (urgent, high, medium, low, then none), then tracker issue creation timestamp, oldest first. Never substitute phase, issue number or run-start time. The service also copies the Linear priority of every run each minute, so a priority the owner sets in Linear counts too. Use it when the owner asks to prioritize an issue, or to start a waiting run now. Report its answer. Never kill the processes of a gate or red proof to free the device: a signal makes the tool end with no result, and the run loses the step. |
@@ -605,6 +609,10 @@ Run each verb from this session only. Never run a control-room verb from a run w
 | `manual-policy-refresh …` | Follow `testing.md` → *Source-bound obligation-text correction*. Use an existing answered owner source, exact QA proposal, preview/apply receipt and fresh gate; never rewrite stored proof directly. |
 | `stop` | See *Stop*. |
 | `restart` | Rebuild the binary when it is old (`make build`), then `autopilot restart`. It refuses while the owner tests an app of this workspace on the device, since `serve` would stop the test: report it and restart after the test ends. It waits until each owner message that is read now and each open test reply has its answer, because a restart loses them: answer them first. It also waits until no red proof or gate runs and starts none meanwhile, then `serve` exits and the supervisor starts the new binary at once. Wait for `autopilot ping`, then report. A `serve` that answers `unknown verb "restart"` predates the verb: use *Stop*, then *Start* from step 5. |
+
+Project-priority audit records the old/new level, source, and digests of the reason and caller session.
+It never logs those free-text values. A supplied session or opt-in flag does not authenticate owner approval.
+Use the flag only for the owner's explicit project downgrade; it does not authorize unrelated issue-priority side effects.
 
 ### PR preview and test stop
 

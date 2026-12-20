@@ -1,10 +1,12 @@
 package proc_test
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -149,6 +151,44 @@ func TestToolsListsOnlyTheDetachedProcesses(t *testing.T) {
 
 	if !slices.Equal(tools, []int{tool}) {
 		t.Fatalf("tools = %v, want only the detached sleep %d (all: %v)", tools, tool, all)
+	}
+}
+
+func TestExecutionProtectsForegroundCommandsAcrossHarnesses(t *testing.T) {
+	// a foreground test is not a detached tool and still prevents a priority kill.
+	for _, harness := range []string{"claude", "opencode", "agy"} {
+		t.Run(harness, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			program := filepath.Join(t.TempDir(), harness)
+			if out, err := exec.Command("cp", "/bin/sh", program).CombinedOutput(); err != nil {
+				t.Fatalf("cannot copy the session helper: %v: %s", err, out)
+			}
+			agent := exec.Command(program, "-c", "sleep 60 & echo $!; wait")
+			agent.Dir = dir
+			output, err := agent.StdoutPipe()
+			if err != nil { t.Fatal(err) }
+			if err := agent.Start(); err != nil { t.Fatal(err) }
+			defer func() {
+				if err := agent.Process.Kill(); err != nil { t.Logf("session helper: %v", err) }
+				if err := agent.Wait(); err != nil { t.Logf("session helper exited: %v", err) }
+			}()
+			line, err := bufio.NewReader(output).ReadString('\n')
+			if err != nil { t.Fatal(err) }
+			child, err := strconv.Atoi(strings.TrimSpace(line))
+			if err != nil { t.Fatal(err) }
+			defer func() {
+				if err := proc.New().Kill([]int{child}); err != nil { t.Errorf("cannot stop foreground helper: %v", err) }
+			}()
+			execution, err := proc.New().Execution(t.Context(), dir)
+			if err != nil { t.Fatal(err) }
+			if !slices.Contains(execution, child) || slices.Contains(execution, agent.Process.Pid) {
+				t.Fatalf("execution = %v, want child %d without session %d", execution, child, agent.Process.Pid)
+			}
+			tools, err := proc.New().Tools(t.Context(), dir)
+			if err != nil { t.Fatal(err) }
+			if slices.Contains(tools, child) { t.Fatal("foreground command unexpectedly classified as a detached tool") }
+		})
 	}
 }
 

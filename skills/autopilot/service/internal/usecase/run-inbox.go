@@ -30,6 +30,7 @@ type IRunInboxSessions interface {
 }
 
 type RunInboxData struct {
+	Projects   IControlProjects
 	Runs       IRunInboxRuns
 	Sessions   IRunInboxSessions
 	QuotaReady QuotaReady
@@ -119,6 +120,7 @@ func (b *RunInbox) Pump(ctx context.Context) {
 	}
 	now := b.d.Now()
 	for _, run := range runs {
+		if b.d.Projects != nil && run.Phase != "planning" && run.Phase != "todo" && projectBarrier(runs, b.d.Projects, run) != "" { continue }
 		if run.SessionID == "" || run.WorktreeBase == "" || (run.Pause != domain.PauseNone && run.Pause != domain.PauseStep) || b.room.attached(string(run.IssueKey)) {
 			continue
 		}

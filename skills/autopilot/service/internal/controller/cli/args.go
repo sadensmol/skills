@@ -453,15 +453,28 @@ var specs = map[string]verbSpec{
 		},
 	},
 	socket.VerbProjectPriority: {
-		usage: "autopilot project-priority [<project> <highest|high|normal|low>]",
-		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+		usage: "autopilot project-priority [<project> <highest|high|normal|low> [--allow-downgrade --reason <nonsecret reason>]]",
+		valueFlags: []string{"reason"},
+		boolFlags: []string{"allow-downgrade"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
 			if len(pos) == 0 {
+				if len(flags) != 0 { return socket.Request{}, errArgs }
 				return socket.Request{Verb: socket.VerbProjectPriority}, nil
 			}
 			if err := exactly(2)(pos); err != nil {
 				return socket.Request{}, err
 			}
-			return socket.Request{Verb: socket.VerbProjectPriority, Key: pos[0], Text: pos[1]}, nil
+			req := socket.Request{Verb: socket.VerbProjectPriority, Key: pos[0], Text: pos[1]}
+			if len(flags["reason"]) > 0 {
+				if err := required(flags, "reason"); err != nil { return socket.Request{}, err }
+				req.Reason = strings.TrimSpace(flags["reason"][0])
+				if req.Reason == "" || len(req.Reason) > 240 || strings.ContainsAny(req.Reason, "\r\n") { return socket.Request{}, errArgs }
+			}
+			if len(flags["allow-downgrade"]) > 0 {
+				if len(flags["allow-downgrade"]) != 1 || req.Reason == "" { return socket.Request{}, errArgs }
+				req.AllowDowngrade = true
+			}
+			return req, nil
 		},
 	},
 	socket.VerbRestart: {

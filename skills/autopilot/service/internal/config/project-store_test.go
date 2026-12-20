@@ -1,14 +1,17 @@
 package config_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/sadensmol/autopilot/internal/config"
+	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
 )
 
@@ -111,6 +114,203 @@ func TestProjectStore_SetPriorityWritesTheLevel(t *testing.T) {
 	}
 	if got := store.Priorities(); len(got) != 1 || got[0].Priority != domain.ProjectHighest {
 		t.Fatalf("Priorities = %v", got)
+	}
+}
+
+func TestProjectStore_NativeSilentDowngradeIsRefused(t *testing.T) {
+	// an issue-only priority request must not silently downgrade another project's durable policy.
+	t.Parallel()
+	store, folder := storeOf(t)
+	if err := store.SetPriority("widgets", domain.ProjectHighest); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(folder, ".workspace", "projects", "widgets.json")
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	response := socket.NewProjectPriorityHandler(store)(context.Background(), socket.Request{
+		Verb: socket.VerbProjectPriority, Key: "widgets", Text: "normal",
+	})
+
+	if response.Code != socket.CodeError {
+		t.Fatalf("silent project downgrade succeeded: code %d, output %q", response.Code, response.Output)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) || store.Priorities()[0].Priority != domain.ProjectHighest {
+		t.Fatal("refused downgrade changed persisted or live project priority")
+	}
+}
+
+func TestProjectStore_ExplicitDowngradeNeedsBothIntentAndReason(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		intent bool
+		reason string
+		allowed bool
+	}{
+		{name: "no intent"},
+		{name: "reason alone", reason: "owner lowered this project"},
+		{name: "flag alone", intent: true},
+		{name: "blank reason", intent: true, reason: "   "},
+		{name: "explicit owner intent", intent: true, reason: "owner lowered this project", allowed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, _ := storeOf(t)
+			if err := store.SetPriority("widgets", domain.ProjectHighest); err != nil { t.Fatal(err) }
+			response := socket.NewProjectPriorityHandler(store)(context.Background(), socket.Request{
+				Key: "widgets", Text: "normal", AllowDowngrade: tc.intent, Reason: tc.reason,
+			})
+			if tc.allowed {
+				if response.Code != socket.CodeOK || store.Priorities()[0].Priority != domain.ProjectNormal {
+					t.Fatalf("explicit project downgrade failed: %+v", response)
+				}
+			} else if response.Code != socket.CodeError || store.Priorities()[0].Priority != domain.ProjectHighest {
+				t.Fatalf("incomplete project intent lowered priority: %+v", response)
+			}
+		})
+	}
+}
+
+func loadPolicyStore(t *testing.T, folder string) *config.ProjectStore {
+	t.Helper()
+	registry, err := config.LoadRegistry(folder)
+	if err != nil { t.Fatal(err) }
+	registry, err = registry.WithProjectPolicies(config.Settings{WorkspaceFolder: folder})
+	if err != nil { t.Fatal(err) }
+	return config.NewProjectStore(registry)
+}
+
+func policyStoreOf(t *testing.T) (*config.ProjectStore, string, string) {
+	t.Helper()
+	project := validProject("widgets")
+	project["priority"] = "highest"
+	folder := writeRegistry(t, validRegistrySettings(), map[string]map[string]any{"widgets": project})
+	repo := filepath.Join(folder, "widgets-api")
+	if err := os.MkdirAll(repo, 0o755); err != nil { t.Fatal(err) }
+	if output, err := exec.Command("git", "init", "--quiet", "--initial-branch=main", repo).CombinedOutput(); err != nil {
+		t.Fatalf("initialize policy repository: %v: %s", err, output)
+	}
+	return loadPolicyStore(t, folder), folder, repo
+}
+
+func TestProjectStore_RepositoryPrioritySurvivesMigrationRestartAndMeasurements(t *testing.T) {
+	t.Parallel()
+	store, folder, repo := policyStoreOf(t)
+	if got := store.Priorities()[0]; got.Priority != domain.ProjectHighest || !strings.Contains(got.Source, "legacy:") {
+		t.Fatalf("legacy priority was not visible: %+v", got)
+	}
+	if err := store.SetPriority("widgets", domain.ProjectHighest); err != nil { t.Fatal(err) }
+	policyPath := filepath.Join(repo, config.ProjectPolicyFile)
+	raw := `{"priority":"highest","future_setting":{"keep":true}}`
+	if err := os.WriteFile(policyPath, []byte(raw), 0o600); err != nil { t.Fatal(err) }
+	stale := validProject("widgets")
+	stale["priority"] = "normal"
+	stale["private_key_name"] = "preserve-local-data"
+	legacyPath := filepath.Join(folder, ".workspace", "projects", "widgets.json")
+	writeJSON(t, legacyPath, stale)
+	restarted := loadPolicyStore(t, folder)
+	if level := restarted.Priorities()[0]; level.Priority != domain.ProjectHighest || level.Source != policyPath || !level.Pending {
+		t.Fatalf("stale registry replaced repository priority: %+v", level)
+	}
+	for _, kind := range []domain.MemoryKind{domain.MemoryQA, domain.MemoryTest, domain.MemoryTestStartup, domain.MemoryTestRuntime} {
+		if err := restarted.Store("widgets-api", kind, 128); err != nil { t.Fatal(err) }
+	}
+	after, err := os.ReadFile(policyPath)
+	if err != nil { t.Fatal(err) }
+	if string(after) != raw { t.Fatal("local measurements rewrote repository policy") }
+	local, err := os.ReadFile(legacyPath)
+	if err != nil { t.Fatal(err) }
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(local, &fields); err != nil { t.Fatal(err) }
+	if _, exists := fields["priority"]; exists { t.Fatal("migration kept project policy in the local registry") }
+	if string(fields["private_key_name"]) != `"preserve-local-data"` { t.Fatal("migration changed unrelated local data") }
+	if loadPolicyStore(t, folder).Priorities()[0].Priority != domain.ProjectHighest {
+		t.Fatal("restart lost repository priority after measurement updates")
+	}
+	if err := restarted.SetPriority("widgets", domain.ProjectHigh, config.PriorityChange{AllowDowngrade: true, Reason: "owner changes project policy"}); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := os.ReadFile(policyPath)
+	if err != nil { t.Fatal(err) }
+	if !strings.Contains(string(updated), `"future_setting"`) || !strings.Contains(string(updated), `"priority": "high"`) {
+		t.Fatal("native policy update lost other repository fields")
+	}
+	if loadPolicyStore(t, folder).Priorities()[0].Priority != domain.ProjectHigh {
+		t.Fatal("restart did not load the explicit repository change")
+	}
+}
+
+func TestProjectStore_RepositoryPolicyFailureRetainsLastKnownAcrossRestart(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		raw string
+		remove bool
+		branch bool
+		link bool
+	}{
+		{name: "malformed JSON", raw: "{"},
+		{name: "missing priority", raw: "{}"},
+		{name: "invalid priority", raw: `{"priority":"invalid"}`},
+		{name: "duplicate priority", raw: `{"priority":"highest","priority":"normal"}`},
+		{name: "missing adopted policy", remove: true},
+		{name: "run branch source", branch: true},
+		{name: "symbolic link source", link: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, folder, repo := policyStoreOf(t)
+			if err := store.SetPriority("widgets", domain.ProjectHighest); err != nil { t.Fatal(err) }
+			path := filepath.Join(repo, config.ProjectPolicyFile)
+			switch {
+			case tc.remove:
+				if err := os.Remove(path); err != nil { t.Fatal(err) }
+			case tc.branch:
+				if output, err := exec.Command("git", "-C", repo, "symbolic-ref", "HEAD", "refs/heads/untrusted-run").CombinedOutput(); err != nil {
+					t.Fatalf("switch test branch: %v: %s", err, output)
+				}
+			case tc.link:
+				if err := os.Remove(path); err != nil { t.Fatal(err) }
+				if err := os.Symlink(filepath.Join(repo, "elsewhere.json"), path); err != nil { t.Fatal(err) }
+			default:
+				if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil { t.Fatal(err) }
+			}
+			for _, current := range []*config.ProjectStore{store, loadPolicyStore(t, folder)} {
+				level := current.Priorities()[0]
+				if level.Priority != domain.ProjectHighest || level.Problem == "" {
+					t.Fatalf("invalid policy silently downgraded or hid the source error: %+v", level)
+				}
+				response := socket.NewProjectPriorityHandler(current)(context.Background(), socket.Request{})
+				if response.Code != socket.CodeError || !strings.Contains(response.Output, "highest") {
+					t.Fatalf("native read hid the retained policy error: %+v", response)
+				}
+			}
+		})
+	}
+}
+
+func TestProjectStore_RepositoryAuthorityRejectsAmbiguityAndPathEscape(t *testing.T) {
+	t.Parallel()
+	_, folder := storeOf(t)
+	registry, err := config.LoadRegistry(folder)
+	if err != nil { t.Fatal(err) }
+	if _, err := registry.WithProjectPolicies(config.Settings{WorkspaceFolder: folder}); err == nil {
+		t.Fatal("multiple registered repositories silently selected a policy source")
+	}
+	_, single, _ := policyStoreOf(t)
+	registry, err = config.LoadRegistry(single)
+	if err != nil { t.Fatal(err) }
+	if _, err := registry.WithProjectPolicies(config.Settings{
+		WorkspaceFolder: single, RepoPaths: map[string]string{"widgets-api": "../outside"},
+	}); err == nil {
+		t.Fatal("project policy accepted a repository outside the workspace")
 	}
 }
 

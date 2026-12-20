@@ -2,9 +2,11 @@ package socket
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/usecase"
 )
 
 // ICancel cancels a run on the owner's verb.
@@ -46,6 +48,7 @@ func NewCancelHandler(c ICancel) HandlerFunc {
 func NewResumeHandler(r IResume) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {
 		if err := r.Resume(ctx, domain.IssueKey(req.Key)); err != nil {
+			if errors.Is(err, usecase.ErrLaneBusy) { return Response{Code: CodePaused, Error: err.Error()} }
 			return Response{Code: CodeError, Error: fmt.Sprintf("cannot resume: %v", err)}
 		}
 		return Response{}
