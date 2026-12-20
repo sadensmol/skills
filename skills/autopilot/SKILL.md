@@ -79,6 +79,18 @@ continuing affected work. Preserve worker continuity and immutable evidence. Ver
 actual thread controls; a command receipt or promise does not prove cleanup.
 Follow `references/control-room.md` → *Test replies* in Claude Code, OpenCode and Antigravity.
 
+## Project delivery approval (MUST FOLLOW)
+
+Read the project's explicit hosting-service approval in `AGENTS.md` and its registered
+primary repository's `.autopilot/config.json`. Repository `auto_merge`, `auto_test` and
+`auto_fix` override local registry defaults, including explicit `false`; an absent key
+keeps its existing registry fallback. Preserve priority and unknown safe policy fields.
+Keep credentials, machine paths and runtime state local. Never change another project's policy.
+With explicit project approval to push and open pull requests on its named hosting service,
+`auto_merge: true` authorizes normal publication and automatic delivery without another
+publication question. Keep all QA, security, proof, manual-review and owner-decision guards.
+Apply the same policy in Claude Code, OpenCode and Antigravity.
+
 ## Planning stays active (MUST FOLLOW)
 
 Never pause model-only planning in Claude Code, OpenCode or Antigravity for ordinary local memory or CPU pressure.

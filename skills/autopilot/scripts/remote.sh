@@ -506,7 +506,7 @@ fi
 # stop any stale follower before updating remote-session.json and attaching live sessions
 bash "$here/follow.sh" --stop "$W"
 record_main "$main_id"
-# attach already-live box sessions (top-level runs first, then companions) immediately in this window
+# attach already-live terminal sessions (top-level runs first, then companions) immediately in this window
 attach_live_sessions() {
    local box mac live shown wid rid parent lid attach_out attach_rc err clients parent_lid attached=0 missing=""
   local err_file="$data/attach.err"
@@ -522,7 +522,7 @@ attach_live_sessions() {
     shown="${shown:+$shown$'\n'}$local_id $main_id"
   fi
   live="$(jq -r --arg ws "$ws" '[.result.tree.workspaces[]? | select(.name == $ws) | .sessions[]?
-    | select((.ended // false) | not)] | sort_by(.parent != null) | .[] | "\(.id) \(.parent // "-")"' <<<"$box")"
+    | select(.content != "page") | select((.ended // false) | not)] | sort_by(.parent != null) | .[] | "\(.id) \(.parent // "-")"' <<<"$box")"
    while read -r rid parent; do
      [ -n "$rid" ] || continue
      [ "$rid" = "$main_id" ] && continue
@@ -590,11 +590,11 @@ attach_live_sessions() {
      sleep 1
    done
    [ -z "$missing" ] || die "restored box sessions still have no connected client: $missing"
-   echo "   verified every live box session has a Mac row and connected client in workspace $ws"
+   echo "   verified every live terminal session has a Mac row and connected client in workspace $ws"
  }
 attach_live_sessions
-# follow.sh shows every session of the box workspace here, now and after each start of agterm (reattach.sh)
+# follow.sh shows terminal sessions of the box workspace here, now and after each start of agterm (reattach.sh)
 nohup bash "$here/follow.sh" "$W" >> "$W/.workspace/autopilot/follow.log" 2>&1 < /dev/null &
-echo "   every session of the box workspace is shown here as it starts (follow.sh, pid $!)"
+echo "   terminal sessions of the box workspace are shown here as they start (follow.sh, pid $!)"
 echo "== auto main runs in the box"
 echo "AUTO_MAIN=$local_id"

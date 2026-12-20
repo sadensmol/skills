@@ -198,12 +198,17 @@ func (a Activity) antigravityAudit(ctx context.Context, d nativeAuditData) (doma
 	if err != nil {
 		return domain.NativeAudit{}, err
 	}
+	if d.originalRole {
+		count := 0
+		for _, child := range children { if child.Descriptor.TypeName == d.role { count++ } }
+		if len(missions) != 1 || count != 1 { return domain.NativeAudit{}, errors.New("original migration role is missing or ambiguous") }
+	}
 	inbox, err := agyInbox(brain, coordinator)
 	if err != nil {
 		return domain.NativeAudit{}, err
 	}
 	hash := fmt.Sprintf("%x", sha256.Sum256(d.body))
-	marker := fmt.Sprintf("fixture-audit equivalent %s", hash)
+	marker := nativeAuditMarker(d, hash)
 	var verified []domain.NativeAudit
 	for _, mission := range missions {
 		if ctx.Err() != nil {

@@ -286,6 +286,7 @@ func mergedDefault(ctx context.Context, checkout, sha, branch, base string) (str
 }
 
 type redRunData struct {
+	name string
 	parent    string
 	sha       string
 	files     []string
@@ -294,7 +295,9 @@ type redRunData struct {
 }
 
 func (g *Gate) redRun(ctx context.Context, trees *scratch, d redRunData) (Detected, junitResults, error) {
-	dir, err := trees.add(ctx, "red", d.parent)
+	name := d.name
+	if name == "" { name = "red" }
+	dir, err := trees.add(ctx, name, d.parent)
 	if err != nil {
 		return Detected{}, junitResults{}, err
 	}
@@ -426,7 +429,7 @@ func (r *gateRun) redGreenCheck(ctx context.Context, results junitResults) domai
 	}
 	checkout, sha, red := r.d.Checkout, r.sha, r.d.Red
 	if red.TestsSHA == "" {
-		criteria, qaFiles, err := loadRunTests(r.d.RunBase)
+		criteria, qaFiles, err := r.runTests()
 		if err != nil {
 			check.Detail = err.Error()
 			return check
@@ -450,7 +453,7 @@ func (r *gateRun) redGreenCheck(ctx context.Context, results junitResults) domai
 		return stepResult(ctx, CheckRedGreen, err)
 	}
 	if red.ManualOnly() {
-		criteria, qa, err := loadRunTests(r.d.RunBase)
+		criteria, qa, err := r.runTests()
 		if err != nil {
 			check.Detail = err.Error()
 			return check
@@ -461,7 +464,13 @@ func (r *gateRun) redGreenCheck(ctx context.Context, results junitResults) domai
 		}
 		return domain.CheckResult{Name: CheckRedGreen, Status: domain.CheckNotApplicable, Detail: fmt.Sprintf("manual-only acceptance checkpoint at %s; no automated red proof", red.TestsSHA)}
 	}
-	qaManifest, err := engine.LoadQATestManifest(r.d.RunBase)
+	var qaManifest engine.QATests
+	var err error
+	if r.d.Migration != nil {
+		_, qaManifest, err = r.runTests()
+	} else {
+		qaManifest, err = engine.LoadQATestManifest(r.d.RunBase)
+	}
 	if err != nil {
 		check.Detail = err.Error()
 		return check

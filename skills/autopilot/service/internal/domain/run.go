@@ -291,6 +291,7 @@ type PendingDeploy struct {
 }
 
 type RunRepo struct {
+	Migration *ProofMigrationGeneration `json:"migration,omitempty"`
 	Fixture *FixtureGeneration `json:"fixture,omitempty"`
 	Repo        string
 	RedBaseSHA  string

@@ -47,7 +47,7 @@ func manualChecks(criteria engine.Criteria) []string {
 // It also returns the manual checks.
 func (r *gateRun) criteriaCheck(ctx context.Context, language profile.Language, results junitResults) (domain.CheckResult, []string) {
 	check := domain.CheckResult{Name: CheckCriteria, Status: domain.CheckFail}
-	criteria, qaFiles, err := loadRunTests(r.d.RunBase)
+	criteria, qaFiles, err := r.runTests()
 	if err != nil {
 		check.Detail = err.Error()
 		return check, nil

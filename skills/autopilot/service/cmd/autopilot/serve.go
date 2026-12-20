@@ -350,6 +350,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbResume, socket.NewResumeHandler(status))
 	mux.Register(socket.VerbPost, socket.NewPostHandler(status))
 	gates := usecase.NewGate(usecase.GateData{
+		Migrations: repository.NewProofMigration(db),
+		MigrationAudits: nativeActivity().VerifyProofMigrationAudits,
+		MigrationApproval: nativeActivity().VerifyProofMigrationApproval,
 		OwnerAsks: repository.NewAsk(db),
 		Fixtures: fixtureStore,
 		FixtureGit: git.New(),
@@ -365,6 +368,10 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbRed, socket.InitialProofStage(status, repository.NewRun(db),
 		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewRedHandler(gates))))
 	mux.Register(socket.VerbFixtureAccept, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewFixtureHandler(gates)))
+	mux.Register(socket.VerbProofMigrationState, socket.NewProofMigrationHandler(gates))
+	mux.Register(socket.VerbProofMigrationReserve, socket.PauseGuard(repository.NewRun(db), asks, timeNow, socket.NewProofMigrationHandler(gates)))
+	mux.Register(socket.VerbProofMigrationAccept, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewProofMigrationHandler(gates)))
+	mux.Register(socket.VerbProofMigrationReview, socket.PauseGuard(repository.NewRun(db), asks, timeNow, socket.NewProofMigrationHandler(gates)))
 	for _, verb := range []string{socket.VerbFixtureReplace, socket.VerbFixturePrepare, socket.VerbFixtureReview} {
 		mux.Register(verb, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewFixtureGenerationHandler(gates)))
 	}

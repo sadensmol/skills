@@ -296,6 +296,68 @@ func TestProjectStore_RepositoryPolicyFailureRetainsLastKnownAcrossRestart(t *te
 	}
 }
 
+func TestRegistry_RepositoryAutomationPolicyOverridesLocalDefaults(t *testing.T) {
+	// repository approval must not disappear or ignore an explicit false when local defaults disagree.
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		fields string
+		local bool
+		want [3]bool
+		wantErr bool
+		remove bool
+	}{
+		{name: "repository approval", fields: `,"auto_merge":true,"auto_test":true,"auto_fix":true`, want: [3]bool{true, true, true}},
+		{name: "explicit refusal", fields: `,"auto_merge":false,"auto_test":false,"auto_fix":false`, local: true},
+		{name: "absent keys preserve local approval", local: true, want: [3]bool{true, true, true}},
+		{name: "absent keys preserve local refusal"},
+		{name: "partial override", fields: `,"auto_merge":false`, local: true, want: [3]bool{false, true, true}},
+		{name: "null preserves fallback", fields: `,"auto_merge":null,"auto_test":null,"auto_fix":null`, local: true, want: [3]bool{true, true, true}},
+		{name: "invalid approval", fields: `,"auto_merge":"yes"`, wantErr: true},
+		{name: "duplicate approval", fields: `,"auto_merge":true,"auto_merge":false`, wantErr: true},
+		{name: "retained refusal survives missing policy", fields: `,"auto_merge":false,"auto_test":false,"auto_fix":false`, local: true, remove: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, folder, repo := policyStoreOf(t)
+			if tc.remove {
+				if err := store.SetPriority("widgets", domain.ProjectHighest); err != nil { t.Fatal(err) }
+			}
+			project := validProject("widgets")
+			for _, key := range []string{"auto_merge", "auto_test", "auto_fix"} {
+				project[key] = tc.local
+			}
+			writeJSON(t, filepath.Join(folder, ".workspace", "projects", "widgets.json"), project)
+			if err := os.MkdirAll(filepath.Join(repo, ".autopilot"), 0o755); err != nil { t.Fatal(err) }
+			raw := fmt.Sprintf(`{"priority":"highest","future_setting":{"keep":true}%s}`, tc.fields)
+			path := filepath.Join(repo, config.ProjectPolicyFile)
+			if err := os.WriteFile(path, []byte(raw), 0o600); err != nil { t.Fatal(err) }
+			for attempt := range 2 {
+				registry, err := config.LoadRegistry(folder)
+				if err != nil { t.Fatal(err) }
+				registry, err = registry.WithProjectPolicies(config.Settings{WorkspaceFolder: folder})
+				if tc.wantErr {
+					if err == nil { t.Fatal("invalid repository automation policy was ignored") }
+					break
+				}
+				if err != nil { t.Fatal(err) }
+				got, _ := registry.Project("widgets")
+				if [3]bool{got.AutoMerge, got.AutoTest, got.AutoFix} != tc.want || got.Priority != domain.ProjectHighest {
+					t.Fatalf("effective policy = merge:%t test:%t fix:%t priority:%s; want %v highest", got.AutoMerge, got.AutoTest, got.AutoFix, got.Priority, tc.want)
+				}
+				if !tc.remove || attempt == 0 {
+					after, err := os.ReadFile(path)
+					if err != nil { t.Fatal(err) }
+					if string(after) != raw { t.Fatal("reading policy rewrote portable fields") }
+				}
+				if tc.remove && attempt == 0 {
+					if err := os.Remove(path); err != nil { t.Fatal(err) }
+				}
+			}
+		})
+	}
+}
+
 func TestProjectStore_RepositoryAuthorityRejectsAmbiguityAndPathEscape(t *testing.T) {
 	t.Parallel()
 	_, folder := storeOf(t)

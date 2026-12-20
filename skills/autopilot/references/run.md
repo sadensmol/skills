@@ -350,6 +350,17 @@ Only this parent session runs the handoff command and keeps its token, never a s
    and commit it in this parent session. Keep phase `qa` for any required red re-proof of
    corrected proof files (`testing.md`). Then run the gate and review at the merged HEAD.
 
+### Owner-released ordinary-proof migration
+
+When exact preservation conflicts with accepted pruning, keep its failure and original receipt unchanged.
+Only explicit owner approval may replace the executable exact-path constraint.
+Use `testing.md` → *Audited ordinary-proof test migration*, with the original coordinator, QA and reviewer.
+The native state/reservation operations preserve evidence; they do not authorize product edits or consume a blocked run's resume.
+Wait for the control room's concrete migration release and normal QA admission before execution.
+Keep original metadata/proof immutable. Use the generation's separate, audited view with named deletions and existing feature owners.
+Never relabel an old `work` refusal as success, recapture its baseline, or infer equivalence from fewer files or green folded tests.
+Require the service's fresh assertion/retained proof, unfiltered typecheck/suites, exact-head gate and normal native full review.
+
 ## Commits
 
 Only the run session commits. Subagents never commit.

@@ -43,6 +43,10 @@ func required(flags map[string][]string, names ...string) error {
 }
 
 var specs = map[string]verbSpec{
+	socket.VerbProofMigrationState: proofMigrationSpec(socket.VerbProofMigrationState),
+	socket.VerbProofMigrationReserve: proofMigrationSpec(socket.VerbProofMigrationReserve),
+	socket.VerbProofMigrationAccept: proofMigrationSpec(socket.VerbProofMigrationAccept),
+	socket.VerbProofMigrationReview: proofMigrationSpec(socket.VerbProofMigrationReview),
 	socket.VerbFixtureReplace: {
 		usage: "autopilot fixture-replace <KEY> --repo <repo> --receipt <rejected receipt> --review <run-relative full review.md>",
 		valueFlags: []string{"repo", "receipt", "review"},

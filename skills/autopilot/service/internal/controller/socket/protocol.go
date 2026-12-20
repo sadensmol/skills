@@ -12,6 +12,10 @@ const (
 	VerbAsk     = "ask"
 	VerbAskWait = "ask-wait"
 	VerbRed     = "red"
+	VerbProofMigrationState = "proof-migration-state"
+	VerbProofMigrationReserve = "proof-migration-reserve"
+	VerbProofMigrationAccept = "proof-migration-accept"
+	VerbProofMigrationReview = "proof-migration-review"
 	VerbFixtureAccept = "fixture-accept"
 	VerbFixtureReplace = "fixture-replace"
 	VerbFixturePrepare = "fixture-prepare"
@@ -79,6 +83,7 @@ const (
 
 // Verbs lists every verb the service knows; a verb without a handler answers "not implemented yet".
 var Verbs = []string{
+	VerbProofMigrationState, VerbProofMigrationReserve, VerbProofMigrationAccept, VerbProofMigrationReview,
 	VerbFixtureReplace, VerbFixturePrepare, VerbFixtureReview,
 	VerbFixtureAccept,
 	VerbRequestTestRetry,
@@ -109,6 +114,7 @@ type Option struct {
 
 // Request carries the arguments of every verb; each verb reads only its own fields.
 type Request struct {
+	Authorization string `json:"authorization,omitempty"`
 	AllowDowngrade bool `json:"allow_downgrade,omitempty"`
 	Reason string `json:"reason,omitempty"`
 	Generation string `json:"generation,omitempty"`

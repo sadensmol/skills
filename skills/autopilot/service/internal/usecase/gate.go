@@ -32,7 +32,15 @@ type IVerdicts interface {
 	Latest(ctx context.Context, key domain.IssueKey, repo string) (domain.Verdict, error)
 }
 
+type IProofMigrations interface {
+	Latest(context.Context, domain.IssueKey, string) (domain.ProofMigrationGeneration, error)
+	Append(context.Context, repository.AppendProofMigrationData) (domain.ProofMigrationGeneration, error)
+}
+
 type GateData struct {
+	Migrations IProofMigrations
+	MigrationAudits func(context.Context, transcript.ProofMigrationAuditsData) ([]domain.NativeAudit, error)
+	MigrationApproval func(context.Context, transcript.ProofMigrationApprovalData) (domain.NativeAudit, error)
 	OwnerAsks interface { Find(context.Context, domain.AskID) (domain.Ask, error) }
 	Fixtures *repository.Fixture
 	FixtureGit *git.Git
@@ -78,7 +86,10 @@ func (g *Gate) Red(ctx context.Context, key domain.IssueKey, repo, sha string) (
 	defer release()
 	repos, err := g.d.Runs.Repos(ctx, key)
 	if err != nil { return domain.RedBase{}, err }
-	for _, r := range repos { if r.Repo == repo && r.Fixture != nil { return domain.RedBase{}, fmt.Errorf("%w: fixture generations cannot switch to ordinary red proof", gate.ErrRefused) } }
+	for _, r := range repos {
+		if r.Repo != repo { continue }
+		if r.Fixture != nil || r.Migration != nil { return domain.RedBase{}, fmt.Errorf("%w: selected evidence generations require their explicit acceptance command", gate.ErrRefused) }
+	}
 	previous, err := g.previousProof(ctx, t.run, repo)
 	if err != nil {
 		return domain.RedBase{}, err
@@ -140,6 +151,7 @@ func (g *Gate) Run(ctx context.Context, key domain.IssueKey, repo, sha string) (
 	var generation domain.FixtureGeneration
 	for _, r := range repos {
 		if r.Repo == repo {
+			if r.Migration != nil { return g.migrationGate(ctx, t, *r.Migration, sha) }
 			red = redProof(r)
 			if r.Fixture != nil {
 				generation = *r.Fixture

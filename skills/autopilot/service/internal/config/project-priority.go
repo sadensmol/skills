@@ -27,11 +27,20 @@ type projectPriorityPolicy struct {
 	source string
 	problem string
 	pending bool
+	automation projectAutomationPolicy
+	invalidAutomation bool
+}
+
+type projectAutomationPolicy struct {
+	AutoMerge *bool `json:"auto_merge,omitempty"`
+	AutoTest *bool `json:"auto_test,omitempty"`
+	AutoFix *bool `json:"auto_fix,omitempty"`
 }
 
 type priorityState struct {
 	Priority string `json:"priority"`
 	Adopted bool `json:"adopted,omitempty"`
+	projectAutomationPolicy
 }
 
 func (r Registry) WithProjectPolicies(settings Settings) (Registry, error) {
@@ -66,10 +75,19 @@ func (r Registry) WithProjectPolicies(settings Settings) (Registry, error) {
 			policy.repo = filepath.Join(root, rel)
 		}
 		p.policy = policy
-		if err := policy.refresh(); err != nil && !policy.known {
-			return Registry{}, fmt.Errorf("cannot load project %s priority: %w", p.SlackChannel, err)
+		if err := policy.refresh(); err != nil && (!policy.known || policy.invalidAutomation) {
+			return Registry{}, fmt.Errorf("cannot load project %s policy: %w", p.SlackChannel, err)
 		}
 		p.Priority = policy.last
+		if policy.automation.AutoMerge != nil {
+			p.AutoMerge = *policy.automation.AutoMerge
+		}
+		if policy.automation.AutoTest != nil {
+			p.AutoTest = *policy.automation.AutoTest
+		}
+		if policy.automation.AutoFix != nil {
+			p.AutoFix = *policy.automation.AutoFix
+		}
 	}
 	return r, nil
 }
@@ -94,6 +112,7 @@ func (p *projectPriorityPolicy) restore() error {
 		return errors.New("retained project priority has an invalid level")
 	}
 	p.last, p.known, p.adopted = level, true, true
+	p.automation = saved.projectAutomationPolicy
 	p.source = fmt.Sprintf("retained:%s", p.state)
 	return nil
 }
@@ -150,6 +169,7 @@ func (p *projectPriorityPolicy) canonical() error {
 
 func (p *projectPriorityPolicy) refresh() error {
 	p.problem = ""
+	p.invalidAutomation = false
 	path := filepath.Join(p.repo, ProjectPolicyFile)
 	if p.repo == "" {
 		p.problem = "project policy repository is ambiguous: exactly one registered repository is required"
@@ -203,6 +223,25 @@ func (p *projectPriorityPolicy) refresh() error {
 		p.problem = "repository project policy needs exactly one priority key"
 		return errors.New(p.problem)
 	}
+	var automation projectAutomationPolicy
+	for _, setting := range []struct {
+		key string
+		out **bool
+	}{
+		{key: autoMergeKey, out: &automation.AutoMerge},
+		{key: autoTestKey, out: &automation.AutoTest},
+		{key: autoFixKey, out: &automation.AutoFix},
+	} {
+		count := 0
+		for _, field := range fields {
+			if field.key == setting.key { count++ }
+		}
+		if count > 1 || count == 1 && json.Unmarshal(values[setting.key], setting.out) != nil {
+			p.problem = fmt.Sprintf("repository project policy key %s must occur once and be true, false or null", setting.key)
+			p.invalidAutomation = true
+			return errors.New(p.problem)
+		}
+	}
 	var name string
 	if json.Unmarshal(values[ProjectPriorityKey], &name) != nil || name == "" {
 		p.problem = "repository project policy needs an explicit priority"
@@ -213,13 +252,14 @@ func (p *projectPriorityPolicy) refresh() error {
 		p.problem = "repository project policy has an invalid priority"
 		return errors.New(p.problem)
 	}
-	if !p.adopted || p.last != level {
-		if err := p.retain(level); err != nil {
+	if !p.adopted || p.last != level || !equalAutomation(p.automation, automation) {
+		if err := p.retain(level, automation); err != nil {
 			p.problem = err.Error()
 			return err
 		}
 	}
 	p.last, p.known, p.adopted = level, true, true
+	p.automation = automation
 	p.source = path
 	legacy, err := readObject(p.legacy)
 	if err != nil {
@@ -241,14 +281,23 @@ func (p *projectPriorityPolicy) refresh() error {
 	return nil
 }
 
-func (p *projectPriorityPolicy) retain(level domain.ProjectPriority) error {
+func equalAutomation(a, b projectAutomationPolicy) bool {
+	for _, setting := range [][2]*bool{{a.AutoMerge, b.AutoMerge}, {a.AutoTest, b.AutoTest}, {a.AutoFix, b.AutoFix}} {
+		if (setting[0] == nil) != (setting[1] == nil) || setting[0] != nil && *setting[0] != *setting[1] {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *projectPriorityPolicy) retain(level domain.ProjectPriority, automation projectAutomationPolicy) error {
 	if err := p.safePath(p.state); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(p.state), 0o700); err != nil {
 		return fmt.Errorf("cannot create retained priority directory: %w", err)
 	}
-	raw, err := json.Marshal(priorityState{Priority: level.String(), Adopted: true})
+	raw, err := json.Marshal(priorityState{Priority: level.String(), Adopted: true, projectAutomationPolicy: automation})
 	if err != nil {
 		return fmt.Errorf("cannot encode retained project priority: %w", err)
 	}
