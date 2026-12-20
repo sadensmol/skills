@@ -86,14 +86,16 @@ MAX_RAISE_PCT = 1000
 RAISE_RE = re.compile(r"^\s*/?task budget raise\s+(\d{1,4})\s*%\s*$", re.IGNORECASE)
 CAUSE_RE = re.compile(r"^\s*/?task\s+(fresh|switch\s+--single)\b", re.IGNORECASE)
 # a shell command that may raise a budget itself: the raise path, the budget module, the
-# raise text, the budget files (also through a glob) and the machine's budget history, or text
-# typed into a terminal session that names the budget. A text filter cannot be complete; it
+# raise text, the budget files (also through a glob), the machine's state folder (named under
+# its state parent, or by one of its files: the session index moves a session to another task),
+# or text typed into a terminal session that names the budget. A text filter cannot be complete; it
 # closes the ordinary ways only.
 RAISE_PATH_RE = re.compile(
     r"budget\s+raise"
     r"|-m\s*budget\b|\bimport\s+budget\b|\bfrom\s+budget\s+import\b"
     r"|(?:^|[\s/'\"=(;&|])budget\.py\b[^\n;|&]*\bprompt\b"
-    r"|\.task-budge|\.task(?:-[\w-]*)?[*?\[]|task-budget/history\.json"
+    r"|\.task-budge|\.task(?:-[\w-]*)?[*?\[]"
+    r"|(?:state|XDG_STATE_HOME\}?)/+task-budget\b|task-budget/+\.?(?:sessions|history)\b"
     r"|\bagtermctl\b[^\n]*\b(?:type|paste|send)\b[^\n]*budget", re.IGNORECASE)
 # the shell characters that chain, pipe, redirect or substitute outside quotes
 SHELL_CHAINS = (";", "&", "|", ">", "`", "\n", "$(")
@@ -513,7 +515,9 @@ def base_for(cwd: str, session: str, parent: str | None = None) -> Path | None:
     index = read_index()
     for sid in (session, parent):
         known = index.get(sid) if sid else None
-        if isinstance(known, str) and Path(known).is_dir():
+        # an entry the agent forged to point outside a task is not a task
+        if isinstance(known, str) and Path(known).is_dir() \
+                and find_base(known) == Path(known).resolve():
             return Path(known)
     return find_base(cwd)
 
@@ -1035,14 +1039,21 @@ def guarded(base: Path, cache: dict, now: datetime, run: Callable[[], dict],
 
 
 def touches_budget(payload: Mapping[str, object]) -> bool:
-    """A tool call that runs the raise path, or writes or names the budget's own files.
-    `path` is the file a tool writes, or the list of files one patch changes (OpenCode)."""
+    """A tool call that runs the raise path, or writes or names the budget's own files or the
+    machine's state folder. `path` is the file a tool writes, or the list of files one patch
+    changes (OpenCode); a relative one is taken from `cwd`."""
     path = payload.get("path")
-    paths = path if isinstance(path, list) else [path]
-    if any(isinstance(p, str) and Path(p).name.startswith(".task-budget") for p in paths):
-        return True
+    state = state_dir().resolve()
+    folder = Path(str(payload.get("cwd") or "."))
+    for item in path if isinstance(path, list) else [path]:
+        if not isinstance(item, str) or not item:
+            continue
+        if Path(item).name.startswith(".task-budget") \
+                or (folder / item).resolve().is_relative_to(state):
+            return True
     command = payload.get("command")
-    return isinstance(command, str) and RAISE_PATH_RE.search(command) is not None
+    return isinstance(command, str) and (RAISE_PATH_RE.search(command) is not None
+                                         or str(state) in command or str(state_dir()) in command)
 
 
 def single_invocation(command: str) -> bool:

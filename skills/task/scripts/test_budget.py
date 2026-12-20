@@ -590,6 +590,16 @@ class RoleTests(BudgetTestCase):
         self.assertEqual(budget.base_for(elsewhere, "s-new", "s1"), self.base)
         self.assertIsNone(budget.base_for(elsewhere, "s-new"))
 
+    def test_forged_index_entry_outside_a_task_is_ignored(self):
+        plain = self.root / "plain"
+        inner = self.base / "svc"
+        for forged in (plain, inner):
+            with self.subTest(forged=forged):
+                forged.mkdir()
+                budget.index_session("s1", forged)
+                self.assertEqual(budget.base_for(str(self.base), "s1"), self.base)
+                self.assertIsNone(budget.base_for(str(self.root), "s1"))
+
     def test_role_model(self):
         tables = self.root / "provider-models.json"
         agents = {"main": "g/main#high", "planning": "g/plan#high", "review": "g/review#high"}
@@ -994,6 +1004,15 @@ class CheckTests(HookTestCase):
                  ("Edit", None, str(self.base / "notes.md"), False),
                  ("patch", None, ["notes.md", ".task-budget.json"], True),
                  ("patch", None, ["notes.md", "src/app.py"], False),
+                 ("Write", None, str(self.root / "state" / "task-budget" / "sessions.json"),
+                  True),
+                 ("patch", None, ["notes.md", "../../../state/task-budget/sessions.json"], True),
+                 ("Bash", "cat ~/.local/state/task-budget/index.json", None, True),
+                 ("Bash", "cd ~/.local/state && echo '{}' > task-budget/sessions.json", None,
+                  True),
+                 ("Bash", "rm -rf ${XDG_STATE_HOME}/task-budget", None, True),
+                 ("Bash", "node --test harness/opencode/plugin/task-budget/index.test.mjs", None,
+                  False),
                  ("Bash", "cd skills/task/scripts && python3 -m budget prompt --harness claude",
                   None, True),
                  ("Bash", "python3 -c 'import budget; budget.main([\"prompt\"])'", None, True),
