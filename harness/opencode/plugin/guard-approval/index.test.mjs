@@ -26,6 +26,13 @@ test("an allow-file patch with no answered question this turn is refused", () =>
   assert.throws(() => makeHook(stub)({ tool: "write", sessionID: "s1", input: { path: "/r/.secret-scan-allow" } }), /guard skip/)
 })
 
+test("multiedit and unknown tools that name the allow file are checked", () => {
+  said(user("fix the scan"))
+  assert.match(reasonFor({ tool: "multiedit", sessionID: "s1", input: { filePath: "/r/.secret-scan-allow" } }, stub), /guard skip/)
+  assert.match(reasonFor({ tool: "some_new_tool", sessionID: "s1", input: { target: "/r/.secret-scan-allow" } }, stub), /guard skip/)
+  assert.equal(reasonFor({ tool: "read", sessionID: "s1", input: { filePath: "/r/a.txt" } }, stub), undefined)
+})
+
 test("an answered question after the user's last message lets it run", () => {
   said(asked("completed"), user("fix the scan"))
   assert.equal(reasonFor(allowPatch, stub), undefined)

@@ -6,6 +6,7 @@
 - Limit every Autopilot owner-test session to one hour from its original start; stop expired tests automatically and release resources through the normal guarded lifecycle.
 - Owner test requests take priority over development and QA execution; defer local execution as needed, keep model-only planning active, start and verify the requested test first, and keep technical recovery with the control room.
 - Treat the owner's closure of an HTML report or companion page as deliberate; never reopen it, or replace it with the same report, unless the owner explicitly asks.
+- Never open or restore report/page sessions automatically; require an explicit current owner request and keep closed pages closed.
 - Record every reported test bug and answer it in the owner's chat promptly; queue Fix until pending reports are classified, and never tell the owner no bug exists while their reports await processing.
 - Run automated browser and visual QA headlessly in the remote run environment for both harnesses; never request a host session for those checks.
 - Remove actionable Slack controls when a run ends; failed card updates must remain repairable without reopening work or discarding review details.

@@ -32,10 +32,11 @@ ASK_USER_TOOLS = ("AskUserQuestion",)
 AGY_ASK_USER = "ask_question"
 OC_ASK_USER = "question"
 OC_SHELL_TOOLS = ("shell", "bash", "background_shell")
-OC_FILE_TOOLS = ("write", "edit")
+OC_FILE_TOOLS = ("write", "edit", "multiedit")
+# tools that only read: naming the allow file there is no guard skip
+READ_ONLY_TOOLS = ("Read", "Glob", "Grep", "LS", "NotebookRead", "WebFetch", "read", "glob", "grep", "list", "webfetch")
 OC_PATCH_TOOLS = ("patch", "apply_patch")
 OC_MESSAGES = 200
-PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
 MERGE_RE = re.compile(r"\bgh\s+pr\s+merge\b")
 ALLOW_FILE = ".secret-scan-allow"
 MERGE_ORDER_RE = re.compile(
@@ -202,10 +203,15 @@ def failing_checks(command: str) -> list[str]:
 
 def touches_allow_file(tool: str, tool_input: dict) -> bool:
     if tool == "Patch":
-        return any(Path(f.strip()).name == ALLOW_FILE
-                   for f in PATCH_FILE_RE.findall(str(tool_input.get("patch", ""))))
+        # any mention: a patch can also rename or move a file onto it (`*** Move to:`)
+        return ALLOW_FILE in str(tool_input.get("patch", ""))
     if tool in ("Write", "Edit", "MultiEdit"):
         return Path(str(tool_input.get("file_path", ""))).name == ALLOW_FILE
+    if tool in READ_ONLY_TOOLS:
+        return False
+    if tool != "Bash":
+        # an unknown tool that names the file in any field is treated as touching it
+        return ALLOW_FILE in json.dumps(tool_input, default=str)
     command = str(tool_input.get("command", ""))
     if "SECRET_SCAN_DISABLE" in command:
         return True

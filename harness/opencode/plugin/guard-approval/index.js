@@ -8,12 +8,17 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 export const GUARD = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "plugin", "hooks", "guard-approval.py")
-// the shell, file-writing and patch tools the guard checks; any other tool never reaches it
-export const TOOLS = ["shell", "bash", "background_shell", "write", "edit", "patch", "apply_patch"]
+// the shell, file-writing and patch tools the guard always checks; any other tool reaches it
+// when its input names the allow file (unknown file tools are checked, not skipped)
+export const TOOLS = ["shell", "bash", "background_shell", "write", "edit", "multiedit", "patch", "apply_patch"]
+const ALLOW_FILE = ".secret-scan-allow"
+// tools that only read: never sent to the guard
+export const READ_ONLY = ["read", "glob", "grep", "list", "webfetch"]
 
 // The reason to refuse a tool call, or undefined. A guard that cannot run allows the call.
 export const reasonFor = (event, cwd, run = spawnSync) => {
-  if (!TOOLS.includes(event?.tool)) return undefined
+  if (READ_ONLY.includes(event?.tool)) return undefined
+  if (!TOOLS.includes(event?.tool) && !JSON.stringify(event?.input ?? {}).includes(ALLOW_FILE)) return undefined
   const payload = { tool_name: event.tool, tool_input: event.input || {}, session_id: event.sessionID || "" }
   const r = run("python3", ["-I", GUARD, "--harness", "opencode"],
     { input: JSON.stringify(payload), encoding: "utf8", timeout: 30000, cwd: cwd || process.cwd() })

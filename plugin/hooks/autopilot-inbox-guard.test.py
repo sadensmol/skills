@@ -35,7 +35,7 @@ def expect(name: str, got: object, want: object) -> None:
 
 def run(name: str, processes: str, event: str = "PostToolUse") -> tuple[str, list[str]]:
     calls.unlink(missing_ok=True)
-    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "TMPDIR": str(tmp / "cache"),
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "TMPDIR": str(tmp / "cache"), "XDG_CACHE_HOME": str(tmp / "cache"),
            "AGTERM_SESSION_ID": SESSION, "FAKE_SESSION": SESSION, "FAKE_NAME": name,
            "FAKE_PS": processes}
     (tmp / "cache").mkdir(exist_ok=True)
@@ -55,7 +55,7 @@ expect("another session: silent", out, "")
 expect("another session: one name lookup, no process scan", used, ["agtermctl"])
 out, used = run("other", supervised)
 expect("kept name: no lookup at all", (out, used), ("", []))
-kept = tmp / "cache" / f"autopilot-inbox-guard-{os.getuid()}" / SESSION
+kept = tmp / "cache" / "autopilot-inbox-guard" / SESSION
 old = time.time() - 120
 os.utime(kept, (old, old))
 out, used = run("auto main", supervised)

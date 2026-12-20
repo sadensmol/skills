@@ -14,9 +14,9 @@ Detect the working context and load the matching downstream skills BEFORE real w
   `references/worktree.md` once per such session.
 - **Scratch dir.** Temporary files go in `.scratch/` at the session base, never `/tmp` or the
   harness scratchpad. Read `references/scratch-dir.md` before the first temporary file.
-- **Show in a companion page.** Anything the user should look at or listen to goes in a local
-  HTML page companion of this session, never a path. Read `references/companion-page.md`
-  before the first page.
+- **Companion pages only on request.** Open a local page companion only when the owner
+  explicitly asks for that page; else answer in chat. Never reopen a closed page. Read
+  `references/companion-page.md` before the first page.
 - **Browser gate.** Read `references/browser-gate.md` before the first browser tool call of a
   task; use only the server it selects, else stop and say so.
 - **Docker credentials.** In a workspace session, never use the default Docker keychain, never

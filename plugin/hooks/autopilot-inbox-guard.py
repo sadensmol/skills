@@ -13,7 +13,7 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
+import stat
 import time
 from pathlib import Path
 
@@ -69,15 +69,20 @@ def session_name(session):
 
 
 def name_file(session):
-    return Path(tempfile.gettempdir()) / f"autopilot-inbox-guard-{os.getuid()}" / re.sub(r"[^\w.-]", "_", session)
+    # a per-user cache folder, never the shared temp folder: no other user can plant a link there
+    base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    return base / "autopilot-inbox-guard" / re.sub(r"[^\w.-]", "_", session)
 
 
 def known_name(session):
     """The session's name, from the kept copy when it is fresh, else from agterm; None when agterm cannot tell."""
     kept = name_file(session)
     try:
-        if time.time() - kept.stat().st_mtime < NAME_SECONDS:
-            return kept.read_text(encoding="utf-8")
+        st = kept.lstat()
+        if stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and time.time() - st.st_mtime < NAME_SECONDS:
+            fd = os.open(kept, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, encoding="utf-8") as fh:
+                return fh.read()
     except OSError:
         pass
     try:
@@ -85,8 +90,10 @@ def known_name(session):
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return None
     try:
-        kept.parent.mkdir(mode=0o700, exist_ok=True)
-        kept.write_text(name, encoding="utf-8")
+        kept.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(kept, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(name)
     except OSError:
         pass
     return name

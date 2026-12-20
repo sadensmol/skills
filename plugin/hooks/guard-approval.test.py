@@ -61,6 +61,15 @@ for text, want in [
     check(f"order {text!r}", g.merge_ordered(text, RED), want)
 
 # "skip e2e" passes only when every failing check is an e2e check
+AF = ".secret-scan-" + "allow"
+check("patch moves a file onto the allow file",
+      g.touches_allow_file("Patch", {"patch": "*** Update File: a.txt\n*** Move to: repo/" + AF + "\n"}), True)
+check("patch of another file", g.touches_allow_file("Patch", {"patch": "*** Update File: a.txt\n"}), False)
+check("unknown tool naming the allow file", g.touches_allow_file("NotebookEdit", {"path": "/r/" + AF}), True)
+check("a read of the allow file", g.touches_allow_file("Read", {"file_path": "/r/" + AF}), False)
+check("unknown tool on another file", g.touches_allow_file("NotebookEdit", {"path": "/r/a.txt"}), False)
+check("opencode multiedit maps to a file write",
+      g.touches_allow_file(*g.opencode_call("multiedit", {"filePath": "/r/" + AF})), True)
 check("skip e2e, e2e checks", g.merge_ordered("skip e2e", E2E), True)
 check("skip e2e, other checks", g.merge_ordered("skip e2e", RED), False)
 check("skip e2e, mixed checks", g.merge_ordered("skip the e2e", E2E + ["build"]), False)
