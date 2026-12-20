@@ -3694,6 +3694,7 @@ class StageTests(PairTestCase):
                     self.assertIn("Load no skill and read nothing about the task", prompt)
                 else:
                     self.assertIn(pair.TASK_SKILL_ONLY, prompt)
+                    self.assertIn("references/task-session.md", prompt)
         for purpose, text in pair.FRESH_CATCH_UPS.items():
             self.assertFalse(pair.SHELL_SPECIAL.intersection(text), purpose)
             self.assertIn("never the old messages", text)

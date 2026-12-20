@@ -1,6 +1,6 @@
 ---
 name: sadensmol-jetson-orin-nano
-description: Working on an NVIDIA Jetson Orin Nano device (JetPack 7.2) — connecting to it over SSH, debugging the running containerized stack, running/serving LLMs and VLMs (Ollama, vLLM, llama.cpp), auditing memory, tuning inference for the 8 GB unified RAM, benchmarking, video codec work, and JetPack-7/CUDA-13 package + container choices. Use when the user mentions a Jetson/Orin board, JetPack 7, L4T r39, CUDA 13, `tegrastats`, running models on the Jetson GPU, or debugging services on the device. Bundles NVIDIA-AI-IOT's device-side Jetson skills (Apache-2.0) plus the SSH-connect/debug recipe.
+description: "NVIDIA Jetson Orin Nano (JetPack 7.2, L4T r39, CUDA 13): SSH, containerized stack debugging, LLMs and VLMs (Ollama, vLLM, llama.cpp), memory audit and inference tuning for 8 GB, benchmarks, video codecs, package and container choices. Use when the user mentions a Jetson or Orin board, tegrastats, or models on the Jetson GPU."
 ---
 
 # Jetson Orin Nano
@@ -95,15 +95,16 @@ you write, review or answer. The summary in this skill is not the full rule.
 | The board is unreachable by IP, the SSH key is missing, you need `sudo` or base64 quoting, you change a container's env, or you want the common read-only checks | `references/ssh-and-debug.md` |
 | You run a model or CUDA workload on the GPU, pick an Ollama image or PyTorch wheels, or a model falls back to CPU / deadlocks | `references/jp72-llm-gpu-findings.md` |
 | The task is to build/flash a custom JetPack image, bring up a carrier board, or change a pre-flash setting | `references/bsp-flashing-skills.md` |
-| Any task a bundled NVIDIA skill covers (table below) | its `SKILL.md` under `references/nvidia-jetson-device-skills/` |
+| Any task a bundled NVIDIA skill covers (table below) | its `GUIDE.md` under `references/nvidia-jetson-device-skills/<skill>/` |
 
 ## Bundled NVIDIA device skills
 
 Apache-2.0, from [NVIDIA-AI-IOT/jetson-device-skills](https://github.com/NVIDIA-AI-IOT/jetson-device-skills)
 — also published under [NVIDIA/skills](https://github.com/NVIDIA/skills/tree/main/skills).
-Only the skill bodies (`SKILL.md`, `references/`, `scripts/`) and the `LICENSE` are
-vendored here, in `references/nvidia-jetson-device-skills/`. Load the one that fits the task —
-each has its own `SKILL.md` and helper scripts:
+Only the skill bodies (`SKILL.md`, renamed `GUIDE.md`; `references/`, `scripts/`) and the `LICENSE` are
+vendored here, in `references/nvidia-jetson-device-skills/`. Read the one that fits the task —
+each has its own `GUIDE.md` and helper scripts. Keep the rename (also in the scripts' sibling
+checks) when you update them: a nested `SKILL.md` is listed as a skill by some harnesses.
 
 | Skill | Use for |
 |---|---|

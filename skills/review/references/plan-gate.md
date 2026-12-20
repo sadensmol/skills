@@ -19,7 +19,7 @@ cd <worktree-base> && bash "$S" plan-delta
 ```
 
 `plan-log-flush` moves the entries an older `pair.py` held for `PLAN.md` into the
-standalone logs, so the planner's next copy carries them (`sadensmol-task` → `SKILL.md` →
+standalone logs, so the planner's next copy carries them (`sadensmol-task` → `references/task-session.md` →
 *Q&A log*); it never writes `PLAN.md`. Then check the item links,
 read-only: `python3 <sadensmol-plan-skill-dir>/scripts/plan-links.py
 <worktree-base>/PLAN.md check`. Exit 1 → send its lines to the planner (`sadensmol-task` → `references/plan.md`, step 5), which

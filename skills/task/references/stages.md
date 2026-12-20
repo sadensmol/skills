@@ -16,17 +16,26 @@ task session closes its companions: wait for the companion or close it, then run
 (`references/fresh.md`): it runs after the user explicitly approves `PLAN.md`
 (`--then impl`) and at the start of `finish` (`--then finish`, the writer only).
 
-The stage goes one way (`SKILL.md` → *Stages*). On IMPL, `stage plan` refuses with
+The stage goes one way (`references/task-session.md` → *Stages*). On IMPL, `stage plan` refuses with
 exit 1, before any write or restart, and before the exit 5 check. No flag overrides it. The one way back is `fresh --then reviews`, run only for the user's
 `reviews` (`sadensmol-review` → `references/plan-steps.md`): it clears `impl` in both records, after the exit 5
 checks, and restarts on PLAN. `impl` in either record (`.pair/config.json` or `.task-stage`) counts for
 both modes, so a stale record never reopens the plan. A task never on IMPL keeps its plan
 stage: `stage plan` changes nothing.
 
+The plan discussion never restarts: it stays in one session until the approval. The record
+is `.pair/config.json` (`stage`) in pair mode and `<worktree-base>/.task-stage` in a single
+session. A session older than the record counts as PLAN: its hook says so. Run `fresh …
+--then impl` only when the user has explicitly approved `PLAN.md`; never infer it from the
+file. Subagents follow the stage: in PLAN the planner and the liaisons run on
+`planner-subagent`; in IMPL builders, fixers, code-review agents and liaisons run on
+`main-subagent`; runners run on `cheap-subagent` in both stages
+(`references/session-branches.md`).
+
 ## Stage models and harnesses
 
 Both main sessions (the writer and the pair reviewer, or the single session) run on the
-stage model (`SKILL.md` → *Stages*):
+stage model (`references/task-session.md` → *Stages*):
 
 | Stage | Claude Code | Antigravity (`agy`) | OpenCode, OpenAI (default) | OpenCode, Google (`google-opencode`) |
 |---|---|---|---|---|

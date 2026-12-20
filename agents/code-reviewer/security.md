@@ -1,7 +1,7 @@
 ---
 name: security
 mode: subagent
-description: "Use this agent to review code changes for security vulnerabilities that cross a real trust boundary.\n\n<example>\nContext: User changed an authentication or authorization path.\nuser: \"I reworked the token check. Is it still safe?\"\nassistant: \"I'll use the security-reviewer agent to check the change for trust-boundary violations.\"\n<commentary>Since the change touches an auth boundary, use the security-reviewer agent to look for bypasses and injection paths.</commentary>\n</example>\n\n<example>\nContext: User is about to merge a change that handles external input.\nuser: \"This endpoint takes a file path from the request. Anything risky?\"\nassistant: \"I'll use the security-reviewer agent to trace the input to its sinks.\"\n<commentary>Use the security-reviewer to find injection, traversal, and disclosure defects before merge.</commentary>\n</example>"
+description: "Review a code change for security vulnerabilities that cross a real trust boundary (auth, injection, traversal, disclosure). Used by sadensmol-code-review; also when the user asks if a change is safe."
 effort: high
 ---
 

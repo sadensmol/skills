@@ -1,11 +1,16 @@
 import assert from "node:assert/strict"
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
-import plugin, { BUDGET, addNote, makeHook, makePromptHook } from "./index.js"
+import plugin, { BUDGET, GATE, addNote, makeHook, makePromptHook } from "./index.js"
 
 delete process.env.TASK_BUDGET_PY
+// the stand-in scripts run for session "top" only: the machine index makes it a task session
+const STATE = mkdtempSync(join(tmpdir(), "task-budget-state-"))
+mkdirSync(join(STATE, "task-budget"))
+writeFileSync(join(STATE, "task-budget", "sessions.json"), JSON.stringify({ top: "/t" }))
+process.env.XDG_STATE_HOME = STATE
 
 const WORK = "/work/acme"
 const STOP = "TASK BUDGET STOP (reviewer): spent $20.31 of $20. Every tool is blocked."
@@ -31,8 +36,24 @@ const recorder = (answer) => {
   return { calls, run }
 }
 
-test("the budget script exists where the plugin looks for it", () => {
+test("the budget script and its gate exist where the plugin looks for them", () => {
   assert.ok(existsSync(BUDGET), BUDGET)
+  assert.ok(existsSync(GATE), GATE)
+})
+
+test("the real runner: a session that can belong to no task never starts the script", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "task-budget-"))
+  const deny = join(dir, "deny.py")
+  writeFileSync(deny, `import json\nprint(json.dumps({"decision": "deny", "reason": ${JSON.stringify(STOP)}}))\n`)
+  try {
+    process.env.TASK_BUDGET_PY = deny
+    await assert.doesNotReject(makeHook(fakeCtx({ free: {} }))({ tool: "shell", sessionID: "free", input: { command: "ls" } }))
+    const inTask = fakeCtx({ free: { location: { directory: "/t/.worktrees/x" } } })
+    await assert.rejects(makeHook(inTask)({ tool: "shell", sessionID: "free", input: { command: "ls" } }), { message: STOP })
+  } finally {
+    delete process.env.TASK_BUDGET_PY
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test("a deny stops the tool with its reason, counted under the subagent's root session", async () => {
@@ -42,7 +63,7 @@ test("a deny stops the tool with its reason, counted under the subagent's root s
   await assert.rejects(makeHook(ctx, run)(event), { message: STOP })
   assert.deepEqual(calls, [
     {
-      args: ["-I", BUDGET, "check", "--harness", "opencode"],
+      args: ["-I", GATE, BUDGET, "check", "--harness", "opencode"],
       request: { session: "grandchild", parent: "root", cwd: `${WORK}/sub`, start_cwd: WORK, tool: "shell", command: "ls", path: null },
     },
   ])
@@ -191,7 +212,7 @@ test("a typed raise's note joins the next model call of its own session once", a
   await makePromptHook(fakeCtx({ typed: {} }), run)({ sessionID: "typed", prompt: { text: RAISE, files: [], agents: [] } })
   assert.deepEqual(calls, [
     {
-      args: ["-I", BUDGET, "prompt", "--harness", "opencode"],
+      args: ["-I", GATE, BUDGET, "prompt", "--harness", "opencode"],
       request: { session: "typed", parent: null, cwd: WORK, start_cwd: WORK, prompt: RAISE, interactive: true },
     },
   ])

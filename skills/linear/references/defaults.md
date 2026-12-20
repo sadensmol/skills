@@ -8,7 +8,7 @@ No workspace fact is written in this skill. Two local files of the workspace fol
 (find `.workspace/` by walking up from the current directory; never use an absolute path):
 
 - `.workspace/workspace.json` → `linear.server`: the MCP server. Call its tools as
-  `mcp__<server>__*`. The claude.ai Linear connector is another account; never use it here.
+  `mcp__<server>__*`. Never another server or connector (`SKILL.md` → *Server*).
   Claude Code loads the server from the MCP config file named by `linear.mcpConfig` (it asks
   to approve it in the first session, using `linear.authStore`). OpenCode V2 uses the same
   named server (`linear.server`, e.g. `linear-<workspace>`) added as a remote OAuth server
@@ -19,7 +19,7 @@ No workspace fact is written in this skill. Two local files of the workspace fol
   same named server with the workspace's own auth store, `agy mcp add -e
   MCP_REMOTE_CONFIG_DIR="$HOME/.mcp-auth/<workspace>" <server> -- npx -y mcp-remote
   https://mcp.linear.app/mcp --auth-timeout 600`, and call its tools through `call_mcp_tool`.
-- the registry (`sadensmol-project` → *Registry*). `.workspace/settings.json` holds the Linear
+- the registry (`sadensmol-project` → `references/registry.md`). `.workspace/settings.json` holds the Linear
   workspace (`linear.workspace`), the statuses (`linear.statuses`), the default type label
   (`linear.default_label`); `.workspace/projects/<project>.json` holds each project (Slack channel → team, Linear project,
   repos). Read it with `python3 -I <sadensmol-project-skill-dir>/scripts/registry.py`.

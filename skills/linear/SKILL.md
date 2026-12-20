@@ -1,6 +1,6 @@
 ---
 name: sadensmol-linear
-description: Linear issue management via the Linear MCP server that the workspace skill names (one server per Linear workspace). Use when the user wants to (1) check status of a Linear issue (e.g. "what's the status of PROJ-123"), (2) list their assigned/in-progress/backlog issues ("show my tasks", "what am I working on"), (3) search issues by query/label/project ("find issues about TLS"), (4) update an existing issue (change status, reassign, edit title/description/priority, add labels), (5) add subtasks/child issues to an existing parent, (6) read or post comments on issues, or (7) any other reference to Linear, an issue identifier matching `[A-Z]+-\d+` (e.g. PROJ-123, ABC-<n>), or a Linear URL (e.g. `linear.app/<workspace>`). Its defaults read the workspace registry (`.workspace/settings.json`); a workspace's own `<workspace>-linear` skill replaces them.
+description: "Linear issues through the Linear MCP server of the workspace. Use for an issue's status, my or assigned issues, search, updates (status, assignee, fields, labels), subtasks, comments, an issue key like ABC-123 or a linear.app URL. Defaults read .workspace/settings.json; a [workspace]-linear skill replaces them."
 ---
 
 # Linear
@@ -36,13 +36,8 @@ workspace skill says so.
 
 ## Tool loading (deferred)
 
-All Linear tools are **deferred** — schemas aren't loaded by default. Load them via `ToolSearch` before the first call:
-
-```
-ToolSearch query="select:mcp__<server>__list_issues,mcp__<server>__get_issue"
-```
-
-Batch related tools in one ToolSearch call.
+Linear tools can be deferred. Load the ones a step needs, in one batch, before the first call:
+the harness `load-deferred-tools` capability says how.
 
 ## Workflows
 

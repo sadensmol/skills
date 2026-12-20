@@ -633,22 +633,16 @@ log.Debug().Ctx(ctx).Msgf("processing request for session %s", sessionID)
 // lib-common/utils/currency.go
 import "github.com/shopspring/decimal"
 
-func ConvertStringToCents(strAmount string, currency Currency) (int64, error) {
-    ci := GetCurrencyInfo(currency)
-    if ci == nil {
-        return 0, fmt.Errorf("cannot get currency information %s", currency)
-    }
-
+func ParseAmount(strAmount string) (decimal.Decimal, error) {
     amount, err := decimal.NewFromString(strAmount)
     if err != nil {
-        return 0, fmt.Errorf("cannot convert string to decimal %s", strAmount)
+        return decimal.Decimal{}, fmt.Errorf("cannot convert string to decimal %s: %w", strAmount, err)
     }
 
-    amountCents := ci.ConvertDecimalToCents(amount)
-    return amountCents, nil
+    return amount, nil
 }
 
-func ConvertFromCentsAsString(amount int64, currency Currency) (string, error) {
+func FormatAmount(amount decimal.Decimal, currency Currency) (string, error) {
     ci := GetCurrencyInfo(currency)
     if ci == nil {
         return "", fmt.Errorf("cannot get currency information %s", currency)
@@ -659,8 +653,6 @@ func ConvertFromCentsAsString(amount int64, currency Currency) (string, error) {
         decPlaces = 2
     }
 
-    return decimal.NewFromInt(amount).
-        Div(decimal.New(1, int32(decPlaces))).
-        StringFixedBank(int32(decPlaces)), nil
+    return amount.StringFixedBank(int32(decPlaces)), nil
 }
 ```

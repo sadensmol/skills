@@ -66,7 +66,7 @@ a copied readiness claim or an imported sibling constant.
 If setup evidence is supplied, validation is mandatory. A stale, malformed,
 mismatched, or changing artifact fails closed and cannot be discarded to make
 the local route eligible. For unavailable selected local prerequisites, apply
-the shared missing-prerequisite rule in capability `SKILL.md` step 3.
+the shared missing-prerequisite rule in capability `GUIDE.md` step 3.
 
 Select the Python authority before the capability query. Use a valid supplied
 setup environment or exact interpreter first. For explicit `pynvc`/`both`, a

@@ -9,15 +9,12 @@ Each harness injects its own file the same way it injects the router:
 
 | Harness | Injected by |
 | --- | --- |
-| Claude Code | the plugin's `UserPromptSubmit` hook, after the router |
+| Claude Code | named (path only) by the plugin's `UserPromptSubmit` hook, next to the router directive; read once per context |
 | Codex | `harness/codex/router-inject.sh`, the `UserPromptSubmit` hook in `~/.codex/hooks.json`, after the router |
 | OpenCode | the `instructions` list in `opencode.json`, beside the router |
 | Antigravity | `harness/antigravity/hook.py pre-invocation`, a `PreInvocation` hook in `~/.gemini/config/hooks.json`, after the router |
 
 So no detection is needed: whichever file is in context is the harness you are in.
-
-Maintain Claude Code, OpenCode and Antigravity behavior together. Update every runtime implementation and verify each
-in the same task. Keep shared instructions shared; use native equivalents for different runtime mechanisms.
 
 ## The contract
 
@@ -27,6 +24,7 @@ the capability is absent.
 | Capability | Meaning |
 | --- | --- |
 | `load-skill` | Bring another skill's instructions into context once, then reuse them while they remain present |
+| `load-deferred-tools` | Load the schemas of tools that the harness lists by name only, before their first call |
 | `ask-user` | Put a short choice or question to the user and wait |
 | `track-todos` | Keep a visible, live task list |
 | `browser` | Act in the user's authenticated browser through the workspace server the workspace policy names: reuse its tabs, never another browser |
@@ -99,11 +97,21 @@ agtermctl session overlay open --html "$F" --companion --block --target "$AGTERM
 - One page per question, one at a time.
 - The page cannot open: use the harness question tool, and say why in one line.
 
-A skill never names a tool. It says "fan out one reviewer per area" or "run plannotator as
-a background subagent", and the harness file says what that means here.
+## Maintainer notes (not runtime rules)
 
-`load-skill` is idempotent at the instruction layer. Before loading a skill, check whether
-its full instructions are already present in the current conversation context. If they are,
-do not invoke the tool or read the file again; apply the existing instructions to the new
-request. Reload only when the instructions are absent, such as in a fresh context or after
-compaction removed them. The harness may not enforce this mechanically.
+- The global instructions file of each harness (`~/.claude/CLAUDE.md`,
+  `~/.config/opencode/AGENTS.md`, `~/.gemini/GEMINI.md`) is a symlink to
+  `instructions/AGENTS.md`, so the standing instructions are the same everywhere. A rule that
+  holds for one harness only goes into that harness's runtime file, never into the shared one.
+- OpenCode device statistics: the installed TUI plugin appends CPU, GPU, memory and
+  working-folder disk use to the prompt footer (`prompt.footer.status`), every 15 seconds, as
+  Claude Code's status line does. CPU is the one-minute load divided by cores. It reads Jetson
+  GPU load from sysfs, or NVIDIA GPU use through `nvidia-smi`. Unavailable metrics stay hidden.
+  Linux and SSH sessions enable the display by default; `OPENCODE_STATUSLINE_DEVICE=1` or `0`
+  forces it on or off. The same line shows the weekly ChatGPT limit and the Codex reset
+  countdown only while the prompt's model is an OpenAI one; on any other provider those parts
+  stay empty and make no request. OpenCode 2 loads the plugin from `tui.js`: rebuild it in
+  `harness/opencode/tui/codex-resets` after source changes, then restart OpenCode.
+- Antigravity status line: `statusline.py` renders task mode, model, context %, effort, 5-hour
+  and weekly quota limits with reset times, and remote device stats on Linux or over SSH
+  (`AGY_STATUSLINE_DEVICE=1|0` forces them on or off).

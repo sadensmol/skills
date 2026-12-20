@@ -12,6 +12,16 @@ Test rules are in `sadensmol-tests`. This file is the Vitest and Jest mechanics.
 
 ## Framework Setup
 
+Vitest and Jest both work. Use Vitest for new projects (faster, native ESM).
+
+```typescript
+// Vitest
+import { describe, it, expect, vi } from 'vitest';
+
+// Jest
+import { describe, it, expect, jest } from '@jest/globals';
+```
+
 ### Vitest Configuration
 
 ```typescript
@@ -151,21 +161,20 @@ function createUserService({ db, logger }: Dependencies) {
   return {
     async createUser(input: CreateUserInput) {
       logger.info('Creating user', input);
-      return db.users.create(input);
+      return db.users.create({ ...input, email: input.email.toLowerCase() });
     },
   };
 }
 
-// Test code - inject mocks
-it('creates user', async () => {
-  const mockDb = { users: { create: vi.fn().mockResolvedValue({ id: '1' }) } };
-  const mockLogger = { info: vi.fn() };
+// Test code - inject fakes, assert on the outcome, not on the calls
+it('stores the email in lower case', async () => {
+  const db = createInMemoryDb();
+  const logger = { info: () => {} };
 
-  const service = createUserService({ db: mockDb, logger: mockLogger });
-  const result = await service.createUser({ name: 'Test' });
+  const service = createUserService({ db, logger });
+  const user = await service.createUser({ name: 'Test', email: 'Ann@Example.com' });
 
-  expect(result.id).toBe('1');
-  expect(mockLogger.info).toHaveBeenCalled();
+  expect((await db.users.get(user.id))?.email).toBe('ann@example.com');
 });
 ```
 

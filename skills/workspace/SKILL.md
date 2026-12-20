@@ -1,6 +1,6 @@
 ---
 name: sadensmol-workspace
-description: "Use when the user wants to create, add or set up a new workspace (a company context): 'workspace new <name>', 'new workspace', '/sadensmol workspace new <name>', set up agterm, Slack and Linear for a new company, or connect an existing Slack or Linear workspace to a new local workspace folder. Also use to resume an unfinished workspace setup. Not for a new project inside an existing workspace (that is sadensmol-project)."
+description: "Create or resume a workspace (a company context): 'workspace new [name]', 'new workspace', '/sadensmol workspace new'. Sets up the local folder and .workspace/ registry, agterm, Slack and Linear, or connects existing Slack or Linear workspaces. Not for a new project inside a workspace (sadensmol-project)."
 ---
 
 # Workspace
@@ -116,7 +116,7 @@ the user signs in to the right workspace. Show the workspace name and URL slug f
 ## Linear setup (both paths)
 
 1. **Statuses.** List the team's statuses (`list_issue_statuses`). Build a table: each phase
-   of `sadensmol-linear` → *Statuses* to one status, matched by type and name. Show the table
+   of `sadensmol-linear` → `references/defaults.md` → *Statuses* to one status, matched by type and name. Show the table
    and ask with a selection: **Use this mapping**, **Change some**, **Add the missing
    statuses**. A missing status gets the name of `references/manual.md` → *Statuses*, added
    in Team settings > Workflow with the browser or by the user. Then write each phase:
@@ -144,7 +144,7 @@ the user signs in to the right workspace. Show the workspace name and URL slug f
 | Mistake | Fix |
 |---|---|
 | Phase 2 run in the session that ran Phase 1 | New MCP servers are not loaded there. Start the new session. |
-| The claude.ai Linear connector used | Use only `linear.server` from `workspace.json`. It is another account. |
+| Another Linear server or connector used | `sadensmol-linear` → *Server* |
 | A secret or the email printed | Print key names and `ok` / `missing` only. |
 | A Slack channel or Linear project made for the workspace | Channels and Linear projects are per project: `sadensmol-project`. |
 | A choice asked as free text | Use a selection. Free text is only for a value. |

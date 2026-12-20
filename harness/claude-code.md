@@ -5,11 +5,14 @@ You are in Claude Code. This file answers the capability contract in `harness/RE
 ## load-skill
 
 The `Skill` tool, with the skill's flat id: `Skill(sadensmol-programming-go)`. Reading the
-`SKILL.md` file instead does not count — the skill must be invoked.
+`SKILL.md` file instead does not count — the skill must be invoked. An id that does not
+resolve: retry the colon form `<namespace>:<name>`.
 
-Do not invoke a skill whose full instructions are already present in the current context.
-Apply the existing instructions to the new request. Reload only when they are absent, such
-as in a fresh subagent or after compaction.
+## load-deferred-tools
+
+Some tools (most MCP tools, `Monitor`) are deferred: only their names are known. Load their
+schemas with `ToolSearch` before the first call, all related tools in one call:
+`ToolSearch query="select:mcp__<server>__list_issues,mcp__<server>__get_issue"`.
 
 ## ask-user
 
@@ -57,8 +60,7 @@ with `no matches found`, so a search returns nothing without an error. macOS has
 use the tool's `timeout` parameter. In zsh, `cmd 2>&1 >/dev/null | x` also sends stdout into the pipe.
 An unquoted `$var` does not split into words in zsh: loop over an array
 (`repos=(a b); for r in "${repos[@]}"`) or write `${=var}`. Never name a variable `path`:
-zsh ties it to `PATH`. Foreground `sleep` is blocked, and `Monitor` is deferred: load it
-with `ToolSearch` (`select:Monitor`) before the first call.
+zsh ties it to `PATH`. Foreground `sleep` is blocked (`Monitor`: *load-deferred-tools*).
 
 A permission or auto-mode classifier denial is final. Never send the same command again,
 and never reach the same target another way (a temporary pod, another tool). Ask the user.
@@ -151,5 +153,6 @@ headless run (`claude -p`, the SDK) or a subagent never does.
 
 Hooks (`UserPromptSubmit`, `PreToolUse`, …) from the plugin, plan mode
 (`EnterPlanMode` / `ExitPlanMode`), `ReportFindings` for typed review output, scheduled work
-(`CronCreate`, `ScheduleWakeup`), and `Artifact` for published pages. A skill that depends on
+(`CronCreate`, `ScheduleWakeup`). Published pages (`Artifact`) exist, but the no-publishing
+rule bans them. A skill that depends on
 one of these states that it is Claude-Code-only.

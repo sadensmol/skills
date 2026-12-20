@@ -106,6 +106,6 @@ touches. A better idea of the reviewer must still win.
     question: <one line>    (needs_writer only)
 
 For a user question, `reviewer:` is the answer of the reviewer's `VIEW:`, for the writer's
-Q&A log entry (`SKILL.md` → *Q&A log*).
+Q&A log entry (`references/task-session.md` → *Q&A log*).
 
 No transcript, no message log, no summary of the exchange: the thread files keep it.

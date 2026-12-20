@@ -1,6 +1,6 @@
 ---
 name: sadensmol-retro
-description: "Run a weekly Scrum retrospective of the current workspace over the current calendar week, and improve the skills it finds wasteful. Use when the user asks for a retro, retrospective, weekly review, or analysis of agent mistakes, rework, repeated corrections, user frustration, token use or skill efficiency in Claude Code, OpenCode and Antigravity sessions."
+description: "Weekly Scrum retro of the current workspace over the current calendar week; improves the skills it finds wasteful. Use for a retro, retrospective, weekly review, or analysis of agent mistakes, rework, repeated corrections, user frustration, token use or skill efficiency in Claude Code, OpenCode and Antigravity sessions."
 ---
 
 # Retro

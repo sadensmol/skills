@@ -276,7 +276,7 @@ type UserModel struct {
     ID        uuid.UUID  `db:"id"`
     Name      string     `db:"name"`
     Email     string     `db:"email"`
-    Balance   int64      `db:"balance_cents"`
+    Balance   decimal.Decimal `db:"balance"`
     CreatedAt time.Time  `db:"created_at"`
 }
 ```
@@ -344,39 +344,13 @@ db/
 
 ### Migration Rules
 
-- **No down migrations** (leave empty)
-- **First migration**: Create triggers for `updated_at`
-- **Index changes on live tables: always `CONCURRENTLY`** — `CREATE INDEX` blocks
-  writes, `DROP INDEX` blocks reads and writes. `CREATE/DROP INDEX CONCURRENTLY`
-  is slower but takes no blocking lock. It cannot run inside a transaction, so mark
-  the migration no-transaction (goose: `-- +goose NO TRANSACTION` as the first line).
-  A failed concurrent build leaves an INVALID index — drop it concurrently before
-  retrying; `IF NOT EXISTS` would silently skip it.
-- **Every table must have**:
-  - `created_at` timestamp
-  - `updated_at` timestamp (auto-updated by trigger)
-  - `deleted_at` timestamp (if soft delete needed)
-  - Primary key (prefer `uuid`)
-  - Foreign keys for relationships
+Schema, migration, index, table and constraint naming rules: `sadensmol-programming-db`.
+Go service specifics:
 
-### Table Naming
-
-- Singular form: `user`, `item`, `transaction`
-- Plural for collections: `promotions`
-- Join tables: `user_roles`, `item_categories`
-
-### Constraint Naming
-
-```sql
--- Indexes
-<table-name>_<row_names>_idx
-
--- Unique indexes
-<table-name>_<row_names>_uq
-
--- Foreign keys
-<table-name>_<row_names>_<ext_table_name>_<ext_row_name>_fk
-```
+- **No down migrations:** leave the Down section empty.
+- **First migration** creates the `updated_at` triggers.
+- A `CONCURRENTLY` index change cannot run in a transaction: make `-- +goose NO TRANSACTION`
+  the first line of the migration.
 
 ### Partitioning
 

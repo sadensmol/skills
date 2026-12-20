@@ -7,7 +7,7 @@
 time. The user keeps, discusses, changes, removes, moves or adds steps. Then the planner
 reworks `PLAN.md` once, the plan gate opens again, and the approval returns the task to
 IMPL. It runs at any time, in any stage. It is the only way back from IMPL to PLAN
-(`sadensmol-task` → `SKILL.md` → *Stages*). It is started by the user only, never by an agent.
+(`sadensmol-task` → `references/task-session.md` → *Stages*). It is started by the user only, never by an agent.
 
 ## 1. Check the plan
 
@@ -68,7 +68,7 @@ Record each outcome in `<base>/.scratch/plan-reviews.md`, new on each `reviews` 
 ```
 
 Never edit `PLAN.md` during the walk. Log every question and its answer
-(`sadensmol-task` → `SKILL.md` → *Q&A log*). A move or a removal can make a later step change too: say so
+(`sadensmol-task` → `references/task-session.md` → *Q&A log*). A move or a removal can make a later step change too: say so
 when you reach that step.
 
 When the user stops the walk early ("enough", "rest is fine"), the steps not shown are

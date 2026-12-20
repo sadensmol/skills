@@ -37,7 +37,7 @@ question or request of the user:**
    rule is a constraint, not a view: the reviewer subagent gets it. For a user question, the view is
    `user asked: <verbatim>. My answer: <answer>`.
 2. Start the liaison in the background: in PLAN a `planner-subagent`, in IMPL a
-   `main-subagent` (`SKILL.md` → *Stages*), with `description: "pair: liaison"` and this
+   `main-subagent` (`references/task-session.md` → *Stages*), with `description: "pair: liaison"` and this
    prompt:
 
        You are the pair liaison. Read <dir of pair.md>/pair-liaison.md and follow it.
@@ -69,21 +69,21 @@ question or request of the user:**
      `Changed after review:` and the new answer — quoted question first, `SKILL.md` →
      *Quote the question in every answer* — and log it with `pair.py qa`: your first
      answer, the liaison's `reviewer:` and its `decision:` as the merged answer,
-     `SKILL.md` → *Q&A log*), then run
+     `references/task-session.md` → *Q&A log*), then run
      `python3 <pair.py> thread close --base <base> --id <id> --status closed`. Only a
      `closed` thread frees its files for the next thread. When the typing is a
      self-contained unit and other decisions wait, hand it to a builder branch instead
-     (`SKILL.md` → *Session branches*): its brief holds the decision, and its owned files
+     (`references/task-session.md` → *Session branches*): its brief holds the decision, and its owned files
      are the thread's `files:`. Frame the next decision while it types; close the thread
-     when the builder reports. A critical decision goes to the user first (`SKILL.md` →
+     when the builder reports. A critical decision goes to the user first (`references/task-session.md` →
      *Autonomy*);
    - `disputed`: critical → ask the user, with both positions in one line each, and
-     record the answer in the user decisions log (`SKILL.md` → *User decisions log*).
+     record the answer in the user decisions log (`references/task-session.md` → *User decisions log*).
      Otherwise decide it as in *The decision loop*, step 6, and log both positions. Type
      it, then close the thread. For a user question, log it with `result: disputed`, both answers and
-     the user's choice (`SKILL.md` → *Q&A log*);
+     the user's choice (`references/task-session.md` → *Q&A log*);
    - `needs_writer`: answer its `question:` (ask the user only when the answer is a critical
-     decision, `SKILL.md` → *Autonomy*: the question already comes from the pair;
+     decision, `references/task-session.md` → *Autonomy*: the question already comes from the pair;
      otherwise answer it from the code, the ticket and the logs), and start a new liaison with
      `thread: <id>` and the answer as `problem:`;
    - `busy`: the thread it names covers the same files; start this liaison again when

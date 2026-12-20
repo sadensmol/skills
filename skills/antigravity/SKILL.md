@@ -1,6 +1,6 @@
 ---
 name: sadensmol-antigravity
-description: "Google Antigravity CLI (`agy`) reference and setup: install or update the CLI when it is missing or old, sign in, check the plan quota (`agy usage`), list models, run it headless (`agy -p`, stream-json, resume a conversation), and the global config it reads (`~/.gemini/config/` skills.json, agents, hooks.json, mcp_config.json, plugins; `~/.gemini/GEMINI.md`). Use when: (1) the user mentions Antigravity, agy, or running skills on a Google AI plan, (2) a script or flow must start an `agy` session and needs the CLI present, (3) a Google provider stops with the third-party-app allowance error, (4) wiring this skill set into Antigravity (`harness/antigravity/install.sh`), (5) an Antigravity session, hook, subagent or quota needs debugging."
+description: "Google Antigravity CLI (agy): install, update, sign in, quota (agy usage), models, headless runs (agy -p, stream-json, resume), ~/.gemini config (skills.json, agents, hooks, MCP, GEMINI.md). Use when Antigravity or agy is named, a flow needs agy, a Google provider hits the third-party allowance error, or to wire or debug these skills in Antigravity."
 ---
 
 # Antigravity CLI (`agy`)

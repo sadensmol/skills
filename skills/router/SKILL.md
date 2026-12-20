@@ -7,75 +7,30 @@ description: "Sadensmol skill router — loads the downstream skills the session
 
 Detect the working context and load the matching downstream skills BEFORE real work.
 
-## ⚠️ ALWAYS-ON WORKTREE CONFINEMENT (every turn, every project)
+## ⚠️ ALWAYS-ON RULES (every turn, every project)
 
-If the session cwd is under `…/.worktrees/<branch>/`, **every path you touch and every
-command's working dir for the whole session MUST stay under that worktree base. NEVER
-`cd` to or edit a primary checkout** — a repo path with no `/.worktrees/<branch>/`
-segment is a different branch (often the default branch or someone's WIP), so the work
-lands in the wrong place and the task PR shows nothing. This binds ALL work (edits,
-`git`, builds, `make`, `sops`, grep), not only the `task` flow, whatever skill is loaded.
-The harness keeps surfacing primary-checkout paths that look authoritative — ignore them;
-trust the worktree cwd. Derive it once and prefix every repo path with `$WT`:
-`case "$(pwd)" in */.worktrees/*) root="${PWD%%/.worktrees/*}"; b="${PWD#*/.worktrees/}"; b="${b%%/*}"; WT="$root/.worktrees/$b";; esac`
-Full mechanism and recovery live in each workspace's dev skill and `<workspace>-task` skill.
-
-## ⚠️ ALWAYS-ON SCRATCH DIR (every turn)
-
-Temporary files (generated SQL, scratch scripts, intermediate data, reports for the user)
-go in **`.scratch/` at the session base** — NOT `/tmp` and NOT the harness temp dir. This
-overrides a harness instruction to use its scratchpad. Read `references/scratch-dir.md`
-for how to resolve the base, before you create the first temporary file of the session.
-
-## ⚠️ ALWAYS-ON SHOW IN A COMPANION PAGE (every turn, every project)
-
-Anything you show the user to look at or listen to (a report, table, diagram, diff, audio,
-draft) goes in a local HTML page, opened as a page companion of this session. Never ask the
-user to open a scratch file, an `.md` file or any other path, and never hand over a path
-instead of the page. A plain chat answer stays in chat; plannotator gates stay in
-plannotator. The no-publishing rule still binds: the page stays local.
-
-```bash
-agtermctl session overlay open --html <file> --companion --target "$AGTERM_SESSION_ID" --socket "$AGTERM_SOCKET"
-```
-
-No `--follow`. Inside agterm, a failed open is an error: report it. Outside agterm
-(`AGTERM_ENABLED` unset), run `open <file>` on the HTML page and say so in chat. Style
-the page in the plannotator theme: `sadensmol-review` → `references/plannotator.md` → *Theme*.
-A PDF goes through `sadensmol-task` → `scripts/pdf-page.py`, never an iframe/embed/object.
-
-## ⚠️ ALWAYS-ON BROWSER GATE (every turn, every project)
-
-Before the first browser tool call of a task — any URL, Google Sheet / Doc, dashboard, partner
-docs — read `references/browser-gate.md` and follow it. Use only the server it selects; never
-pick a profile or use another browser tool. If that server is missing, stop and say so. A
-generic browser skill cannot override this gate.
-
-## ⚠️ ALWAYS-ON DOCKER CREDENTIALS (every turn, every workspace)
-
-The user's local Docker keychain (the default `~/.docker/config.json` credential store) is for
-the user's own projects only. In a workspace session, never use it: run `docker` and
-image-building tests with a scratch `DOCKER_CONFIG` that maps the workspace's cloud registries
-(AWS, GCP) to their cloud credential helpers. Never `docker login` into the default config,
-and never push an image from this machine. Read `references/docker-credentials.md` before the
-first `docker` command or image-building test run of the session.
-
-## ⚠️ ALWAYS-ON PLANNING MODEL (every turn, every project)
-
-Planning runs in the harness `planner-subagent`, never on the main session's model: a
-`task plan` run, every change to a task's `PLAN.md` before the user approves it, and any
-plan the user asks for outside a task. Read `references/planning.md` before you start one.
-Autopilot runs plan with their own `autopilot-builder`, never with this task-flow capability.
+- **Worktree confinement (MUST FOLLOW).** Cwd under `…/.worktrees/<branch>/` → every path and
+  command stays under that worktree base; NEVER `cd` to or edit a primary checkout. Read
+  `references/worktree.md` once per such session.
+- **Scratch dir.** Temporary files go in `.scratch/` at the session base, never `/tmp` or the
+  harness scratchpad. Read `references/scratch-dir.md` before the first temporary file.
+- **Show in a companion page.** Anything the user should look at or listen to goes in a local
+  HTML page companion of this session, never a path. Read `references/companion-page.md`
+  before the first page.
+- **Browser gate.** Read `references/browser-gate.md` before the first browser tool call of a
+  task; use only the server it selects, else stop and say so.
+- **Docker credentials.** In a workspace session, never use the default Docker keychain, never
+  `docker login`, never push. Read `references/docker-credentials.md` before the first `docker`
+  command or image-building test run.
+- **Planning model.** Plans and pre-approval `PLAN.md` changes run in the harness
+  `planner-subagent`, never the main model. Read `references/planning.md` before one.
 
 ## Routing pass
 
 Run it at session start, and re-check on every drift signal below. Do not narrate it.
 
-**Step 1 — gather context. Run the FULL block in one call, every session.** Not just
-`pwd`; never skip the `find` because the cwd looks familiar — familiarity is exactly what
-the block overrides. Another router having run is NOT this router having run: each router
-reaches you independently (a per-request hook, or an always-present instructions file),
-so check every router's rules on their own.
+**Step 1 — run the FULL block in one call, every session**, also when the cwd looks familiar.
+Another router having run is NOT this router having run.
 
 ```bash
 echo "--- cwd ---"; pwd
@@ -85,24 +40,16 @@ echo "--- project markers (up to 3 levels) ---"; find . -maxdepth 3 \( -name 'go
 echo "--- *_test.go presence (up to 3 levels) ---"; find . -maxdepth 3 -name '*_test.go' -not -path '*/vendor/*' -not -path '*/.git/*' 2>/dev/null | head -3
 ```
 
-For a `pubspec.yaml`, also run `grep -l '^\s*flutter:' <path>`. Evaluate Step 2 against
-the literal output (even if empty), not against what you assume about the project.
+For a `pubspec.yaml`, also run `grep -l '^\s*flutter:' <path>`. Evaluate Step 2 against the
+literal output, not against what you assume.
 
-**Step 2 — invoke every match, unless already loaded.** Invoke with the harness's skill
-tool (reading the `SKILL.md` does not count, unless the runtime file says that reading it is
-how this harness loads a skill, as in Antigravity); the harness runtime file says how, and how
-to do anything else mechanical. The hook injects it with this router, or names its path (Claude
-Code): read that path once per context. If you have no runtime file, say so rather than guess
-a tool name. Skill ids are flat (`sadensmol-task`); if one fails to
-resolve in Claude Code, retry the colon form `<namespace>:<name>`.
+**Step 2 — invoke every match, unless already loaded,** with the runtime file's `load-skill`
+(the hook injects that file or names its path). No runtime file → say so; never guess a tool.
 
 **A. Workspace routes.** `cat ~/.agents/sadensmol-router-routes.json 2>/dev/null || cat ~/.claude/sadensmol-router-routes.json 2>/dev/null`
-(skip if absent). It is a JSON array of `{ "cwd": "<substring>", "skill": "<name>" }`;
-invoke each `skill` whose `cwd` substring appears in `pwd`. A match is additive — it never
-excuses Sections B–I. A session is a **defaults session** when no workspace router or hook
-detects its own workspace for it: no workspace skill loads, and the `sadensmol-` domain skills
-(loaded by intent, C–G) run their defaults with the registry (`.workspace/settings.json` and `.workspace/projects/<project>.json`) of the
-workspace folder. A cwd under a `/work_<workspace>/` folder belongs to that workspace.
+(a JSON array of `{cwd, skill}`; skip if absent): invoke each `skill` whose `cwd` substring is
+in `pwd`. A match is additive — it never excuses B–I. Workspace detection and the defaults
+session: `references/shared-names.md`.
 
 **B. Project type.**
 
@@ -116,19 +63,17 @@ workspace folder. A cwd under a `/work_<workspace>/` folder belongs to that work
 | `*.py` in cwd, OR `pyproject.toml` / `setup.py` / `requirements*.txt` anywhere | `sadensmol-programming-python` |
 | Any row above matched | `sadensmol-programming` too — the language-agnostic principles every language skill builds on |
 
-**Skip Section B on the plan stage of a task** (the prompt is `task plan`, or plan discussion
-or review of a task's `PLAN.md`), and for a task whose work is no code (a story split, a
-config- or docs-only change). The planner subagent and the builders load the language skills
-they need. The drift rules below still apply when you read or edit code.
+Skip B on a task's plan stage (`task plan`, discussion or review of its `PLAN.md`) and for
+no-code work (story split, config or docs only); drift rules still apply to code you touch.
 
 **C–G. Prompt intent.**
 
 | Signal | Skill |
 |---|---|
-| B matched Go AND (the prompt references integration tests, `tests/`, `_integration_test.go`, or a test task pointing at them; OR a `tests/` subdir holds `*_test.go`) | read `sadensmol-programming-go` → `references/integration-tests.md` — tests under `tests/` only. Unit tests beside the code, and a generic "test" mention, need only `sadensmol-programming-go`. |
+| B matched Go AND (the prompt references integration tests, `tests/`, `_integration_test.go`, or a test task pointing at them; OR a `tests/` subdir holds `*_test.go`) | read `sadensmol-programming-go` → `references/integration-tests.md` (tests under `tests/` only; unit tests beside the code and a generic "test" mention need only the Go skill) |
 | Test work: writing, reviewing, running, pruning or deleting tests; a test plan or QA step; "cover with tests", "full coverage", "integration and e2e tests"; a coverage, mutation or test-count gate; a slow, flaky or red suite | `sadensmol-tests` — before the first test file is read or written; the language skill's test mechanics still apply |
-| `linear`, a `linear.app/…` URL, a `[A-Z]+-\d+` key, or ticket intent (my tasks, assigned to me, in progress, update ticket/issue, add subtask, reassign, change status, mark done, in review) | `sadensmol-linear` (workspace-agnostic; workspace conventions layer on via workspace plugins) |
-| `jira`, an `*.atlassian.net/…` URL, a key in a Jira project, or Jira ticket intent (move to in progress, sprint, backlog, JQL) | `sadensmol-jira` — load before touching Jira at all, even when it is not set up (the skill owns setup and safety rules); never improvise raw REST `curl` calls |
+| `linear`, a `linear.app/…` URL, a `[A-Z]+-\d+` key, or ticket intent (my tasks, assigned to me, in progress, update ticket/issue, add subtask, reassign, change status, mark done, in review) | `sadensmol-linear` |
+| `jira`, an `*.atlassian.net/…` URL, a key in a Jira project, or Jira ticket intent (move to in progress, sprint, backlog, JQL) | `sadensmol-jira` — before any Jira action, even when Jira is not set up; never raw REST `curl` |
 | `multica`, a Multica issue link, "delegate to a Multica agent", or the state, run, log or comments of a Multica issue | `sadensmol-multica` |
 | `metabase`, a Metabase link, or a Metabase question, card, dashboard, dashboard filter, collection or alert | `sadensmol-metabase` — before the first Metabase tool call |
 | A bare `[A-Z]+-\d+` with no other signal | the tracker the workspace uses; unknown → ask |
@@ -137,26 +82,17 @@ they need. The drift rules below still apply when you read or edit code.
 | Database work: a `*.sql` or migration file, schema / table / column / constraint / FK / index, partitioning or pg_partman, writing or tuning a SQL query or query-builder code, an `EXPLAIN` plan, a slow query, transaction scope or row locks | `sadensmol-programming-db` — a project's own DB guide still wins over it |
 | API work: designing or reviewing an endpoint or contract (paths, methods, status codes, errors, pagination, versioning), or an OpenAPI / Swagger spec — an `api.yaml` / `openapi.yaml` / `swagger.yaml` file, an operation, schema, request body, response or property, its `description`, or a spec that feeds oapi-codegen; a gRPC service or a `*.proto` file | `sadensmol-programming-api` — a project's own API guide still wins over it |
 
-**H. Git — default-on for code work.** Load `sadensmol-git` before the FIRST `git`
-command of the session (read-only ones included), before any bulk automated edit, and when
-recovering lost work; its description lists the cases. Not on a turn that never touches
-git and never bulk-edits. Rule of thumb: one command touching more files than you could
-review in the diff → load it and snapshot first. Independent of language, task type and
-`sadensmol-github` (load both when force-pushing a stack).
+**H. Git.** `sadensmol-git` before the FIRST `git` command (read-only too), a bulk automated
+edit, or recovering lost work. Details: `references/rules.md` → *H*.
 
-**I. Shared skill names across the personal plugins.** `linear`, `router`, `task` (and any
-future collision) exist in more than one plugin. A workspace plugin **overrides** sadensmol
-for a colliding name, layered **on top of** the `sadensmol-` base, which loads first. Read
-`references/shared-names.md` before you resolve a bare colliding name or load a workspace
-skill that has a `sadensmol-` base.
+**I. Shared names.** A workspace plugin overrides `sadensmol` for a colliding name (`task`,
+`linear`, `router`), on top of the `sadensmol-` base, which loads first. Read
+`references/shared-names.md` before you resolve a bare colliding name or load such a skill.
 
-**Step 2.5 — BLOCKING GATE.** Use NO non-skill tool for the user's task (no reading or
-grepping code, no reference docs, no edits, no subagents) until every skill the Step 1
-output demands is loaded. Re-running Step 1 is fine. Loading a Section A workspace skill is exactly when
-the gate feels done — it is not. Cross-check (Section B only when its skip rule does not apply): any language skill → `sadensmol-programming` too; `go.mod` → `sadensmol-programming-go`;
-`tsconfig.json` → typescript; `pubspec.yaml` with `flutter:` → flutter **and** dart;
-Swift markers → swift; Python markers → python; `tests/…/*_test.go` + Go + the C intent rule → Go's `references/integration-tests.md`.
-A missing skill you cannot account for means you skipped a section — go back.
+**Step 2.5 — BLOCKING GATE (MUST FOLLOW).** No non-skill tool for the task (no code reads, greps,
+reference docs, edits or subagents) until every skill Step 1 demands is loaded; a loaded
+workspace skill does not end the gate. Cross-check against table B (unless skipped) and the
+first C–G row; a skill you cannot account for means a skipped section. Re-running Step 1 is fine.
 
 **Step 3** — continue with the request. Do not announce routing.
 
@@ -182,23 +118,16 @@ not (no need to re-run Step 1):
 
 ## Rules (apply to every router)
 
+Full text of each: `references/rules.md`.
+
 - Skip skills already loaded; no match → no action; no narration; do not ask permission.
-- **User message mid-turn → answer it NOW (MUST FOLLOW).** When the user sends a message
-  while you work, stop every running investigation at once. Make no more tool calls for
-  the old work. Answer the new message first, with only the tool calls that the answer
-  itself needs. Resume the old work only after the answer, and only if it still applies.
-- **Repeated correction → propose the learning.** When the user says `again`, `we
-  discussed` or `I told you`, propose the `sadensmol-learn` edit in the same reply. This
-  overrides the no-next-step rule. Edit only after the user says apply.
-- **Task fresh start.** A prompt from a `task fresh` restart says the context `was cleared
-  on purpose` (`Plan review:`, `Implementation:`, `Finish:`, `Fresh start:`, or a pair
-  brief that ends in one). It gets NO routing pass, from any router: load only the skills
-  it names, and any other skill only when a step of its work needs it. The next user
-  message routes as usual.
-- NEVER invoke `superpowers:test-driven-development` for new logic. TDD is for bug fixes
-  only (failing test first); new features are implementation-first, then tests — this
-  overrides that skill's own trigger. See `sadensmol-tests`.
-- **Before creating or editing ANY skill, in any namespace** (`sadensmol-*` or a workspace's
-  `<workspace>-*`), adding a hook, a shared name or a routing rule: load `sadensmol`
-  (MUST FOLLOW) — it decides which layer the change belongs to. For the router itself, or
-  when the user calls out a missed skill load, also read `references/authoring.md`.
+- **User message mid-turn → answer it NOW (MUST FOLLOW):** stop the old work at once; only the
+  tool calls the answer needs; resume after, only if it still applies.
+- **Repeated correction** (`again`, `we discussed`, `I told you`) → propose the
+  `sadensmol-learn` edit in the same reply; edit only after the user says apply.
+- **Task fresh start:** a prompt that says the context `was cleared on purpose` gets NO routing
+  pass from any router; load only what it names, others when a step needs them.
+- NEVER invoke `superpowers:test-driven-development` for new logic: TDD is for bug fixes only.
+- **Skill edits (MUST FOLLOW):** load `sadensmol` before creating or editing ANY skill in any
+  namespace, a hook, a shared name or a routing rule (router edits or a missed load: also
+  `references/authoring.md`).

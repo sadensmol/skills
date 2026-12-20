@@ -73,7 +73,7 @@ skill's `new-task.sh` names the color), and `pair.py respawn` carries the tint o
 
 ## Budget line
 
-After the session opens, show the task budget (`SKILL.md` → *Task budget*). Never ask the user
+After the session opens, show the task budget (`references/task-session.md` → *Task budget*). Never ask the user
 for it:
 
 ```bash
@@ -100,7 +100,7 @@ args` prompt through the command route, once the command is listed), and then st
 `opencode --auto --session <id>` in the physical folder, with no `--prompt`: the 2.5.1
 terminal sends its own `--prompt` on the agent it picks itself (the first of its list while
 the folder still loads, `build`) and switches the session to it. The launch line carries the
-stage (`SKILL.md` → *Stages*): Claude Code the
+stage (`references/task-session.md` → *Stages*): Claude Code the
 flags `pair.py claude-args` prints (`--session-id`/`--resume`, `--model`, `--effort`),
 Antigravity the `--model` and `--conversation <id>` in the `agy-command` line,
 OpenCode the `--session <id>` that `pair.py opencode-args` prints. OpenCode 2 has no start
@@ -115,7 +115,7 @@ init` writes the task's OpenCode config to `.opencode/opencode.json` at the base
 reviewer agent and the pair plugin), and `pair.py launch` creates the reviewer session
 before its pane starts with `opencode --auto --session <id>`. The workspace `new-task.sh` also answers `--print-command`, the writer
 start line that `pair.py stage` uses. Both resolve routine questions alone and ask the
-user only at the three points of `SKILL.md` → *Autonomy*: the plan gate, the pre-PR diff
+user only at the three points of `references/task-session.md` → *Autonomy*: the plan gate, the pre-PR diff
 gate, and a critical decision.
 
 These permission flags do not select the Autopilot flow. Keep `Workflow: task` in launch

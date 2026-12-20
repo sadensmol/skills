@@ -82,7 +82,7 @@ Keep `url` in the field list (the PR cell is a link). Name the failing job from
 `references/delegate.md` → *How the other subcommands treat a delegated task* says.
 
 **Budget.** One line per role, then the price notes and the errors of failed checks
-(`SKILL.md` → *Task budget*):
+(`references/task-session.md` → *Task budget*):
 
 ```bash
 python3 <sadensmol-task-skill-dir>/scripts/budget.py show --base "$WT"

@@ -1,7 +1,7 @@
 # Session branches — tiers, briefs, ownership, merge-back
 
 Read this when you spawn a session branch (pick its tier, write its brief, name it) or
-merge one back. The rule itself is `SKILL.md` → *Session branches*.
+merge one back. The rule itself is `references/task-session.md` → *Session branches*.
 
 | Tier | What it does | Model |
 |---|---|---|
@@ -18,6 +18,24 @@ substantial rework goes to one fixer with the related failures together. After a
 re-run only the affected checks. Use a background shell, or continue the same cheap
 runner when the harness needs one for completion delivery. Do not create a fresh agent
 for a retry. The runner closes its finished test sessions as `SKILL.md` says.
+
+**Delegate substantial independent reasoning, not every task part.** A new repo, layer or
+file alone needs no new worker. Delegate when the work needs a substantial independent
+investigation, implementation or context boundary. Batch related failures and fixes into
+one existing worker's scope. The compact code-review policy owns review dispatch; it needs
+no full reviewer fan-out.
+
+**One completion path per command (MUST FOLLOW).** The command or its cheap runner owns
+the wait and reports the real exit code plus its receipt or log. Add no parent watcher for
+the same process. Silence is not success: after an interrupted session, inspect the saved
+process or result once and restore a completion path. Never poll progress through
+repeated model turns.
+
+**Stop obsolete work.** Save each worker's id and scope. A completed worker needs no stop;
+continue it for related follow-ups. Stop a running worker only when its work is obsolete,
+cancelled or stuck, and close its finished test sessions. Without `stop-subagent`, report
+the running worker for the user to stop; never claim you stopped it. `cleanup` is the
+backstop.
 
 **Commands and waits are not reasoning branches.** `checks.md` owns their receipts and
 passive completion path. Use one cheap runner for an independent batch only when shell

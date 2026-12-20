@@ -14,8 +14,16 @@ What they do, the same jobs the Claude Code plugin and the pair settings do ther
   harness's runtime file and the quote rule, once per conversation segment (until the next
   CHECKPOINT compaction); a later turn gets a one-line reminder and the quote rule (the
   plugin's skill-activation.sh does the same through a router skill load);
-- secret scan: deny a `git commit` with a staged finding (secret-scan.py --pretooluse);
-- secret output: deny a command that prints secret-bearing config (secret-output-guard.py);
+- workspace router: the same, once per segment and then a reminder, for the router of the
+  session's workspace: the agterm workspace name, else the local routes file
+  (~/.agents/sadensmol-router-routes.json), as the workspace plugins' Claude Code hooks do;
+- decisions: the first model call after a CHECKPOINT compaction gets the task's user
+  decisions log back (the plugin's compact-decisions.py, Claude Code's SessionStart compact);
+- guards, in this process through the plugin's pretool-guards.py: deny a `git commit` with a
+  staged finding (secret-scan.py), a command that prints secret-bearing config
+  (secret-output-guard.py), `go test` outside run-check.py in a task worktree
+  (test-wrapper-guard.py), and a secret-scan bypass or a red-check merge with no
+  `ask_question` answer this turn (guard-approval.py);
 - session file: when the launcher set AGY_SESSION_FILE, keep the main conversation id in
   it, because `agy` cannot be started with a chosen id;
 - pair mode: when PAIR_BASE and PAIR_ROLE are set, run `pair.py user-prompt | guard |
@@ -23,7 +31,8 @@ What they do, the same jobs the Claude Code plugin and the pair settings do ther
   answer into the `agy` one;
 - autopilot: run the plugin's autopilot-inbox-guard.py and autopilot-skill-sync.sh;
 - task budget: ask `budget.py check` before every tool (its deny stops a role over its
-  budget) and hand the user's typed turn to `budget.py prompt` (a raise, a cause command).
+  budget) and hand the user's typed turn to `budget.py prompt` (a raise, a cause command);
+  a conversation that can belong to no task never starts budget.py (plugin's budget_gate.py).
 
 The contract differs from Claude Code: `agy` sends camelCase JSON on stdin, runs the
 handler in the folder of `hooks.json` (the session folder is the payload's `cwd`), names
@@ -36,6 +45,7 @@ Nothing here is machine- or workspace-specific: the repository comes from this f
 own location and the namespace from the marketplace manifest.
 """
 
+import importlib.util
 import json
 import os
 import re
@@ -63,7 +73,6 @@ FIRST_PROMPT_FLAGS = ("-i", "--prompt-interactive", "-prompt-interactive")
 # the subcommand that runs agy as an Agent Client Protocol stdio server for another program
 ACP = "acp"
 FRESH = re.compile(r"^[A-Za-z ]+: your context was cleared on purpose")
-COMMIT = re.compile(r"\bgit(\s+-[Cc]\s+\S+)*\s+commit\b")
 # the hook payload names (checked on agy 1.5.32), and the names the model sees, in case they reach a hook
 FILE_TOOLS = {"write_file": "Write", "edit_file": "Edit", "write_to_file": "Write",
               "replace_file_content": "Edit", "multi_replace_file_content": "Edit"}
@@ -137,39 +146,123 @@ def router_text(prompt: str) -> str:
 
 
 ROUTER_MARK = "-router rules are reproduced IN FULL"
+ROUTES_FILE = "sadensmol-router-routes.json"
+# the head of compact-decisions.py's text
+DECISIONS_MARK = "These are the user's logged decisions for this task"
 
 
-def router_in_context(p: dict) -> bool:
-    """The full router is in the conversation since its last compaction.
-
-    agy keeps the injected router as a SYSTEM_MESSAGE step of the transcript and marks a
-    compaction with a CHECKPOINT step. So the router (and the runtime file injected with it)
-    is still in context when a SYSTEM_MESSAGE carrying it follows the last CHECKPOINT. Then a
-    turn needs only a reminder: a full copy on every turn cost ~27 KB each time. No transcript,
-    or an unreadable one, counts as not in context, so a failure never hides the rules."""
-    mark = namespace() + ROUTER_MARK
-    seen = False
+def segment_state(p: dict, mark: str) -> tuple[bool, bool]:
+    """(the conversation was compacted, a SYSTEM_MESSAGE carrying `mark` follows its last
+    compaction). agy keeps an injected text as a SYSTEM_MESSAGE step of the transcript and marks
+    a compaction with a CHECKPOINT step. No transcript, or an unreadable one, is (False, False)."""
+    compacted = seen = False
     try:
         with open(p.get("transcriptPath") or "", encoding="utf-8") as fh:
             for line in fh:
                 if '"CHECKPOINT"' in line and json.loads(line).get("type") == "CHECKPOINT":
-                    seen = False
+                    compacted, seen = True, False
                 elif mark in line and '"SYSTEM_MESSAGE"' in line:
                     seen = json.loads(line).get("type") == "SYSTEM_MESSAGE" or seen
     except (OSError, ValueError):
-        return False
-    return seen
+        return False, False
+    return compacted, seen
+
+
+def router_in_context(p: dict, ns: str | None = None) -> bool:
+    """The full router of `ns` (this namespace by default) is in the conversation since its last
+    compaction: then a turn needs only a reminder, as a full copy on every turn cost ~27 KB each
+    time. No transcript, or an unreadable one, counts as not in context, so a failure never
+    hides the rules."""
+    return segment_state(p, (ns or namespace()) + ROUTER_MARK)[1]
 
 
 def router_reminder() -> str:
     ns = namespace()
     return (
-        f"ROUTER: the {ns}-router rules and this harness's runtime file were injected in full earlier "
-        "in this conversation, after its last compaction. Before you act on this prompt, apply the "
-        "router's ALWAYS-ON rules (worktree confinement, scratch dir, companion page, browser gate, "
-        "Docker credentials, planning model) and its Re-route on drift rules: load every skill they "
-        "name that is not loaded yet.\n" + QUOTE_RULE
+        f"ROUTER: the {ns}-router rules and the runtime file are in context since the last compaction. "
+        "Apply its ALWAYS-ON and Re-route on drift rules: load every skill they name that is not "
+        "loaded yet.\n" + QUOTE_RULE
     )
+
+
+def agterm_workspace() -> str | None:
+    """The name of this session's agterm workspace, or None outside agterm or on any error."""
+    wid = os.environ.get("AGTERM_WORKSPACE_ID")
+    if not wid:
+        return None
+    try:
+        out = subprocess.run(["agtermctl", "tree", "--json"], capture_output=True, text=True, timeout=5).stdout
+        spaces = json.loads(out)["result"]["tree"]["workspaces"]
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+    return next((w.get("name") for w in spaces if isinstance(w, dict) and w.get("id") == wid), None)
+
+
+def routed_workspace(cwd: str) -> str | None:
+    """The workspace of `cwd` by the local routes file (sadensmol-task → Step 2): a work_<x>
+    checkout counts as <x>, a route to a workspace beats one to this namespace, the longest
+    `cwd` wins."""
+    try:
+        routes = json.loads((Path.home() / ".agents" / ROUTES_FILE).read_text())
+    except (OSError, ValueError):
+        try:
+            routes = json.loads((Path.home() / ".claude" / ROUTES_FILE).read_text())
+        except (OSError, ValueError):
+            return None
+    path, own = (cwd or "").replace("/work_", "/"), namespace()
+    found = []
+    for route in routes if isinstance(routes, list) else []:
+        if not isinstance(route, dict) or not route.get("cwd") or route["cwd"] not in path:
+            continue
+        skill = str(route.get("skill") or "")
+        ns = skill.split(":", 1)[0] if ":" in skill else skill.split("-", 1)[0]
+        if ns and ns != own:
+            found.append((len(route["cwd"]), ns))
+    return max(found)[1] if found else None
+
+
+def session_workspace(cwd: str) -> tuple[str, str] | None:
+    """(workspace, how it was found) when this session belongs to a workspace whose router is
+    installed. An agterm workspace decides alone: another workspace's folder stays silent in it."""
+    named = agterm_workspace()
+    ws, reason = (named, f"agterm workspace `{named}`") if named else (routed_workspace(cwd), f"cwd {cwd}")
+    if not ws or ws == namespace() or not workspace_router(ws).is_file():
+        return None
+    return ws, reason
+
+
+def workspace_router(ws: str) -> Path:
+    """Where the installer links a workspace namespace: ~/.agents/skills/<ws>/router/SKILL.md."""
+    return Path.home() / ".agents" / "skills" / ws / "router" / "SKILL.md"
+
+
+def workspace_router_text(ws: str, reason: str) -> str:
+    router = workspace_router(ws)
+    return "\n".join([
+        '<SKILL_ACTIVATION_REQUIRED priority="override-default-behavior">\n',
+        f"EXTREMELY IMPORTANT: This session belongs to the {ws} workspace (detected: {reason}). The "
+        f"{ws}-router rules are reproduced IN FULL below. Apply them NOW and load EVERY skill they name "
+        "that is not already loaded — BEFORE reading files, editing, running tools, or answering. A "
+        "different router having run is NOT this router having run.\n",
+        f"(`references/…` paths below are relative to {router.resolve().parent})\n",
+        router.read_text(),
+        "\n</SKILL_ACTIVATION_REQUIRED>",
+    ])
+
+
+def workspace_reminder(ws: str, reason: str) -> str:
+    return (f"WORKSPACE: the {ws}-router rules are in context since the last compaction (detected: "
+            f"{reason}). Apply them: load every skill they name that is not loaded yet.")
+
+
+def decisions_after_compaction(p: dict) -> str:
+    """The task's decisions log, on the first model call after a compaction; else ""."""
+    decisions = load_plugin_hook("compact-decisions")
+    text = decisions.decisions_context(p.get("cwd") or ".") if decisions is not None else None
+    if not text:
+        return ""
+    compacted, seen = segment_state(p, DECISIONS_MARK)
+    return text if compacted and not seen else ""
 
 
 # ------------------------------------------------------------------ state ----
@@ -337,14 +430,31 @@ def pair(cmd: str, payload: dict, cwd: str | None) -> tuple[int, str, str]:
     return run_hook([sys.executable, "-I", str(PAIR_PY), cmd, "--base", base, "--role", role], payload, cwd)
 
 
+def load_plugin_hook(name: str):
+    """The module plugin/hooks/<name>.py, or None when it is missing or broken."""
+    spec = importlib.util.spec_from_file_location(name, PLUGIN_HOOKS / f"{name}.py")
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+    except (OSError, SyntaxError, ImportError):
+        return None
+    return module
+
+
 def budget(mode: str, p: dict, **extra) -> dict:
     """The answer of `budget.py <mode>` for this conversation, or {} when the script is
-    missing, slow or broken."""
+    missing, slow or broken, or when the conversation can belong to no task
+    (plugin/hooks/budget_gate.py: budget.py then answers allow, or no note)."""
     if not BUDGET_PY.is_file():
         return {}
     # agy keeps a conversation in the folder it started in: the payload's `cwd`
     request = {"session": p.get("conversationId"), "cwd": p.get("cwd"), "start_cwd": p.get("cwd"),
                "parent": None if is_main(p) else p.get("rootConversationId"), **extra}
+    gate = load_plugin_hook("budget_gate")
+    if gate is not None and not gate.may_be_task(request):
+        return {}
     try:
         r = subprocess.run([sys.executable, "-I", str(BUDGET_PY), mode, "--harness", "antigravity"],
                            input=json.dumps(request), capture_output=True, text=True,
@@ -434,6 +544,11 @@ def on_pre_invocation(p: dict) -> dict:
     if p.get("invocationNum", 0) == 0 and is_main(p) and new_user_turn(p):
         prompt = p.get("lastUserInput") or ""
         texts.append(router_reminder() if not FRESH.match(prompt) and router_in_context(p) else router_text(prompt))
+        workspace = None if FRESH.match(prompt) else session_workspace(cwd or "")
+        if workspace:
+            ws, reason = workspace
+            texts.append(workspace_reminder(ws, reason) if router_in_context(p, ws)
+                         else workspace_router_text(ws, reason))
         payload = claude_payload(p, "UserPromptSubmit", prompt=prompt)
         if pair_env():
             texts.append(context_of(pair("user-prompt", payload, cwd)[1]))
@@ -441,6 +556,8 @@ def on_pre_invocation(p: dict) -> dict:
         # an unreadable transcript cannot tell a new input from an old one, so no raise
         if last_user_step(p) is not None:
             texts.append(budget_prompt(p, prompt))
+    if is_main(p):
+        texts.append(decisions_after_compaction(p))
     texts.append(take_notes(p))
     return inject(*texts)
 
@@ -451,29 +568,14 @@ def on_pre_tool(p: dict) -> dict:
         return {"decision": "deny", "reason": reason}
     call = p.get("toolCall") or {}
     name, cwd = call.get("name"), p.get("cwd")
-    if name == "run_command":
-        guard = PLUGIN_HOOKS / "secret-output-guard.py"
-        if guard.is_file():
-            command = (call.get("args") or {}).get("CommandLine", "")
-            code, out, err = run_hook([sys.executable, "-I", str(guard), "--pretooluse"],
-                                      {"tool_name": "Bash", "tool_input": {"command": command}}, cwd)
-            if code == 2:
-                return {"decision": "deny", "reason": (err or out).strip()}
-        wrapper = PLUGIN_HOOKS / "test-wrapper-guard.py"
-        if wrapper.is_file():
-            command = (call.get("args") or {}).get("CommandLine", "")
-            code, out, err = run_hook([sys.executable, "-I", str(wrapper), "--pretooluse"],
-                                      {"tool_name": "Bash", "tool_input": {"command": command},
-                                       "cwd": cwd or ""}, cwd)
-            if code == 2:
-                return {"decision": "deny", "reason": (err or out).strip()}
-    if name == "run_command" and COMMIT.search((call.get("args") or {}).get("CommandLine", "")):
-        scanner = PLUGIN_HOOKS / "secret-scan.py"
-        if scanner.is_file():
-            code, out, err = run_hook([sys.executable, "-I", str(scanner), "--pretooluse"],
-                                      tool_payload(p), cwd)
-            if code == 2:
-                return {"decision": "deny", "reason": (err or out).strip() or "secret scan found a possible secret"}
+    if name == "run_command" or name in FILE_TOOLS:
+        # the plugin's Bash and file guards, in this process (plugin/hooks/pretool-guards.py)
+        guards = load_plugin_hook("pretool-guards")
+        if guards is not None:
+            found = guards.reasons({**tool_payload(p), "cwd": cwd or "",
+                                    "transcript_path": p.get("transcriptPath") or ""}, "antigravity")
+            if found:
+                return {"decision": "deny", "reason": "\n\n".join(found)}
     env = pair_env()
     if env and env[1] == "writer" and name in FILE_TOOLS:
         reason = block_of(*pair("edit-guard", claude_payload(p, "PreToolUse", **tool_payload(p)), cwd))

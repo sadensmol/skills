@@ -200,7 +200,8 @@ GUARD_URL="file://$REPO/harness/opencode/plugin/secret-output-guard"
 CLEANUP_URL="file://$REPO/harness/opencode/plugin/cleanup-notify"
 WRAPPER_URL="file://$REPO/harness/opencode/plugin/test-wrapper-guard"
 BUDGET_URL="file://$REPO/harness/opencode/plugin/task-budget"
-OURS="$(jq -cn --arg d "$DECISIONS_URL" --arg q "$QUOTE_URL" --arg p "$PROVIDER_URL" --arg g "$GUARD_URL" --arg c "$CLEANUP_URL" --arg w "$WRAPPER_URL" --arg b "$BUDGET_URL" '[$d, $q, $p, $g, $c, $w, $b]')"
+APPROVAL_URL="file://$REPO/harness/opencode/plugin/guard-approval"
+OURS="$(jq -cn --arg d "$DECISIONS_URL" --arg q "$QUOTE_URL" --arg p "$PROVIDER_URL" --arg g "$GUARD_URL" --arg c "$CLEANUP_URL" --arg w "$WRAPPER_URL" --arg b "$BUDGET_URL" --arg a "$APPROVAL_URL" '[$d, $q, $p, $g, $c, $w, $b, $a]')"
 h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"
 jq -n --arg stale "file://$REPO/harness/opencode/old/index.js" --arg shell "file://$REPO/harness/opencode/plugin/background-shell/index.js" \
   '{plugin: ["some-npm-plugin", ["tuple-plugin", {"a": 1}], $stale, $shell]}' > "$cfg"
@@ -261,7 +262,7 @@ JSON
   after="$(OPENCODE_CONFIG_DIR="$h/.config/opencode" HOME="$h" "$REAL_OC" debug config --standalone 2>/dev/null | jq -cS '[.[] | select(.type=="document") | .info.agents] | add')"
   eq "$after" "$before" "real OpenCode: agent models and variants resolve as before"
   eq "$(printf '%s' "$after" | jq -r '.planning.model | "\(.providerID)/\(.model)#\(.variant)"')" "openai/gpt-6.3-astra#medium" "real OpenCode: OpenAI model and variant of the planning agent"
-  eq "$(OPENCODE_CONFIG_DIR="$h/.config/opencode" HOME="$h" "$REAL_OC" debug config --standalone 2>/dev/null | jq -r '[.[] | select(.type=="document") | .info.plugins // [] | .[]] | length')" "7" "real OpenCode: every server plugin entry is read"
+  eq "$(OPENCODE_CONFIG_DIR="$h/.config/opencode" HOME="$h" "$REAL_OC" debug config --standalone 2>/dev/null | jq -r '[.[] | select(.type=="document") | .info.plugins // [] | .[]] | length')" "8" "real OpenCode: every server plugin entry is read"
   case "$out" in *'no "planning" agent'*|*'no "main" agent'*) bad "real OpenCode: agent check finds the v1 agent key" "$out" ;;
                  *) ok "real OpenCode: agent check finds the v1 agent key" ;; esac
 fi

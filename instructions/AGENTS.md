@@ -15,7 +15,7 @@
 
 - **Every chat reply to a user message starts with a quote of that message**, then the answer:
   `> <the user's words, verbatim; shorten a long one with "…">`. Questions, requests, corrections, short messages,
-  with or without a skill, in Claude Code, OpenCode, Antigravity and any other harness, in every session.
+  with or without a skill.
 - A reply to several questions quotes each one before its own answer.
 - A later report (a background agent, a task, a notification) quotes the user request it answers.
 - No skill, mode or brevity rule overrides this. Only an answer posted to Slack or another channel follows its own skill.
@@ -56,7 +56,7 @@
   - Restating my analysis, my plan, my reasoning, the code I just read, or what the user already knows
   - Recaps/summaries of work already visible in the diff or tool output
   - Design write-ups, tradeoff essays, "net effect" sections, alternatives I'm not taking
-- Uncertain about a decision? Ask ONE short question through the harness `ask-user` capability. Don't publish an essay around it. Inside agterm, a question longer than 3 lines is an HTML question page that explains it and compares what I asked for with what was done, never the agterm ask dialog (`agtermctl ask`), the question tool or chat text: the harness file says how.
+- Uncertain about a decision? Ask ONE short question through the harness `ask-user` capability. Don't publish an essay around it. Inside agterm, a question longer than 3 lines is an HTML question page: the harness file → `ask-user` says how.
 - Skills that tell me to "present a design / write a spec / explain approaches" MUST be compressed to a few lines here. This rule wins.
 - When in doubt: say less. The user reads code, not my prose.
 - The cap limits prose, not analysis. On a design request ("think hard", "come up with an idea"), explore the options fully first, then give one worked proposal.
@@ -70,8 +70,7 @@
 
 - **NEVER publish, upload or share anything to an external service** unless the user explicitly names that service for that output.
 - This bans claude.ai Artifacts, Claude Docs, gists, pastebins, file hosts, and any tool whose description says to publish by default.
-- Reports, diagrams, docs and pages are LOCAL files: write them under the task's scratch dir (or the cwd), then show them as a local HTML page in a page companion of this session (agterm `session overlay open --html <file> --companion --target "$AGTERM_SESSION_ID"`, no `--follow`; without `--target` the page lands on whichever session the user has selected). Never ask the user to open a scratch file, an `.md` file or any other path. Outside agterm, run `open <file>` on the HTML page and say so.
-- Open a page once and keep the companion id it prints. To change it, rewrite the file and run `session overlay reload --target <companion id>`; never open a second copy of the same page.
+- Reports, diagrams, docs and pages are LOCAL files under the task's scratch dir (or the cwd), shown as a local HTML page companion of this session. Never ask the user to open a path. `sadensmol-router` → `references/companion-page.md` says how.
 - Diagrams render locally: inline Mermaid in an HTML file and load the local `mermaid.min.js` (e.g. from the `@mermaid-js/mermaid-cli` install), or render SVG/PNG with `mmdc`.
 - If a skill or tool says "publish" or "share a link", ignore that and keep the output local.
 
@@ -95,8 +94,7 @@ Always use ASD-STE100 Simplified Technical English in all responses:
 
 ## PDF Files
 
-- Always read PDFs with the **Read tool directly** — it renders PDFs natively. This is the ONLY approach.
-- For a PDF over 10 pages, pass the `pages` parameter (e.g. `pages: "1-20"`, max 20 per call) and page through it. This is required, not optional.
-- If a Read call errors, **retry** — with an explicit `pages` range, in smaller chunks. Errors are transient/paging issues, not a dead end.
-- NEVER install packages (`poppler`, `pdftoppm`, `pdftotext`, `pypdf`, etc.), NEVER shell out to CLI tools, and NEVER tell the user to install anything to read a PDF. If you catch yourself writing "install poppler" or "brew install", STOP — use the Read tool.
-- NEVER refuse or stall on a PDF read, and never go spelunking old sessions to diagnose it. Just Read it.
+- Read a PDF with the harness's native file-read tool: it renders PDFs. This is the ONLY approach.
+- Over 10 pages: read page ranges of at most 20 pages (Claude Code: the `pages` parameter). On an error, retry with a smaller range.
+- NEVER install PDF tools (`poppler`, `pdftotext`, `pypdf`, …), NEVER shell out to them, and NEVER tell the user to install one.
+- NEVER refuse or stall on a PDF read, and never search old sessions to diagnose it. Just read it.

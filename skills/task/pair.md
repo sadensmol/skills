@@ -153,7 +153,7 @@ answer is to you:
 
 When in doubt, it is hard. A `STOP:` from the reviewer makes a decision hard: stop typing
 that part and frame a `DECISION:`. A hard decision that is also critical goes to the
-user (`SKILL.md` → *Autonomy*).
+user (`references/task-session.md` → *Autonomy*).
 
 For a hard decision, neither agent sees the other's answer before it has its own: two
 independent views, then one merged decision that takes the best of both.
@@ -201,9 +201,9 @@ For every hard decision, in this order:
 6. **Settle it.** On a `COUNTER:`, the writer either takes the amended merge with
    `AGREE: taking your amended merge` (the decision is settled; the reviewer does not
    answer again), or answers with evidence as a new `MERGE:`. Two `COUNTER:`s at most.
-   Still no agreement: a critical decision (`SKILL.md` → *Autonomy*) goes to the user
+   Still no agreement: a critical decision (`references/task-session.md` → *Autonomy*) goes to the user
    through `ask-user`, with both positions in one line each; record the answer in the
-   user decisions log (`SKILL.md` → *User decisions log*). Any other one: the writer
+   user decisions log (`references/task-session.md` → *User decisions log*). Any other one: the writer
    decides. The stronger evidence from the code wins; a tie goes to the option that
    matches the existing code and is easier to undo. Log both positions with the decision
    (`disputed: writer …; reviewer …`), so `reviewd` shows them.
@@ -261,7 +261,7 @@ thread (step 0), and before you spawn, continue or close a liaison.
   reaches the reviewer as a `DECISION:` or a liaison thread.
 - **A question that changes no file** — whatever its weight: answer it alone, at once, in
   chat. No thread, no liaison, no `DECISION:`, nothing to the peer. Log it with
-  `result: answered alone` (`SKILL.md` → *Q&A log*). The pair runs only for decisions
+  `result: answered alone` (`references/task-session.md` → *Q&A log*). The pair runs only for decisions
   that change code or `PLAN.md`.
 - **You get `The user said to the <peer> (…): …`**: it is context only. Send nothing for
   it: no `VIEW:`, no ack. The agent the user talked to decides whether it is hard. When
@@ -271,7 +271,7 @@ thread (step 0), and before you spawn, continue or close a liaison.
   skill or a convention, done before, and you are 100% sure) — a plain fact you cite, a
   request you know how to do, a why the code or a rule answers: the agent the user
   talked to answers it or does it at once, alone. Send the peer nothing. Log a question
-  (`SKILL.md` → *Q&A log*) with `answer:` and `result: answered alone`.
+  (`references/task-session.md` → *Q&A log*) with `answer:` and `result: answered alone`.
 - **A hard request** (not clear what or how, or you are not 100% sure): tell the user in
   one line that the pair discusses it, and frame it as a `DECISION:` of HOW, in the
   user's own words (with a liaison: run it as a liaison). What the user decided is
@@ -303,16 +303,16 @@ thread (step 0), and before you spawn, continue or close a liaison.
      - no merge after 2 minutes → `Reviewer did not answer; the first answer stands.`,
        and send the peer `FYI: answered alone: <question> → <answer>`. The peer
        corrects it with `STOP:`; then give the user the correction.
-  6. **Log it**, once, from the agent that closed the loop (`SKILL.md` → *Q&A log*): the
+  6. **Log it**, once, from the agent that closed the loop (`references/task-session.md` → *Q&A log*): the
      question verbatim, `writer:` and `reviewer:` (each agent's own first answer),
      `merged:` (the joint answer, or both when still disagreeing) and `result:`. The
      peer never logs the same question.
 - **With a liaison** (see *Liaison*), the writer settles each hard question and request
   in a thread, and the steps above are what the liaison and the thread reviewer do.
-- **The writer needs a decision from the user** (only a critical one, `SKILL.md` →
+- **The writer needs a decision from the user** (only a critical one, `references/task-session.md` →
   *Autonomy*): when the recommendation is clear, ask alone. When it is hard, first agree
   with the reviewer on the question and a joint recommendation. Then ask the user, and
-  send the answer to the reviewer. Log it (`SKILL.md` → *Q&A log*): `asked by: writer →
+  send the answer to the reviewer. Log it (`references/task-session.md` → *Q&A log*): `asked by: writer →
   user`, the views under `writer:` / `reviewer:`, the recommendation under `merged:`,
   and the user's words under `answer:`.
 - **The user talks to the reviewer**: a question follows the rules above. When the
@@ -351,10 +351,10 @@ thread (step 0), and before you spawn, continue or close a liaison.
 A plan change before the approval follows the same steps: decision loop when hard, `PLAN.md` edit
 by the planner (`references/plan.md`, step 5), then the plan gate again. After the approval
 an objection or a new request is implementation work. The writer puts a plan change that
-the user asks for straight into `PLAN.md`: that edit needs no decision loop (`SKILL.md` →
+the user asks for straight into `PLAN.md`: that edit needs no decision loop (`references/task-session.md` →
 *Stages*).
 
-User decisions go to the user decisions log (`SKILL.md` → *User decisions log*). In pair
+User decisions go to the user decisions log (`references/task-session.md` → *User decisions log*). In pair
 mode both agents check a plan or diff against it, and against
 `<base>/.pair/decisions.md` for the pair's own decisions. Each log file exists only after
 its first entry: a missing file means no decisions yet, so do not read it.

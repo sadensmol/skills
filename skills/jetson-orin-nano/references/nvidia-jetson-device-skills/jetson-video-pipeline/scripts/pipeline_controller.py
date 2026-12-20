@@ -167,7 +167,7 @@ class BoundaryFailure(PipelineError):
 
 def _installed_sibling(name: str) -> bool:
     """Return whether the lexical installed catalog contains one sibling."""
-    candidate = Path(__file__).absolute().parents[2] / name / "SKILL.md"
+    candidate = Path(__file__).absolute().parents[2] / name / "GUIDE.md"
     try:
         details = candidate.lstat()
         resolved_root = candidate.parent.resolve(strict=True)
@@ -178,7 +178,7 @@ def _installed_sibling(name: str) -> bool:
         stat.S_ISREG(details.st_mode)
         and not stat.S_ISLNK(details.st_mode)
         and resolved_root.is_dir()
-        and resolved == resolved_root / "SKILL.md"
+        and resolved == resolved_root / "GUIDE.md"
     )
 
 

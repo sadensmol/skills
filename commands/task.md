@@ -1,5 +1,6 @@
 ---
 description: Workspace task/worktree management — resolves the workspace and dispatches to its task skill
+disable-model-invocation: true
 ---
 
 Ensure the `sadensmol-task` skill is loaded. If its full instructions are already present

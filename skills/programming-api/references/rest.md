@@ -6,7 +6,9 @@ wins over this file.
 ## Core rules
 
 - Paths name resources with plural nouns (`/orders/{orderId}`). The HTTP method is the verb.
-- Use the most specific status code. Never return `200` with an error in the body.
+- **Every success returns `200` (MUST FOLLOW)**, with or without a body: a create, an
+  accepted job and a delete too. Never `201`, `202` or `204`.
+- Use the most specific error status code. Never return `200` with an error in the body.
 - Every error response uses one shared error schema (`application/problem+json`,
   RFC 9457).
 - Every list endpoint is paginated from its first version, with a maximum page size.
@@ -27,10 +29,10 @@ wins over this file.
 | Method | Use for | Safe | Idempotent | Success |
 |---|---|---|---|---|
 | `GET` | read one resource or a list | yes | yes | `200` |
-| `POST` | create in a collection, or run an action | no | no (make it so with a key) | `201` + `Location`, or `200` / `202` |
-| `PUT` | replace the whole resource at a known id | no | yes | `200`, or `204` |
+| `POST` | create in a collection, or run an action | no | no (make it so with a key) | `200`; a create returns the new resource with its id |
+| `PUT` | replace the whole resource at a known id | no | yes | `200` |
 | `PATCH` | change some fields | no | not by default | `200` with the new state |
-| `DELETE` | remove | no | yes | `204`; a repeat returns `204` or `404`, by a documented choice |
+| `DELETE` | remove | no | yes | `200`; a repeat returns `200` or `404`, by a documented choice |
 
 - `GET` never changes state and never takes a request body.
 - `PATCH` uses JSON Merge Patch (`application/merge-patch+json`, RFC 7396): an absent
@@ -51,10 +53,7 @@ wins over this file.
 
 | Code | Use when |
 |---|---|
-| `200` | the call succeeded and the body holds the result |
-| `201` | a resource was created; set `Location` to its URL and return it in the body |
-| `202` | the work was accepted and runs later; return a status resource to poll |
-| `204` | the call succeeded with no body |
+| `200` | every success: the body holds the result, the created resource, or the status resource of accepted work; a call with nothing to return sends no body |
 | `304` | the conditional `GET` matched (`If-None-Match`) |
 | `400` | the request is malformed: bad JSON, wrong type, failed schema validation |
 | `401` | no credentials, or bad ones; send `WWW-Authenticate` |
@@ -142,9 +141,8 @@ wins over this file.
 
 ## Long-running work
 
-- Return `202 Accepted` with a `Location` header to a status resource
-  (`/operations/{id}`) that reports `PENDING` / `RUNNING` / `SUCCEEDED` / `FAILED` and the
-  result or the error.
+- Return `200` with a status resource (`/operations/{id}`) in the body. It reports
+  `PENDING` / `RUNNING` / `SUCCEEDED` / `FAILED` and the result or the error.
 - Offer a webhook when clients would otherwise poll a lot. Sign webhook payloads, send an
   event id for deduplication, and retry with backoff.
 

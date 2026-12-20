@@ -1,6 +1,6 @@
 ---
 name: sadensmol-tmux
-description: "tmux terminal multiplexer reference for macOS. Use when: (1) creating or managing tmux sessions, windows, or panes, (2) splitting terminal layouts, (3) scripting multi-pane development environments, (4) setting up tmux configuration, (5) using copy mode or scrollback, (6) automating tmux from other skills or scripts, (7) user mentions tmux, terminal multiplexer, or multi-pane terminal setup. Designed as a callable reference from other skills needing terminal management."
+description: "tmux reference for macOS: sessions, windows, panes, split layouts, scripted multi-pane dev setups, tmux configuration, copy mode and scrollback, automating tmux from scripts or skills. Use when the user mentions tmux, a terminal multiplexer or a multi-pane terminal setup."
 ---
 
 # tmux on macOS

@@ -1,5 +1,6 @@
 ---
 description: Run a weekly Scrum retrospective of the current workspace over the current calendar week
+disable-model-invocation: true
 ---
 
 Ensure the `sadensmol-retro` skill is loaded. If its full instructions are already present

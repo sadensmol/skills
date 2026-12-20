@@ -20,21 +20,18 @@ and `write`. Use the file-edit tools your own registry shows.
 - Load global skills only from `~/.agents` and `~/.config/opencode`.
 - Never load or inspect files under `~/.claude` — that tree belongs to another harness.
 
-`~/.config/opencode/AGENTS.md` is a symlink to `instructions/AGENTS.md` in the skills repository,
-the same file Claude Code reads as `~/.claude/CLAUDE.md`, so the standing instructions are
-identical in both harnesses. Anything that holds only for OpenCode belongs in this file,
-never in that shared one.
-
 ## load-skill
 
 The `skill` tool: `skill({ name: "sadensmol-programming-go" })`. Skill ids are flat and
 namespace-prefixed; there is no colon form. Reading the `SKILL.md` file is not a
 substitute.
 
-The tool does not deduplicate calls. Before calling it, check whether a prior
-`<skill_content name="…">` block for that skill is still present in the current context.
-If present, do not call the tool again; apply those instructions to the current request.
-Reload only when the block is absent, such as in a fresh subagent or after compaction.
+The tool does not deduplicate calls: a prior `<skill_content name="…">` block for that skill
+in the current context means it is loaded.
+
+## load-deferred-tools
+
+No deferred tools: every tool in the registry has its schema.
 
 ## ask-user
 
@@ -58,17 +55,6 @@ for the answer.
 `OPENCODE_FLAGS=todo`). When the tool is in the registry, keep the visible list synchronized
 with the real state of a multi-step flow. When it is not, keep the list in your reply. A single
 read-only action does not need a list.
-
-## Device statistics
-
-The installed TUI plugin appends CPU, GPU, memory, and working-folder disk use to the prompt footer (`prompt.footer.status`).
-It refreshes every 15 seconds, as Claude Code's status line does. CPU means one-minute load divided by cores.
-It reads Jetson GPU load from sysfs, or NVIDIA GPU use through `nvidia-smi`.
-Unavailable metrics stay hidden. Linux and SSH sessions enable the display by default.
-Set `OPENCODE_STATUSLINE_DEVICE=1` or `0` to force it on or off.
-The same line shows the weekly ChatGPT limit and the Codex reset countdown, only while the prompt's model is an OpenAI one.
-On any other provider those two parts stay empty and make no request.
-OpenCode 2 loads the plugin from `tui.js`; rebuild it in `harness/opencode/tui/codex-resets` after source changes and restart OpenCode.
 
 ## browser
 

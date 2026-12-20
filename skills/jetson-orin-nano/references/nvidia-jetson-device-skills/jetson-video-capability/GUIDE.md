@@ -79,7 +79,7 @@ PyNvVideoCodec authority is required; use `jetson-video-recipe` plus
 `jetson-video-pipeline` for an exact requested operation, and
 `jetson-video-benchmark` for requested throughput. Check the agent's installed
 skill catalog before each such stage.
-If the sibling is present, read its `SKILL.md` and invoke its documented public
+If the sibling is present, read its `GUIDE.md` and invoke its documented public
 entry point; pass artifacts as data and never import sibling code. If it is
 absent, preserve every completed query result and say, using the actual names:
 `I can run <stage>, but it requires <skill>, which is not installed. Install

@@ -1,5 +1,6 @@
 ---
 description: Generate an invoice PDF — resolves whose billing data to use, then builds and renders it
+disable-model-invocation: true
 ---
 
 Ensure the `sadensmol-invoice` skill is loaded. If its full instructions are already

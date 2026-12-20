@@ -33,8 +33,7 @@ base URL + email are known (from env or a workspace-skill default):
 
 - token set AND base URL + email resolved → use the REST recipes below (full
   patterns in `references/rest.md`).
-- token missing → go to **First-Time Setup**; give the user the FULL
-  instruction in one message, don't drip-feed steps.
+- token missing → go to **First-Time Setup** and do it yourself.
 
 | Var | Example | Meaning |
 |-----|---------|---------|
@@ -66,16 +65,6 @@ stays a `$JIRA_API_TOKEN` reference — never inline it).
 | Transition | `POST ".../issue/KEY/transitions"` with `{"transition":{"id":"NN"}}` |
 | Add comment | `POST ".../issue/KEY/comment"` with `{"body":"text"}` |
 | Assign to me | `PUT ".../issue/KEY/assignee"` with `{"accountId":"..."}` (get id from `/myself`) |
-
----
-
-## Triggers
-
-- "create a jira ticket"
-- "show me PROJ-123"
-- "list my tickets"
-- "move ticket to done"
-- "what's in the current sprint"
 
 ---
 
@@ -134,8 +123,9 @@ full steps and JSON before you create such a ticket.
 - **NEVER edit a description without showing the original** — Jira has no undo.
 - **NEVER bulk-modify without explicit approval** — each change notifies
   watchers.
-- **NEVER print, echo, or write `$JIRA_API_TOKEN`** — pass it only through
-  curl's `-u`. Never inline the literal token or put it in a repo file.
+- **NEVER print or echo `$JIRA_API_TOKEN`** — pass it only through curl's `-u`.
+  Never inline the literal token or put it in a repo file; it is written only to
+  `~/.profile`, by the setup pipe.
 
 ---
 
@@ -151,11 +141,9 @@ full steps and JSON before you create such a ticket.
 
 ## First-Time Setup
 
-When the Backend check prints `missing JIRA_API_TOKEN`, read `references/setup.md` and
-print its complete instruction in one message.
-**Secrets live in `~/.profile` and are added by the USER, never by Claude** —
-never write, echo, or edit a token, never print `$JIRA_API_TOKEN`, never put it
-in a repo file.
+When the Backend check prints `missing JIRA_API_TOKEN`, read `references/setup.md` and do
+every step yourself. Move the token unseen into `~/.profile`; the user types only their own
+password or 2FA code. Never print `$JIRA_API_TOKEN` or put it in a repo file.
 
 ---
 
@@ -168,16 +156,4 @@ you write, review or answer. The summary in this skill is not the full rule.
 |---|---|
 | The Backend check prints `missing JIRA_API_TOKEN` | `references/setup.md` |
 | You create a ticket from work on another ticket | `references/follow-up-tickets.md` |
-| Complex create, JQL, transitions, assignment, sprints, or auth/4xx errors | `references/rest.md` (see *Deep Dive*) |
-
----
-
-## Deep Dive
-
-Load `references/rest.md` when:
-- Creating issues with complex/required fields or multi-line content
-- Building JQL queries beyond simple filters
-- Working with transitions, assignment, or sprints
-- Troubleshooting auth (401/403) or 4xx field errors
-
-Skip it for simple view/list/status checks — the Quick Reference above is enough.
+| Complex create or multi-line content, JQL beyond simple filters, transitions, assignment, sprints, or auth/4xx errors. Skip it for a simple view, list or status check | `references/rest.md` |

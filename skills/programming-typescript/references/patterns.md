@@ -1,12 +1,56 @@
 # TypeScript Patterns Reference
 
 ## Table of Contents
+- [Core Type Patterns](#core-type-patterns)
 - [Generic Patterns](#generic-patterns)
 - [Conditional Types](#conditional-types)
 - [Mapped Types](#mapped-types)
 - [Type Guards and Narrowing](#type-guards-and-narrowing)
 - [Error Handling](#error-handling)
 - [Async Patterns](#async-patterns)
+
+## Core Type Patterns
+
+### Discriminated Unions (Preferred for State)
+
+```typescript
+// Good: Exhaustive, self-documenting, narrowable
+type Result<T, E = Error> =
+  | { success: true; data: T }
+  | { success: false; error: E };
+
+function handleResult<T>(result: Result<T>): T {
+  if (result.success) {
+    return result.data; // TypeScript knows data exists
+  }
+  throw result.error; // TypeScript knows error exists
+}
+```
+
+### Branded Types (Type-Safe IDs)
+
+```typescript
+type UserId = string & { readonly __brand: unique symbol };
+type OrderId = string & { readonly __brand: unique symbol };
+
+const createUserId = (id: string): UserId => id as UserId;
+
+// Prevents: assignOrderToUser(orderId, orderId) - compile error
+function assignOrderToUser(userId: UserId, orderId: OrderId): void { }
+```
+
+### Utility Type Patterns
+
+```typescript
+// Pick only what you need
+type CreateUserInput = Pick<User, 'name' | 'email'>;
+
+// Make fields optional for updates
+type UpdateUserInput = Partial<Pick<User, 'name' | 'email'>>;
+
+// Require specific fields
+type UserWithId = Required<Pick<User, 'id'>> & Partial<User>;
+```
 
 ## Generic Patterns
 

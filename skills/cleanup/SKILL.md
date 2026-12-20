@@ -1,6 +1,6 @@
 ---
 name: sadensmol-cleanup
-description: "Use when the user asks to clean up, purge, prune or free disk space from old Claude Code, Claude Desktop, Codex chat, OpenCode or Antigravity data or unused Docker images — sessions, transcripts, subagent and tool output, file history, todos, shell snapshots, caches, logs, artifacts, stale locks, old plugin versions or config backups — older than a month or another age."
+description: "Use to clean up, purge, prune or free disk space: old Claude Code, Claude Desktop, Codex, OpenCode or Antigravity data and unused Docker images (sessions, transcripts, subagent and tool output, file history, todos, shell snapshots, caches, logs, artifacts, stale locks, old plugin versions, config backups) older than a month or another age."
 ---
 
 # Cleanup

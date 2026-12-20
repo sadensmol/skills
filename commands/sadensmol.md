@@ -1,5 +1,6 @@
 ---
 description: Sadensmol (generic) commands — list them, or run one as /sadensmol <command> [args]
+disable-model-invocation: true
 ---
 
 This command lists and runs the `sadensmol-` skills. Do no other work, and load no skill, until

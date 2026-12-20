@@ -8,7 +8,7 @@ Read `<sadensmol-task-skill-dir>/references/cleanup.md` and follow it. The hooks
 - Readiness: every PR of the task is `MERGED`
   (`gh pr view <pr> --json state,mergedAt --jq '"\(.state) mergedAt=\(.mergedAt // "-")"'`)
   and its checks, if any, are green. Any failure → stop and name the PR.
-- `tracker_state`: per the sadensmol defaults of `sadensmol-linear` → *Status at task finish*. After the merge
+- `tracker_state`: per the sadensmol defaults of `sadensmol-linear` → `references/defaults.md` → *Status at task finish*. After the merge
   the issue is in the registry's `done` status, with the assignee unchanged from `finish`
   (or the user said to leave it). Not done → ask the user before setting it.
 - Script: `bash <sadensmol-task-skill-dir>/scripts/cleanup-task.sh <branch-name>`. The task session is

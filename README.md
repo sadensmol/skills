@@ -468,11 +468,12 @@ To add `/<name>` for the skill `sadensmol-<skill>`:
 
 Five rules, each of them load-bearing:
 
-- **Keep `description` as the only frontmatter key.** Claude Code accepts more
-  (`argument-hint`, `allowed-tools`, `model`); Codex reads `description` and
-  `argument-hint`; OpenCode has its own set (`agent`, `subtask`). Anything outside the
-  intersection is a key some harness does not expect, so the portable file carries just the
-  one all three read.
+- **Frontmatter is `description` plus `disable-model-invocation: true`.** Claude Code accepts
+  more (`argument-hint`, `allowed-tools`, `model`); Codex reads `description` and
+  `argument-hint`; OpenCode has its own set (`agent`, `subtask`). `description` is the one key
+  all of them read. `disable-model-invocation: true` keeps the thin alias out of the model's
+  skill listing; the OpenCode command parser and the Antigravity command generator ignore it.
+  Add no other key.
 - **Name the skill, never a tool.** The body says "invoke the skill" and points at the
   runtime file for `load-skill`, exactly as a `SKILL.md` would — a command is not exempt
   from the no-harness-tool-names rule.

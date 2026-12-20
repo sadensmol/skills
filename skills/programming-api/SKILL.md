@@ -1,6 +1,6 @@
 ---
 name: sadensmol-programming-api
-description: "API design guidance: REST resources and paths, HTTP methods, status codes, error bodies, pagination, filtering, idempotency, concurrency, versioning and backward compatibility, plus OpenAPI / Swagger spec authoring and gRPC / protobuf service design. Use when (1) designing, changing or reviewing an API endpoint or contract, REST or gRPC, (2) writing or changing an OpenAPI or Swagger spec (`api.yaml`, `openapi.yaml`, `swagger.yaml`, `*.openapi.yaml`, `*.swagger.json`), (3) adding or editing an operation, request body, response, schema or property, or its `summary` / `description`, (4) reviewing an API or spec change, (5) changing a spec that feeds oapi-codegen or another client/server code generator, (6) writing or changing a gRPC service or a `.proto` file: RPCs, messages, enums, field numbers, status codes, deadlines, streaming, `buf` lint and breaking checks."
+description: "API design: REST, OpenAPI/Swagger, gRPC/protobuf. Use when designing, changing or reviewing an endpoint, contract or spec (`api.yaml`, `openapi.yaml`, `swagger.yaml`, `*.openapi.yaml`, `*.swagger.json`, `*.proto`): paths, methods, status codes, errors, pagination, filtering, idempotency, versioning, compatibility, schemas, `summary`/`description`, oapi-codegen, `buf`, streaming, deadlines."
 ---
 
 # API Design
@@ -21,13 +21,8 @@ you write, review or answer. The summary in this skill is not the full rule.
 
 ## Core rules
 
-- **Any REST endpoint change: read `references/rest.md` first.** It holds paths,
-  methods, status codes, errors, pagination and versioning.
-- **Any gRPC service or `.proto` change: read `references/grpc.md` first.** It holds
-  naming, compatibility, status codes, deadlines and `buf` checks.
-- **Any OpenAPI / Swagger spec change: read `references/openapi.md` first.** It holds where
-  each description goes (one fact, one place) and the spec tooling.
-
+- HTTP success is always `200`, never `201`, `202` or `204` (`references/rest.md` →
+  *Core rules*).
 - Design the contract in the spec (OpenAPI or `.proto`) first. Generate the server and
   client code from it. Never hand-edit generated code.
 - No field that is derivable from sibling fields of the same object (`available` when it

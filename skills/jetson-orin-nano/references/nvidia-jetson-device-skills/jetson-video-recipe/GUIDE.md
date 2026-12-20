@@ -68,7 +68,7 @@ media. Use `jetson-video-setup` only for requested live readiness or repair,
 `jetson-video-capability` when a platform-support recommendation needs its
 documentation verdict, `jetson-video-pipeline` for requested execution, and
 `jetson-video-benchmark` for requested measurement. Check the agent's installed
-skill catalog first. If the sibling is present, read its `SKILL.md` and invoke
+skill catalog first. If the sibling is present, read its `GUIDE.md` and invoke
 its documented public entry point; pass artifacts as data and never import
 sibling code. If it is absent, preserve the validated recipe and say, using the
 actual names: `I can run <stage>, but it requires <skill>, which is not

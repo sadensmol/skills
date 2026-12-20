@@ -53,13 +53,9 @@ A `sadensmol-` skill is the **generic layer**. It must not contain:
 - Domain vocabulary that identifies the business (entities, currencies, partners).
 - Repo layout facts ("workspace X is single-repo, workspace Y is multi-repo").
 
-No exception, not even for the author's own workspace. A defaults section is a generic
-workflow: it reads every workspace fact (workspace, projects, Linear and Slack workspace,
-teams, prefixes, statuses, channels, repos) from the workspace registry
-`.workspace/settings.json` plus one `.workspace/projects/<project>.json` per project, which the
-user sets up once per workspace. A workspace's own skill
-on the same subject replaces that defaults section whole. Workspace names and facts live only
-in the registry or in that workspace's own skills, never in this repository.
+No exception, not even for the author's own workspace. A defaults section reads every workspace
+fact from the workspace registry (`.workspace/`). The `sadensmol` skill owns that model: see its
+*Defaults come from the workspace*, *Hooks* and *Where does a rule or learning go?*.
 
 **Secrets, settings and personal data never enter this repository.** MCP server names and
 settings, tokens, emails, full names, user ids and home paths belong in the workspace's local
@@ -69,23 +65,10 @@ Skills read them from there at runtime.
 Write `<workspace>` / `<workspace>-task` / `<workspace>-<workspace>` instead. If an example
 needs a name, invent a neutral one (`acme`, `myproject`, `org/…`).
 
-**Dispatch, don't special-case.** The top-level skill resolves *which* workspace skill
-to call, then forwards the request verbatim. Anything needing repository knowledge is
-passed down; anything it handles itself, it handles generically from the cwd alone. If
-you want to add an `if <workspace>` branch to a `sadensmol-` skill, that logic belongs in
-that workspace's plugin. A defaults section is not an `if <workspace>` branch: it serves every
-workspace through its registry.
-
-**Where workspace detail actually lives**, in order:
-
-1. The workspace's own plugin (`<workspace>-<workspace>`, `<workspace>-task`, …) — the only place
-   a workspace's facts are written down in a skill. A workspace with no plugin keeps them in
-   its registry (`.workspace/settings.json`, `.workspace/projects/<project>.json`). Secrets, settings, personal data and home paths
-   are only in the local `.workspace/`.
-2. The local, unpublished `~/.claude/sadensmol-router-routes.json` — maps cwd
-   substrings to workspace skills, so names stay off GitHub.
-3. Naming convention — an agterm workspace named after its plugin resolves directly
-   to `<name>-task`, needing no lookup at all.
+**Dispatch, don't special-case.** A top-level skill resolves which workspace skill to call (the
+agterm workspace name, then the local, unpublished `~/.agents/sadensmol-router-routes.json`,
+which keeps names off GitHub) and forwards the request verbatim. Logic for one workspace goes
+into that workspace's plugin, never into an `if <workspace>` branch here.
 
 ## 3. No local or machine-specific paths
 
@@ -155,8 +138,10 @@ hole otherwise reopens in the next session.
   Never add `color:` with a named value — OpenCode rejects it and refuses to load any
   config at all.
 - `commands/<name>.md` is a short slash-command alias: the filename is the command, the
-  body invokes a namespaced skill and forwards `$ARGUMENTS`. **Keep `description` as the
-  only frontmatter key** — it is the one both harnesses read. A command names a skill,
+  body invokes a namespaced skill and forwards `$ARGUMENTS`. **Frontmatter is `description`
+  plus `disable-model-invocation: true`** — every harness reads `description`; the second key
+  keeps the thin alias out of the model's skill listing (Claude Code, OpenCode skills), and
+  the OpenCode command parser and the Antigravity command generator ignore it. A command names a skill,
   never a harness tool, and must never claim a bare name that more than one namespace
   defines (`linear`, `router`); the routers decide those per session. `README.md` →
   *Adding a command* is the procedure.

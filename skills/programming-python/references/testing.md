@@ -4,6 +4,8 @@ Read this when you write or change tests.
 
 Principles are in `sadensmol-tests`. This file is the pytest mechanics.
 
+`pytest` only: plain `assert`, plain functions, no `unittest.TestCase` in new code.
+
 ## Layout and naming
 
 - `tests/unit/…` mirrors `src/<package>/…`; `tests/integration/…` holds tests that use a

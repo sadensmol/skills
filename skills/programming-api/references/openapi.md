@@ -35,7 +35,7 @@ Each description covers only the object it sits on.
   post:
     description: >-
       Cancels the order. The response `status` is `cancelled`, and `refund.amount`
-      is the amount returned to the customer in minor units.
+      is the amount returned to the customer in the main currency unit.
 
 # Good: the operation says what it does; each field explains itself
 /orders/{id}/cancel:
@@ -47,8 +47,8 @@ components:
       description: Money returned to the customer for one order.
       properties:
         amount:
-          type: integer
-          description: Refunded amount in minor units of the order currency.
+          type: string
+          description: Refunded amount in the main currency unit of the order currency, as a decimal string.
 ```
 
 ## Description review check

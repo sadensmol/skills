@@ -1,6 +1,6 @@
 ---
 name: sadensmol-k8s
-description: "Kubernetes cluster inspection, debugging, and diagnostics using kubectl. Use when: (1) checking k8s resource configuration (pods, services, deployments, configmaps, secrets), (2) reading pod/container logs, (3) diagnosing pod failures or CrashLoopBackOff, (4) investigating network architecture between pods and services, (5) tracing service-to-service connectivity, (6) inspecting ingress/egress rules, (7) debugging DNS resolution within the cluster, (8) checking resource quotas and limits, (9) any Kubernetes troubleshooting or cluster inspection task."
+description: "Kubernetes inspection and debugging with kubectl: pods, services, deployments, configmaps, secrets, logs, CrashLoopBackOff and pod failures, service connectivity and network, ingress or egress, cluster DNS, resource quotas and limits. Use for any Kubernetes or k8s troubleshooting or cluster inspection."
 ---
 
 # Kubernetes Diagnostics & Inspection

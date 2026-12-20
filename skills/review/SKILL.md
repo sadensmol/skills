@@ -1,6 +1,6 @@
 ---
 name: sadensmol-review
-description: "Use when the user reviews work in Plannotator: the PLAN.md plan gate, a code diff review or the pre-PR diff gate, `task review`, `task reviewd` (review decisions), `task reviewq` (review questions), `task reviews` (walk the plan steps), a review document (code-review findings, finish report, review summary) opened with `annotate`, \"open plannotator\", \"open annotate\", a plannotator launch, update or version check, a stale annotate after a .md edit, a Guided Review of changes since the last review, or a generated page that follows the plannotator theme."
+description: "Plannotator reviews: the PLAN.md plan gate, a code diff review or the pre-PR diff gate, task review, reviewd, reviewq, reviews, review documents opened with annotate, 'open plannotator', 'open annotate', plannotator launch, update or version check, stale annotate, Guided Review since the last review, plannotator theme for a page."
 ---
 
 # Review — plan gate, diff review, review documents, plannotator

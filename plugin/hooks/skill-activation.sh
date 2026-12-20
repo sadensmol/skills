@@ -44,7 +44,7 @@ done
 [ -n "$ROUTER" ] && RUNTIME="$(cd "$(dirname "$ROUTER")/../../harness" 2>/dev/null && pwd -P)/claude-code.md"
 RUNTIME_LINE=""
 if [ -n "${RUNTIME:-}" ] && [ -f "$RUNTIME" ]; then
-  RUNTIME_LINE="Runtime contract for this harness (how to background, spawn, ask, isolate, load a skill): read $RUNTIME once per context, before the first step that names one of its capabilities."
+  RUNTIME_LINE="Runtime contract: read $RUNTIME once per context, before a step that names one of its capabilities."
 fi
 
 if [ -n "$FRESH" ]; then
@@ -62,7 +62,7 @@ if [ -f "$HELPER" ] && command -v python3 >/dev/null 2>&1; then
 fi
 
 if [ "$state" -eq 0 ]; then
-  printf '%s\n' 'ROUTER: sadensmol-router is loaded in this context. Before you act on this prompt, apply its ALWAYS-ON rules (worktree confinement, scratch dir, companion page, browser gate, Docker credentials, planning model) and its Re-route on drift rules: load every skill they name that is not loaded yet.'
+  printf '%s\n' 'ROUTER: sadensmol-router is loaded in this context. Apply its ALWAYS-ON and Re-route on drift rules: load every skill they name that is not loaded yet.'
 else
   printf '%s\n\n' '<SKILL_ACTIVATION_REQUIRED priority="override-default-behavior">'
   if [ -n "$ROUTER" ]; then

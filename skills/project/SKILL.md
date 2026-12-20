@@ -1,6 +1,6 @@
 ---
 name: sadensmol-project
-description: "Use when the user wants to start, add, create or set up a new project in a workspace: 'project new <name>', 'new project', 'start a project', 'add a project', '/sadensmol project new <name>'. Covers the checks of the workspace settings, the Slack channel of the project, the Linear project or team (whatever the workspace structure maps a project to), the repository with a runnable skeleton, CI and a deployed service, the registry with an automatic deploy, the autopilot hand-over, and the explanation of how Linear and Slack work for the new project. Also use when the user says a project setup was left unfinished. Not for a new feature, task or Linear issue inside an existing project."
+description: "Start a new project in a workspace: 'project new [name]', 'new project', 'add a project', '/sadensmol project new'. Sets up the Slack channel, Linear project or team, repo with a runnable skeleton, CI, deploy, registry and autopilot hand-over. Also to finish an incomplete project setup. Not for a feature, task or issue in an existing project."
 ---
 
 # Project
@@ -39,80 +39,10 @@ the user's payment or legal consent. Move every other token yourself, unseen
 
 ## Registry
 
-Every workspace keeps its names in a local registry in `.workspace/` of the workspace folder.
-It is local only and never committed (`.workspace/` is `chmod 700`, each file `chmod 600`).
-`sadensmol-workspace new` sets it up once, when the workspace is created; `new` below adds one
-project file.
-
-```
-.workspace/
-├── settings.json             # the workspace
-└── projects/
-    ├── <project1>.json       # one file per project
-    └── <project2>.json
-```
-
-| File | Keys |
-|---|---|
-| `settings.json` | `company` (the workspace name), `agterm_workspace`, `slack.workspace`, `linear.workspace`, `linear.team` (the shared team), `linear.statuses.<phase>`, `linear.default_label` |
-| `projects/<project>.json` | `slack_channel`, `linear_team`, `linear_project` (required when projects share a team), `priority` (optional: see *Priority and memory*), `auto_merge` (optional `true` or `false`: merge each ready PR at once, with no buttons), `auto_fix` (optional: a bug that the control room files in a test thread starts its fix run at once, with no **Fix** click), `auto_test` (optional: when a run's merge is live, start the test of the default branch at once, with no **Test** click); the same three keys in `settings.json` are the defaults of every project, `repos[]` (`name`, `default_branch`, `deploy`: see *Deploy of a repo*; optional `test`, `qa_memory_mb`, `test_memory_mb`), and the project's own settings, tokens and secrets |
-
-- `scripts/registry.py check` validates both. `registry.py products` / `repos` list the
-  projects. `registry.py get <key>` reads `settings.json` only.
-- Never print a project file whole, and never print a secret key's value.
-- A file or key is missing: stop, name the key and the file. Never guess a value.
-
-### Deploy of a repo
-
-Every repo needs `deploy`. It says how a merge of the repo goes live. Autopilot ends a run
-only when the merge is live.
-
-| Key | Meaning |
-|---|---|
-| `job` | The CI job on the merge commit that publishes the artifact. |
-| `check` | A shell command that exits 0 when the merge commit is live. `{sha}` and `{short_sha}` (7 characters) are replaced first. Example: `ssh <host> '<cmd>' \| grep -q {short_sha}`, or `curl -fsS https://<host>/version \| grep -q {short_sha}`. |
-| `timeout_minutes` | Optional, default 60. How long after the merge the job and the check may take. |
-| `manual` | The repo has no automatic deploy. The text says how a person deploys it. |
-
-`manual` stands alone. Without it, `deploy` needs `job`, `check` or both. Example:
-`"deploy": {"job": "deploy", "check": "curl -fsS https://<host>/version | grep -q {short_sha}"}`.
-
-### Test of a repo
-
-Optional. A repo that must be installed and started before a person can try it gets `test`. Autopilot then
-puts a **Test** button on the PR card of the repo. `start`, `stop` and `url` are required.
-
-| Key | Meaning |
-|---|---|
-| `start` | A shell command, run in a checkout of the PR head. It builds and starts the app. |
-| `stop` | A shell command, run in the same checkout. It stops what `start` started. |
-| `url` | Where a browser opens the started app (`http://` or `https://`). Autopilot waits until it answers. |
-| `check_url` | Optional. Where autopilot itself reaches the started app, when `url` does not route from the service (for example a service in a container on the host of `url`). Autopilot then waits on `check_url`, and the browser still opens `url`. |
-
-Example: `"test": {"start": "make run", "stop": "make stop", "url": "http://<host>:18000"}`.
-
-### Priority and memory
-
-Autopilot decides from measured memory which QA steps and owner tests run at the same time.
-
-| Key | Meaning |
-|---|---|
-| `priority` | Store this nonsecret project policy in its registered primary/default-branch repository's `.autopilot/config.json`: `{"priority":"normal"}`. Accepted values are `highest`, `high`, `normal`, and `low`. The local registry key is a visible migration fallback only; repository policy wins and adoption removes that legacy key. Change it with `autopilot project-priority <project> <level>`. Lowering requires explicit owner intent plus `--allow-downgrade --reason "<nonsecret reason>"`. An issue-only request never changes unrelated project policy. |
-| `qa_memory_mb` | Optional, on a repo: the measured peak memory in MB of its red proof, gate and QA checks. |
-| `test_memory_mb` | Optional, on a repo: the measured peak memory in MB of the owner's test of the repo. |
-
-Repository policy uses the single registered repo's primary checkout on its declared default branch, never a run branch.
-Multiple registered repos require an explicit source decision; never choose the first one.
-Missing or invalid adopted policy retains the last proven priority and reports an error.
-Keep credentials, machine paths, and measurements local.
-New or changed policy remains pending publication until the owner authorizes its commit and push.
-
-Autopilot measures and writes both memory keys itself. A QA step is measured by the memory
-of its own processes, so a repo without a figure counts as 1024 MB and runs beside other
-steps. An owner's test without a figure runs alone once. The service stores each peak and
-raises a figure when a later run needs more. A higher priority always wins: a waiting run
-parks lower runs, gates included, when it needs their memory. Set a figure by hand only
-from a real measurement.
+The workspace registry (`.workspace/settings.json` and `.workspace/projects/<project>.json`):
+read `references/registry.md` before you read or write a key. It holds *Registry* (files and
+keys), *Deploy of a repo*, *Test of a repo* and *Priority and memory*.
+`scripts/registry.py check` validates it. Never print a project file whole or a secret value.
 
 # `new` — start a new project
 
@@ -276,7 +206,7 @@ artifact job and its version check. For an existing repo, read its CI workflows 
 `.github/workflows/`), its `Makefile`, its compose files and deploy scripts, and its `README`.
 Find the job that publishes the merge commit, and a command that proves the commit is live (a
 version endpoint, an image tag, a file on the host). Write them as `job` and `check`
-(*Deploy of a repo*). Run the `check` once from the place where it runs (the host of the
+(`references/registry.md` → *Deploy of a repo*). Run the `check` once from the place where it runs (the host of the
 autopilot service, which can be a remote box), with the current commit: it must exit 0.
 Write `manual` only for an existing repo that has no automatic deploy and that the user does
 not want one for. Never write `manual` for a new repo. You cannot tell: ask the user.
@@ -364,7 +294,7 @@ with the user, each with its reason.
 | Linear *Project channels* left on | Check it in Step 5. It creates a `p-` channel per Linear project. |
 | A team without the copied statuses | Compare the statuses with the reference team in Step 5. |
 | The guidance edited in Linear only | Change the registry or `references/agent-guidance.md`, render, then paste. |
-| The claude.ai Linear connector used | Use only `linear.server` from `.workspace/workspace.json`. |
+| Another Linear server or connector used | `sadensmol-linear` → *Server* |
 | An empty repo left with `deploy: manual` | Write the skeleton (Step 6), then register its CI job and version check |
 | Autopilot checks pass on the Mac only | Run them where the service runs; a remote box has its own registry and clones |
 | The project file written on the Mac only | Copy it to the box registry; `check-products` there must print the `#<project>` line |

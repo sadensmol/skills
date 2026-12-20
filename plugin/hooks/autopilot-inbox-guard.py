@@ -4,11 +4,21 @@
 The owner's Slack messages reach the control room only through `autopilot inbox wait`. The waiter ends after each
 line, and a /clear or a long task makes the session forget to start it again. This hook sees that on every prompt,
 after every tool call and at the end of a turn, and tells the session to start it. It does nothing in any other session.
+
+A session's name is kept for NAME_SECONDS in the temp folder, so a session that is not the control room costs one
+`agtermctl tree` a minute and never a process scan. A session renamed to `auto main` is seen within that time.
 """
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
+import time
+from pathlib import Path
+
+CONTROL_ROOM = "auto main"
+NAME_SECONDS = 60
 
 TEXT = (
     "AUTOPILOT CONTROL ROOM: this session is `auto main` and has NO inbox waiter, so the owner's Slack messages get "
@@ -58,11 +68,38 @@ def session_name(session):
     return None
 
 
+def name_file(session):
+    return Path(tempfile.gettempdir()) / f"autopilot-inbox-guard-{os.getuid()}" / re.sub(r"[^\w.-]", "_", session)
+
+
+def known_name(session):
+    """The session's name, from the kept copy when it is fresh, else from agterm; None when agterm cannot tell."""
+    kept = name_file(session)
+    try:
+        if time.time() - kept.stat().st_mtime < NAME_SECONDS:
+            return kept.read_text(encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        name = session_name(session) or ""
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        return None
+    try:
+        kept.parent.mkdir(mode=0o700, exist_ok=True)
+        kept.write_text(name, encoding="utf-8")
+    except OSError:
+        pass
+    return name
+
+
 def main():
     event = json.load(sys.stdin)
     session = os.environ.get("AGTERM_SESSION_ID")
     # a subagent's tool calls are not the control room's
     if not session or event.get("agent_id") or "/.autopilot-runs/" in (event.get("cwd") or "") + "/":
+        return
+    name = known_name(session)
+    if name is not None and name != CONTROL_ROOM:
         return
     table = processes()
     if not any(is_program(argv, "autopilot", "supervise") for _, argv in table.values()):
@@ -70,7 +107,7 @@ def main():
     # the agent process of this session: Claude Code, or Antigravity through harness/antigravity/hook.py
     agent = next((p for p in ancestors(table, os.getppid())
                   if is_program(table[p][1], "claude") or is_program(table[p][1], "agy")), None)
-    if agent is None or has_waiter(table, agent) or session_name(session) != "auto main":
+    if agent is None or has_waiter(table, agent) or (name or session_name(session)) != CONTROL_ROOM:
         return
     name = event.get("hook_event_name")
     if name == "Stop":

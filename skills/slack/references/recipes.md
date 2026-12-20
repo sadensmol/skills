@@ -11,33 +11,46 @@ curl -sS -X GET "https://slack.com/api/slackLists.items.list?list_id=<LIST_ID>" 
   -H "Authorization: Bearer $SLACK_TOKEN"
 ```
 
-Response shape (typical):
+Response shape (typical; verify the field names on the first run):
 
 ```json
 {
   "ok": true,
   "items": [
     {
-      "id": "Rec0123...",        // # verify on first run — row id field name
+      "id": "Rec0123...",
       "fields": [
-        {"key": "col_ticket",  "value": "PROJ-1234"},   // # verify column-key names
-        {"key": "col_done", "value": false}
+        {"key": "Col0AAA...", "column_id": "Col0BBB...", "value": "PROJ-1234"},
+        {"key": "Col0CCC...", "column_id": "Col0DDD...", "value": false}
       ],
-      "updated_ts": "1718450400.000000"             // # verify on first run
+      "updated_ts": "1718450400.000000"
     }
   ]
 }
 ```
 
+Each field has a `key` **and** a `column_id`, and the two differ. Read and match rows by `key`;
+write by `column_id` (Recipe 3). Capture both when you resolve a List's columns.
+
+**Parse List responses with Python, not `jq`.** `slackLists.items.list` can embed raw control
+characters (unescaped newlines) in rich-text values. `jq` then fails with `Invalid string: control
+characters … must be escaped`, even though the call returned `ok:true`. That is not an API failure.
+`json.load(…, strict=False)` accepts these characters:
+
+```bash
+curl -sS "https://slack.com/api/slackLists.items.list?list_id=<LIST_ID>" \
+  -H "Authorization: Bearer $SLACK_TOKEN" > list.json
+python3 -I -c 'import json;d=json.load(open("list.json"),strict=False);print(d.get("ok"),len(d.get("items",[])))'
+```
+
 **Extract `(item_id, ticket)` pairs:**
 
 ```bash
-curl -sS -X GET "https://slack.com/api/slackLists.items.list?list_id=<LIST_ID>" \
-  -H "Authorization: Bearer $SLACK_TOKEN" \
-  | jq -r '.items[] |
-      [.id,
-       (.fields[] | select(.key == "<TICKET_COLUMN_KEY>") | .value)] |
-      @tsv'
+python3 -I -c 'import json
+d = json.load(open("list.json"), strict=False)
+for it in d["items"]:
+    v = next((f.get("value") for f in it["fields"] if f.get("key") == "<TICKET_COLUMN_KEY>"), "")
+    print(it["id"], v, sep="\t")'
 ```
 
 `<TICKET_COLUMN_KEY>` is the **column key**, not the human-visible column name. See [Resolving column names → keys](#resolving-column-names--keys) below.
@@ -46,35 +59,49 @@ curl -sS -X GET "https://slack.com/api/slackLists.items.list?list_id=<LIST_ID>" 
 
 Endpoint: `slackLists.items.update` (https://api.slack.com/methods/slackLists.items.update).
 
-Primary use case: ticking a checkbox to mark a step as done.
+Primary use case: ticking a checkbox to mark a step as done. The body takes **`cells`**. Each cell
+has a `row_id`, the `column_id` (not the field `key`) and a value under a key named after the
+column type. For a checkbox the key is `checkbox` and the value is a bare JSON boolean:
 
 ```bash
 curl -sS -X POST "https://slack.com/api/slackLists.items.update" \
   -H "Authorization: Bearer $SLACK_TOKEN" \
   -H "Content-Type: application/json; charset=utf-8" \
-  -d '{
-    "list_id": "<LIST_ID>",
-    "id":      "<ITEM_ID>",
-    "fields":  [
-      {"key": "<COLUMN_KEY>", "value": <NEW_VALUE>}
-    ]
-  }'
+  -d '{"list_id":"<LIST_ID>","cells":[{"row_id":"<ITEM_ID>","column_id":"<COLUMN_ID>","checkbox":true}]}'
 ```
 
-- `<NEW_VALUE>` for a checkbox is JSON `true` / `false`, not `"true"` / `"false"`.
-- For a status / select column, `<NEW_VALUE>` is the option's **key**, not its label.
-- Multi-field update: include multiple objects inside the `fields` array.
+- Other column types use the same shape. The value key is the type: `rich_text`, `select`, `user`,
+  `number`, `date`, `text`. For a select column the value is the option's **key**, not its label.
+- Multi-cell update: put several cells in the `cells` array.
 
-Always check the response for `ok: true`:
+Errors when the shape is wrong:
+
+| Slack error | Cause | Fix |
+|---|---|---|
+| `missing required field: cells` | sent `fields` | use `cells` |
+| `invalid additional property: value` (or `key`) | used `value` / `key` in a cell | use the type name (`checkbox`) and `column_id` |
+| `row_id_not_provided` | no `row_id` in the cell | add `row_id` |
+| `[ERROR] must be a boolean [.../checkbox]` | sent `[true]` or `"true"` | send a bare `true` |
+
+Always check the response for `ok: true`. Slack returns HTTP 200 also on `ok:false`:
 
 ```bash
 resp=$(curl -sS ... )
-echo "$resp" | jq -e '.ok' >/dev/null || { echo "slack update failed: $resp" >&2; exit 1; }
+printf '%s' "$resp" | python3 -I -c 'import sys,json;sys.exit(0 if json.load(sys.stdin,strict=False).get("ok") else 1)' \
+  || { echo "slack update failed: $resp" >&2; exit 1; }
 ```
+
+### Find the List that is shared into a channel
+
+When someone shares a List into a channel, Slack posts a follow-up message `Shared this List: F…`
+with the URL `https://<workspace>.slack.com/lists/T…/F…`. The shared message itself and its thread
+usually carry no List link. To find the List tied to a message, read the newer messages of that
+channel (`conversations.history?channel=<CHANNEL_ID>&oldest=<message_ts>&inclusive=false`) and take
+the `F…` id from that URL. Channel bookmarks need `bookmarks:read`; many bot tokens lack it.
 
 ### Resolving column names → keys
 
-The skill does not include a dedicated endpoint recipe for "list the schema of a List" because Slack's exact endpoint name here is **not validated** — `slackLists.list.get` or similar is the candidate (`# verify on first run`). When you first wire a caller, run `slackLists.items.list` once, look at any item's `fields[]`, and read off the `key` values that map to the columns you care about. Hardcode those keys as constants in the caller skill. Re-derive only if columns change.
+The skill does not include a dedicated endpoint recipe for "list the schema of a List" because Slack's exact endpoint name here is **not validated** — `slackLists.list.get` or similar is the candidate (`# verify on first run`). When you first wire a caller, run `slackLists.items.list` once, look at any item's `fields[]`, and read off the `key` and `column_id` values of the columns you care about. Hardcode those keys as constants in the caller skill. Re-derive only if columns change.
 
 ## 4. Recipe — get list last-modified timestamp
 

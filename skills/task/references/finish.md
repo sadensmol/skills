@@ -2,7 +2,7 @@
 
 **Triggers:** "task finish", "finish task", "finish", "create PR(s)", and the end of
 implementation: the writer starts `finish` itself when every step of `PLAN.md` or of the
-user request is done and its targeted tests are green (`SKILL.md` → *Autonomy*).
+user request is done and its targeted tests are green (`references/task-session.md` → *Autonomy*).
 
 Read the workspace skill's `references/finish.md` together with this file. This file
 holds the steps every workspace shares; each **[hook]** names what the workspace file
@@ -192,7 +192,7 @@ the comment through the workspace's tracker skill; the task is the one the branc
    (`references/migrations.md`).
 3. **All in scope, nothing missing** → continue to §4b. Migrations still get their
    explicit approval at §4b.
-4. **Any deviation** → a critical decision (`SKILL.md` → *Autonomy*). Ask it through
+4. **Any deviation** → a critical decision (`references/task-session.md` → *Autonomy*). Ask it through
    `ask-user` when §4b opens, in the same stop, one line per item: what the task asked,
    what the diff does, why. This gate covers deviations already found in the diff. Never
    make a new out-of-scope change before approval.
@@ -233,7 +233,7 @@ agentic PR review never replace it. Each workspace's `finish` places this gate.
 
 ## 4b. Pre-PR diff gate — the user approves the exact diff (MUST FOLLOW)
 
-This is the second user point of `SKILL.md` → *Autonomy*. The docs of §6a are already in
+This is the second user point of `references/task-session.md` → *Autonomy*. The docs of §6a are already in
 the diff. Open `review`, markdown included, never one `annotate` page per `.md` file
 (`sadensmol-review` → `references/diff.md`): the whole diff the first time, else the delta since the last
 opened review; also show earlier changes that still await approval. In the same
@@ -383,6 +383,6 @@ P2s fixed and left); the task-scope gate (in scope, or the deviation comment's l
 suites + linters green; the docs updated in §6a (files, or `none — <why>`); the bot verdict (fixed with commit,
 dismissed with reason); every check's state. Any red or running check is named, and the
 report says `finish` is not complete. **[hook]** extra lines. Never suggest `cleanup`
-unless the task is done (SKILL.md → *Never suggest cleanup while work remains*). End the
+unless the task is done (`references/task-session.md` → *Never suggest cleanup while work remains*). End the
 report with one line: `Cleanup: safe`, `Cleanup: not yet — <what remains>`, or
 `Waiting on you: <action>`.

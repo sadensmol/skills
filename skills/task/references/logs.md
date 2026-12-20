@@ -2,7 +2,7 @@
 
 The full rules of the task logs. Read it before the first *Model decisions log* or *Q&A log*
 entry of a session, and on PLAN before you write an entry that cites plan items or copy entries
-into `PLAN.md` (`SKILL.md` → *User decisions log*, *Model decisions log*, *Q&A log*).
+into `PLAN.md` (`references/task-session.md` → *User decisions log*, *Model decisions log*, *Q&A log*).
 
 The logs are standalone files and the source of truth: `.task-qa.md`, `.task-decisions.md`
 (single mode) and `.pair/decisions.md` (pair mode). `pair.py qa`, `model-decided` and

@@ -13,7 +13,7 @@ Run Steps 1–2 of `SKILL.md`. No workspace resolves → show only the *Generic*
 and say that `new`, `plan`, `finish`, `cleanup` and `pull` need a known workspace.
 
 With a workspace, load `<workspace>-task` (do not reload it when its instructions are in
-context) and read its `## Subcommands` section: the delegated subcommands it supports,
+context) and read its `## Subcommands` section (the default flow: `references/defaults/subcommands.md`): the delegated subcommands it supports,
 their aliases (e.g. `cleanup` / `delete`), and any subcommand it adds.
 
 Then read the context, read-only:

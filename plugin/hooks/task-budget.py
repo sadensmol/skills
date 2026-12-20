@@ -13,9 +13,11 @@ The plugin is copied into Claude Code's cache with its hooks only, so `budget.py
 where the skills are linked, first found: `$TASK_BUDGET_PY`, the plugin's own repository,
 `${CLAUDE_CONFIG_DIR:-~/.claude}/skills/<ns>-task`, `~/.agents/skills/<ns>/task`.
 No `budget.py`, a slow one or a broken answer → no output, so the call goes on as usual.
+A session that can belong to no task (budget_gate.py) never starts budget.py.
 """
 from __future__ import annotations
 
+import importlib.util
 import itertools
 import json
 import os
@@ -54,8 +56,25 @@ def budget_script() -> Path | None:
     return next((path for path in candidates if path.is_file()), None)
 
 
+def may_be_task(request: dict) -> bool:
+    """budget_gate.py beside this file decides; without it every session goes to budget.py."""
+    spec = importlib.util.spec_from_file_location(
+        "budget_gate", Path(__file__).resolve().parent / "budget_gate.py")
+    if spec is None or spec.loader is None:
+        return True
+    gate = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(gate)
+    except OSError:
+        return True
+    return gate.may_be_task(request)
+
+
 def ask_budget(command: str, request: dict) -> dict:
-    """The answer of `budget.py <command>`, or {} when it is missing, slow or broken."""
+    """The answer of `budget.py <command>`, or {} when it is missing, slow or broken, or when
+    the session can belong to no task (budget.py then answers allow, or no note)."""
+    if not may_be_task(request):
+        return {}
     script = budget_script()
     if script is None:
         return {}

@@ -170,17 +170,33 @@ def repo_root():
     return r or os.getcwd()
 
 
-def report(findings):
+def report_text(findings):
     root = repo_root()
-    sys.stderr.write("\n⛔ secret-scan: possible private information in staged changes\n\n")
+    lines = ["\n⛔ secret-scan: possible private information in staged changes\n\n"]
     for path, lineno, reason, snippet in findings:
-        sys.stderr.write(f"  {path}:{lineno}: {reason}\n      {snippet}\n")
-    sys.stderr.write(
+        lines.append(f"  {path}:{lineno}: {reason}\n      {snippet}\n")
+    lines.append(
         "\nGeneralize the value, mask it with ***, or reference an env var.\n"
         "False positive? Ask the user first. Only with their permission, add\n"
         "`# pragma: allowlist secret` on the line or a regex to\n"
         f"{root}/.secret-scan-allow. Never bypass this check on your own.\n\n"
     )
+    return "".join(lines)
+
+
+def pretooluse_reason(payload):
+    """The block message for a Claude Code PreToolUse payload: a `git commit` whose staged (and,
+    for `-a`, unstaged tracked) diff has a finding. None otherwise (pretool-guards.py calls it too)."""
+    if os.environ.get("SECRET_SCAN_DISABLE") == "1" or payload.get("tool_name") != "Bash":
+        return None
+    command = (payload.get("tool_input") or {}).get("command", "")
+    if not re.search(r"\bgit(\s+-[Cc]\s+\S+)*\s+commit\b", command):
+        return None
+    diff = staged_diff()
+    if re.search(r"(^|\s)(-a\b|--all\b|-[a-zA-Z]*a[a-zA-Z]*\b)", command):
+        diff += "\n" + git(["diff", "-U0", "--no-color"])
+    findings = scan(diff, repo_root())
+    return report_text(findings) if findings else None
 
 
 def main():
@@ -194,17 +210,9 @@ def main():
             payload = json.load(sys.stdin)
         except (json.JSONDecodeError, ValueError):
             return 0
-        if payload.get("tool_name") != "Bash":
-            return 0
-        command = (payload.get("tool_input") or {}).get("command", "")
-        if not re.search(r"\bgit(\s+-[Cc]\s+\S+)*\s+commit\b", command):
-            return 0
-        diff = staged_diff()
-        if re.search(r"(^|\s)(-a\b|--all\b|-[a-zA-Z]*a[a-zA-Z]*\b)", command):
-            diff += "\n" + git(["diff", "-U0", "--no-color"])
-        findings = scan(diff, repo_root())
-        if findings:
-            report(findings)
+        reason = pretooluse_reason(payload)
+        if reason:
+            sys.stderr.write(reason)
             return 2  # block the tool call
         return 0
 
@@ -212,7 +220,7 @@ def main():
     diff = staged_diff()
     findings = scan(diff, repo_root())
     if findings:
-        report(findings)
+        sys.stderr.write(report_text(findings))
         return 1  # abort the commit
     return 0
 

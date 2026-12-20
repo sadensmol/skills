@@ -1,5 +1,6 @@
 ---
 description: Clean up Claude Code, Claude Desktop, Codex chat, OpenCode data and Docker images older than a month
+disable-model-invocation: true
 ---
 
 Ensure the `sadensmol-cleanup` skill is loaded. If its full instructions are already present

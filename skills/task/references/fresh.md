@@ -19,8 +19,8 @@ instead of the current single session. Apply this check to every `fresh` purpose
 
 | Argument | Stage | First prompt of the writer |
 |---|---|---|
-| `--then impl` | IMPL | `Implementation:` — load the task skill, read `PLAN.md`, the decisions logs and the git diff, then implement |
-| `--then reviews` | PLAN | `Plan review:` — load the task skill, read `PLAN.md`, the decisions logs and the git diff, then walk the plan steps with the user. Reopens an approved plan (`sadensmol-review` → `references/plan-steps.md`) |
+| `--then impl` | IMPL | `Implementation:` — load the task skill, read `references/task-session.md`, `PLAN.md`, the decisions logs and the git diff, then implement |
+| `--then reviews` | PLAN | `Plan review:` — load the task skill, read `references/task-session.md`, `PLAN.md`, the decisions logs and the git diff, then walk the plan steps with the user. Reopens an approved plan (`sadensmol-review` → `references/plan-steps.md`) |
 | `--then finish` | IMPL | `Finish:` — the same reads, then run `finish` from its start, without its clean-context step |
 | no `--then` | the recorded stage | `Fresh start:` — load no skill, read nothing, wait for the user |
 
@@ -98,7 +98,7 @@ If recovery genuinely needs user action, name that specific blocker instead of g
 - The restart runs detached. For `--then impl`, follow *Verified implementation handoff*.
   For other purposes, report only the restart state the output proves.
 - A later `stage` resumes the new conversations.
-- It does not lift a budget stop (`SKILL.md` → *Task budget*). The new conversations keep
+- It does not lift a budget stop (`references/task-session.md` → *Task budget*). The new conversations keep
   the role's budget and its spend. The user may type `task fresh` as plain text (not `/task
   fresh`) while a role is stopped: its own commands run, and the role stays stopped until the user
   types `task budget raise <n>%`.

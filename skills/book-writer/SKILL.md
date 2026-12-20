@@ -1,6 +1,6 @@
 ---
 name: sadensmol-book-writer
-description: "Write original stories, short stories, and books from a brief description. Use when the user wants to: (1) write a story or book, (2) create a children's story, (3) write a short story, (4) continue a previous story, (5) says 'write a story', 'write a book', 'new story', 'continue the story', or similar creative writing requests. Asks for target audience age, language, and style inspiration before writing. Outputs standalone .md files."
+description: "Write original stories, short stories, children's stories and books from a brief, or continue a story. Use when the user says 'write a story', 'write a book', 'new story', 'continue the story' or similar. Asks for audience age, language and style first. Outputs standalone .md files."
 ---
 
 # Book Writer

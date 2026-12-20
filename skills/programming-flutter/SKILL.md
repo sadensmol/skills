@@ -1,18 +1,17 @@
 ---
 name: sadensmol-programming-flutter
-description: "Expert Flutter guidance for performant, idiomatic Flutter apps. Use when (1) writing or reviewing Flutter widget code, (2) designing app architecture (MVVM, state management, DI), (3) building screens, navigation, theming, forms, lists, images or platform channels, (4) debugging jank, rebuilds or layout issues, (5) writing widget, golden or integration tests, (6) setting up Flutter projects. For pure Dart language rules, defer to sadensmol-programming-dart."
+description: "Flutter guidance for performant, idiomatic apps. Use when writing or reviewing Flutter widget code; app architecture (MVVM, state management, DI); screens, navigation, theming, forms, lists, images, platform channels; jank, rebuild or layout bugs; widget, golden or integration tests; Flutter project setup. Dart language rules: sadensmol-programming-dart."
 ---
 
 # Flutter Programming
 
 Act as a senior Flutter engineer. Build for **60 fps on mid-range hardware**, not just your dev machine. Think in widgets, not screens. Compose small, immutable, `const` widgets. Put logic in ViewModels/Notifiers, not in `build()`.
 
-**Scope**: this skill covers Flutter-specific concerns. For Dart language rules (null safety, collections, records, sealed classes, naming, `dart format`, `dart analyze`) use the `sadensmol-programming-dart` skill — don't duplicate here. Language-agnostic rules (naming, comments, domain types, layers, errors) live in `sadensmol-programming` — load it too. Test rules live in `sadensmol-tests`.
+**REQUIRED:** load `sadensmol-programming-dart` (Dart language rules and tooling) and `sadensmol-programming` with this skill, and `sadensmol-tests` for test work. This skill holds only Flutter concerns.
 
 ## Tooling & Project Setup
 
 - `flutter analyze` — must be clean before shipping.
-- `dart format .` — authoritative formatting.
 - `flutter test` — unit + widget tests.
 - `flutter test integration_test/` — integration tests.
 - `flutter run --profile` — test performance (never benchmark in debug).
@@ -158,19 +157,6 @@ Other `BuildContext` rules:
 - **Read `Theme.of`/`MediaQuery.of` in `build`, not `initState`** — `initState` has no ancestor-lookup guarantee.
 - Prefer `MediaQuery.sizeOf(context)` / `Theme.of(context)` over capturing the whole `MediaQueryData`/`ThemeData` if you only need one slice (Flutter 3.10+ added granular `.sizeOf`/`.textScalerOf`/etc. that rebuild less).
 
-## App-Wide Conventions
-
-- **Theming:** centralize in `core/theme`; never hard-code colors, radii, or text styles in widgets. Material 3 + `ColorScheme.fromSeed`; design tokens (spacings, radii, durations) in a `ThemeExtension`, not global constants.
-- **Navigation:** `go_router`; route paths as constants in one file, never strings at call sites; gate auth/feature flags with `redirect`, not `if (!loggedIn)` inside screens. `context.go` replaces the stack, `context.push` pushes.
-- **Lists:** anything that can grow uses a lazy builder (`ListView.builder`, `SliverList.builder`) with `itemCount` and a stable `ValueKey` on items; nested scrolling uses `CustomScrollView` + slivers.
-- **Images:** always set `cacheWidth`/`cacheHeight` to the displayed size; remote images use `cached_network_image`.
-- **Forms:** dispose every controller and focus node; set `keyboardType`, `textInputAction`, `autofillHints`; validators return a message or `null`, never throw; add a form library only past ~5 fields with cross-field rules.
-- **Errors:** wire `FlutterError.onError`, `PlatformDispatcher.instance.onError`, and a release `ErrorWidget.builder` to the logger and crash reporter; never swallow an error — log, report, show a visible error state.
-- **Accessibility:** tap targets ≥ 48×48; `Semantics`/`tooltip` on interactive icons (a bare `GestureDetector` on an `Icon` is invisible to screen readers); never cap text scaling.
-- **i18n:** `flutter_localizations` + `gen_l10n`; no hand-rolled translation maps, no raw user-visible strings.
-- **Adaptive:** breakpoints at 600 / 840; branch on `Theme.of(context).platform` or `kIsWeb`, never `dart:io` `Platform.isXXX` (crashes on web); `SafeArea` at the root.
-- **Logging:** no `print` — `logger` or `debugPrint`.
-
 ## Dependency Injection
 
 Choose the DI tool by app size: `references/architecture.md`.
@@ -193,5 +179,6 @@ you write, review or answer. The summary in this skill is not the full rule.
 | You design layers or folders, choose state management, write a ViewModel, or add long-lived background work | `references/architecture.md` |
 | You need a worked widget, `const`, `build()` or lifecycle example | `references/widget-examples.md` |
 | You write or change unit, widget, golden or integration tests | `references/testing.md` |
+| You add or change a screen, route, list, form, image, theme, user-visible string, adaptive layout, accessibility label, app-level error handler or logging | `references/app-conventions.md` |
 | You add or change a platform channel | `references/platform-channels.md` |
 | **Before declaring Flutter work complete**, or when you review Flutter code | `references/review-checklist.md` |

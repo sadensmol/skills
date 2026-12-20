@@ -2,14 +2,20 @@
 // harness/antigravity/hook.py: every tool call of a session asks `budget.py check`, whose
 // deny stops a role over its task budget, and every prompt goes to `budget.py prompt` (a typed
 // raise, a cause command), whose note reaches the next model call once. The rules live in
-// skills/task/scripts/budget.py only. A missing, slow or broken script allows the call.
+// skills/task/scripts/budget.py only. A missing, slow or broken script allows the call. The
+// script runs through plugin/hooks/budget_gate.py, which answers a session that can belong to
+// no task itself, the same gate the other two harnesses run in their own process.
 // OpenCode 2 server plugin: default export `{ id, setup }`, no import outside node.
 import { spawn } from "node:child_process"
 import { existsSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
-export const BUDGET = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "skills", "task", "scripts", "budget.py")
+const REPO = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..")
+export const BUDGET = join(REPO, "skills", "task", "scripts", "budget.py")
+// the cheap first step: a session that can belong to no task gets the default answer, and
+// only a possible task session runs the script, in the gate's own process
+export const GATE = join(REPO, "plugin", "hooks", "budget_gate.py")
 
 // within OpenCode's own wait for a hook; budget.py stops itself after 2 s
 const TIMEOUT_MS = 3000
@@ -56,8 +62,9 @@ export const runBudget = (args, input, timeoutMs = TIMEOUT_MS) =>
 const ask = async (mode, request, run, timeoutMs = TIMEOUT_MS) => {
   const script = process.env.TASK_BUDGET_PY || BUDGET
   if (!existsSync(script)) return {}
+  const front = existsSync(GATE) ? [GATE] : []
   try {
-    const r = await run(["-I", script, mode, "--harness", "opencode"], JSON.stringify(request), timeoutMs)
+    const r = await run(["-I", ...front, script, mode, "--harness", "opencode"], JSON.stringify(request), timeoutMs)
     if (r?.status !== 0) return {}
     const answer = JSON.parse(r.stdout)
     return answer && typeof answer === "object" && !Array.isArray(answer) ? answer : {}

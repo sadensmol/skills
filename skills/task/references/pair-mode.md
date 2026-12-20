@@ -12,7 +12,7 @@ Antigravity writer gets a Claude Code reviewer, unless `pair.py init --reviewer`
 `--provider claude` names another. Only Claude Code may run twice: a Claude Code writer with
 a Claude Code reviewer (`--provider claude`); each role keeps its own settings file and
 conversation. The reviewer runs on the model of the task stage, as the writer does, except a
-Claude Code reviewer: it runs `claude-opus-5-5`, effort `high`, in every stage (`../SKILL.md`
+Claude Code reviewer: it runs `claude-opus-5-5`, effort `high`, in every stage (`references/task-session.md`
 → *Stages*; the ids are in `MODELS` and `CLAUDE_REVIEWER_MODEL` in `scripts/pair.py`). Without `--pair` nothing changes. Apart from the decision loop it is
 the same task flow with two agents: the writer is seeded with `task plan` by the same
 rule as a solo session, every user gate is unchanged, and the plan gate opens only after
@@ -34,7 +34,7 @@ with a fast default (MUST FOLLOW):
   only after naming the strongest objection it checked. A hard opinion question is
   answered to the user at once (labelled `reviewer check pending`); after the loop the
   user gets only `Reviewer agreed.` or the changed answer. A disagreement after two
-  exchanges goes to the user only when it is critical (`SKILL.md` → *Autonomy*);
+  exchanges goes to the user only when it is critical (`references/task-session.md` → *Autonomy*);
   otherwise the writer decides from the evidence and logs both positions.
 - **Code review → always the reviewer.** It reviews each change as it lands (a wrong one
   gets `STOP:`), reviews `PLAN.md`, does the final check, and is in every code-review
@@ -50,7 +50,7 @@ work (`pair.md` → *Idle*).
 ## Mechanics — `scripts/pair.py`
 
 - `--provider openai|google|claude|google-opencode` (`init`, `launch`, `opencode-args`): the
-  provider of the task's OpenCode role, stored as `opencode_provider` (`../SKILL.md` →
+  provider of the task's OpenCode role, stored as `opencode_provider` (`references/task-session.md` →
   *Stages*). `google` runs that role in Antigravity instead: `init --writer claude
   --provider google` makes the reviewer an `agy` agent. `claude` makes the reviewer Claude
   Code for every writer kind and sets no OpenCode provider; it fails with one line together
@@ -103,7 +103,7 @@ work (`pair.md` → *Idle*).
   keeps the bound session. `send` to a dead or unbound OpenCode reviewer runs the
   same restart itself; a failed restart exits 1 with `REVIEWER DOWN`, marks the pane
   blocked and sends an agterm notification.
-- `stage plan|impl`: the stage change (`../SKILL.md` → *Stages*). It respawns the writer
+- `stage plan|impl`: the stage change (`references/task-session.md` → *Stages*). It respawns the writer
   with the command the workspace launcher prints (`new-task.sh <branch> --print-command`),
   then runs `launch --reopen`. Before the launcher switches a recorded OpenCode session,
   `stage` and `fresh` interrupt its running turn (`fresh` of a single session also the
@@ -146,7 +146,7 @@ work (`pair.md` → *Idle*).
   read, and passes the first prompt of the purpose to the launcher as `TASK_CONTINUE`.
 - `plan-open`: exit 1 on IMPL. `plan`, `review` and the gate scripts call it.
 - `user-decided --stdin`: appends a user decision made on IMPL to
-  `.task-user-decisions.md`. It works in both modes (`../SKILL.md` → *User decisions log*).
+  `.task-user-decisions.md`. It works in both modes (`references/task-session.md` → *User decisions log*).
 - `send` / `wait` / `status` / `log`: the message bus. Every message (main channel and
   threads) is one JSON line of `.pair/bus.jsonl`; `.pair/bus-state.json` holds the read
   cursor of each box (`<ch>:<role>`), the held FYIs and the `pending` writer request. A
@@ -257,7 +257,7 @@ includes it in cleanup.
 
 ## One budget per role
 
-Each role has its own task budget (`../SKILL.md` → *Task budget*): the writer on its harness
+Each role has its own task budget (`references/task-session.md` → *Task budget*): the writer on its harness
 and model, the reviewer on its own. Its subagents and pair threads spend from it. A role over
 its budget stops alone: every tool of that role is refused until the user types `task budget
 raise <n>%` in that role's pane, and `pair.py` sends it no message or thread prompt (exit 11).

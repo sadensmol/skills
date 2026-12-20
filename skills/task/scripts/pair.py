@@ -149,7 +149,7 @@ REVIEWS_HEADING = "## Reviews"
 FRESH_MARK = "your context was cleared on purpose"
 FRESH_PROMPT_RE = re.compile(r"[A-Za-z ]+: " + FRESH_MARK)
 TASK_SKILL_ONLY = ("Load only the task skill (the sadensmol-task dispatcher and the workspace "
-                   "task skill)")
+                   "task skill), read its references/task-session.md")
 FRESH_PROMPTS = {
     "impl": (f"Implementation: {FRESH_MARK} after the user approved PLAN.md. "
              f"{TASK_SKILL_ONLY}, read PLAN.md, {{decisions}}, {USER_DECISIONS_READ} and the "

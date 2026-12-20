@@ -18,4 +18,4 @@ Read this when before declaring Swift work complete, and when you review Swift c
 - [ ] Persisted `Codable` changes stay backward-compatible: new fields optional and emitted only when non-default; lenient decode; no gratuitous version bump.
 - [ ] Pure logic lives in a host-free (no UI-framework) core module, unit-tested without an app host; the app target is a thin side-effect adapter.
 - [ ] Tests are deterministic, async-native, dependency-injected; bug fixes have a reproducing test.
-- [ ] Public API carries DocC docs; names read as grammatical phrases at the call site.
+- [ ] Public API names read as grammatical phrases at the call site; DocC `///` only where the name and signature do not explain the API.

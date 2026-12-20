@@ -39,3 +39,19 @@ Read this when you start a Mode 2 greenfield design, before you write `docs/requ
 - `docs/requirements.md` (created first)
 - `docs/plans/{date}.md` (main plan, links to requirements)
 - `docs/{topic}.md` for each complex topic
+
+## File layout
+
+```
+docs/
+  requirements.md              # Created FIRST - actors, constraints, scale, goals
+
+  plans/
+    {date}.md                  # Main plan (links to requirements.md)
+
+  # Supporting documentation for complex topics (as needed)
+  rate-limiting.md             # If plan uses rate limiting
+  caching.md                   # If plan uses caching
+  message-queues.md            # If plan uses async messaging
+  {topic}.md                   # Other technical topics as needed
+```

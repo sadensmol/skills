@@ -248,7 +248,7 @@ def _interpreter_required_result() -> dict[str, Any]:
 
 def _setup_dependency(surface: str, reason: str) -> dict[str, Any]:
     """Describe the exact setup handoff when local authentication fails."""
-    candidate = Path(__file__).absolute().parents[2] / "jetson-video-setup" / "SKILL.md"
+    candidate = Path(__file__).absolute().parents[2] / "jetson-video-setup" / "GUIDE.md"
     try:
         details = candidate.lstat()
         resolved_root = candidate.parent.resolve(strict=True)
@@ -260,7 +260,7 @@ def _setup_dependency(surface: str, reason: str) -> dict[str, Any]:
             stat.S_ISREG(details.st_mode)
             and not stat.S_ISLNK(details.st_mode)
             and resolved_root.is_dir()
-            and resolved == resolved_root / "SKILL.md"
+            and resolved == resolved_root / "GUIDE.md"
         )
     action = (
         f"use jetson-video-setup for the {surface} surface and retry"

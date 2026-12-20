@@ -170,5 +170,20 @@ code, out, calls, _ = run("--pretooluse", tool_call("Bash", {"command": "ls"}), 
                           CLAUDE_PLUGIN_ROOT=str(plugin))
 expect("lookup none goes on", (code, out, calls), (0, "", []))
 
+outside = {"session_id": SESSION, "cwd": "/work/repo", "hook_event_name": "PreToolUse",
+           "tool_name": "Bash", "tool_input": {"command": "ls"}}
+code, out, calls, _ = run("--pretooluse", outside, DENY, TASK_BUDGET_PY=script)
+expect("no task: budget.py never starts", (code, out, calls), (0, "", []))
+code, out, calls, _ = run("--prompt", {**outside, "hook_event_name": "UserPromptSubmit",
+                                       "prompt": "task budget raise 50%"}, raised,
+                          TASK_BUDGET_PY=script)
+expect("no task: no prompt note", (code, out, calls), (0, "", []))
+index = tmp / "home" / ".local" / "state" / "task-budget" / "sessions.json"
+index.parent.mkdir(parents=True, exist_ok=True)
+index.write_text(json.dumps({SESSION: CWD}))
+_, out, calls, _ = run("--pretooluse", outside, DENY, TASK_BUDGET_PY=script)
+expect("indexed session outside its worktree is still checked", (len(calls), bool(out)), (1, True))
+index.unlink()
+
 print(f"{total - failed} passed, {failed} failed")
 sys.exit(1 if failed else 0)
