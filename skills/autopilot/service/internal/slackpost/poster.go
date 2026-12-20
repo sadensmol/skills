@@ -581,6 +581,7 @@ type BugCard struct {
 	Summary  string
 	Why      string
 	ThreadTS string
+	State string
 }
 
 // BugCard posts the card of a bug in its test thread and returns its ts.
@@ -625,6 +626,9 @@ func bugCardBlocks(c BugCard) []slack.Block {
 	}
 	text := fmt.Sprintf("🐞 *Bug %d* added to *%s*: %s\n_Why it is a bug:_ %s.", c.Number, head, Escape(c.Summary), Escape(c.Why))
 	section := slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, text, false, false), nil, nil)
+	if c.State != "" {
+		return []slack.Block{section, slack.NewContextBlock("card-closed", slack.NewTextBlockObject(slack.PlainTextType, c.State, false, false))}
+	}
 	value := fmt.Sprintf("%s %s", c.ThreadTS, c.IssueKey)
 	return []slack.Block{section, slack.NewActionBlock("bug-actions",
 		slack.NewButtonBlockElement(FixBugsAction, value,

@@ -182,6 +182,16 @@ func (f *FakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprintf(w, `{"ok":true,"messages":[%s]}`, strings.Join(f.Threads[r.Form.Get("channel")+"|"+r.Form.Get("ts")], ","))
 			return
 		}
+		for _, post := range f.posts {
+			if post.Channel != r.Form.Get("channel") || post.ThreadTS != r.Form.Get("ts") || post.TS != r.Form.Get("latest") { continue }
+			for _, update := range f.updates {
+				if update.Channel == post.Channel && update.TS == post.TS { post.Text, post.Blocks = update.Text, update.Blocks }
+			}
+			blocks := post.Blocks
+			if blocks == "" { blocks = "[]" }
+			fmt.Fprintf(w, `{"ok":true,"messages":[{"type":"message","user":"UBOT","text":%q,"ts":%q,"blocks":%s}]}`, post.Text, post.TS, blocks)
+			return
+		}
 		text, found := f.Messages[r.Form.Get("channel")+"|"+r.Form.Get("latest")]
 		if !found || r.Form.Get("ts") == "" {
 			fmt.Fprint(w, `{"ok":true,"messages":[]}`)

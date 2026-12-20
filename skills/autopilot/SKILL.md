@@ -63,6 +63,14 @@ one hour from its original start. The service stops it and releases its resource
 the normal lifecycle without another approval. Restarting the service or showing another
 test card never extends that deadline. See `references/control-room.md` → *Test lifetime*.
 
+**A test-thread Fix covers every report (MUST FOLLOW).** Reuse the task associated with
+the test, even when its run already exists in another thread. After accepting Fix, remove
+every report's Fix/Cancel controls; pending classification or a failed start must not leave
+accepted actions active. Add all findings to that task and revise affected planning before
+continuing affected work. Preserve worker continuity and immutable evidence. Verify the
+actual thread controls; a command receipt or promise does not prove cleanup.
+Follow `references/control-room.md` → *Test replies* in Claude Code, OpenCode and Antigravity.
+
 ## Planning stays active (MUST FOLLOW)
 
 Never pause model-only planning in Claude Code, OpenCode or Antigravity for ordinary local memory or CPU pressure.

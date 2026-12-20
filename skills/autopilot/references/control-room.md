@@ -550,6 +550,18 @@ Never say that no bug exists while the owner's reports await classification. Nev
 the owner to repeat a message that the service already holds. A failed delivery stays
 pending, and an unrelated thread must still make progress.
 
+**Fix approves the whole thread (MUST FOLLOW).** Treat a typed Fix and any report's Fix
+button as the same approval for every report in that test thread. Use its associated task,
+not a new issue or run. Resolve an existing run by task identity when its request thread differs.
+After durable acceptance, remove Fix/Cancel from every report card, including cards added
+while Fix waits for classification. Show accepted or queued state without actionable buttons.
+Retry failed card updates durably; repeated Fix must reconcile all cards without duplicate work.
+Keep original report quotes and links in the existing task. New findings invalidate affected
+planning and downstream approvals: revise scope with the same workers before affected work continues.
+Preserve immutable proof history and valid unaffected evidence; never reset proof to update the plan.
+Read back the actual thread controls before reporting cleanup. Never ask the owner to repeat an accepted Fix.
+An existing run, duplicate-start error, or failed thread state must not suppress this reconciliation.
+
 Automatic fixes wait while an owner test is active. Only an explicit Fix, stop or
 replacement request, or the one-hour expiry, authorizes ending that test. Retain each
 original source quote and link in its bug entry before changing the thread to a run.
@@ -582,9 +594,10 @@ message, as in *Requests*.
    order, that says what will be done with it: fixed now, already in work in `<KEY>`, or done. Then the estimate.
    `autopilot tell <KEY>` the run that already works on a finding. For a voice reply, say the list in one or two
    sentences. A 👀 with no answer after it is a fault.
-5. Exit 1 names what is wrong. A reply that is not open any more (a service restart forgets it) cannot be
-   answered: tell the owner in this session. A bug after the owner's `fix` is refused: answer the reply with
-   `autopilot test-answer`, and say that the run in that thread takes new findings.
+5. Exit 1 names what is wrong. If `test-bug` refuses a report after Fix, verify the associated task and run.
+    Deliver the original report and source link through `autopilot tell <KEY>` before answering with `autopilot test-answer`.
+    Verify the same run records the addition and refreshes affected planning; a delivery receipt alone does not close it.
+    Reconcile all accepted report controls. Never create a duplicate run or ask the owner to repeat Fix.
 
 Never decide by the punctuation alone. Never file a bug without a reason that the owner can check.
 

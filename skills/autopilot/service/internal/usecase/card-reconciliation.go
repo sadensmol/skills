@@ -33,6 +33,7 @@ type ICardReconciliationGuard interface {
 }
 
 type CardReconciliationData struct {
+	TestFix func(ctx context.Context, key domain.IssueKey, diagnose bool) (string, error)
 	Runs ICardReconciliationRuns
 	Slack ICardCloser
 	GH IPROpenGit
@@ -60,6 +61,7 @@ func (c *CardReconciliation) Reconcile(ctx context.Context, key domain.IssueKey)
 		return "", fmt.Errorf("cannot find the card's run: %w", err)
 	}
 	if candidate.EndedAt.IsZero() {
+		if c.d.TestFix != nil { return c.d.TestFix(ctx, key, false) }
 		return "", fmt.Errorf("card reconciliation requires an ended run")
 	}
 	if err := c.d.Runs.RequestCardReconciliation(ctx, key, c.d.Now()); err != nil {
@@ -172,6 +174,7 @@ func (c *CardReconciliation) Diagnose(ctx context.Context, key domain.IssueKey) 
 		return "", fmt.Errorf("cannot find the card's run: %w", err)
 	}
 	if run.EndedAt.IsZero() {
+		if c.d.TestFix != nil { return c.d.TestFix(ctx, key, true) }
 		return "", fmt.Errorf("card diagnosis requires an ended run")
 	}
 	inspector, ok := c.d.Slack.(ICardInspector)

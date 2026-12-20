@@ -511,6 +511,11 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		}()
 	}
 	cards := usecase.NewCardReconciliation(usecase.CardReconciliationData{
+		TestFix: func(ctx context.Context, key domain.IssueKey, diagnose bool) (string, error) {
+			intake := testReplies.intake.Load()
+			if intake == nil { return "", errors.New("test intake is still starting") }
+			return intake.ReconcileTestFix(ctx, key, diagnose)
+		},
 		Runs:  repository.NewRun(db),
 		Slack: poster,
 		GH:    ghClient,

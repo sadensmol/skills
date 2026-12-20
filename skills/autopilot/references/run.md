@@ -635,6 +635,13 @@ also speaks your next `autopilot post` into the thread: keep it plain, with no l
 A line that says `The owner writes in <language>: answer in <language>` names the language of the
 message; without that note the message is English.
 
+Reports from an accepted test-thread Fix belong to this same task, even when the test thread differs from this run's thread.
+Read every supplied report and source link; record which reports the current plan and criteria already cover.
+For new scope, follow the addition steps below before the next affected mission.
+Treat prior affected planning and downstream approvals as stale until the same workers revise and verify them.
+Preserve immutable proof history and valid unaffected evidence; do not restart an already revised plan for a repeated Fix.
+The control room owns removal and verification of all accepted report controls in the original test thread.
+
 0. **Read every attached file first (MUST FOLLOW).** The line names their paths in `<base>/run/attachments/`. A
    screenshot is often the whole message: open it, say in the answer what it shows, and hand its path to the
    subagent that does the work. Never answer that a screenshot did not arrive while a path stands in the line. When
