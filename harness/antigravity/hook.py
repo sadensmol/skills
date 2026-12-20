@@ -226,8 +226,10 @@ def take_notes(p: dict) -> str:
     return text
 
 
-def last_user_step(p: dict) -> int | None:
-    """The step index of the newest USER_INPUT in the conversation's transcript."""
+def last_user_step(p: dict) -> str | None:
+    """The newest USER_INPUT in the conversation's transcript, as `<step index>@<created_at>`.
+    A headless `agy -p --conversation <id>` and the open session may write the same index, so
+    the index alone does not name one step."""
     last = None
     try:
         with open(p.get("transcriptPath") or "", encoding="utf-8") as fh:
@@ -236,7 +238,7 @@ def last_user_step(p: dict) -> int | None:
                     continue
                 step = json.loads(line)
                 if step.get("type") == "USER_INPUT" and isinstance(step.get("step_index"), int):
-                    last = step["step_index"]
+                    last = f"{step['step_index']}@{step.get('created_at') or ''}"
     except (OSError, ValueError):
         return None
     return last
@@ -254,7 +256,7 @@ def new_user_turn(p: dict) -> bool:
         return True
     f = notes_file(p).with_suffix(".user")
     try:
-        if f.read_text().strip() == str(step):
+        if f.read_text().strip() == step:
             return False
     except OSError:
         pass
@@ -340,10 +342,11 @@ def budget(mode: str, p: dict, **extra) -> dict:
     missing, slow or broken."""
     if not BUDGET_PY.is_file():
         return {}
-    request = {"session": p.get("conversationId"), "cwd": p.get("cwd"),
+    # agy keeps a conversation in the folder it started in: the payload's `cwd`
+    request = {"session": p.get("conversationId"), "cwd": p.get("cwd"), "start_cwd": p.get("cwd"),
                "parent": None if is_main(p) else p.get("rootConversationId"), **extra}
     try:
-        r = subprocess.run([sys.executable, str(BUDGET_PY), mode, "--harness", "antigravity"],
+        r = subprocess.run([sys.executable, "-I", str(BUDGET_PY), mode, "--harness", "antigravity"],
                            input=json.dumps(request), capture_output=True, text=True,
                            timeout=BUDGET_TIMEOUT, check=False)
         answer = json.loads(r.stdout)
@@ -353,15 +356,19 @@ def budget(mode: str, p: dict, **extra) -> dict:
 
 
 def budget_check(p: dict) -> str:
-    """The stop reason of `budget.py check` for this tool call, or ''."""
+    """The stop reason of `budget.py check` for this tool call, or ''. A command runs in its
+    `Cwd`, taken from the conversation's folder."""
     call = p.get("toolCall") or {}
     name, args = str(call.get("name") or ""), call.get("args") or {}
     command = args.get("CommandLine")
     writes = name in FILE_TOOLS or any(word in name.lower() for word in WRITE_WORDS)
     path = (args.get("Path") or args.get("TargetFile") or args.get("path")
             or args.get("file_path")) if writes else None
+    run_in = args.get("Cwd")
+    cwd = (os.path.normpath(os.path.join(p.get("cwd") or "", run_in))
+           if isinstance(run_in, str) and run_in else p.get("cwd"))
     answer = budget("check", p, tool=name, command=command if isinstance(command, str) else None,
-                    path=path if isinstance(path, str) else None)
+                    path=path if isinstance(path, str) else None, cwd=cwd)
     reason = answer.get("reason")
     return reason if answer.get("decision") == "deny" and isinstance(reason, str) else ""
 

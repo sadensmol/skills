@@ -2291,6 +2291,49 @@ class ThreadTests(PairTestCase):
                          "[pair#2 writer t1] ANSWER: the caller retries already")
         self.assertEqual(self.stub.calls()[-1][1], "/api/session/ses_created1/prompt")
 
+    def test_a_reviewer_its_budget_stopped_gets_no_thread_prompt(self):
+        self.assertEqual(self.open_thread().returncode, 0)
+        stop = ("TASK BUDGET STOP (reviewer): spent $61.00 (out 3.0M) of $60. Every tool is "
+                "blocked.\nShow the user these choices and end the turn:")
+        record = json.dumps({"version": 1, "roles": {"reviewer": {"stopped": {"reason": stop}},
+                                                     "writer": {"stopped": None}}})
+        (self.base / ".task-budget.json").write_text(record)
+        prompts = len(self.stub.prompts())
+        calls = [("open", "--topic", "cache", "--files", "b.go"),
+                 ("send", "--id", "t1", "--to", "reviewer"), ("resume", "--id", "t1")]
+        for call in calls:
+            with self.subTest(call=call[0]):
+                r = self.run_pair("thread", call[0], "--base", str(self.base), *call[1:],
+                                  "--stdin", stdin="PROPOSAL: more")
+                self.assertEqual(r.returncode, 11)
+                self.assertEqual(r.stderr.splitlines()[0],
+                                 "pair.py: TASK BUDGET STOP (reviewer): spent $61.00 (out 3.0M) "
+                                 "of $60. Every tool is blocked.")
+                self.assertTrue(r.stderr.splitlines()[1].startswith(
+                    "The reviewer is stopped by its task budget"), r.stderr)
+        r = self.run_pair("send", "--base", str(self.base), "--to", "reviewer", "--stdin",
+                          stdin="step 2 ready")
+        self.assertEqual(r.returncode, 11)
+        self.assertEqual(len(self.stub.prompts()), prompts)
+        self.assertEqual(sorted(p.name for p in (self.base / ".pair/threads").glob("t*")), ["t1"])
+        # the writer's own budget and its messages go on
+        self.assertEqual((self.base / ".task-budget.json").read_text(), record)
+        r = self.run_pair("send", "--base", str(self.base), "--to", "writer", "--stdin",
+                          stdin="FYI: x")
+        self.assertNotEqual(r.returncode, 11)
+
+    def test_a_writer_its_budget_stopped_gets_no_message(self):
+        for roles in ({"single": {"stopped": {"at": "2026-12-19T10:00:00Z"}}},
+                      {"writer": {"stopped": {"reason": ""}}, "reviewer": {"stopped": None}}):
+            with self.subTest(roles=list(roles)):
+                (self.base / ".task-budget.json").write_text(json.dumps({"roles": roles}))
+                r = self.run_pair("send", "--base", str(self.base), "--to", "writer",
+                                  "--user-request", "--stdin", stdin="change the retry")
+                self.assertEqual(r.returncode, 11)
+                self.assertIn("TASK BUDGET STOP (writer): stopped until the user raises its "
+                              "budget.", r.stderr)
+                self.assertEqual(unread(self.base, "writer"), [])
+
     def test_send_is_refused_for_an_unknown_thread_an_oversized_body_or_a_settled_thread(self):
         self.open_thread()
         r = self.run_pair("thread", "send", "--base", str(self.base), "--id", "t9", "--to",
@@ -3151,7 +3194,7 @@ class StageTests(PairTestCase):
         rec = self.single()
         sid = rec["claude_session"]
         self.assertEqual(r.stdout.strip(), f"--session-id {sid} --model claude-opus-5-5 --effort high")
-        self.assertEqual(rec["stage"], "plan")
+        self.assertEqual((rec["stage"], rec["harness"]), ("plan", "claude"))
         self.assertEqual(rec["launcher"], {"script": str(self.launcher.resolve()),
                                            "branch": "abc-1-thing"})
         # recorded but never started: the id is still free
@@ -3172,6 +3215,8 @@ class StageTests(PairTestCase):
         r = self.run_pair("claude-args", "--base", str(self.base_dir), "--single")
         self.assertIn("--model claude-opus-5-5 --effort medium", r.stdout)
         self.assertNotEqual(self.single()["claude_session"], sid)
+        self.assertEqual(self.single()["harness"], "claude")
+        self.assertNotIn("harness", self.cfg())
 
     def opencode_stub(self):
         """An OpenCode 2 server stand-in that opencode-args reaches by PAIR_OPENCODE_URL."""
@@ -3208,7 +3253,8 @@ class StageTests(PairTestCase):
             "agent": "planning",
             "model": {"providerID": "openai", "id": "gpt-6.3-astra", "variant": "medium"},
             "location": {"directory": os.path.realpath(self.base_dir)}})])
-        self.assertEqual(self.single()["opencode_session"], "ses_created1")
+        self.assertEqual((self.single()["opencode_session"], self.single()["harness"]),
+                         ("ses_created1", "opencode"))
         # the same stage resumes the recorded session as it is, once it is known to exist
         self.assertEqual(self.run_pair("opencode-args", "--base", base).stdout.strip(),
                          "--session ses_created1")
@@ -5254,6 +5300,7 @@ class AntigravityPairTests(PairTestCase):
             f"--settings \"{base}/.pair/agy-writer.settings.json\" --model gemini-4-carbon-high --dangerously-skip-permissions "
             f"-i \"task plan {AGY_SEP} Standing rules.\""))
         self.assertEqual(self.cfg()["launcher"], {"script": "/x/new-task.sh", "branch": "abc-1"})
+        self.assertNotIn("harness", self.cfg())
         env, log = self.fake_agy()
         self.assertEqual(self.run_line(["sh", "-c", line], env).returncode, 0)
         self.assertEqual(json.loads(log.read_text())["env"]["PAIR_ROLE"], "writer")
@@ -5261,6 +5308,8 @@ class AntigravityPairTests(PairTestCase):
         single.mkdir()
         r = self.agy_command("--system", "Standing rules.", base=single)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads((single / ".task-stage").read_text())["harness"],
+                         "antigravity")
         log.unlink()
         self.assertEqual(self.run_line(["sh", "-c", r.stdout.strip()], env).returncode, 0)
         started = json.loads(log.read_text())

@@ -16,6 +16,7 @@ No `budget.py`, a slow one or a broken answer → no output, so the call goes on
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import subprocess
@@ -27,6 +28,8 @@ SCRIPT = Path("scripts") / "budget.py"
 # a tool whose name holds one of these writes the file in tool_input.file_path,
 # tool_input.path or tool_input.notebook_path (Edit, Write, MultiEdit, NotebookEdit, MCP tools)
 WRITE_WORDS = ("write", "edit")
+# the first `cwd` of a transcript is in its first lines; a longer search reads tool output
+START_LINES = 200
 
 
 def plugin_root() -> Path:
@@ -57,7 +60,7 @@ def ask_budget(command: str, request: dict) -> dict:
     if script is None:
         return {}
     try:
-        done = subprocess.run([sys.executable, str(script), command, "--harness", "claude"],
+        done = subprocess.run([sys.executable, "-I", str(script), command, "--harness", "claude"],
                               input=json.dumps(request), capture_output=True, text=True,
                               timeout=TIMEOUT_SECONDS, check=False)
         answer = json.loads(done.stdout)
@@ -66,11 +69,34 @@ def ask_budget(command: str, request: dict) -> dict:
     return answer if isinstance(answer, dict) else {}
 
 
+def start_folder(payload: dict) -> str | None:
+    """The folder Claude Code started the session in: the first `cwd` of its transcript. A
+    transcript that is missing or empty belongs to a session that has not moved yet, so the
+    call's own folder is its start."""
+    path = payload.get("transcript_path")
+    lines = 0
+    try:
+        with open(path, encoding="utf-8") as transcript:
+            for line in itertools.islice(transcript, START_LINES):
+                lines += 1
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                cwd = entry.get("cwd") if isinstance(entry, dict) else None
+                if isinstance(cwd, str) and cwd:
+                    return cwd
+    except (OSError, TypeError, ValueError):
+        pass
+    cwd = payload.get("cwd")
+    return cwd if not lines and isinstance(cwd, str) and cwd else None
+
+
 def session_fields(payload: dict) -> dict:
     """A subagent's call carries its parent's `session_id` and its own `agent_id`."""
     session = payload.get("session_id")
     return {"session": session, "parent": session if payload.get("agent_id") else None,
-            "cwd": payload.get("cwd")}
+            "cwd": payload.get("cwd"), "start_cwd": start_folder(payload)}
 
 
 def pretooluse(payload: dict) -> dict | None:

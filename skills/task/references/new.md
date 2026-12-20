@@ -71,6 +71,21 @@ to the task id (`agtermctl session context <ID> --target <id>`) and flags it
 (`agtermctl session tint <color> --target <id>`, agterm 0.39+, best-effort; the workspace
 skill's `new-task.sh` names the color), and `pair.py respawn` carries the tint over. `cleanup-task.sh` mirrors this naming to close it.
 
+## Budget line
+
+After the session opens, show the task budget (`SKILL.md` → *Task budget*). Never ask the user
+for it:
+
+```bash
+python3 <sadensmol-task-skill-dir>/scripts/budget.py show --base <worktree-base> --create
+```
+
+The script creates each missing role budget on the harness its launcher recorded (the pair
+config, or `.task-stage` of a single session), and prints one `Budget <role>: …` line per role,
+then its notes. Add these lines to the start line. On `no harness recorded`, run it again with
+`--harness <claude|antigravity|opencode>`: the harness `new-task.sh` started, never a guess. Any
+other failure prints one error line: add that line instead and go on.
+
 ## Task autonomy
 
 Claude Code launches with `--dangerously-skip-permissions` and the appended task-flow

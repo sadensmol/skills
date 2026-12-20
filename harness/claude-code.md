@@ -139,6 +139,14 @@ ls "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/projects/*/"$CLAUDE_CODE_SESSION_ID".js
 - A `parentUuid` chain that stops at a parent missing from the file → the result is
   partial: mark it so.
 
+## Task budget
+
+The plugin's `PreToolUse` hook asks `budget.py check` before every tool of a task session and
+its subagents. A deny that starts `TASK BUDGET STOP` means: show the user its choices and end
+the turn. The `UserPromptSubmit` hook gives the typed prompt to `budget.py prompt`. Only
+`task budget raise <n>%`, typed in the task's own interactive session, raises the budget; a
+headless run (`claude -p`, the SDK) or a subagent never does.
+
 ## Also here, with no OpenCode equivalent
 
 Hooks (`UserPromptSubmit`, `PreToolUse`, …) from the plugin, plan mode

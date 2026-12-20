@@ -47,6 +47,12 @@ Always send with `pair.py`:
   `QUESTION:`, `ANSWER:`, `STOP:` or `FYI:` (see *The decision loop*). A writer message
   of any kind except `FYI:`, `ANSWER:` and `AGREE:` waits for a reviewer reply:
   `pair.py` tracks it (*Reviewer health*).
+- `BUDGET:` comes only from the budget hook: the peer hit its task budget and is stopped, or
+  the user raised it and it goes on. Never send one, and never reply to one. While the peer is
+  stopped, do not wait for its reply and do not restart it. Send it nothing: `pair.py` refuses
+  every message and thread prompt to a stopped role (exit 11). The writer goes on only with work
+  the user already approved, and logs each decision it would have sent (`SKILL.md` → *Model
+  decisions log*).
 - **Landed code is announced for you.** With a Claude Code or Antigravity writer, the `guard` hook holds
   `LANDED: <file>` for the reviewer after every edit of the writer or its subagents. Do
   not send an `FYI:` that only says what you changed. Send an `FYI:` only for what the

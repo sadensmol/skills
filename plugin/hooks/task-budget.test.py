@@ -13,6 +13,7 @@ STAND_IN = """import json, os, sys, time
 request = sys.stdin.read()
 with open(os.environ["STAND_IN_LOG"], "a") as log:
     log.write(json.dumps({"script": __file__, "argv": sys.argv[1:],
+                          "isolated": sys.flags.isolated,
                           "request": json.loads(request)}) + "\\n")
 time.sleep(float(os.environ.get("STAND_IN_SLEEP", "0")))
 print(os.environ["STAND_IN_ANSWER"])
@@ -68,10 +69,29 @@ expect("deny exit", code, 0)
 expect("deny output", json.loads(out or "{}"), {"hookSpecificOutput": {
     "hookEventName": "PreToolUse", "permissionDecision": "deny",
     "permissionDecisionReason": DENY["reason"]}})
-expect("check argv", [c["argv"] for c in calls], [["check", "--harness", "claude"]])
+expect("check argv", [(c["argv"], c["isolated"]) for c in calls],
+       [(["check", "--harness", "claude"], 1)])
 expect("check request", [c["request"] for c in calls], [
-    {"session": SESSION, "parent": None, "cwd": CWD, "tool": "Bash", "command": "ls",
-     "path": None}])
+    {"session": SESSION, "parent": None, "cwd": CWD, "start_cwd": CWD, "tool": "Bash",
+     "command": "ls", "path": None}])
+
+# the start folder is the first `cwd` of the transcript; a transcript without one gives none
+transcript = tmp / "transcript.jsonl"
+for name, lines, want in (
+        ("first cwd", [{"type": "summary"}, "not json", {"cwd": "/work/start"},
+                       {"cwd": CWD}], "/work/start"),
+        ("no cwd", [{"type": "file-history-snapshot"}], None),
+        ("empty", [], CWD)):
+    transcript.write_text("".join((x if isinstance(x, str) else json.dumps(x)) + "\n"
+                                  for x in lines))
+    _, _, calls, _ = run("--pretooluse", tool_call("Bash", {"command": "ls"},
+                                                   transcript_path=str(transcript)),
+                         DENY, TASK_BUDGET_PY=script)
+    expect(f"start folder {name}", [c["request"]["start_cwd"] for c in calls], [want])
+_, _, calls, _ = run("--pretooluse", tool_call("Bash", {"command": "ls"},
+                                               transcript_path=str(tmp / "missing.jsonl")),
+                     DENY, TASK_BUDGET_PY=script)
+expect("start folder missing transcript", [c["request"]["start_cwd"] for c in calls], [CWD])
 
 for tool, tool_input, path in (
         ("Edit", {"file_path": "/w/.task-budget.json", "old_string": "a"}, "/w/.task-budget.json"),
@@ -119,8 +139,8 @@ expect("prompt output", (code, json.loads(out or "{}")), (0, {"hookSpecificOutpu
     "hookEventName": "UserPromptSubmit", "additionalContext": raised["context"]}}))
 expect("prompt request", [(c["argv"], c["request"]) for c in calls], [
     (["prompt", "--harness", "claude"],
-     {"session": SESSION, "parent": None, "cwd": CWD, "prompt": "task budget raise 50%",
-      "interactive": True})])
+     {"session": SESSION, "parent": None, "cwd": CWD, "start_cwd": CWD,
+      "prompt": "task budget raise 50%", "interactive": True})])
 for env, want in (({"CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_CODE_SESSION_ATTENDED": "1"}, True),
                   ({"CLAUDE_CODE_ENTRYPOINT": "sdk-cli", "CLAUDE_CODE_SESSION_ATTENDED": "0"},
                    False),

@@ -117,7 +117,8 @@ OPENAI_PROVIDER_ID = MODELS["impl"]["opencode"]["model"].partition("/")[0]
 PROVIDER_FOLLOW_PLUGIN = "provider-follow"
 # the locations and provider ids this run already found provider-follow loaded at
 FOLLOW_CHECKED: set = set()
-# the stage record of a single-agent session, at the worktree base
+# the stage record of a single-agent session, at the worktree base; its `harness` is the kind
+# its launcher started (claude-args, agy-command, opencode-args), read by budget.py show
 STAGE_FILE = ".task-stage"
 # the OpenCode config of a pair task, at the worktree base (OpenCode 2 reads a project's
 # .opencode folder from the session's folder upward)
@@ -253,6 +254,42 @@ class PairError(RuntimeError):
     def __init__(self, message: str, code: int = 1):
         super().__init__(message)
         self.code = code
+
+
+# the task budget record budget.py keeps; a stopped role gets no prompt from pair.py
+BUDGET_RECORD = ".task-budget.json"
+BUDGET_STOPPED_CODE = 11
+
+
+def budget_stop_line(base: Path, role: str) -> str | None:
+    """The first line of the stop of a role its task budget stopped, or None. A pair's writer
+    may still be recorded as `single`, as budget.py reads it."""
+    try:
+        data = json.loads((base / BUDGET_RECORD).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    roles = data.get("roles") if isinstance(data, dict) else None
+    if not isinstance(roles, dict):
+        return None
+    rec = roles.get(role)
+    if rec is None and role == "writer":
+        rec = roles.get("single")
+    stopped = rec.get("stopped") if isinstance(rec, dict) else None
+    if not isinstance(stopped, dict):
+        return None
+    reason = stopped.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip().splitlines()[0]
+    return f"TASK BUDGET STOP ({role}): stopped until the user raises its budget."
+
+
+def refuse_stopped(base: Path, role: str) -> None:
+    """A prompt to a role its budget stopped would spend more of it: refuse it."""
+    line = budget_stop_line(base, role)
+    if line is not None:
+        raise PairError(f"{line}\nThe {role} is stopped by its task budget, so it gets no "
+                        "prompt until the user raises its budget. Go on without it.",
+                        code=BUDGET_STOPPED_CODE)
 
 
 def other(role: str) -> str:
@@ -870,6 +907,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     cfg = load_config(base)
     to = args.to
     sender = other(to)
+    refuse_stopped(base, to)
     if args.user_request and sender != "reviewer":
         raise PairError("--user-request is only for a message from the reviewer to the writer")
     body = read_body(args, spill_base=base)
@@ -2012,6 +2050,8 @@ def cmd_agy_command(args: argparse.Namespace) -> int:
         raise PairError("--role reviewer needs a pair (.pair/config.json)")
     rec = load_record(base, args.single)
     record_launcher(rec, args)
+    if not pair:
+        rec["harness"] = "antigravity"
     if args.resume_id:
         # the agy that runs the launcher: its conversation is the one to resume
         write_agy_session(agy_session_file(base, args.role, pair), args.resume_id)
@@ -2531,6 +2571,8 @@ def cmd_claude_args(args: argparse.Namespace) -> int:
         raise PairError("--role reviewer needs a pair (.pair/config.json)")
     rec = load_record(base, args.single)
     record_launcher(rec, args)
+    if not pair:
+        rec["harness"] = "claude"
     if args.resume_id:
         if not UUID_RE.fullmatch(args.resume_id):
             raise PairError(f"--resume-id {args.resume_id} is not a claude session id")
@@ -2563,6 +2605,8 @@ def cmd_opencode_args(args: argparse.Namespace) -> int:
     base = Path(args.base).resolve()
     rec = load_record(base, args.single)
     record_launcher(rec, args)
+    if not is_pair(base, args.single):
+        rec["harness"] = "opencode"
     provider, moved = cli_provider(args.provider)
     if moved == "antigravity":
         raise PairError(GOOGLE_RUNS_ON_AGY.format(
@@ -3761,6 +3805,7 @@ def cmd_thread_open(args: argparse.Namespace) -> int:
     if cfg["roles"]["reviewer"]["kind"] != "opencode":
         raise PairError("threads need an OpenCode reviewer; use send and the decision loop",
                         code=2)
+    refuse_stopped(base, "reviewer")
     parent = cfg["opencode"].get("session")
     if not parent:
         raise PairError("the opencode session is not bound yet (pair.py launch binds it)")
@@ -3805,6 +3850,7 @@ def cmd_thread_open(args: argparse.Namespace) -> int:
 def cmd_thread_send(args: argparse.Namespace) -> int:
     base = resolve_base(args.base)
     cfg = load_config(base)
+    refuse_stopped(base, args.to)
     path = thread_dir(base, args.id)
     meta = load_meta(path)
     if meta["status"] != "open" and args.to == "reviewer":
@@ -3835,6 +3881,7 @@ def cmd_thread_resume(args: argparse.Namespace) -> int:
     """Discuss a topic again with the reviewer subagent that already knows it."""
     base = resolve_base(args.base)
     cfg = load_config(base)
+    refuse_stopped(base, "reviewer")
     path = thread_dir(base, args.id)
     body = read_body(args)
     with threads_lock(base):

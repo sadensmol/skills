@@ -55,6 +55,10 @@
       "price_of": "claude-opus-5-5",
       "note": "Antigravity runs Claude Opus 5.5 under this name."
     },
+    "claude-sonnet-5-5-low": {
+      "price_of": "claude-sonnet-5-5",
+      "note": "Antigravity model id."
+    },
     "gpt-6.3-astra": {
       "provider": "openai",
       "source": "https://developers.openai.com/api/docs/pricing",
@@ -187,6 +191,14 @@
       "price_of": "gemini-4-neon",
       "note": "Antigravity model id."
     },
+    "gemini-4-neon-medium": {
+      "price_of": "gemini-4-neon",
+      "note": "Antigravity model id."
+    },
+    "gemini-4-neon-low": {
+      "price_of": "gemini-4-neon",
+      "note": "Antigravity model id."
+    },
     "google-ai-plan/gemini-4-neon": {
       "price_of": "gemini-4-neon",
       "note": "OpenCode model id with its provider."
@@ -204,6 +216,10 @@
       "default_task_usd": 10
     },
     "gemini-4-hydrogen-high": {
+      "price_of": "gemini-4-hydrogen",
+      "note": "Antigravity model id."
+    },
+    "gemini-4-hydrogen-low": {
       "price_of": "gemini-4-hydrogen",
       "note": "Antigravity model id."
     },

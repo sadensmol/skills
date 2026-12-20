@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test from "node:test"
@@ -43,7 +43,7 @@ test("a deny stops the tool with its reason, counted under the subagent's root s
   assert.deepEqual(calls, [
     {
       args: ["-I", BUDGET, "check", "--harness", "opencode"],
-      request: { session: "grandchild", parent: "root", cwd: `${WORK}/sub`, tool: "shell", command: "ls", path: null },
+      request: { session: "grandchild", parent: "root", cwd: `${WORK}/sub`, start_cwd: WORK, tool: "shell", command: "ls", path: null },
     },
   ])
 })
@@ -63,8 +63,46 @@ test("a write or edit tool sends the file it changes, other tools send none", as
   for (const [tool, input, path] of cases) {
     const { calls, run } = recorder({ decision: "allow" })
     await makeHook(fakeCtx({ top: {} }), run)({ tool, sessionID: "top", input })
-    assert.deepEqual(calls[0].request, { session: "top", parent: null, cwd: WORK, tool, command: null, path }, tool)
+    assert.deepEqual(calls[0].request, { session: "top", parent: null, cwd: WORK, start_cwd: WORK, tool, command: null, path }, tool)
   }
+})
+
+test("a patch's move target counts as a file it changes", async () => {
+  const { calls, run } = recorder({ decision: "allow" })
+  const patchText = "*** Begin Patch\n*** Update File: notes.md\n*** Move to: .task-budget.json\n@@\n-a\n+b\n*** End Patch"
+  await makeHook(fakeCtx({ top: {} }), run)({ tool: "patch", sessionID: "top", input: { patchText } })
+  assert.deepEqual(calls[0].request.path, ["notes.md", ".task-budget.json"])
+})
+
+test("a session without a folder runs in the plugin's folder", async () => {
+  const ctx = { location: { directory: "/work/plugin" }, session: { get: async () => ({ data: { id: "top" } }) } }
+  const { calls, run } = recorder({ decision: "allow" })
+  await makeHook(ctx, run)({ tool: "shell", sessionID: "top", input: { command: "ls", workdir: "sub" } })
+  assert.equal(calls[0].request.cwd, "/work/plugin/sub")
+  assert.equal(calls[0].request.start_cwd, null)
+})
+
+test("a session lookup that hangs is checked as a top-level session within the bound", async () => {
+  const ctx = { location: { directory: "/work/plugin" }, session: { get: () => new Promise(() => {}) } }
+  const calls = []
+  const run = async (args, input, timeoutMs) => {
+    calls.push({ request: JSON.parse(input), timeoutMs })
+    return { status: 0, stdout: JSON.stringify({ decision: "deny", reason: STOP }) }
+  }
+  const started = Date.now()
+  await assert.rejects(makeHook(ctx, run)({ tool: "shell", sessionID: "child", input: { command: "ls" } }), { message: STOP })
+  assert.ok(Date.now() - started < 1500, `answered after ${Date.now() - started} ms`)
+  assert.equal(calls[0].request.parent, null)
+  assert.equal(calls[0].request.cwd, "/work/plugin")
+  assert.equal(calls[0].request.start_cwd, null)
+  assert.ok(calls[0].timeoutMs <= 3000 - 800, `script bound ${calls[0].timeoutMs} ms`)
+})
+
+test("a broken event or session lets the tool run", async () => {
+  const { calls, run } = recorder({ decision: "deny", reason: STOP })
+  const broken = { location: { directory: WORK }, session: { get: async () => ({ data: { location: { directory: 42 } } }) } }
+  await assert.doesNotReject(makeHook(broken, run)({ tool: "shell", sessionID: "top", input: { command: "ls", workdir: "sub" } }))
+  assert.equal(calls.length, 0)
 })
 
 test("every answer but a deny with a reason lets the tool run", async () => {
@@ -85,7 +123,7 @@ test("every answer but a deny with a reason lets the tool run", async () => {
 test("an unreadable session is checked as a top-level session in the plugin's folder", async () => {
   const { calls, run } = recorder({ decision: "allow" })
   await makeHook(fakeCtx({}), run)({ tool: "glob", sessionID: "gone", input: {} })
-  assert.deepEqual(calls[0].request, { session: "gone", parent: null, cwd: WORK, tool: "glob", command: null, path: null })
+  assert.deepEqual(calls[0].request, { session: "gone", parent: null, cwd: WORK, start_cwd: null, tool: "glob", command: null, path: null })
 })
 
 test("a missing budget script allows without running anything", async () => {
@@ -119,13 +157,42 @@ test("the real runner: a stand-in deny stops the tool, a stand-in that hangs is 
   }
 })
 
+test("the bound also stops what the script started", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "task-budget-"))
+  const script = join(dir, "spawns.py")
+  const pidFile = join(dir, "grandchild.pid")
+  writeFileSync(
+    script,
+    `import pathlib, subprocess, sys, time\nsys.stdin.read()\nchild = subprocess.Popen(["sleep", "30"])\npathlib.Path(${JSON.stringify(pidFile)}).write_text(str(child.pid))\ntime.sleep(30)\n`,
+  )
+  const alive = (pid) => {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+  try {
+    process.env.TASK_BUDGET_PY = script
+    await assert.doesNotReject(makeHook(fakeCtx({ top: {} }))({ tool: "shell", sessionID: "top", input: { command: "ls" } }))
+    const pid = Number(readFileSync(pidFile, "utf8"))
+    const giveUp = Date.now() + 3000
+    while (alive(pid) && Date.now() < giveUp) await new Promise((done) => setTimeout(done, 50))
+    assert.equal(alive(pid), false, `grandchild ${pid} still runs`)
+  } finally {
+    delete process.env.TASK_BUDGET_PY
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test("a typed raise's note joins the next model call of its own session once", async () => {
   const { calls, run } = recorder({ context: NOTE })
   await makePromptHook(fakeCtx({ typed: {} }), run)({ sessionID: "typed", prompt: { text: RAISE, files: [], agents: [] } })
   assert.deepEqual(calls, [
     {
       args: ["-I", BUDGET, "prompt", "--harness", "opencode"],
-      request: { session: "typed", parent: null, cwd: WORK, prompt: RAISE, interactive: true },
+      request: { session: "typed", parent: null, cwd: WORK, start_cwd: WORK, prompt: RAISE, interactive: true },
     },
   ])
   const other = { sessionID: "other", system: [] }

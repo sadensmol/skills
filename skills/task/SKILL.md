@@ -1,6 +1,6 @@
 ---
 name: sadensmol-task
-description: "Task/worktree management entry point: dispatches `/task SUBCOMMAND` to the workspace's `WORKSPACE-task` skill by agterm workspace or cwd, and runs the workspace-agnostic subcommands itself. Use when the user says: \"task new BRANCH\", \"new task\", \"task plan\", \"task list\", \"task status\", \"task switch\", \"task switch --pair\", \"task switch --single\", \"task pair\", \"task fresh\", \"task changes\", \"show changes\", \"task discuss\", \"discuss this aside\", \"task zed\", \"task code\", \"task console\", \"task review\", \"task reviewd\", \"review decisions\", \"task reviewq\", \"review questions\", \"task reviews\", \"review the plan steps\", \"task finish\", \"task cleanup\", \"task pull\", \"task new BRANCH on multica\", \"run this task on Multica\", \"task delegate multica\", \"delegate to a Multica agent\", \"task multica\", \"create worktree\", \"task help\", or a bare \"/task\" or \"/task …\"."
+description: "Task/worktree management entry point: dispatches `/task SUBCOMMAND` to the workspace's `WORKSPACE-task` skill by agterm workspace or cwd, and runs the workspace-agnostic subcommands itself. Use when the user says: \"task new BRANCH\", \"new task\", \"task plan\", \"task list\", \"task status\", \"task switch\", \"task switch --pair\", \"task switch --single\", \"task pair\", \"task fresh\", \"task budget raise N%\", \"task budget\", \"task changes\", \"show changes\", \"task discuss\", \"discuss this aside\", \"task zed\", \"task code\", \"task console\", \"task review\", \"task reviewd\", \"review decisions\", \"task reviewq\", \"review questions\", \"task reviews\", \"review the plan steps\", \"task finish\", \"task cleanup\", \"task pull\", \"task new BRANCH on multica\", \"run this task on Multica\", \"task delegate multica\", \"delegate to a Multica agent\", \"task multica\", \"create worktree\", \"task help\", or a bare \"/task\" or \"/task …\"."
 ---
 
 # Task (dispatcher)
@@ -87,6 +87,8 @@ You need the plugin namespace `<workspace>`, which gives `<workspace>-task`. In 
 | `status`, `status --all`, `list`, `switch` (incl. `--pair` / `--single`) | `references/status.md` |
 | `pair` | `references/pair-mode.md` → *`pair`* |
 | `fresh` | `references/fresh.md` |
+| `budget raise <n>%` | nothing: the budget hook applies it before you see it (*Task budget*) |
+| bare `budget` | run `python3 <sadensmol-task-skill-dir>/scripts/budget.py show --base <worktree-base>` and give its lines |
 | `new <branch> on multica` (the standard flow run on Multica), `delegate multica [agent]`, `multica [status\|log\|comment\|steer\|takeover\|handback\|cancel\|close]` | `references/delegate.md` |
 
 **`switch` picks an existing worktree, not a session.** It selects the worktree's live
@@ -453,6 +455,9 @@ APPROVE ONLY CRITICAL DECISIONS." Nothing else stops the task.
      searched every source;
    - adds or changes a DB schema or data migration (*DB and data migrations*).
 
+One stop is not a decision point and is allowed too: a tool refused with `TASK BUDGET STOP`
+(*Task budget*) ends the turn with that message's choices.
+
 Every other decision is yours: the approach, a new file, type, package, endpoint or
 dependency, how to read a vague request, a pair dispute, a review finding.
 Decide from the code, the ticket and the conventions, log it
@@ -476,6 +481,21 @@ Decide from the code, the ticket and the conventions, log it
 - Never end a turn on a question outside these three points. A status line is not a stop.
 - A pair agreement is never user approval. A plan approval never approves a diff.
 
+## Task budget (MUST FOLLOW)
+
+Each role (`single`, or the writer and the reviewer of a pair) has its own budget in USD at API
+prices. It is set automatically; never ask the user for it. `task new`, `task status` and a bare
+`task budget` show it (`scripts/budget.py show`). Only the task's own sessions count: one started
+in the task worktree or by a task launcher, and its subagents. No other session is checked.
+
+- A tool refused with `TASK BUDGET STOP`: show the user the choices in that message, end the turn.
+- Never raise a budget, run the raise path or change the budget files. Only the user raises it, as
+  plain text `task budget raise <n>%` in that role's own interactive session; the hook applies it.
+- A `TASK BUDGET RAISED` note follows a raise: give the new limit in one line and go on. No note →
+  the raise did not apply: tell the user, with that exact form and the session to type it in.
+- Typed as plain text, not as `/task …`, `task fresh` and `task switch --single` still run while
+  stopped, but the stop stays.
+
 ## Run the task to completion — never stop in the middle (MUST FOLLOW)
 
 A task runs start to finish in one push. Do not halt to report progress, describe the
@@ -487,7 +507,7 @@ blocker); two reasonable implementations where the ticket or code implies one (p
 one matching existing code, say so in one line at the end); the task is bigger than
 expected.
 
-**Stop only at the three points of *Autonomy*.** Then report the finished result, not a
+**Stop only at the three points of *Autonomy*, or at a `TASK BUDGET STOP` (*Task budget*).** Then report the finished result, not a
 mid-way status.
 
 ### Approval resumes work automatically (MUST FOLLOW)

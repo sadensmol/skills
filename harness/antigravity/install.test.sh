@@ -229,6 +229,7 @@ cat > "$FB" <<'PYEOF'
 import json, os, sys, time
 req = json.load(sys.stdin)
 open(os.environ["BUDGET_CALLS"], "a").write(json.dumps([sys.argv[1:], req]) + "\n")
+open(os.environ["BUDGET_CALLS"] + ".isolated", "w").write(str(sys.flags.isolated))
 time.sleep(float(os.environ.get("BUDGET_SLEEP", "0")))
 print(os.environ.get("BUDGET_ANSWER", "{}"))
 PYEOF
@@ -240,12 +241,19 @@ echo '{"toolCall":{"name":"search_web","args":{"query":"x"}},"conversationId":"b
   | BUDGET_ANSWER="$STOP" B pre-tool > "$T/h"
 [ "$(jget "$T/h" "d.get('decision')")" = deny ] && [ "$(jget "$T/h" "d.get('reason')")" = 'TASK BUDGET STOP (single): spent $61' ] \
   && ok "a budget deny stops a tool no other guard covers" || bad "budget deny" "$(cat "$T/h")"
-[ "$(last)" = '[["check", "--harness", "antigravity"], {"session": "b1", "cwd": "/w", "parent": null, "tool": "search_web", "command": null, "path": null}]' ] \
-  && ok "check gets the conversation, cwd and tool name" || bad "check request" "$(last)"
+[ "$(last)" = '[["check", "--harness", "antigravity"], {"session": "b1", "cwd": "/w", "start_cwd": "/w", "parent": null, "tool": "search_web", "command": null, "path": null}]' ] \
+  && ok "check gets the conversation, cwd, start folder and tool name" || bad "check request" "$(last)"
+[ "$(cat "$BC.isolated")" = 1 ] && ok "budget.py runs isolated" || bad "budget.py not isolated"
 echo '{"toolCall":{"name":"run_command","args":{"CommandLine":"ls -la"}},"conversationId":"sub","rootConversationId":"b1"}' \
   | BUDGET_ANSWER='{"decision": "allow"}' B pre-tool > "$T/h"
 [ "$(cat "$T/h")" = "{}" ] && [ "$(last | python3 -c 'import json,sys; r=json.load(sys.stdin)[1]; print(r["command"], r["parent"])')" = "ls -la b1" ] \
   && ok "an allow prints no decision; a subagent's check names its root as parent" || bad "allow and parent" "$(cat "$T/h") $(last)"
+cwds=""
+for run_in in sub/dir /t/.worktrees/x ""; do
+  echo '{"toolCall":{"name":"run_command","args":{"CommandLine":"ls","Cwd":"'"$run_in"'"}},"conversationId":"b1","cwd":"/w"}' | B pre-tool >/dev/null
+  cwds="$cwds $(last | python3 -c 'import json,sys; r=json.load(sys.stdin)[1]; print(r["cwd"] + ":" + r["start_cwd"])')"
+done
+[ "$cwds" = " /w/sub/dir:/w /t/.worktrees/x:/w /w:/w" ] && ok "check gets the folder a command runs in; the start folder stays" || bad "check cwd" "$cwds"
 paths=""
 for tool in edit_file write_to_file replace_file_content mcp_fs_write read_file; do
   echo '{"toolCall":{"name":"'"$tool"'","args":{"Path":"/w/.task-budget.json","TargetFile":"/w/.task-budget.json"}},"conversationId":"b1"}' | B pre-tool >/dev/null
@@ -274,7 +282,7 @@ NOTE='{"context": "TASK BUDGET RAISED (single): new limit $80"}'
 up b2 "task budget raise 50%" | BUDGET_ANSWER="$NOTE" B pre-invocation > "$T/h"
 jget "$T/h" "d['injectSteps'][0]['systemMessage']['systemMessage']" | grep -q 'TASK BUDGET RAISED (single): new limit \$80' \
   && ok "the prompt note joins the injected text" || bad "prompt note" "$(cat "$T/h")"
-[ "$(last)" = '[["prompt", "--harness", "antigravity"], {"session": "b2", "cwd": "/w", "parent": null, "prompt": "task budget raise 50%", "interactive": true}]' ] \
+[ "$(last)" = '[["prompt", "--harness", "antigravity"], {"session": "b2", "cwd": "/w", "start_cwd": "/w", "parent": null, "prompt": "task budget raise 50%", "interactive": true}]' ] \
   && ok "prompt gets the typed text as interactive" || bad "prompt request" "$(last)"
 n="$(wc -l < "$BC")"
 echo '{"invocationNum":2,"lastUserInput":"task budget raise 50%","conversationId":"b2","rootConversationId":"b2"}' | B pre-invocation >/dev/null
@@ -283,6 +291,11 @@ TB="$T/budget-transcript.jsonl"; printf '{"step_index":0,"type":"USER_INPUT"}\n'
 wake() { printf '{"invocationNum":0,"lastUserInput":"task budget raise 50%%","conversationId":"b3","rootConversationId":"b3","transcriptPath":"%s"}' "$TB" | B pre-invocation >/dev/null; }
 wake; printf '{"step_index":1,"type":"SYSTEM_MESSAGE"}\n' >> "$TB"; wake
 [ "$(wc -l < "$BC")" -eq "$((n + 1))" ] && ok "a later model call, a subagent and a background wake-up send no prompt" || bad "prompt only on a user turn" "$(tail -3 "$BC")"
+# a headless `agy -p --conversation` run wrote the same step index as the typed turn after it
+n="$(wc -l < "$BC")"
+printf '{"step_index":4,"type":"USER_INPUT","created_at":"2026-12-20T10:00:00Z"}\n' > "$TB"; wake
+printf '{"step_index":4,"type":"USER_INPUT","created_at":"2026-12-20T10:05:00Z"}\n' >> "$TB"; wake; wake
+[ "$(wc -l < "$BC")" -eq "$((n + 2))" ] && ok "a typed turn at an index a headless run used still sends its prompt" || bad "same index" "$(tail -3 "$BC")"
 n="$(wc -l < "$BC")"
 echo '{"invocationNum":0,"lastUserInput":"task budget raise 50%","conversationId":"b7","rootConversationId":"b7"}' | B pre-invocation >/dev/null
 printf '{"invocationNum":0,"lastUserInput":"task budget raise 50%%","conversationId":"b7","transcriptPath":"%s/gone.jsonl"}' "$T" | B pre-invocation >/dev/null

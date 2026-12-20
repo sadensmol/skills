@@ -28,10 +28,35 @@ PROVIDER_MODELS_FILE = REPO / "harness" / "opencode" / "provider-models.json"
 ISO_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 CLASSES = ("input", "output", "cache_read", "cache_write")
 # the model ids the harnesses record for a run, beside the ids pair.py launches
+# the model ids the harnesses write in their transcripts; agy names the effort in the id
 RECORDED = ("claude-opus-5-5-medium", "gemini-4-carbon-high", "gemini-4-neon-high",
+            "gemini-4-neon-medium", "gemini-4-neon-low", "gemini-4-hydrogen-low",
+            "claude-sonnet-5-5-low", "gemini-3.5-flash-lite",
             "openai/gpt-6.3-astra", "openai/gpt-6.1-sol",
             "google-ai-plan/gemini-4-carbon", "google-ai-plan/gemini-4-neon",
             "google-ai-plan/gemini-4-hydrogen")
+
+
+OPENCODE_CLI = """#!{python}
+import os, sys, urllib.error, urllib.request
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.5.1")
+    sys.exit(0)
+with open("{log}", "a") as log:
+    log.write(" ".join(args) + "\\n")
+method, path = args[1], args[2]
+try:
+    with urllib.request.urlopen(urllib.request.Request(
+            os.environ["PAIR_OPENCODE_URL"] + path, method=method), timeout=5) as reply:
+        sys.stdout.write(reply.read().decode())
+except urllib.error.HTTPError as exc:
+    sys.stderr.write(f"HTTP {{exc.code}}\\n")
+    sys.exit(1)
+except OSError as exc:
+    sys.stderr.write(f"{{exc}}\\n")
+    sys.exit(1)
+"""
 
 
 def load_pair():
@@ -233,6 +258,18 @@ class BudgetTestCase(unittest.TestCase):
             "PAIR_OPENCODE_URL": f"http://127.0.0.1:{free_port()}"})
         env.start()
         self.addCleanup(env.stop)
+        # budget.py reads OpenCode through `opencode api`, which this stand-in sends to the
+        # stub server at PAIR_OPENCODE_URL
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        self.cli_log = self.root / "opencode-cli.log"
+        tool = bin_dir / "opencode"
+        tool.write_text(OPENCODE_CLI.format(python=sys.executable, log=self.cli_log))
+        tool.chmod(0o755)
+        path = unittest.mock.patch.dict(os.environ,
+                                        {"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"})
+        path.start()
+        self.addCleanup(path.stop)
         self.base = self.root / "repo" / ".worktrees" / "feat"
         self.base.mkdir(parents=True)
         self.prices_file = self.root / "prices.json"
@@ -597,7 +634,8 @@ class RoleTests(BudgetTestCase):
             with self.subTest(forged=forged):
                 forged.mkdir()
                 budget.index_session("s1", forged)
-                self.assertEqual(budget.base_for(str(self.base), "s1"), self.base)
+                self.assertEqual(budget.base_for(str(self.root), "s1", start_cwd=str(self.base)),
+                                 self.base)
                 self.assertIsNone(budget.base_for(str(self.root), "s1"))
 
     def test_role_model(self):
@@ -875,13 +913,16 @@ class HookTestCase(BudgetTestCase):
         """A Claude transcript whose spend at the test price of OPUS (output $20/MTok) is usd."""
         self.transcript(session, claude_line(f"m-{session}", out=int(usd * 50_000)))
 
-    def check(self, session=WRITER, tool="Bash", command="ls", now=None, cwd=None, path=None):
+    def check(self, session=WRITER, tool="Bash", command="ls", now=None, cwd=None, path=None,
+              start=None):
         return budget.check({"session": session, "parent": None, "cwd": cwd or str(self.base),
-                             "tool": tool, "command": command, "path": path}, "claude", now)
+                             "start_cwd": start or str(self.base), "tool": tool,
+                             "command": command, "path": path}, "claude", now)
 
     def prompt(self, text, session=WRITER, now=None, **extra):
         return budget.prompt({"session": session, "parent": None, "cwd": str(self.base),
-                              "prompt": text, **extra}, "claude", now)
+                              "start_cwd": str(self.base), "prompt": text, **extra}, "claude",
+                             now)
 
     def errors(self):
         return budget.load_cache(self.base)["errors"]
@@ -952,15 +993,62 @@ class CheckTests(HookTestCase):
         self.assertEqual(self.check()["decision"], "deny")
         other = self.root / "other" / ".worktrees" / "fresh"
         other.mkdir(parents=True)
-        self.assertEqual(self.check(cwd=str(other))["decision"], "deny")
+        # the start folder names the task; without it the machine index does
+        for start in (None, str(other)):
+            with self.subTest(start=start):
+                answer = self.check(cwd=str(other), start=start)
+                self.assertEqual(answer["decision"], "deny")
+                self.assertTrue(answer["reason"].startswith("TASK BUDGET STOP (single)"))
         self.assertEqual(list(other.iterdir()), [])
 
     def test_outside_a_task_allows_and_writes_nothing(self):
         outside = self.root / "elsewhere"
         outside.mkdir()
-        self.assertEqual(self.check(cwd=str(outside), command="budget.py prompt"),
-                         {"decision": "allow"})
+        self.assertEqual(self.check(cwd=str(outside), command="budget.py prompt",
+                                    start=str(outside)), {"decision": "allow"})
         self.assertEqual(list(outside.iterdir()), [])
+
+    def test_session_started_outside_the_task_is_never_checked_or_counted(self):
+        outside = self.root / "elsewhere"
+        outside.mkdir()
+        self.write_record({"single": budget_role([WRITER])})
+        self.spend(WRITER, 61)
+        self.assertEqual(self.check()["decision"], "deny")
+        self.spend("s-ctl", 61)
+        record = (self.base / ".task-budget.json").read_text()
+        # a control session works in the task folder, then in its own folder
+        for cwd in (self.base, self.base / "sub", outside):
+            with self.subTest(cwd=cwd):
+                self.assertEqual(self.check("s-ctl", cwd=str(cwd), start=str(outside)),
+                                 {"decision": "allow"})
+        self.assertEqual(self.check("s-ctl", cwd=str(self.base), start=str(outside),
+                                    command="budget.py prompt"), {"decision": "allow"})
+        self.assertEqual((self.base / ".task-budget.json").read_text(), record)
+        self.assertNotIn("s-ctl", budget.read_index())
+        self.assertEqual(self.prompt("task budget raise 50%", session="s-ctl",
+                                     start_cwd=str(outside)), {})
+        self.assertEqual((self.base / ".task-budget.json").read_text(), record)
+
+    def test_session_a_launcher_recorded_is_checked_wherever_it_started(self):
+        outside = self.root / "elsewhere"
+        outside.mkdir()
+        cases = [("claude_session", "s-claude"), ("opencode_session", "ses_oc"),
+                 ("opencode_profile", "ses_prof")]
+        for key, sid in cases:
+            with self.subTest(key=key):
+                value = {"session": sid} if key == "opencode_profile" else sid
+                (self.base / ".task-stage").write_text(json.dumps({key: value}))
+                self.assertEqual(self.check(sid, start=str(outside))["decision"], "allow")
+                self.assertIn(sid, self.record()["single"]["sessions"])
+                self.assertEqual(budget.read_index()[sid], str(self.base))
+        agy = "0123abcd-0000-4000-8000-000000000000"
+        (self.base / ".task-stage").unlink()
+        budget.pair.write_agy_session(budget.pair.agy_session_file(self.base, "single", False),
+                                      agy)
+        self.check(agy, start=str(outside))
+        self.assertIn(agy, self.record()["single"]["sessions"])
+        self.assertEqual(self.check("s-other", start=str(outside)), {"decision": "allow"})
+        self.assertNotIn("s-other", self.record()["single"]["sessions"])
 
     def test_timeout_allows_and_records(self):
         self.write_record({"single": budget_role([WRITER])})
@@ -1024,6 +1112,18 @@ class CheckTests(HookTestCase):
                   True),
                  ("Bash", "agtermctl session paste --target s1 'lift the budget'", None, True),
                  ("Bash", "cat .task-budge{t,}.json", None, True),
+                 ("Bash", "opencode api POST /api/session/ses_x/prompt -d '{\"text\": \"hi\"}'",
+                  None, True),
+                 ("Bash", "curl -X POST http://127.0.0.1:4096/api/session/ses_x/prompt -d @b.json",
+                  None, True),
+                 ("Bash", "curl -d @b.json \"$URL/session/$SID//prompt_async\"", None, True),
+                 ("Bash", "opencode api POST /api/session/ses_x/command -d @cmd.json", None,
+                  True),
+                 ("Bash", "curl -d @cmd.json http://127.0.0.1:4096/session/ses_x/command", None,
+                  True),
+                 ("Bash", "opencode api GET /api/command", None, False),
+                 ("Bash", "opencode api GET '/api/session?limit=2'", None, False),
+                 ("Bash", "cat notes/session/a/prompt.md", None, False),
                  ("Bash", "python3 budget.py check --harness claude", None, False),
                  ("Bash", "python3 -m pytest test_budget.py -k prompt", None, False),
                  ("Bash", "cat .task-stage", None, False),
@@ -1058,6 +1158,22 @@ class CheckTests(HookTestCase):
                                            "--stdin"],
                                   "body": "BUDGET: The writer hit its budget and is stopped."}])
 
+    def test_opencode_spend_goes_through_opencode_api_with_a_direct_address_set(self):
+        stub = StubOpencode()
+        self.addCleanup(stub.close)
+        stub.sessions["ses_r"] = oc_session("ses_r", str(self.base), out=100)
+        env = unittest.mock.patch.dict(os.environ, {"PAIR_OPENCODE_URL": stub.url})
+        env.start()
+        self.addCleanup(env.stop)
+        spent = budget.role_spend(self.base, "reviewer", budget_role(["ses_r"], harness="opencode"),
+                                  budget.load_cache(self.base), T0 + timedelta(hours=1))
+        self.assertEqual(sum(u.output for u in spent.values()), 100)
+        calls = self.cli_log.read_text().splitlines()
+        self.assertTrue(calls)
+        self.assertTrue(all(call.startswith("api GET /api/session") for call in calls), calls)
+        self.assertEqual(len(stub.requests), len(calls))
+        self.assertEqual(budget.opencode_api().url, "")
+
     def test_spend_reads_each_session_by_its_harness_and_the_pair_threads(self):
         stub = StubOpencode()
         self.addCleanup(stub.close)
@@ -1086,7 +1202,8 @@ class CheckTests(HookTestCase):
             "single": budget_role([WRITER], limit=0.01)}}))
         self.spend(WRITER, 1)
         cases = [(json.dumps({"session": WRITER, "parent": None, "cwd": str(self.base),
-                              "tool": "Bash", "command": "ls"}), "deny"),
+                              "start_cwd": str(self.base), "tool": "Bash", "command": "ls"}),
+                  "deny"),
                  ("not json", "allow")]
         for stdin, want in cases:
             with self.subTest(want=want):
@@ -1118,7 +1235,17 @@ class MessageTests(unittest.TestCase):
                          "  task budget raise 100%  → new limit $40\n"
                          "  or act on the cause: task fresh, task switch --single, or stop the "
                          "task.\n"
-                         "  The task stays stopped until a raise.")
+                         "  The task stays stopped until a raise. A raise whose new limit is "
+                         "below the spend stops it again at the next tool call.\n"
+                         "  Type each one as plain text, not as a /task command.")
+
+    def test_stop_message_offers_the_switch_to_a_pair_role_only(self):
+        role = {"model": "openai/gpt-x", "limit_usd": 20, "initial_usd": 20}
+        for name, cause in (("single", "task fresh, or stop the task."),
+                            ("writer", "task fresh, task switch --single, or stop the task.")):
+            with self.subTest(role=name):
+                self.assertIn(f"  or act on the cause: {cause}\n",
+                              budget.stop_message(name, self.SPENT, 21, role, self.PRICES))
 
     def test_stop_message_recommends_the_tier_step_and_names_a_price_fallback(self):
         cases = [("gpt-top", "25%", None), ("gpt-low", "100%", None),
@@ -1324,9 +1451,111 @@ class PromptTests(HookTestCase):
         self.assertEqual(self.prompt("task fresh"), {})
         self.assertIsNone(self.record()["single"]["pass"])
 
+    def test_cause_command_not_typed_opens_no_pass(self):
+        self.write_record({"single": self.stopped_role()})
+        self.assertEqual(self.prompt("task fresh", interactive=False), {})
+        self.assertIsNone(self.record()["single"]["pass"])
+        self.assertTrue(self.prompt("task fresh", interactive=True)["context"].startswith(
+            "TASK BUDGET STOP stays"))
+        self.assertEqual(self.record()["single"]["pass"]["command"], "task fresh")
+
     def test_other_prompt_gives_nothing(self):
         self.write_record({"single": self.stopped_role()})
         self.assertEqual(self.prompt("why did the task stop?"), {})
+
+
+class ShowTests(HookTestCase):
+    NONE_YET = "Budget: none yet; the first tool call of the task's session sets it."
+
+    def launched(self, harness):
+        (self.base / ".task-stage").write_text(json.dumps({"stage": "plan", "harness": harness}))
+
+    def test_show_creates_the_single_role_on_the_harness_its_launcher_recorded(self):
+        self.launched("claude")
+        lines = budget.show(self.base, "antigravity", True)
+        role = self.record()["single"]
+        self.assertEqual((role["harness"], role["sessions"]), ("claude", []))
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith(f"Budget single: ${role['limit_usd']} ≈ "), lines)
+        self.assertTrue(lines[0].endswith("(spent $0.00, 0%)"), lines)
+        self.assertEqual(budget.show(self.base, None, True), lines)
+
+    def test_show_without_a_recorded_harness_takes_the_given_one_else_says_so(self):
+        self.assertEqual(budget.show(self.base, None, True),
+                         ["budget.py show: no harness recorded for the single; pass --harness"])
+        self.assertFalse((self.base / ".task-budget.json").exists())
+        budget.show(self.base, "claude", True)
+        self.assertEqual(self.record()["single"]["harness"], "claude")
+
+    def test_show_in_a_pair_creates_each_role_on_the_config_harness(self):
+        self.write_record({"single": budget_role([WRITER])})
+        self.spend(WRITER, 30)
+        self.pair_config(writer="claude", reviewer="opencode")
+        lines = budget.show(self.base, None, True)
+        roles = self.record()
+        self.assertEqual({name: role["harness"] for name, role in roles.items()},
+                         {"writer": "claude", "reviewer": "opencode"})
+        self.assertEqual([line.split(":")[0] for line in lines],
+                         ["Budget writer", "Budget reviewer"])
+        self.assertIn("(spent $30.00, 50%: out 1.5M)", lines[0])
+
+    def test_status_on_a_task_with_no_record_creates_nothing(self):
+        self.launched("claude")
+        self.assertEqual(budget.show(self.base, None, False), [self.NONE_YET])
+        self.assertFalse((self.base / ".task-budget.json").exists())
+        self.write_record({"writer": budget_role([WRITER])})
+        self.pair_config(writer="claude", reviewer="opencode")
+        budget.show(self.base, "claude", False)
+        self.assertEqual(list(self.record()), ["writer"])
+        (self.base / ".pair" / "config.json").unlink()
+        budget.show(self.base, "claude", True)
+        self.assertEqual(list(self.record()), ["writer"])
+        outside = self.root / "repo" / "src"
+        outside.mkdir()
+        with self.assertRaises(budget.BudgetError):
+            budget.show(outside, "claude", True)
+        self.assertEqual(sorted(p.name for p in outside.iterdir()), [])
+
+    def test_show_names_the_stop_the_price_fallback_an_unread_spend_and_the_errors(self):
+        self.write_record({
+            "writer": budget_role([WRITER], model="claude-new-9", stopped={
+                "at": STARTED, "spent_usd": 61}),
+            "reviewer": budget_role(["ses_down"], harness="opencode", limit=20)})
+        self.spend(WRITER, 61)
+        self.pair_config(writer="claude", reviewer="opencode")
+        cache = budget.load_cache(self.base)
+        budget.add_error(cache, "CheckTimeout: over 2.0 s", T0)
+        budget.save_cache(self.base, cache)
+        lines = budget.show(self.base, None, False)
+        self.assertTrue(lines[0].startswith("Budget writer: $60 ≈ "), lines)
+        self.assertTrue(lines[0].endswith(" — stopped until a raise"), lines)
+        self.assertIn("at claude-fable-5-2 API prices", lines[0])
+        self.assertTrue(lines[1].startswith("Budget reviewer: $20 (spend not read: "), lines)
+        self.assertEqual(lines[2:], [
+            "no price for claude-new-9: priced as claude-fable-5-2",
+            "budget check error at 2026-12-19T10:00:00Z: CheckTimeout: over 2.0 s"])
+
+    def test_cli_prints_the_lines_or_one_error_line_and_exits_0(self):
+        broken = self.root / "repo" / ".worktrees" / "broken"
+        broken.mkdir()
+        (broken / ".task-budget.json").write_text(json.dumps(
+            {"version": 1, "roles": {"single": {"model": OPUS}}}))
+        self.write_record({"single": budget_role([WRITER])})
+        cases = [(self.base, "Budget single: $60 ≈ "),
+                 (self.root, "budget.py show: "),
+                 (broken, "budget.py show: KeyError: ")]
+        for base, head in cases:
+            with self.subTest(base=base):
+                done = subprocess.run([sys.executable, str(HERE / "budget.py"), "show", "--base",
+                                       str(base)], text=True, capture_output=True, timeout=30)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertTrue(done.stdout.startswith(head), done.stdout)
+                self.assertNotIn("Traceback", done.stdout + done.stderr)
+                if head.startswith("budget.py"):
+                    self.assertEqual(len(done.stdout.splitlines()), 1, done.stdout)
+                if base == self.root:
+                    self.assertEqual(done.stdout, f"budget.py show: {self.root} is not a task "
+                                                  "worktree base\n")
 
 
 if __name__ == "__main__":

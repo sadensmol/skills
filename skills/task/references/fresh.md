@@ -98,3 +98,7 @@ If recovery genuinely needs user action, name that specific blocker instead of g
 - The restart runs detached. For `--then impl`, follow *Verified implementation handoff*.
   For other purposes, report only the restart state the output proves.
 - A later `stage` resumes the new conversations.
+- It does not lift a budget stop (`SKILL.md` → *Task budget*). The new conversations keep
+  the role's budget and its spend. The user may type `task fresh` as plain text (not `/task
+  fresh`) while a role is stopped: its own commands run, and the role stays stopped until the user
+  types `task budget raise <n>%`.

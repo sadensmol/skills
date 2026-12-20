@@ -182,9 +182,20 @@ under it for the rest of the session. `opencode session {list,delete,export,impo
 first). The id of the current session is in the `OPENCODE_SESSION_ID` environment variable of
 `shell`. Read the file it prints; do not paste it into the reply.
 
+## Task budget
+
+The `task-budget` server plugin asks `budget.py check` before every tool of a task session and
+its subagents. A tool that fails with `TASK BUDGET STOP` means: show the user its choices and end
+the turn. The plugin also gives each prompt to `budget.py prompt`. Only `task budget raise <n>%`,
+typed as plain text in the full terminal of the task's own session, raises the budget. The same
+holds for `task fresh` and `task switch --single` while a role is stopped. The `/task` form goes
+through the command route, which sends the command's template instead, so it does neither.
+`opencode run`, `opencode mini`, ACP, a subagent or a prompt posted to the server never raises it.
+
 ## Not here at all
 
-Hooks, plan mode, typed finding reports, scheduled runs and published artifacts have no
-OpenCode counterpart. Standing instructions arrive through `AGENTS.md` and the
+Claude Code hook events, plan mode, typed finding reports, scheduled runs and published artifacts
+have no OpenCode counterpart; server plugins (`execute.before`, the prompt and context session
+hooks) do the work of hooks here. Standing instructions arrive through `AGENTS.md` and the
 `instructions` list in `opencode.json` instead of a per-prompt hook, which is why the router
 is loaded once per session here rather than re-injected every turn.

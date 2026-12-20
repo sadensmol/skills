@@ -11,7 +11,7 @@ worktrees that ran before the budget existed).
 
 The harness hooks call `check` before every tool call (a role over its limit is refused with
 the stop message) and `prompt` on every typed prompt (only a typed `task budget raise <n>%`
-raises a limit).
+raises a limit). `task new` and `task status` call `show` for the budget line of each role.
 """
 
 from __future__ import annotations
@@ -79,6 +79,9 @@ LOCK_WAIT_SECONDS = 1.0
 LOCK_POLL_SECONDS = 0.02
 # how long a cause command typed while stopped (task fresh, task switch --single) may run
 PASS_SECONDS = 10 * 60
+# `show` runs for the agent, not in a hook: it may wait for a check that holds the record
+SHOW_LOCK_WAIT_SECONDS = 10
+ROLE_ORDER = ("single", "writer", "reviewer")
 # a raise is a percent of the first budget; the step recommended by the model's price tier
 RAISE_STEPS = (25, 50, 100)
 TIER_STEPS = {"high": 25, "mid": 50, "low": 100}
@@ -88,15 +91,20 @@ CAUSE_RE = re.compile(r"^\s*/?task\s+(fresh|switch\s+--single)\b", re.IGNORECASE
 # a shell command that may raise a budget itself: the raise path, the budget module, the
 # raise text, the budget files (also through a glob), the machine's state folder (named under
 # its state parent, or by one of its files: the session index moves a session to another task),
-# or text typed into a terminal session that names the budget. A text filter cannot be complete; it
-# closes the ordinary ways only.
+# text typed into a terminal session that names the budget, or a prompt or a command posted to an
+# OpenCode server (`opencode api`, curl): both reach the OpenCode prompt hook, the command route
+# with the `agents` list of its payload. A text filter cannot be complete; it closes the ordinary
+# ways only.
 RAISE_PATH_RE = re.compile(
     r"budget\s+raise"
     r"|-m\s*budget\b|\bimport\s+budget\b|\bfrom\s+budget\s+import\b"
     r"|(?:^|[\s/'\"=(;&|])budget\.py\b[^\n;|&]*\bprompt\b"
     r"|\.task-budge|\.task(?:-[\w-]*)?[*?\[]"
     r"|(?:state|XDG_STATE_HOME\}?)/+task-budget\b|task-budget/+\.?(?:sessions|history)\b"
-    r"|\bagtermctl\b[^\n]*\b(?:type|paste|send)\b[^\n]*budget", re.IGNORECASE)
+    r"|\bagtermctl\b[^\n]*\b(?:type|paste|send)\b[^\n]*budget"
+    r"|(?:\bopencode\s+api\b[^\n]*/+prompt(?:_async)?"
+    r"|/session/+[^\s/]+/+(?:prompt(?:_async)?|command))(?![\w.-])",
+    re.IGNORECASE)
 # the shell characters that chain, pipe, redirect or substitute outside quotes
 SHELL_CHAINS = (";", "&", "|", ">", "`", "\n", "$(")
 # the programs a cause command runs: the task scripts of this folder, run by path directly
@@ -347,6 +355,13 @@ def agy_usage(conversation: str, since: datetime, cache: dict) -> dict[str, Usag
     return AGY_TRANSCRIPT.usage(path, since, cache)
 
 
+def opencode_api() -> pair.OpenCodeApi:
+    """The OpenCode server through `opencode api`, which sends the server's password. The
+    direct PAIR_OPENCODE_URL route sends none, so a real server refuses it and the check
+    would allow a role over its budget."""
+    return pair.OpenCodeApi(url="")
+
+
 def opencode_sessions(roots: list[str], api: pair.OpenCodeApi) -> dict[str, dict]:
     """The sessions whose parentID chain reaches one of the roots, roots included."""
     found: dict[str, dict] = {}
@@ -508,10 +523,30 @@ def index_session(session: str, base: Path) -> None:
         tmp.replace(index_file())
 
 
-def base_for(cwd: str, session: str, parent: str | None = None) -> Path | None:
-    """The task of a session: the base the machine index holds for the session or its parent,
-    else its folder's worktree base; None outside a task. A session the index knows keeps
-    its task when it moves to another worktree, so it cannot start a fresh budget there."""
+def launcher_recorded(base: Path, session: str) -> bool:
+    """A task launcher started the session: the pair config, an agy session file or a thread
+    of the pair records it, or .task-stage for a single session."""
+    if pair_role(base, session):
+        return True
+    try:
+        stage = pair.single_record(base)
+    except (pair.PairError, OSError):
+        stage = {}
+    profile = stage.get("opencode_profile")
+    recorded = (stage.get("claude_session"), stage.get("opencode_session"),
+                profile.get("session") if isinstance(profile, dict) else None,
+                pair.read_agy_session(pair.agy_session_file(base, "single", False)))
+    return session in recorded
+
+
+def base_for(cwd: str, session: str, parent: str | None = None,
+             start_cwd: str | None = None) -> Path | None:
+    """The task a session belongs to, or None. A session belongs to a task when it started
+    inside its base (`start_cwd`: the folder the harness started it in) or a task launcher
+    recorded it (then the base of its folder). The machine index holds the task of every
+    session that belonged to one, so a session keeps its task when it moves to another
+    worktree and cannot start a fresh budget there. Any other session is not checked,
+    wherever its folder is."""
     index = read_index()
     for sid in (session, parent):
         known = index.get(sid) if sid else None
@@ -519,7 +554,13 @@ def base_for(cwd: str, session: str, parent: str | None = None) -> Path | None:
         if isinstance(known, str) and Path(known).is_dir() \
                 and find_base(known) == Path(known).resolve():
             return Path(known)
-    return find_base(cwd)
+    started = find_base(start_cwd or "")
+    if started is not None:
+        return started
+    here = find_base(cwd)
+    if here is not None and any(launcher_recorded(here, sid) for sid in (session, parent) if sid):
+        return here
+    return None
 
 
 def round_up(usd: float) -> int:
@@ -850,7 +891,7 @@ def role_spend(base: Path, name: str, role: dict, cache: dict, now: datetime) ->
         roots += [str(meta["reviewer_session"]) for _path, meta in threads
                   if meta.get("reviewer_session")]
     if roots:
-        add_usage(totals, opencode_usage(sorted(set(roots)), pair.OpenCodeApi(),
+        add_usage(totals, opencode_usage(sorted(set(roots)), opencode_api(),
                                          cache["opencode"].setdefault(name, {}), now.timestamp(),
                                          since=since))
     return totals
@@ -946,8 +987,11 @@ def stop_message(role: str, spent: Usage, spent_usd: float, rec_role: dict,
         if pct == recommended:
             row += f"   (recommended for {price['id']})"
         lines.append(row)
-    lines += ["  or act on the cause: task fresh, task switch --single, or stop the task.",
-              "  The task stays stopped until a raise."]
+    switch = " task switch --single," if role in pair.ROLES else ""
+    lines += [f"  or act on the cause: task fresh,{switch} or stop the task.",
+              "  The task stays stopped until a raise. A raise whose new limit is below the "
+              "spend stops it again at the next tool call.",
+              "  Type each one as plain text, not as a /task command."]
     return "\n".join(lines)
 
 
@@ -1013,6 +1057,12 @@ def deadline(seconds: float) -> Iterator[None]:
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+
+
+def start_folder(payload: Mapping[str, object]) -> str | None:
+    """The folder the harness started the session in, as its hook sends it."""
+    start = payload.get("start_cwd")
+    return start if isinstance(start, str) and start else None
 
 
 def payload_session(payload: Mapping[str, object]) -> tuple[str, str | None]:
@@ -1190,13 +1240,14 @@ def unlocked_decision(base: Path, session: str, parent: str | None,
 def check(payload: Mapping[str, object], harness: str, now: datetime | None = None) -> dict:
     """The decision on one tool call: {"decision": "allow"}, or {"decision": "deny",
     "reason": <stop message>} for a role over its limit or a call that runs the raise path.
-    Outside a task, on a timeout or any error, the call is allowed."""
+    For a session that belongs to no task (base_for), on a timeout or any error, the call is
+    allowed."""
     now = now or datetime.now(tz=UTC)
     try:
         session, parent = payload_session(payload)
     except BudgetError:
         return ALLOW
-    base = base_for(str(payload.get("cwd") or ""), session, parent)
+    base = base_for(str(payload.get("cwd") or ""), session, parent, start_folder(payload))
     if base is None:
         return ALLOW
     if touches_budget(payload):
@@ -1247,18 +1298,19 @@ def prompt(payload: Mapping[str, object], harness: str, now: datetime | None = N
     """A note for the agent on a typed prompt, or {}: `task budget raise <n>%` raises the
     pane's role and lifts its stop, only in a session the role recorded, with no parent and
     not marked `"interactive": false`; a cause command typed while stopped opens a pass for
-    PASS_SECONDS. Any other prompt, or an error, gives {}; the prompt itself always runs."""
+    PASS_SECONDS, unless marked `"interactive": false` (a headless run or a posted prompt).
+    Any other prompt, or an error, gives {}; the prompt itself always runs."""
     now = now or datetime.now(tz=UTC)
     text = str(payload.get("prompt") or "")
     pct = parse_raise(text)
     cause = CAUSE_RE.match(text)
-    if pct is None and cause is None:
+    if pct is None and (cause is None or payload.get("interactive") is False):
         return {}
     try:
         session, parent = payload_session(payload)
     except BudgetError:
         return {}
-    base = base_for(str(payload.get("cwd") or ""), session, parent)
+    base = base_for(str(payload.get("cwd") or ""), session, parent, start_folder(payload))
     if base is None:
         return {}
     cache: dict = {}
@@ -1300,6 +1352,69 @@ def prompt(payload: Mapping[str, object], harness: str, now: datetime | None = N
                            "go on."}
 
     return guarded(base, cache, now, run, {})
+
+
+def recorded_harness(base: Path) -> str | None:
+    """The harness the launcher of a single session started, as .task-stage records it."""
+    try:
+        kind = pair.single_record(base).get("harness")
+    except (pair.PairError, OSError):
+        return None
+    return kind if kind in pair.KINDS else None
+
+
+def show(base: Path, harness: str | None, create: bool) -> list[str]:
+    """The budget lines of a task: one per role, then the `no price for …` notes and the last
+    check errors. With `create`, a missing role is created first: in a pair the writer and the
+    reviewer, on the harness of the pair config; alone `single`, on the harness its launcher
+    recorded, else `harness`, else an error line."""
+    now = datetime.now(tz=UTC)
+    if find_base(str(base)) != base.resolve():
+        raise BudgetError(f"{base} is not a task worktree base")
+    problems: list[str] = []
+    with Record.load(base, wait=SHOW_LOCK_WAIT_SECONDS) as rec:
+        paired = (pair.pair_dir(base) / "config.json").is_file()
+        if not create:
+            missing: tuple[str, ...] = ()
+        elif paired:
+            missing = tuple(name for name in pair.ROLES if name not in rec.roles)
+        else:
+            missing = () if rec.roles else ("single",)
+        for name in missing:
+            kind = (pair_kind(base, name) if paired else recorded_harness(base)) or harness
+            if kind is None:
+                problems.append(f"budget.py show: no harness recorded for the {name}; pass "
+                                "--harness")
+            else:
+                rec.roles[name] = new_role(base, name, kind)
+        if any(name in rec.roles for name in missing):
+            rec.save()
+        prices = Prices.load(PRICES_FILE)
+        cache = load_cache(base)
+        lines: list[str] = []
+        notes: list[str | None] = []
+        for name in (n for n in ROLE_ORDER if n in rec.roles):
+            role = rec.roles[name]
+            model = str(role.get("model") or "")
+            price, note = prices.price_for(model)
+            notes.append(note if model else f"no model recorded for the {name}: priced as "
+                                            f"{price['id']}")
+            try:
+                spend = Spend.priced(role_spend(base, name, role, cache, now), prices)
+            except (BudgetError, OSError) as exc:
+                lines.append(f"Budget {name}: {fmt_usd(role['limit_usd'])} (spend not read: {exc})")
+                continue
+            notes += spend.notes
+            stopped = " — stopped until a raise" if role.get("stopped") else ""
+            lines.append(budget_line(name, role, spend, prices) + stopped)
+        save_cache(base, cache)
+    if not lines and not problems:
+        lines.append("Budget: none yet; the first tool call of the task's session sets it.")
+    lines += problems
+    lines += dict.fromkeys(note for note in notes if note)
+    lines += [f"budget check error at {error.get('at')}: {error.get('error')}"
+              for error in cache["errors"] if isinstance(error, dict)]
+    return lines
 
 
 def raised_tokens(base: Path, name: str, role: dict, cache: dict, now: datetime) -> int:
@@ -1563,7 +1678,7 @@ def cmd_seed(write: bool) -> int:
     seeder = Seeder(prices)
     seeder.claude()
     seeder.agy()
-    seeder.opencode(pair.OpenCodeApi())
+    seeder.opencode(opencode_api())
     written = 0
 
     def change(history: dict) -> bool:
@@ -1610,6 +1725,18 @@ def cmd_hook(command: str, harness: str) -> int:
     return 0
 
 
+def cmd_show(base: Path, harness: str | None, create: bool) -> int:
+    """`show` for the agent: its lines, or one error line; exit 0 always."""
+    try:
+        lines = show(base, harness, create)
+    except BudgetError as exc:
+        lines = [f"budget.py show: {exc}"]
+    except Exception as exc:  # noqa: BLE001 - the agent reads one line, never a traceback
+        lines = [f"budget.py show: {type(exc).__name__}: {exc}"]
+    print("\n".join(lines))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="budget.py", description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1620,9 +1747,18 @@ def main(argv: list[str] | None = None) -> int:
                         ("prompt", "act on a typed prompt: hook payload on stdin")):
         hook = commands.add_parser(name, help=about)
         hook.add_argument("--harness", choices=pair.KINDS, required=True)
+    shown = commands.add_parser("show", help="print the budget line of each role of a task")
+    shown.add_argument("--base", required=True, type=Path, help="the task worktree base")
+    shown.add_argument("--create", action="store_true",
+                       help="create the missing roles first (task new); never from task status")
+    shown.add_argument("--harness", choices=pair.KINDS,
+                       help="with --create: the harness of a single session whose launcher "
+                            "recorded none")
     args = parser.parse_args(argv)
     if args.command in ("check", "prompt"):
         return cmd_hook(args.command, args.harness)
+    if args.command == "show":
+        return cmd_show(args.base, args.harness, args.create)
     try:
         return cmd_seed(args.write_defaults)
     except BudgetError as exc:

@@ -81,6 +81,15 @@ Keep `url` in the field list (the PR cell is a link). Name the failing job from
 **Delegation.** When `$WT/.task-delegation.json` exists, read each issue as
 `references/delegate.md` → *How the other subcommands treat a delegated task* says.
 
+**Budget.** One line per role, then the price notes and the errors of failed checks
+(`SKILL.md` → *Task budget*):
+
+```bash
+python3 <sadensmol-task-skill-dir>/scripts/budget.py show --base "$WT"
+```
+
+Without `--create` it never creates a role: a task with no budget yet prints `Budget: none yet`.
+
 **What runs now.** `foreground`/`splitForeground` above are each pane's live argv. A
 sibling session whose `cwd` is under `$WT` is a console this task opened (an infra
 stack, a long run) — list those too.
@@ -112,6 +121,8 @@ leftovers as blockers.
 - PR #N `CHANGES_REQUESTED`
 - PR #N `CONFLICTING` — needs a rebase
 - PR #N open and unmerged
+- the `<role>` budget is stopped (its `Budget` line ends `stopped until a raise`) — only the
+  user lifts it, by typing `task budget raise <n>%` in that role's session
 - ticket `<id>` still needs its tracker move — the workspace skill owns it; name the id
   and the owner, never invent a status name
 
@@ -126,7 +137,8 @@ the report in chat. Write both under the session's scratch dir (`sadensmol-route
 scratch dir; inside a task, `$WT/.scratch/`):
 
 - **`task-status.md`** — the report itself, the file the user keeps: a title line (the
-  ticket id linked when you have its URL, then the branch), the state line, a repos
+  ticket id linked when you have its URL, then the branch), the state line, the `Budget`
+  lines of `show` (one per role, with its notes and `budget check error` lines), a repos
   table (`repo | dirty | ahead | behind | PR | checks`), the blockers list, what runs
   now, and the closing deferred-findings question.
 - **`task-status.html`** — the same content as a page, built from the same facts (never
@@ -188,6 +200,8 @@ The `.md` for the example task:
 # [ABC-123](<tracker url>) · be-add-health-checks
 
 **state:** code review — PR #1501 open, no review yet
+
+Budget single: $300 ≈ 235.2M tokens at claude-opus-5-5 API prices (spent $14.16, 5%: in 0.3M, out 0.4M, cache read 9.8M, cache write 0.6M)
 
 | repo      | dirty | ahead | behind | PR                 | checks      |
 |-----------|------:|------:|-------:|--------------------|-------------|

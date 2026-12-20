@@ -255,6 +255,15 @@ stashes and rebases every repo. All of them behave like this:
 session and keeps the paired one open; the pair plugin never forwards its prompts or moves its pane. The workspace skill gives it a distinct name and
 includes it in cleanup.
 
+## One budget per role
+
+Each role has its own task budget (`../SKILL.md` → *Task budget*): the writer on its harness
+and model, the reviewer on its own. Its subagents and pair threads spend from it. A role over
+its budget stops alone: every tool of that role is refused until the user types `task budget
+raise <n>%` in that role's pane, and `pair.py` sends it no message or thread prompt (exit 11).
+Its peer gets one `BUDGET:` message (`../pair.md`) and goes on.
+`task switch --pair` turns the single budget into the writer's; `--single` uses the writer's.
+
 ## `pair`
 
 **Triggers:** "task pair", "turn on pair mode", "continue this task in pair mode".
