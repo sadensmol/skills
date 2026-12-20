@@ -79,126 +79,15 @@ Always confirm with the user before changing `state`/`assignee` on an issue you 
 Change the state only of the issue the user named or the branch maps to. Another issue whose
 scope the work partly covers keeps its state; post a comment on it instead.
 
-### Create an issue
+### Create an issue, and the ticket rules (MUST FOLLOW)
 
-**Follow the workspace-level skill first.** If a `<workspace>-linear` (or equivalent workspace)
-skill is loaded, its rules for status, cycle, estimate, title format, project/milestone and
-labels win — this skill only supplies the mechanics. Read it before the create call, and pass
-every field it mandates **in the create call itself**.
-
-**Assignee default: `"me"`.** When the request names nobody, set `assignee: "me"` — never
-leave a new issue unassigned. Pass a different person only when the user names one (resolve
-with `list_users` if only a first name is given).
-
-**Every issue belongs to a project.** Never create one with `project` unset. Resolve it in
-this order:
-
-1. **It has a parent** → `get_issue` the parent and copy its `project` (and `milestone`). A
-   subtask in a different project than its story is a mistake, not a choice.
-2. **No parent** → pick the project whose subject matches the work. `list_projects` (filter
-   by `team`) shows the options; the workspace-level skill usually names the routing rule.
-3. **Still ambiguous** → ask the user which project, and name the two or three candidates.
-   Do not create the issue project-less "for now".
-
-Skip completed / archived / canceled projects — a new ticket goes in an active one.
-
-**Relate a ticket by its subject, not by where it was found.** A ticket found during other
-work takes its parent, project and `relatedTo` link from that issue only when its work belongs
-to that issue's subject. An unrelated finding (a pre-existing failure, another service) is
-routed by its own subject, as if no task were active.
-
-**A related ticket raised within a task joins the task's parent story (MUST FOLLOW).** When
-the task has a parent (a story), every follow-up and every bug raised while working on the
-task that belongs to the story's subject gets `parent` = that story. It is a sibling of the
-task: never its child, and never left without a parent. This holds for any discipline,
-for example a frontend bug found while testing a backend task.
-
-**A ticket born inside an active task session (MUST FOLLOW).** The session's issue (its branch
-maps to it, or the user discusses it) is the base issue. When the new ticket's work belongs to
-the base issue's subject:
-
-1. `get_issue` the base issue first: you need its `parent`, `project`, `team` and `cycle`.
-2. Base issue **has** a parent story → `parent` = that story (a sibling of the base issue).
-   Base issue **has no** parent → no `parent`, and `relatedTo: ["<base issue>"]`. Never make
-   the new ticket a child of the base issue.
-3. Copy the base issue's `project`, `team` and `cycle` (these beat the workspace's project
-   routing). **Never copy its `state`**: the new ticket gets the state of *Ticket rules* below.
-
-### Ticket rules (every workspace, MUST FOLLOW)
-
-The workspace skill supplies the names (statuses, labels, title format, sizing). These rules
-hold in every workspace.
-
-**Tech debt goes to triage.** The user's rule (2026-12-04): "all tech debt should go into
-triage by default!" A tech debt ticket (the user calls it tech debt, or it carries the
-workspace's tech debt label) is created in the team's `triage`-type status, with no `cycle`.
-This also covers tech debt found during a task, and it beats *Follow-up tickets go to Todo*.
-Find the status with `list_issue_statuses`. A team with no `triage`-type status: use its
-`backlog`-type status and say so in one line. Another state only when the user names one.
-
-**A tech debt request is always ONE task.** The user's rule (2026-12-04): "when i ask you to
-create a tech debt it's always a task. later when i start working on it i might change it to
-the story and properly plan. when i ask you to create a tech debt task you don't plan subtasks
-you just understand what is it about and create a task. with all the realted information we
-discussed or I asked you to add."
-
-- One task. Never a story, never child tasks, never one ticket per service, no plan.
-- The title names the main owning service, in the workspace's title format.
-- The description says what it is about and why, with ALL related information from the
-  conversation and everything the user asked to add: problems found, examples, ideas, linked
-  tickets. Rough parts of the idea are bullets (*Open points*), not a plan.
-
-**Priority: Urgent only for a P0 bug.** Every other ticket gets no `priority`. A list is
-worked from the top down, so its position is the order. "Top priority" from the user means the
-top of the list, not the `priority` field.
-
-**The work type lives in a label, never in the title.** No `bug | …` or "tech debt" in a
-title. A ticket whose type shows only in its title is invisible to every label filter. Add a
-label with `addLabels` (plain `labels` replaces the set). Create a new label only when asked.
-
-**A ticket description is not a plan file.** The reader is a teammate who scans the tracker.
-
-- Write: **Problem** (what is broken or needed, and the impact), **Fix sketch** (2–3 lines on
-  the approach), and optional short bullets (audit list, open points).
-- Leave out: file paths, function names, line numbers, code blocks, per-layer step lists,
-  long reproduction recipes, file-to-change tables. They go to the plan or the PR; link the plan.
-- Extensive agent detail goes in a collapsible `Agent notes` section at the end (the MCP
-  server's instructions give the syntax).
-
-**A person the user names wins.** When the user names who gets an issue, that person is the
-`assignee`, over every workspace rule. The `state` still follows the workspace's rules.
-
-**The merge is not the finish.** A Git integration can move an issue to its `completed` state
-when a PR merges. So after a merge, `get_issue` and set the state the workspace's finish rule
-gives. Never report a state you did not read back.
-
-**Estimates** (when the workspace uses them; its skill holds the sizing table):
-
-- Set `estimate` when you create an issue and when work on an issue starts (if empty).
-- Never overwrite an existing estimate unless the user asks to re-estimate.
-- Use Linear's Fibonacci scale. When a task spans several rows of the sizing table, sum them
-  and say which rows you used.
-- **Floor 3 points; bundle, don't swarm.** A 1- or 2-point item is a checklist bullet inside a
-  sibling ticket, not a ticket: bundle by what one PR touches, and the bundle carries the summed
-  estimate with each item as a bullet. Above 8: split into 3–5 point tickets. Exempt: work that
-  cannot go into our own PR (a ticket another team owns, a partner-gated session).
-- **Check for a donor first.** A sizing table prices work built from scratch. When an existing
-  repo already implements the same thing, the work is a port plus tests and costs less. Name
-  the donor in the report, so the discount is visible.
-
-**Ordered subtask sets: create them in reverse order, one at a time.** `save_issue` has no
-position field. Linear positions a new issue when it is created, and each new issue lands on
-top of its list. So:
-
-1. Decide the whole ordered list first, and get it approved.
-2. Create one ticket per call, **last step first**, waiting for each call to return. Never
-   send parallel creates: they race, and the order comes out random.
-3. Pass every field (`estimate`, `parent`, `project`, `milestone`, `assignee`) in the create
-   call itself. A later update pass cannot fix the position.
-4. A failed call: retry it in place before the next ticket, or it lands in the wrong place.
-
-Never number the titles (`01.`, `02.`) and never order with `priority`. Use `blocks` /
-`blockedBy` only when the user asks for a strict chain.
+Read `references/create-issue.md` first when you create an issue (a follow-up or a subtask
+too), set or change an estimate, priority, labels or a description, or set a state after a
+merge. It holds *Create an issue* (assignee `"me"` by default, every issue in a project, relate
+by subject, a ticket born inside a task session) and *Ticket rules*: tech debt goes to triage
+and is one task, priority Urgent only for a P0 bug, the work type in a label, a description is
+not a plan file, a person the user names wins, the merge is not the finish, estimates, and
+ordered subtask sets.
 
 ### Comments
 
@@ -217,119 +106,11 @@ Never number the titles (`01.`, `02.`) and never order with `priority`. Use `blo
 
 ## Defaults — the workspace registry
 
-This section applies only when no `<workspace>-linear` skill is loaded. A loaded workspace Linear
-skill replaces this whole section. Use none of it then.
-
-No workspace fact is written in this skill. Two local files of the workspace folder hold them
-(find `.workspace/` by walking up from the current directory; never use an absolute path):
-
-- `.workspace/workspace.json` → `linear.server`: the MCP server. Call its tools as
-  `mcp__<server>__*`. The claude.ai Linear connector is another account; never use it here.
-  Claude Code loads the server from the MCP config file named by `linear.mcpConfig` (it asks
-  to approve it in the first session, using `linear.authStore`). OpenCode V2 uses the same
-  named server (`linear.server`, e.g. `linear-<workspace>`) added as a remote OAuth server
-  (`opencode mcp add <server> --global --url https://mcp.linear.app/mcp`, then sign in via
-  `/mcps`). Do not route OpenCode Linear through a shared `linear` server (`workspace-mcp.py`):
-  the shared `opencode serve --service` daemon pins `AGTERM_WORKSPACE_ID` to one workspace.
-  Antigravity reads MCP servers from its global `~/.gemini/config/mcp_config.json` only: add the
-  same named server with the workspace's own auth store, `agy mcp add -e
-  MCP_REMOTE_CONFIG_DIR="$HOME/.mcp-auth/<workspace>" <server> -- npx -y mcp-remote
-  https://mcp.linear.app/mcp --auth-timeout 600`, and call its tools through `call_mcp_tool`.
-- the registry (`sadensmol-project` → *Registry*). `.workspace/settings.json` holds the Linear
-  workspace (`linear.workspace`), the statuses (`linear.statuses`), the default type label
-  (`linear.default_label`); `.workspace/projects/<project>.json` holds each project (Slack channel → team, Linear project,
-  repos). Read it with `python3 -I <sadensmol-project-skill-dir>/scripts/registry.py`.
-
-Folder, file or key missing: stop. Name the key and the file. Never guess a value.
-
-- Call `whoami` before the first write. Its workspace must be the registry's
-  `linear.workspace`. Else stop.
-- Pass `assignee: "me"`.
-- Default team: the team of the project the work belongs to (`registry.py products`).
-  When every project shares one team, that team is the default for everything.
-
-### Workspace structure
-
-- A project is a Linear project in the shared team (`registry.py products`). Never a team per
-  project: one team keeps the Free plan (2 teams) open to any number of projects.
-- A project is ongoing: its Linear project stays started. A feature is a milestone inside it,
-  a finishable piece with an outcome. A goal across projects is an initiative.
-- Never create a team, a Linear project or a Slack channel for a feature.
-- All projects share the team's issue key. The key does not name the project; the issue's
-  Linear project does.
-
-### Linear and Slack
-
-The Linear workspace has one Slack integration and one `@Linear` bot (registry
-`slack.workspace`). Each project gets its own behaviour from that one bot:
-
-1. **Notifications:** the Linear project's bell (*Slack notifications*) → its channel. The
-   shared team has no team channel: it would get every project's issues.
-2. **Project channels:** Settings > Integrations > Slack > *Project channels* stays off. The
-   project channel exists already, and a feature gets none.
-3. **Routing:** the Slack agent guidance keeps one line per project channel. It is rendered from
-   the registry (*Keep the Linear Agent guidance in step* below).
-4. **Access:** every user connects their personal Slack account (Settings > Connected
-   accounts). Without it the bot replies "you can't message this instance of @Linear".
-
-Which channels exist is `sadensmol-slack` → *Defaults*.
-
-### Statuses
-
-The registry maps phases to status names: `todo`, `implementing`, `done`, `canceled`, and the
-autopilot phases `planning`, `qa`, `review`, `pr`, `blocked`. Only autopilot runs
-(`sadensmol-autopilot`) move an issue to an autopilot status. The task flow never uses them.
-The backlog and duplicate statuses are not phases: find them by type (`backlog`,
-`duplicate`) with `list_issue_statuses`. Intent mapping:
-
-- "start" → `implementing`.
-- "in review" → stay `implementing` and comment the PR.
-- "mark done" → `done`.
-- "cancel" → `canceled`.
-- "duplicate of" → the `duplicate`-type status.
-
-### Cancelling a ticket
-
-Use `canceled`. Use the duplicate status when another ticket covers the work. Never use
-`done`. Comment the reason first. For a duplicate, link the covering ticket.
-
-### Branch from issue
-
-Branch = Linear's `gitBranchName` without the user prefix (`ann/abc-21-add-health-endpoint`
-→ `abc-21-add-health-endpoint`). The key is the first `<team>-<n>` part, in uppercase
-(`ABC-21`). The project is the registry project of the issue: its Linear `project` when projects
-share the team (`registry.py product-of-project <project>`), else its team. The project's
-first repo is the repo of the task (`registry.py repo-of-product <project>`).
-
-### Creating a ticket
-
-- **Team and Linear project:** the project's (`registry.py products`). When projects share a team,
-  the Linear project is required: the task flow and autopilot find the repo through it. A subtask
-  copies the Linear project of its parent. If the project is not clear, ask with the candidates.
-- **Feature:** the milestone inside the project's Linear project when projects share a team (else a
-  Linear project inside the project's team), when the ticket belongs to one. A subtask copies its
-  parent's feature.
-- **Assignee:** `"me"` unless the user names someone.
-- **Labels:** one type label: `Bug`, `Feature` or `Improvement`. Never create a label without asking.
-- **Title:** what changes, in plain words. Research work starts with `r&d | ` and ends with
-  the question it answers (`r&d | how to cache feeds?`).
-- No cycles and no estimates. Leave both unset.
-- Issues that autopilot creates get the Linear project of their Slack channel's project, and no
-  feature.
-
-### Status at task finish
-
-After the PR is open, post one comment on the issue with the PR URL. The status stays
-`implementing`. `done` is set when the PR merges (by the user, or by the Linear GitHub
-automation when it is connected). An r&d task with no code PR: comment the location of the
-findings document. Then ask the user before you set `done`.
-
-### Keep the Linear Agent guidance in step
-
-The Linear Agent guidance fields are rendered from the registry and the template
-`sadensmol-project` → `references/agent-guidance.md` (`registry.py render-guidance`). A
-convention change in this section updates that template in the same change. Linear cannot
-read files, so the rendered text is pasted into Linear. Never edit the fields in Linear only.
+This section applies only when no `<workspace>-linear` skill is loaded; a loaded workspace Linear
+skill replaces it whole. Then read `references/defaults.md` first (MUST FOLLOW), before any
+Linear call. It holds the server and registry lookup, *Workspace structure*, *Linear and
+Slack*, *Statuses*, *Cancelling a ticket*, *Branch from issue*, *Creating a ticket*, *Status at
+task finish* and *Keep the Linear Agent guidance in step*.
 
 ## When NOT to use this skill
 

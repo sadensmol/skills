@@ -220,10 +220,12 @@ class StubOpencode:
                     self._reply(200, {"data": stub.inbox.get(session, [])})
                     return
                 if self.path.startswith("/api/session?"):
-                    # session.list: the root sessions of one directory, newest first
+                    # session.list: the sessions of one directory (of all without one),
+                    # newest first
                     query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
                     found = [info for info in stub.sessions.values()
-                             if (info.get("location") or {}).get("directory") == query["directory"]
+                             if query.get("directory") in (
+                                 None, (info.get("location") or {}).get("directory"))
                              and not (query.get("parentID") == "null" and info.get("parentID"))
                              and not (query.get("archived") == "false"
                                       and (info.get("archived")
@@ -527,12 +529,25 @@ class MailboxTests(PairTestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("--user-request", r.stderr)
 
-    def test_oversized_or_empty_body_is_refused_and_nothing_written(self):
+    def test_empty_body_is_refused_and_nothing_written(self):
         base = make_base(self.base_dir, writer="claude")
-        for body in ("x" * 4001, "   \n"):
-            r = self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin=body)
-            self.assertEqual(r.returncode, 1)
+        r = self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin="   \n")
+        self.assertEqual(r.returncode, 1)
         self.assertEqual(journal(base), [])
+
+    def test_oversized_body_is_spilled_to_a_file_and_its_path_sent(self):
+        # retro 2026-12-20: 26 sends failed on the limit and were trimmed by hand
+        base = make_base(self.base_dir, writer="claude")
+        body = "QUESTION: " + "x" * 5000 + "\nsecond line"
+        r = self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin=body)
+        self.assertIn(r.returncode, (0, 3), r.stderr)
+        files = sorted((base / ".pair/files").glob("send-*.md"))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].read_text(encoding="utf-8"), body + "\n")
+        sent = journal(base)[-1]["b"]
+        self.assertTrue(sent.startswith("QUESTION: x"))
+        self.assertIn(str(files[0]), sent)
+        self.assertLessEqual(len(sent.encode("utf-8")), 4000)
 
     def test_a_send_wakes_a_waiting_claude_at_once(self):
         base = make_base(self.base_dir, writer="claude", session=None)

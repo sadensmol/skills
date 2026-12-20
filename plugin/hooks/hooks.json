@@ -17,6 +17,15 @@
             "command": "${CLAUDE_PLUGIN_ROOT}/hooks/skill-activation.sh"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-budget.py\" --prompt",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "Stop": [
@@ -70,6 +79,16 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard-approval.py\""
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-budget.py\" --pretooluse",
+            "timeout": 5
           }
         ]
       }

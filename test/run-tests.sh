@@ -92,11 +92,13 @@ assert_has /tmp/plugins.txt "$NS@$NS" "plugin $NS@$NS is installed"
 # hook JSON of a session sitting in this repository.
 hook_in() { printf '{"cwd":"%s"}' "$REPO"; }
 hook_in | CLAUDE_PLUGIN_ROOT="$REPO/plugin" "$REPO/plugin/hooks/skill-activation.sh" > /tmp/hook.txt 2>&1
-assert_has /tmp/hook.txt "name: $NS-router" "UserPromptSubmit hook injects the router"
-# Only the repository that ships the runtime contract injects it; a workspace
+# The hook no longer pastes the router (Claude Code keeps only a 2 KB preview of a large hook
+# output): it tells the model to load the router skill, or reminds it once it is loaded.
+assert_has /tmp/hook.txt "\`$NS-router\`" "UserPromptSubmit hook directs the model to the router"
+# Only the repository that ships the runtime contract names it; a workspace
 # repository layering on a base deliberately leaves that to the base's hook.
 [ -f "$REPO/harness/claude-code.md" ] \
-  && assert_has /tmp/hook.txt "Runtime: Claude Code" "hook also injects harness/claude-code.md"
+  && assert_has /tmp/hook.txt "harness/claude-code.md" "hook also names harness/claude-code.md"
 
 # ----------------------------------------------------- B. OpenCode wiring ----
 group "OpenCode"
@@ -296,8 +298,8 @@ assert_has "$ROUTER_REPO" "$MARK" "edit through ~/.agents/skills lands in the re
 oc_skills "$MARK"
 jq -r --arg n "$NS-router" '.data[] | select(.name==$n) | .content' /tmp/oc-skills.json > /tmp/oc-router.txt
 assert_has /tmp/oc-router.txt "$MARK" "opencode reads the edited file live (no re-install)"
-hook_in | CLAUDE_PLUGIN_ROOT="$REPO/plugin" "$REPO/plugin/hooks/skill-activation.sh" > /tmp/hook2.txt 2>&1
-assert_has /tmp/hook2.txt "$MARK" "the Claude Code hook injects the edited file live"
+# Claude Code reads the edited router through the ~/.claude/skills link checked above: the hook
+# only names the skill, so it carries no copy that could go stale.
 sed -i "/$MARK/d" "$ROUTER_REPO"
 
 if [ -n "$INSTR_FILE" ]; then

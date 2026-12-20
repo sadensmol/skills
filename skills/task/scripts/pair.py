@@ -77,7 +77,7 @@ REVIEWER_AGENT = "review"
 REVIEWER_TITLE = "pair reviewer"
 # the rule that keeps an OpenCode reviewer read-only: every file edit tool asks for `edit`
 REVIEWER_EDIT_DENY = {"action": "edit", "resource": "*", "effect": "deny"}
-# the models of each task stage (SKILL.md, Stages). A running session cannot switch its
+# the models of each task stage (references/stages.md, Stage models and harnesses). A running session cannot switch its
 # model, so `stage` restarts the writer and the reviewer with these.
 STAGES = ("plan", "impl")
 MODELS = {
@@ -200,7 +200,7 @@ BUS_FILE = "bus.jsonl"
 BUS_STATE = "bus-state.json"
 KIND_RE = re.compile(r"([A-Z]+):")
 # kinds that ask nothing of the peer; any other writer message waits for a reviewer reply
-NO_REPLY_KINDS = ("FYI:", "LANDED:", "ANSWER:", "AGREE:")
+NO_REPLY_KINDS = ("FYI:", "LANDED:", "ANSWER:", "AGREE:", "BUDGET:")
 LEGACY_LABEL_RE = re.compile(r"^Chat from (writer|reviewer)( \[t\d+\])?( \(user request\))?: ")
 # a reviewer that ends its turn and stays idle this long has not replied
 IDLE_GRACE_SECONDS = float(os.environ.get("PAIR_IDLE_GRACE_SECONDS", "3"))
@@ -838,15 +838,31 @@ def idle_text(base: Path, pending: dict) -> str:
             f"Run python3 {PAIR_PY} restart-reviewer --base {base} (pair.md, Reviewer health).")
 
 
-def read_body(args: argparse.Namespace) -> str:
+def read_body(args: argparse.Namespace, spill_base: Path | None = None) -> str:
     raw = sys.stdin.read() if args.stdin else Path(args.file).read_text(encoding="utf-8")
     body = raw.strip()
     if not body:
         raise PairError("empty message")
+    if spill_base is not None and len(body.encode("utf-8")) > MAX_BODY_BYTES:
+        return spill_body(spill_base, body)
     if len(body.encode("utf-8")) > MAX_BODY_BYTES:
         raise PairError(f"message over {MAX_BODY_BYTES} bytes: write the long part to "
                         ".pair/files/ and send its path")
     return body
+
+
+def spill_body(base: Path, body: str) -> str:
+    """Write an oversize `send` body to .pair/files/ and return a short message with its path.
+
+    The first line keeps the message kind (QUESTION:, DECISION:, ...), cut to fit."""
+    long_file = pair_dir(base) / "files" / f"send-{time.time_ns()}.md"
+    long_file.parent.mkdir(parents=True, exist_ok=True)
+    long_file.write_text(body + "\n", encoding="utf-8")
+    tail = f" (long message, read it in {long_file})"
+    head = body.splitlines()[0]
+    room = MAX_BODY_BYTES - len(tail.encode("utf-8"))
+    head = head.encode("utf-8")[:room].decode("utf-8", "ignore").rstrip()
+    return head + tail
 
 
 def cmd_send(args: argparse.Namespace) -> int:
@@ -856,7 +872,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     sender = other(to)
     if args.user_request and sender != "reviewer":
         raise PairError("--user-request is only for a message from the reviewer to the writer")
-    body = read_body(args)
+    body = read_body(args, spill_base=base)
     if sender == "writer" and uses_threads(cfg, sender) and body.startswith(THREAD_ONLY_KINDS):
         # one main channel serialises every decision behind the main reviewer's turn
         raise PairError("with an OpenCode reviewer a decision runs in a liaison thread, never "
@@ -2149,7 +2165,7 @@ def record_provider(rec: dict, wanted: str | None) -> str:
 
 
 def profile(stage: str, role: str, provider: str = DEFAULT_PROVIDER) -> dict:
-    """What an OpenCode session of a task role starts on (SKILL.md, Stages).
+    """What an OpenCode session of a task role starts on (references/stages.md, Stage models and harnesses).
 
     `{agent, model: {providerID, id, variant}, overlay}`: `model` is the body of
     `session.create` and `session.switchModel`; `overlay` is the config the role needs
@@ -2230,6 +2246,22 @@ def opencode_model(provider: str, stage: str, role: str) -> dict:
     if not isinstance(spec, str):
         raise PairError(f"the {provider} provider models name no model for the {agent} agent")
     return split_model(spec)
+
+
+def role_model(base: Path, role: str, harness: str) -> str:
+    """The model id a task role runs now; `single` is the session of a task with no pair."""
+    if harness not in KINDS:
+        raise PairError(f"unknown harness {harness}: use {', '.join(KINDS)}")
+    pair = role in ROLES and (pair_dir(base) / "config.json").is_file()
+    rec = load_record(base, not pair)
+    stage = record_stage(rec)
+    if harness == "claude":
+        return (CLAUDE_REVIEWER_MODEL if pair and role == "reviewer"
+                else MODELS[stage]["claude"])["model"]
+    if harness == "antigravity":
+        return MODELS[stage]["antigravity"]["model"]
+    provider = rec.get("opencode_provider") or DEFAULT_PROVIDER
+    return opencode_model(provider, stage, "reviewer" if role == "reviewer" else "writer")["model"]
 
 
 @functools.cache

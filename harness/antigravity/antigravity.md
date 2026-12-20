@@ -27,6 +27,8 @@ belongs in this file, never in that shared one.
 The router and this file reach you through a `PreInvocation` hook at the start of every user
 turn (`hook.py pre-invocation`, registered by `harness/antigravity/install.sh`). The same hook
 runs the commit secret scan and, in a pair pane (`PAIR_BASE`, `PAIR_ROLE`), the pair hooks.
+Before every tool it runs the task budget check: a `TASK BUDGET STOP` deny means show the user
+its choices and end the turn.
 
 ## load-skill
 

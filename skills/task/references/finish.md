@@ -159,8 +159,8 @@ side" are not passes. **[hook]** the exact commands per repo and language.
   then the page asks again. The suites can run while the question
   waits. The delta has no persisted or contract change (no table, column, migration or
   API field) → do not ask; start the review at once. This check never approves a
-  migration: §4a and §4b still ask for each one (`SKILL.md` → *DB and data migrations*).
-- **Local code-review gate** (SKILL.md → *Pre-PR diff gate*): runs here, before §4b.
+  migration: §4a and §4b still ask for each one (`references/migrations.md`).
+- **Local code-review gate** (*Pre-PR diff gate — the rule* below): runs here, before §4b.
   Run `sadensmol-code-review` in Local mode over every changed repo's diff, concurrently
   with the suites, using its compact default, `lint owner: gate` and `docs: 'skip'`
   (docs come once, in §6a); do not ask the mode. Fix every P0/P1 at once, with no finding gate:
@@ -189,7 +189,7 @@ the comment through the workspace's tracker skill; the task is the one the branc
    each requirement the diff does **not** deliver. Doc updates are not missing here:
    they come in §6a. **List every DB or data migration on its own line**, also when it is
    in scope. A migration that the task does not ask for is **additional**
-   (`SKILL.md` → *DB and data migrations*).
+   (`references/migrations.md`).
 3. **All in scope, nothing missing** → continue to §4b. Migrations still get their
    explicit approval at §4b.
 4. **Any deviation** → a critical decision (`SKILL.md` → *Autonomy*). Ask it through
@@ -203,6 +203,33 @@ the comment through the workspace's tracker skill; the task is the one the branc
      `review`, then this gate again.
 5. **Code written after this gate** (a review, CI or lint fix) runs the gate again; a new
    deviation needs its own accepted comment.
+
+## Pre-PR diff gate — the rule (MUST FOLLOW, moved from SKILL.md)
+
+Do not stop after a batch of code changes. Finish the work first: every step of
+`PLAN.md` or of the user request, its targeted tests green, then the pre-PR preparation
+of `references/finish.md` (local green gate, local code review and its fixes, task-scope
+check, docs). Then open the gate with `review` (`references/finish.md` → §4b). The gate
+always shows the diff with `review`, docs included; it never opens one `annotate` page per
+changed `.md` file. No commit, push or
+PR before the user approves that exact diff. A re-opened code `review` with a non-empty
+delta shows the whole diff, every file in the file browser, plus a plannotator Guided
+Review of the changes since the last one and a chat notice that explain what changed and why
+(`sadensmol-review` → `references/diff.md` → *Changes since the last review*). An empty delta opens the whole
+current uncommitted worktree diff, without a guide. The first review opens the whole diff
+too. Plan and code reviews keep separate baselines. Before a code `review` opens, discard
+the `go.mod`/`go.sum` changes of every repo that has no other real change
+(`sadensmol-review` → `references/diff.md` → *Drop go mod churn before a code review*). The user can still
+ask for `review` or `changes` at any time.
+
+**The local code review runs in the pre-PR preparation, or on the user's request (MUST
+FOLLOW).** Run `sadensmol-code-review` in Local mode in `references/finish.md` §4, before
+the pre-PR diff gate. The user's rule of 2026-11-11 (*Autonomy*) is the request, and the
+mode is Local: do not ask the mode. Never run it at another time: not after each batch,
+not when tests go green, not on pair agreement. There, **fix every P0 and every P1**; report every P2
+and fix it only when it is critical or trivially easy; say which P2s you fixed and which
+you left. Re-run until no P0/P1 remains. Green tests, a clean plannotator review, or an
+agentic PR review never replace it. Each workspace's `finish` places this gate.
 
 ## 4b. Pre-PR diff gate — the user approves the exact diff (MUST FOLLOW)
 
@@ -224,7 +251,7 @@ message, tell the user in chat:
   asks for it. Ask one `ask-user` per migration in the same stop: approve or drop. An
   unrequested one says "The task does not ask for a migration." Approval of the diff never
   approves a migration; commit only after each migration has its explicit approval
-  (`SKILL.md` → *DB and data migrations*).
+  (`references/migrations.md`).
 
 Approved = the gate returns JSON `decision: "approved"`, or the user says so in chat
 ("approved", "lgtm", "ship"); "go", "go ahead" or an answer to an open question is not

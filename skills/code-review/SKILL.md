@@ -33,21 +33,9 @@ the workflow, mapped from verdict and severity (`references/security.md`).
 
 ## How the reviewers are dispatched
 
-Compact dispatch follows `references/compact.md`. The rest of this section describes
-the explicit full fan-out only: one reviewer per area, each in its own context.
-**Fan out** — in parallel where the harness allows — and pass each one the **command** that
-produces the diff, never the diff text. Inlining it sends the whole diff once into your own
-context and once more per reviewer, and overflows on a large branch.
-
-How to fan out is harness-specific, and the mechanics are not restated here:
-
-- Claude Code → `references/dispatch-claude-code.md`
-- OpenCode → `references/dispatch-opencode.md`
-- Antigravity → `references/dispatch-antigravity.md`
-
-Read the one for the harness you are in, which the injected runtime file names. Everything
-else on this page — what each reviewer looks for, what counts as P0, how the report is
-rendered — is the same everywhere.
+Compact dispatch follows `references/compact.md`. An explicit full fan-out (one reviewer per
+area, each in its own context) follows the harness's dispatch reference (*Read on demand*).
+Either way, pass each reviewer the **command** that produces the diff, never the diff text.
 
 ## How the reviewers load skills
 

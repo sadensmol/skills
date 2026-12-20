@@ -90,9 +90,10 @@ the literal output (even if empty), not against what you assume about the projec
 
 **Step 2 — invoke every match, unless already loaded.** Invoke with the harness's skill
 tool (reading the `SKILL.md` does not count, unless the runtime file says that reading it is
-how this harness loads a skill, as in Antigravity); the runtime file injected with this router
-says how, and how to do anything else mechanical. If no runtime file is in context, say
-so rather than guess a tool name. Skill ids are flat (`sadensmol-task`); if one fails to
+how this harness loads a skill, as in Antigravity); the harness runtime file says how, and how
+to do anything else mechanical. The hook injects it with this router, or names its path (Claude
+Code): read that path once per context. If you have no runtime file, say so rather than guess
+a tool name. Skill ids are flat (`sadensmol-task`); if one fails to
 resolve in Claude Code, retry the colon form `<namespace>:<name>`.
 
 **A. Workspace routes.** `cat ~/.agents/sadensmol-router-routes.json 2>/dev/null || cat ~/.claude/sadensmol-router-routes.json 2>/dev/null`

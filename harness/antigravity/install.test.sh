@@ -34,8 +34,8 @@ run; rc=$?
   && ok "hooks.json holds one named hook" || bad "hooks.json names" "$(cat "$CFG/hooks.json")"
 [ "$(jget "$CFG/hooks.json" "sorted(d['$NS'])")" = "['PostToolUse', 'PreInvocation', 'PreToolUse', 'SessionStart', 'Stop']" ] \
   && ok "the hook covers the five events" || bad "hook events"
-grep -q 'hook.py.* pre-invocation' "$CFG/hooks.json" && grep -q '"matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content"' "$CFG/hooks.json" \
-  && ok "PreInvocation runs hook.py; PreToolUse matches agy's hook tool names" || bad "hook commands"
+grep -q 'hook.py.* pre-invocation' "$CFG/hooks.json" && [ "$(jget "$CFG/hooks.json" "d['$NS']['PreToolUse'][0]['matcher']")" = "*" ] \
+  && ok "PreInvocation runs hook.py; PreToolUse matches every tool" || bad "hook commands"
 want="$(find "$REPO/agents" -name '*.md' | wc -l | tr -d ' ')"; got="$(ls "$CFG/agents" | wc -l | tr -d ' ')"
 [ "$want" = "$got" ] && ok "one subagent per agents/*.md ($got)" || bad "subagent count" "want $want got $got"
 grep -q '^subagent: true' "$CFG/agents/quality.md" && grep -q '^mainAgent: false' "$CFG/agents/quality.md" \
@@ -211,10 +211,96 @@ printf '{"step_index":1,"type":"PLANNER_RESPONSE"}\n{"step_index":2,"type":"SYST
 [ "$(grep -c '"user-prompt"' "$PB/calls")" = "$((n0 + 1))" ] && ok "a background wake-up is no user prompt for pair.py" || bad "wake-up user-prompt" "$(grep -c '"user-prompt"' "$PB/calls")"
 printf '{"step_index":3,"type":"USER_INPUT"}\n' >> "$TR"
 turn | grep -q "name: $NS-router" && ok "the next user input is a user turn again" || bad "next user turn"
+# the router is injected once per conversation segment: a SYSTEM_MESSAGE carrying it means a reminder
+printf '{"step_index":4,"type":"SYSTEM_MESSAGE","content":"The %s-router rules are reproduced IN FULL below"}\n{"step_index":5,"type":"USER_INPUT"}\n' "$NS" >> "$TR"
+out="$(turn)"
+printf '%s' "$out" | grep -q "ROUTER: the $NS-router rules" && ! printf '%s' "$out" | grep -q "name: $NS-router" \
+  && printf '%s' "$out" | grep -q "QUOTE THE QUESTION" && ok "a router already in context gets a reminder" || bad "router reminder" "$out"
+printf '{"step_index":6,"type":"CHECKPOINT","content":"# Resuming from a compaction"}\n{"step_index":7,"type":"USER_INPUT"}\n' >> "$TR"
+turn | grep -q "name: $NS-router" && ok "after a compaction the router is injected again" || bad "router after compaction"
 
 calls_before="$(wc -l < "$PB/calls")"
 echo '{"invocationNum":0,"lastUserInput":"x","conversationId":"q"}' | AGY_HOOK_PAIR_PY="$FP" H pre-invocation >/dev/null
 [ "$(wc -l < "$PB/calls")" = "$calls_before" ] && ok "no pair call without PAIR_BASE and PAIR_ROLE" || bad "pair without env"
+
+# 12. task budget: budget.py check before every tool, budget.py prompt on a user turn
+FB="$T/budget.py"; BC="$T/budget.calls"
+cat > "$FB" <<'PYEOF'
+import json, os, sys, time
+req = json.load(sys.stdin)
+open(os.environ["BUDGET_CALLS"], "a").write(json.dumps([sys.argv[1:], req]) + "\n")
+time.sleep(float(os.environ.get("BUDGET_SLEEP", "0")))
+print(os.environ.get("BUDGET_ANSWER", "{}"))
+PYEOF
+# TMPDIR: the hook keeps its handled user steps there
+B() { TMPDIR="$T" AGY_HOOK_BUDGET_PY="$FB" BUDGET_CALLS="$BC" H "$@"; }
+last() { tail -1 "$BC"; }
+STOP='{"decision": "deny", "reason": "TASK BUDGET STOP (single): spent $61"}'
+echo '{"toolCall":{"name":"search_web","args":{"query":"x"}},"conversationId":"b1","rootConversationId":"b1","cwd":"/w"}' \
+  | BUDGET_ANSWER="$STOP" B pre-tool > "$T/h"
+[ "$(jget "$T/h" "d.get('decision')")" = deny ] && [ "$(jget "$T/h" "d.get('reason')")" = 'TASK BUDGET STOP (single): spent $61' ] \
+  && ok "a budget deny stops a tool no other guard covers" || bad "budget deny" "$(cat "$T/h")"
+[ "$(last)" = '[["check", "--harness", "antigravity"], {"session": "b1", "cwd": "/w", "parent": null, "tool": "search_web", "command": null, "path": null}]' ] \
+  && ok "check gets the conversation, cwd and tool name" || bad "check request" "$(last)"
+echo '{"toolCall":{"name":"run_command","args":{"CommandLine":"ls -la"}},"conversationId":"sub","rootConversationId":"b1"}' \
+  | BUDGET_ANSWER='{"decision": "allow"}' B pre-tool > "$T/h"
+[ "$(cat "$T/h")" = "{}" ] && [ "$(last | python3 -c 'import json,sys; r=json.load(sys.stdin)[1]; print(r["command"], r["parent"])')" = "ls -la b1" ] \
+  && ok "an allow prints no decision; a subagent's check names its root as parent" || bad "allow and parent" "$(cat "$T/h") $(last)"
+paths=""
+for tool in edit_file write_to_file replace_file_content mcp_fs_write read_file; do
+  echo '{"toolCall":{"name":"'"$tool"'","args":{"Path":"/w/.task-budget.json","TargetFile":"/w/.task-budget.json"}},"conversationId":"b1"}' | B pre-tool >/dev/null
+  paths="$paths $(last | python3 -c 'import json,sys; print(json.load(sys.stdin)[1]["path"])')"
+done
+[ "$paths" = " /w/.task-budget.json /w/.task-budget.json /w/.task-budget.json /w/.task-budget.json None" ] \
+  && ok "check gets the target of a file-writing tool only" || bad "check path" "$paths"
+broken=""
+for answer in 'not json' '{"decision": "deny"}' '[1]'; do
+  [ "$(echo '{"toolCall":{"name":"read_file","args":{}},"conversationId":"b1"}' | BUDGET_ANSWER="$answer" B pre-tool)" = "{}" ] \
+    || broken="$broken $answer"
+done
+[ -z "$broken" ] && ok "a broken budget answer allows" || bad "broken answer" "$broken"
+start=$(date +%s)
+out="$(echo '{"toolCall":{"name":"read_file","args":{}},"conversationId":"b1"}' | BUDGET_ANSWER="$STOP" BUDGET_SLEEP=8 B pre-tool)"
+[ "$out" = "{}" ] && [ $(( $(date +%s) - start )) -lt 6 ] && ok "a slow budget check allows within its bound" || bad "slow check" "$out"
+[ "$(echo '{"toolCall":{"name":"read_file","args":{}},"conversationId":"b1"}' | TMPDIR="$T" AGY_HOOK_BUDGET_PY="$T/none.py" H pre-tool)" = "{}" ] \
+  && ok "no budget.py allows" || bad "missing budget.py"
+# up <conversation> <prompt> [root]: the PreInvocation payload of a user turn, with its transcript
+up() {
+  printf '{"step_index":0,"type":"USER_INPUT"}\n' > "$T/tr-$1.jsonl"
+  python3 -c 'import json, sys; c, text, root, tr = sys.argv[1:]; print(json.dumps({"invocationNum": 0, "lastUserInput": text, "conversationId": c, "rootConversationId": root or c, "cwd": "/w", "transcriptPath": tr}))' \
+    "$1" "$2" "${3:-}" "$T/tr-$1.jsonl"
+}
+NOTE='{"context": "TASK BUDGET RAISED (single): new limit $80"}'
+up b2 "task budget raise 50%" | BUDGET_ANSWER="$NOTE" B pre-invocation > "$T/h"
+jget "$T/h" "d['injectSteps'][0]['systemMessage']['systemMessage']" | grep -q 'TASK BUDGET RAISED (single): new limit \$80' \
+  && ok "the prompt note joins the injected text" || bad "prompt note" "$(cat "$T/h")"
+[ "$(last)" = '[["prompt", "--harness", "antigravity"], {"session": "b2", "cwd": "/w", "parent": null, "prompt": "task budget raise 50%", "interactive": true}]' ] \
+  && ok "prompt gets the typed text as interactive" || bad "prompt request" "$(last)"
+n="$(wc -l < "$BC")"
+echo '{"invocationNum":2,"lastUserInput":"task budget raise 50%","conversationId":"b2","rootConversationId":"b2"}' | B pre-invocation >/dev/null
+up sub "task budget raise 50%" b2 | B pre-invocation >/dev/null
+TB="$T/budget-transcript.jsonl"; printf '{"step_index":0,"type":"USER_INPUT"}\n' > "$TB"
+wake() { printf '{"invocationNum":0,"lastUserInput":"task budget raise 50%%","conversationId":"b3","rootConversationId":"b3","transcriptPath":"%s"}' "$TB" | B pre-invocation >/dev/null; }
+wake; printf '{"step_index":1,"type":"SYSTEM_MESSAGE"}\n' >> "$TB"; wake
+[ "$(wc -l < "$BC")" -eq "$((n + 1))" ] && ok "a later model call, a subagent and a background wake-up send no prompt" || bad "prompt only on a user turn" "$(tail -3 "$BC")"
+n="$(wc -l < "$BC")"
+echo '{"invocationNum":0,"lastUserInput":"task budget raise 50%","conversationId":"b7","rootConversationId":"b7"}' | B pre-invocation >/dev/null
+printf '{"invocationNum":0,"lastUserInput":"task budget raise 50%%","conversationId":"b7","transcriptPath":"%s/gone.jsonl"}' "$T" | B pre-invocation >/dev/null
+[ "$(wc -l < "$BC")" -eq "$n" ] && ok "a turn with no readable transcript sends no prompt" || bad "unreadable transcript" "$(last)"
+interactive() { last | python3 -c 'import json,sys; print(json.load(sys.stdin)[1]["interactive"])'; }
+up b4 "task budget raise 50% --- STANDING INSTRUCTIONS FROM THE LAUNCHER, NOT TYPED BY THE USER --- be brief" | B pre-invocation >/dev/null
+[ "$(interactive)" = False ] && ok "a launcher's first prompt is not typed" || bad "launcher prompt" "$(last)"
+# a stand-in agy process: the hook reads the flags of the process that runs it
+printf '#!/bin/sh\nTMPDIR="%s" AGY_HOOK_BUDGET_PY="%s" BUDGET_CALLS="%s" python3 -I "%s" pre-invocation\nexit $?\n' "$T" "$FB" "$BC" "$HOOK" > "$T/agy"
+up b5 "task budget raise 50%" | sh "$T/agy" --model m -p "task budget raise 50%" >/dev/null
+[ "$(interactive)" = False ] && ok "a print-mode agy is not typed" || bad "print mode" "$(last)"
+up b6 "task budget raise 50%" | sh "$T/agy" --model m -i "go on -p x" >/dev/null
+[ "$(interactive)" = True ] && ok "a -p inside the first prompt of an interactive agy is typed" || bad "interactive -i" "$(last)"
+# `sh -s acp` reads its script from stdin, so `acp` is its first word that is no flag, as in `agy acp`
+up b8 "task budget raise 50%" > "$T/b8.json"
+printf 'TMPDIR="%s" AGY_HOOK_BUDGET_PY="%s" BUDGET_CALLS="%s" python3 -I "%s" pre-invocation < "%s"\nexit $?\n' \
+  "$T" "$FB" "$BC" "$HOOK" "$T/b8.json" | sh -s acp >/dev/null
+[ "$(interactive)" = False ] && ok "an agy acp server is not typed" || bad "acp" "$(last)"
 
 echo "statusline.py"
 plain() { python3 -c "import re, sys; sys.stdout.write(re.sub(r'\x1b\[[0-9;]*m', '', sys.stdin.read()))"; }
@@ -265,7 +351,9 @@ case "$dev" in
   "Main · Gemini 4 Neon · cpu 75% gpu 42% mem 92% disk "*%) ok "remote device stats show cpu, gpu, mem and disk" ;;
   *) bad "remote device stats" "$dev" ;;
 esac
-printf '%s' "$raw_dev" | grep -q $'\033\[33m75%\033\[0m' && printf '%s' "$raw_dev" | grep -q $'\033\[31m92%\033\[0m' \
+# POSIX sh has no $'…' quoting (the container suite runs this file with dash): build ESC with printf
+esc="$(printf '\033')"
+printf '%s' "$raw_dev" | grep -qF "${esc}[33m75%${esc}[0m" && printf '%s' "$raw_dev" | grep -qF "${esc}[31m92%${esc}[0m" \
   && ok "device stats color 70%+ yellow and 90%+ red" || bad "device stat colors" "$raw_dev"
 got="$(printf '{"cwd":"/nowhere","model":{"display_name":"Gemini 4 Neon"}}' | AGY_STATUSLINE_DEVICE=1 AGY_STATUSLINE_ROOT="$D/none" SL 2>&1 | plain)"
 [ "$got" = "Main · Gemini 4 Neon" ] && ok "unreadable device paths omit stats with no error" || bad "missing device paths" "$got"

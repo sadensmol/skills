@@ -69,3 +69,26 @@ whole independent batch. It runs the wait commands and reports once; no model po
 turns or extra parent watcher. Start a diagnostic runner only for a failure that needs
 judgment. Its final report includes job ids, head SHA, failures and log paths. No
 background subagents either: use one bounded foreground batch instead.
+
+## Test scope — targeted while working, full suite in CI at `finish` (MUST FOLLOW)
+
+This overrides any workspace skill wording that asks for the whole suite earlier.
+
+- **Local tests run in parallel, like CI:** the project's own package and subtest
+  parallelism (its CI values, at least 4 workers; never one). Several test commands may
+  run at the same time across repos, worktrees and sessions. Every local test goes
+  through `run-check.py` (`references/checks.md`) for its receipt and log, including
+  unit tests, implementation checks and retries.
+- While the functionality is in progress (coding, iterating, fixing a finding, reworking
+  after `review`), run **only** the tests that cover the code you change — the test file,
+  package, suite or `-run`/`--name` filter, plus direct callers. A full-repo run here is
+  waste; do not ask the operator to stage shared infra for it.
+- The full suite runs only after the user says `task finish`, in each PR's CI (every
+  changed repo: unit, integration, frontend, e2e — whatever the workspace skill lists). Locally
+  `finish` runs build, lint and the changed packages' suites (`references/finish.md` §4).
+- `review` needs only the targeted tests for the changed behaviour to be green.
+- "Never commit red" is enforced at `finish`. In-progress code may leave untouched parts
+  unverified; it may not have its own tests failing.
+- No targeted run possible → run the narrowest scope that covers it and say which.
+- Every run, targeted or full, uses a logged command and one completion path
+  (`references/checks.md`). Start a reasoning branch only for diagnosis or a fix.
