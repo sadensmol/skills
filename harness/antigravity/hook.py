@@ -11,7 +11,9 @@
 What they do, the same jobs the Claude Code plugin and the pair settings do there:
 
 - router: at the start of each user turn (invocationNum 0), inject the full router, this
-  harness's runtime file and the quote rule (the plugin's skill-activation.sh);
+  harness's runtime file and the quote rule, once per conversation segment (until the next
+  CHECKPOINT compaction); a later turn gets a one-line reminder and the quote rule (the
+  plugin's skill-activation.sh does the same through a router skill load);
 - secret scan: deny a `git commit` with a staged finding (secret-scan.py --pretooluse);
 - secret output: deny a command that prints secret-bearing config (secret-output-guard.py);
 - session file: when the launcher set AGY_SESSION_FILE, keep the main conversation id in
@@ -115,6 +117,42 @@ def router_text(prompt: str) -> str:
     parts.append("\n</SKILL_ACTIVATION_REQUIRED>\n")
     parts.append(QUOTE_RULE)
     return "\n".join(parts)
+
+
+ROUTER_MARK = "-router rules are reproduced IN FULL"
+
+
+def router_in_context(p: dict) -> bool:
+    """The full router is in the conversation since its last compaction.
+
+    agy keeps the injected router as a SYSTEM_MESSAGE step of the transcript and marks a
+    compaction with a CHECKPOINT step. So the router (and the runtime file injected with it)
+    is still in context when a SYSTEM_MESSAGE carrying it follows the last CHECKPOINT. Then a
+    turn needs only a reminder: a full copy on every turn cost ~27 KB each time. No transcript,
+    or an unreadable one, counts as not in context, so a failure never hides the rules."""
+    mark = namespace() + ROUTER_MARK
+    seen = False
+    try:
+        with open(p.get("transcriptPath") or "", encoding="utf-8") as fh:
+            for line in fh:
+                if '"CHECKPOINT"' in line and json.loads(line).get("type") == "CHECKPOINT":
+                    seen = False
+                elif mark in line and '"SYSTEM_MESSAGE"' in line:
+                    seen = json.loads(line).get("type") == "SYSTEM_MESSAGE" or seen
+    except (OSError, ValueError):
+        return False
+    return seen
+
+
+def router_reminder() -> str:
+    ns = namespace()
+    return (
+        f"ROUTER: the {ns}-router rules and this harness's runtime file were injected in full earlier "
+        "in this conversation, after its last compaction. Before you act on this prompt, apply the "
+        "router's ALWAYS-ON rules (worktree confinement, scratch dir, companion page, browser gate, "
+        "Docker credentials, planning model) and its Re-route on drift rules: load every skill they "
+        "name that is not loaded yet.\n" + QUOTE_RULE
+    )
 
 
 # ------------------------------------------------------------------ state ----
@@ -309,7 +347,7 @@ def on_pre_invocation(p: dict) -> dict:
     texts, cwd = [], p.get("cwd")
     if p.get("invocationNum", 0) == 0 and is_main(p) and new_user_turn(p):
         prompt = p.get("lastUserInput") or ""
-        texts.append(router_text(prompt))
+        texts.append(router_reminder() if not FRESH.match(prompt) and router_in_context(p) else router_text(prompt))
         payload = claude_payload(p, "UserPromptSubmit", prompt=prompt)
         if pair_env():
             texts.append(context_of(pair("user-prompt", payload, cwd)[1]))

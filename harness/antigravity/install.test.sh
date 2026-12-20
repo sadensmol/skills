@@ -211,6 +211,13 @@ printf '{"step_index":1,"type":"PLANNER_RESPONSE"}\n{"step_index":2,"type":"SYST
 [ "$(grep -c '"user-prompt"' "$PB/calls")" = "$((n0 + 1))" ] && ok "a background wake-up is no user prompt for pair.py" || bad "wake-up user-prompt" "$(grep -c '"user-prompt"' "$PB/calls")"
 printf '{"step_index":3,"type":"USER_INPUT"}\n' >> "$TR"
 turn | grep -q "name: $NS-router" && ok "the next user input is a user turn again" || bad "next user turn"
+# the router is injected once per conversation segment: a SYSTEM_MESSAGE carrying it means a reminder
+printf '{"step_index":4,"type":"SYSTEM_MESSAGE","content":"The %s-router rules are reproduced IN FULL below"}\n{"step_index":5,"type":"USER_INPUT"}\n' "$NS" >> "$TR"
+out="$(turn)"
+printf '%s' "$out" | grep -q "ROUTER: the $NS-router rules" && ! printf '%s' "$out" | grep -q "name: $NS-router" \
+  && printf '%s' "$out" | grep -q "QUOTE THE QUESTION" && ok "a router already in context gets a reminder" || bad "router reminder" "$out"
+printf '{"step_index":6,"type":"CHECKPOINT","content":"# Resuming from a compaction"}\n{"step_index":7,"type":"USER_INPUT"}\n' >> "$TR"
+turn | grep -q "name: $NS-router" && ok "after a compaction the router is injected again" || bad "router after compaction"
 
 calls_before="$(wc -l < "$PB/calls")"
 echo '{"invocationNum":0,"lastUserInput":"x","conversationId":"q"}' | AGY_HOOK_PAIR_PY="$FP" H pre-invocation >/dev/null
@@ -265,7 +272,9 @@ case "$dev" in
   "Main · Gemini 4 Neon · cpu 75% gpu 42% mem 92% disk "*%) ok "remote device stats show cpu, gpu, mem and disk" ;;
   *) bad "remote device stats" "$dev" ;;
 esac
-printf '%s' "$raw_dev" | grep -q $'\033\[33m75%\033\[0m' && printf '%s' "$raw_dev" | grep -q $'\033\[31m92%\033\[0m' \
+# POSIX sh has no $'…' quoting (the container suite runs this file with dash): build ESC with printf
+esc="$(printf '\033')"
+printf '%s' "$raw_dev" | grep -qF "${esc}[33m75%${esc}[0m" && printf '%s' "$raw_dev" | grep -qF "${esc}[31m92%${esc}[0m" \
   && ok "device stats color 70%+ yellow and 90%+ red" || bad "device stat colors" "$raw_dev"
 got="$(printf '{"cwd":"/nowhere","model":{"display_name":"Gemini 4 Neon"}}' | AGY_STATUSLINE_DEVICE=1 AGY_STATUSLINE_ROOT="$D/none" SL 2>&1 | plain)"
 [ "$got" = "Main · Gemini 4 Neon" ] && ok "unreadable device paths omit stats with no error" || bad "missing device paths" "$got"
