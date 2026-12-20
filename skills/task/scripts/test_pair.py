@@ -1974,7 +1974,10 @@ class OpencodeRunTests(PairTestCase):
         self.assert_kept_on_the_pane(r, "not a visible primary agent")
 
     def test_a_missing_opencode_binary_starts_no_turn(self):
-        self.env["PATH"] = "/usr/bin:/bin"
+        bin_dir = self.root / "no-opencode-bin"
+        bin_dir.mkdir()
+        (bin_dir / "python3").symlink_to(sys.executable)
+        self.env["PATH"] = str(bin_dir)
         r = self.run_opencode("--prompt", "task plan")
         self.assert_kept_on_the_pane(r, "opencode is not on PATH")
 

@@ -208,6 +208,8 @@ func (g *Gate) AcceptProofMigration(ctx context.Context, d AcceptProofMigrationD
 		return domain.ProofMigrationGeneration{}, fmt.Errorf("%w: candidate changed during proof: %w", gate.ErrRefused, err)
 	}
 	if proofErr == nil {
+		if err := g.d.Checker.RequireMigrationHead(ctx, gate.RunData{Checkout: current.checkout, SHA: proposal.SHA, RunBase: current.run.WorktreeBase,
+			Overrides: current.repo.ProfileOverrides, Red: proof, Migration: &proposal}); err != nil { return domain.ProofMigrationGeneration{}, err }
 		next.Stage, next.ProposalHash, next.Audits, next.Proof = "accepted", proposalHash, audits, proof
 		next.Gate, next.Review, next.Outcome = domain.Verdict{}, domain.NativeAudit{}, ""
 	} else if generation.Stage != "reserved" {
@@ -267,6 +269,8 @@ func (g *Gate) ReviewProofMigration(ctx context.Context, d ReviewProofMigrationD
 	generation.Reports = maps.Clone(generation.Reports)
 	generation.Reports[name] = fmt.Sprintf("%x", sha256.Sum256(archive))
 	generation.Stage, generation.Review, generation.Outcome = "reviewed", review, d.Verdict
+	if err := g.d.Checker.RequireMigrationHead(ctx, gate.RunData{Checkout: t.checkout, SHA: generation.Gate.SHA, RunBase: t.run.WorktreeBase,
+		Overrides: t.repo.ProfileOverrides, Red: generation.Proof, Migration: &proposal}); err != nil { return domain.ProofMigrationGeneration{}, err }
 	return g.d.Migrations.Append(ctx, repository.AppendProofMigrationData{Run: t.run, Repo: d.Repo, Expected: generation.Revision, Next: generation, Now: g.d.Now()})
 }
 

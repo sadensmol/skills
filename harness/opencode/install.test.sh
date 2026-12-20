@@ -144,7 +144,7 @@ case "$out" in *"missing $fake/harness/opencode/opencode.md"*) ok "missing runti
 h="$(new_home)"
 mkdir -p "$h/.agents/skills/someone-else/router" && echo router > "$h/.agents/skills/someone-else/router/SKILL.md"
 cp "$RUNTIME" "$fake/harness/opencode/opencode.md"
-HOME="$h" "$fake/harness/opencode/install.sh" >/dev/null 2>&1
+HOME="$h" PATH="$FAKE_BIN:$PATH" OPENCODE_CONFIG_DIR="$h/.config/opencode" "$fake/harness/opencode/install.sh" >/dev/null 2>&1
 eq "$(jq -r '.instructions[0]' "$h/.config/opencode/opencode.json")" \
    "$h/.agents/skills/someone-else/router/SKILL.md" "namespace is read from marketplace.json"
 
@@ -244,9 +244,14 @@ run "$h" >/dev/null 2>&1
 [ -f "$cli" ] && bad "rejected config: a new cli.json is removed" "cli.json left behind" || ok "rejected config: a new cli.json is removed"
 
 h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"; echo '{"lsp": true}' > "$cfg"
-NOOC="$(mktemp -d)"; ln -s "$(command -v jq)" "$NOOC/jq"
-out="$(HOME="$h" PATH="$NOOC:/usr/bin:/bin" "$INSTALL" 2>&1)"; rc=$?
+NOOC="$(mktemp -d)"
+for tool in jq dirname mkdir cat cp mv rm basename mktemp; do
+  ln -s "$(command -v "$tool")" "$NOOC/$tool"
+done
+out="$(HOME="$h" PATH="$NOOC" "$INSTALL" 2>&1)"; rc=$?
 eq "$rc" "0" "no opencode binary: installs, skipping the checks"
+case "$out" in *"opencode is not installed"*) ok "no opencode binary: absence is real" ;;
+              *) bad "no opencode binary: absence is real" "$out" ;; esac
 
 # --- 10d. the real OpenCode 2 reads the written config (skipped when absent) ---
 REAL_OC="$(PATH="$(printf %s "$PATH" | tr ':' '\n' | grep -vxF "$FAKE_BIN" | paste -sd: -)" command -v opencode || true)"
