@@ -21,7 +21,9 @@ What they do, the same jobs the Claude Code plugin and the pair settings do ther
 - pair mode: when PAIR_BASE and PAIR_ROLE are set, run `pair.py user-prompt | guard |
   edit-guard | session-start` with the Claude Code payload they read, and turn their
   answer into the `agy` one;
-- autopilot: run the plugin's autopilot-inbox-guard.py and autopilot-skill-sync.sh.
+- autopilot: run the plugin's autopilot-inbox-guard.py and autopilot-skill-sync.sh;
+- task budget: ask `budget.py check` before every tool (its deny stops a role over its
+  budget) and hand the user's typed turn to `budget.py prompt` (a raise, a cause command).
 
 The contract differs from Claude Code: `agy` sends camelCase JSON on stdin, runs the
 handler in the folder of `hooks.json` (the session folder is the payload's `cwd`), names
@@ -48,6 +50,18 @@ RUNTIME = HERE / "antigravity.md"
 # AGY_HOOK_PAIR_PY points the tests at a stand-in
 PAIR_PY = Path(os.environ.get("AGY_HOOK_PAIR_PY") or REPO / "skills" / "task" / "scripts" / "pair.py")
 PLUGIN_HOOKS = REPO / "plugin" / "hooks"
+# AGY_HOOK_BUDGET_PY points the tests at a stand-in
+BUDGET_PY = Path(os.environ.get("AGY_HOOK_BUDGET_PY")
+                 or REPO / "skills" / "task" / "scripts" / "budget.py")
+# a broken budget check must never block the session: no answer within this, then allow
+BUDGET_TIMEOUT = 3
+# a tool whose name holds one of these writes a file, as do the FILE_TOOLS
+WRITE_WORDS = ("write", "edit")
+# agy's print-mode flags and first-prompt flags (agy --help)
+PRINT_FLAGS = ("-p", "--print", "--prompt", "-print", "-prompt")
+FIRST_PROMPT_FLAGS = ("-i", "--prompt-interactive", "-prompt-interactive")
+# the subcommand that runs agy as an Agent Client Protocol stdio server for another program
+ACP = "acp"
 FRESH = re.compile(r"^[A-Za-z ]+: your context was cleared on purpose")
 COMMIT = re.compile(r"\bgit(\s+-[Cc]\s+\S+)*\s+commit\b")
 # the hook payload names (checked on agy 1.5.32), and the names the model sees, in case they reach a hook
@@ -58,6 +72,9 @@ QUOTE_RULE = (
     'of the user message it answers: > <their words, verbatim; shorten a long one with "…">.'
 )
 TIMEOUT = 20
+# a copy of AGY_BRIEF_SEP in skills/task/scripts/pair.py: its agy launcher puts the standing
+# instructions after this line of the first prompt
+AGY_BRIEF_SEP = "--- STANDING INSTRUCTIONS FROM THE LAUNCHER, NOT TYPED BY THE USER ---"
 
 
 def namespace() -> str:
@@ -318,6 +335,68 @@ def pair(cmd: str, payload: dict, cwd: str | None) -> tuple[int, str, str]:
     return run_hook([sys.executable, "-I", str(PAIR_PY), cmd, "--base", base, "--role", role], payload, cwd)
 
 
+def budget(mode: str, p: dict, **extra) -> dict:
+    """The answer of `budget.py <mode>` for this conversation, or {} when the script is
+    missing, slow or broken."""
+    if not BUDGET_PY.is_file():
+        return {}
+    request = {"session": p.get("conversationId"), "cwd": p.get("cwd"),
+               "parent": None if is_main(p) else p.get("rootConversationId"), **extra}
+    try:
+        r = subprocess.run([sys.executable, str(BUDGET_PY), mode, "--harness", "antigravity"],
+                           input=json.dumps(request), capture_output=True, text=True,
+                           timeout=BUDGET_TIMEOUT, check=False)
+        answer = json.loads(r.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    return answer if isinstance(answer, dict) else {}
+
+
+def budget_check(p: dict) -> str:
+    """The stop reason of `budget.py check` for this tool call, or ''."""
+    call = p.get("toolCall") or {}
+    name, args = str(call.get("name") or ""), call.get("args") or {}
+    command = args.get("CommandLine")
+    writes = name in FILE_TOOLS or any(word in name.lower() for word in WRITE_WORDS)
+    path = (args.get("Path") or args.get("TargetFile") or args.get("path")
+            or args.get("file_path")) if writes else None
+    answer = budget("check", p, tool=name, command=command if isinstance(command, str) else None,
+                    path=path if isinstance(path, str) else None)
+    reason = answer.get("reason")
+    return reason if answer.get("decision") == "deny" and isinstance(reason, str) else ""
+
+
+def headless() -> bool:
+    """agy runs in print mode or as the `agy acp` stdio server. Its hook payload is the same
+    in every mode; only the agy process that runs this hook tells, by a print flag before its
+    first-prompt flag or `acp` as its first word that is no flag. `ps` loses the quoting of
+    an argument, and the `-i "<text>"` of pair.py's launch line comes last, so the scan stops
+    there."""
+    try:
+        args = subprocess.run(["ps", "-o", "args=", "-p", str(os.getppid())], capture_output=True,
+                              text=True, timeout=BUDGET_TIMEOUT, check=False).stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if next((arg for arg in args[1:] if not arg.startswith("-")), None) == ACP:
+        return True
+    for arg in args[1:]:
+        flag = arg.split("=", 1)[0]
+        if arg == "--" or flag in FIRST_PROMPT_FLAGS:
+            return False
+        if flag in PRINT_FLAGS:
+            return True
+    return False
+
+
+def budget_prompt(p: dict, prompt: str) -> str:
+    """The note of `budget.py prompt` for a user turn. A turn agy did not take from the user
+    counts as not typed: a print-mode or `agy acp` run, or a launcher's first prompt with its
+    standing instructions."""
+    typed = AGY_BRIEF_SEP not in prompt and not headless()
+    context = budget("prompt", p, prompt=prompt, interactive=typed).get("context")
+    return context if isinstance(context, str) else ""
+
+
 def inbox_guard(payload: dict, cwd: str | None) -> tuple[int, str, str]:
     script = PLUGIN_HOOKS / "autopilot-inbox-guard.py"
     if not script.is_file() or not os.environ.get("AGTERM_SESSION_ID"):
@@ -352,11 +431,17 @@ def on_pre_invocation(p: dict) -> dict:
         if pair_env():
             texts.append(context_of(pair("user-prompt", payload, cwd)[1]))
         texts.append(context_of(inbox_guard(payload, cwd)[1]))
+        # an unreadable transcript cannot tell a new input from an old one, so no raise
+        if last_user_step(p) is not None:
+            texts.append(budget_prompt(p, prompt))
     texts.append(take_notes(p))
     return inject(*texts)
 
 
 def on_pre_tool(p: dict) -> dict:
+    reason = budget_check(p)
+    if reason:
+        return {"decision": "deny", "reason": reason}
     call = p.get("toolCall") or {}
     name, cwd = call.get("name"), p.get("cwd")
     if name == "run_command":

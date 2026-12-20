@@ -220,10 +220,12 @@ class StubOpencode:
                     self._reply(200, {"data": stub.inbox.get(session, [])})
                     return
                 if self.path.startswith("/api/session?"):
-                    # session.list: the root sessions of one directory, newest first
+                    # session.list: the sessions of one directory (of all without one),
+                    # newest first
                     query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
                     found = [info for info in stub.sessions.values()
-                             if (info.get("location") or {}).get("directory") == query["directory"]
+                             if query.get("directory") in (
+                                 None, (info.get("location") or {}).get("directory"))
                              and not (query.get("parentID") == "null" and info.get("parentID"))
                              and not (query.get("archived") == "false"
                                       and (info.get("archived")

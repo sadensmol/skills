@@ -200,7 +200,7 @@ BUS_FILE = "bus.jsonl"
 BUS_STATE = "bus-state.json"
 KIND_RE = re.compile(r"([A-Z]+):")
 # kinds that ask nothing of the peer; any other writer message waits for a reviewer reply
-NO_REPLY_KINDS = ("FYI:", "LANDED:", "ANSWER:", "AGREE:")
+NO_REPLY_KINDS = ("FYI:", "LANDED:", "ANSWER:", "AGREE:", "BUDGET:")
 LEGACY_LABEL_RE = re.compile(r"^Chat from (writer|reviewer)( \[t\d+\])?( \(user request\))?: ")
 # a reviewer that ends its turn and stays idle this long has not replied
 IDLE_GRACE_SECONDS = float(os.environ.get("PAIR_IDLE_GRACE_SECONDS", "3"))
@@ -2246,6 +2246,22 @@ def opencode_model(provider: str, stage: str, role: str) -> dict:
     if not isinstance(spec, str):
         raise PairError(f"the {provider} provider models name no model for the {agent} agent")
     return split_model(spec)
+
+
+def role_model(base: Path, role: str, harness: str) -> str:
+    """The model id a task role runs now; `single` is the session of a task with no pair."""
+    if harness not in KINDS:
+        raise PairError(f"unknown harness {harness}: use {', '.join(KINDS)}")
+    pair = role in ROLES and (pair_dir(base) / "config.json").is_file()
+    rec = load_record(base, not pair)
+    stage = record_stage(rec)
+    if harness == "claude":
+        return (CLAUDE_REVIEWER_MODEL if pair and role == "reviewer"
+                else MODELS[stage]["claude"])["model"]
+    if harness == "antigravity":
+        return MODELS[stage]["antigravity"]["model"]
+    provider = rec.get("opencode_provider") or DEFAULT_PROVIDER
+    return opencode_model(provider, stage, "reviewer" if role == "reviewer" else "writer")["model"]
 
 
 @functools.cache
