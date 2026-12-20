@@ -838,15 +838,31 @@ def idle_text(base: Path, pending: dict) -> str:
             f"Run python3 {PAIR_PY} restart-reviewer --base {base} (pair.md, Reviewer health).")
 
 
-def read_body(args: argparse.Namespace) -> str:
+def read_body(args: argparse.Namespace, spill_base: Path | None = None) -> str:
     raw = sys.stdin.read() if args.stdin else Path(args.file).read_text(encoding="utf-8")
     body = raw.strip()
     if not body:
         raise PairError("empty message")
+    if spill_base is not None and len(body.encode("utf-8")) > MAX_BODY_BYTES:
+        return spill_body(spill_base, body)
     if len(body.encode("utf-8")) > MAX_BODY_BYTES:
         raise PairError(f"message over {MAX_BODY_BYTES} bytes: write the long part to "
                         ".pair/files/ and send its path")
     return body
+
+
+def spill_body(base: Path, body: str) -> str:
+    """Write an oversize `send` body to .pair/files/ and return a short message with its path.
+
+    The first line keeps the message kind (QUESTION:, DECISION:, ...), cut to fit."""
+    long_file = pair_dir(base) / "files" / f"send-{time.time_ns()}.md"
+    long_file.parent.mkdir(parents=True, exist_ok=True)
+    long_file.write_text(body + "\n", encoding="utf-8")
+    tail = f" (long message, read it in {long_file})"
+    head = body.splitlines()[0]
+    room = MAX_BODY_BYTES - len(tail.encode("utf-8"))
+    head = head.encode("utf-8")[:room].decode("utf-8", "ignore").rstrip()
+    return head + tail
 
 
 def cmd_send(args: argparse.Namespace) -> int:
@@ -856,7 +872,7 @@ def cmd_send(args: argparse.Namespace) -> int:
     sender = other(to)
     if args.user_request and sender != "reviewer":
         raise PairError("--user-request is only for a message from the reviewer to the writer")
-    body = read_body(args)
+    body = read_body(args, spill_base=base)
     if sender == "writer" and uses_threads(cfg, sender) and body.startswith(THREAD_ONLY_KINDS):
         # one main channel serialises every decision behind the main reviewer's turn
         raise PairError("with an OpenCode reviewer a decision runs in a liaison thread, never "

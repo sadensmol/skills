@@ -169,7 +169,9 @@ test command or wait loop needs a shell process, not a new model context. Use
 
 **Wait without blocking (MUST FOLLOW).** Wait for CI, a deploy or a test run through the
 harness's background run and its completion notice. Never `sleep N; tail <log>` in the
-foreground: it blocks the session, and a long sleep is killed (exit 137). Every
+foreground: it blocks the session, and a long sleep is killed (exit 137). A wait past 10
+minutes gets one status line in chat (what runs, since when, the next check), then the wait
+goes on. (Retro 2026-12-20: the user asked "are you done?" 8 times during silent waits.) Every
 `agtermctl` call passes `--socket "$AGTERM_SOCKET"` as two words after the subcommand;
 never `${AGTERM_SOCKET:+--socket …}`, which zsh passes as one word. (Retro 2026-12-19:
 119 foreground sleeps, 12 killed; the socket form failed in 7 sessions.)
@@ -289,78 +291,19 @@ an entry needs the user's explicit yes first.
 
 ## Model decisions log (MUST FOLLOW)
 
-The user reads few diffs while a task runs, so every decision the model makes without
-the user is logged, for review later with `reviewd` (`sadensmol-review` → `references/decisions.md`). A model
-decision is one of these: the approach, a new file, type, package, endpoint, table,
-migration or dependency, where code lives, reuse or replacement of existing code, a
-choice between two options, a deviation from `PLAN.md`, or how a vague request was read.
-Mechanical edits, and small changes to one existing file inside an agreed decision, are
-not logged. A decision the user made is not a model decision: it goes to the *User
-decisions log*. The model decisions log is a standalone file in every stage, and needs no
-`PLAN.md`. On PLAN the planner copies it into `PLAN.md` → Appendix → `### Decisions`, next to the
-`U<n>` entries (`references/plan.md`, step 5).
-
-- **The planner** lists its own choices in the appendix's `### Decisions` as `#### D<n>` entries
-  (`references/plan.md`, step 5).
-- **Single mode:** the main session logs each one when it is made — its own, and every
-  `DECISION:` line of a branch report. Only the main session logs, and only through
-  `pair.py`, which numbers the entry `D<n>` and appends it to
-  `<worktree-base>/.task-decisions.md`, in every stage.
-
-  ```bash
-  python3 <sadensmol-task-skill-dir>/scripts/pair.py model-decided --base <worktree-base> \
-    --topic "<topic>" --by main|builder|fixer --stdin <<'MSG'
-  - decided: <the choice, first person: "I decided to …">
-  - done: <what was done according to it: file:symbol, ticket or plan id; else "not done yet: <what waits>">
-  - why: <the reason from the code, the ticket or a convention>
-  - rejected: <the alternative not taken>
-  - where: <file:symbol, or PLAN.md>
-  MSG
-  ```
-
-  It writes `### D<n> — <topic> (<YYYY-MM-DD>, <PLAN|IMPL>, <by>)` and the body.
-
-- **Pair mode:** the pair log `<worktree-base>/.pair/decisions.md` is the log
-  (`pair.md` → *The decision loop*, step 6). The writer logs a decision of this list that
-  it made alone (a clear one, `pair.md` → *Decision weight*) there too, with `pair.py
-  decided`. `pair.py` writes it nowhere else; on PLAN the planner copies it into
-  `PLAN.md`. Do not write it a second time. Its body has `decided:`, `done:` (the state
-  when it is logged) and `where:`.
+Every decision the model makes without the user (the approach; a new file, type, package,
+endpoint, table, migration or dependency; reuse or replacement; a choice between options; a
+deviation from `PLAN.md`; how a vague request was read) is logged, in every stage, for
+`reviewd`. Single mode: the main session logs it through `pair.py model-decided`. Pair mode:
+`pair.py decided`. Read `references/logs.md` → *Model decisions log* first (MUST FOLLOW),
+before the first entry of the session.
 
 ## Q&A log (MUST FOLLOW)
 
-Every question of the task and its answer is logged, in both modes, for `reviewq`
-(`sadensmol-review` → `references/questions.md`): a user question to either agent, and a question an agent asks
-the user (an `ask-user` item or a question in reply text) with the user's answer. A
-command that only runs something (`pair.md` → *Running a command is not a decision*) is
-not a question.
-
-```bash
-python3 <sadensmol-task-skill-dir>/scripts/pair.py qa --base <worktree-base> --topic "<topic>" --stdin <<'MSG'
-- asked by: user → writer | user → reviewer | user | writer → user | reviewer → user | agent → user
-- question: <verbatim>
-- answer: <single mode, or the user's answer to an agent question: verbatim>
-- writer: <pair: the writer's first answer>
-- reviewer: <pair: the reviewer's answer>
-- merged: <pair: the joint answer>
-- result: <pair: agreed | changed after review | disputed | answered alone>
-MSG
-```
-
-- **Single mode:** `asked by`, `question`, `answer`. Log it BEFORE the reply, so the
-  turn ends with the answer itself, never with "I logged this answer".
-- **Pair mode:** the agent that closes the loop with the user logs it, once (`pair.md` →
-  *User requests go through the pair*, step 5): its own first answer, the peer's view and
-  the merged answer, under `writer:` / `reviewer:` / `merged:`. A plain fact gets
-  `answer:` and `result: answered alone`. A question the pair asks the user gets the joint
-  recommendation under `merged:` and the user's words under `answer:`.
-- **Routing (by `pair.py`):** into `<worktree-base>/.task-qa.md`, in every stage, with or
-  without `PLAN.md`. The command numbers the entry `Q<n>` and adds the date and stage.
-
-The logs are standalone files and the source of truth: `.task-qa.md`, `.task-decisions.md`
-(single mode) and `.pair/decisions.md` (pair mode); `pair.py` never writes `PLAN.md`. On PLAN,
-read `references/logs.md` before you write an entry that cites plan items (`[S3]` links) or
-copy log entries into `PLAN.md`.
+Every question of the task and its answer is logged, in both modes, for `reviewq`: a user
+question to either agent, and a question an agent asks the user with the user's answer.
+Single mode: log it through `pair.py qa` BEFORE the reply. Read `references/logs.md` → *Q&A
+log* first (MUST FOLLOW), before the first entry of the session.
 
 ## Quote the question in every answer (MUST FOLLOW)
 
@@ -463,26 +406,9 @@ block, read `references/mermaid.md` and validate every block.
 
 ## Test scope — targeted while working, full suite in CI at `finish` (MUST FOLLOW)
 
-This overrides any workspace skill wording that asks for the whole suite earlier.
-
-- **Local tests run in parallel, like CI:** the project's own package and subtest
-  parallelism (its CI values, at least 4 workers; never one). Several test commands may
-  run at the same time across repos, worktrees and sessions. Every local test goes
-  through `run-check.py` (`references/checks.md`) for its receipt and log, including
-  unit tests, implementation checks and retries.
-- While the functionality is in progress (coding, iterating, fixing a finding, reworking
-  after `review`), run **only** the tests that cover the code you change — the test file,
-  package, suite or `-run`/`--name` filter, plus direct callers. A full-repo run here is
-  waste; do not ask the operator to stage shared infra for it.
-- The full suite runs only after the user says `task finish`, in each PR's CI (every
-  changed repo: unit, integration, frontend, e2e — whatever the workspace skill lists). Locally
-  `finish` runs build, lint and the changed packages' suites (`references/finish.md` §4).
-- `review` needs only the targeted tests for the changed behaviour to be green.
-- "Never commit red" is enforced at `finish`. In-progress code may leave untouched parts
-  unverified; it may not have its own tests failing.
-- No targeted run possible → run the narrowest scope that covers it and say which.
-- Every run, targeted or full, uses a logged command and one completion path
-  (`references/checks.md`). Start a reasoning branch only for diagnosis or a fix.
+While the work is in progress, run only the tests that cover the code you change; the full
+suite runs in each PR's CI at `finish`. Read `references/checks.md` → *Test scope* first
+(MUST FOLLOW) before you run any test or local check.
 
 ## Test sessions — close what is done (MUST FOLLOW)
 
@@ -613,30 +539,10 @@ bend it.
 
 ## Pre-PR diff gate — the user sees the diff once, before any commit (MUST FOLLOW)
 
-Do not stop after a batch of code changes. Finish the work first: every step of
-`PLAN.md` or of the user request, its targeted tests green, then the pre-PR preparation
-of `references/finish.md` (local green gate, local code review and its fixes, task-scope
-check, docs). Then open the gate with `review` (`references/finish.md` → §4b). The gate
-always shows the diff with `review`, docs included; it never opens one `annotate` page per
-changed `.md` file. No commit, push or
-PR before the user approves that exact diff. A re-opened code `review` with a non-empty
-delta shows the whole diff, every file in the file browser, plus a plannotator Guided
-Review of the changes since the last one and a chat notice that explain what changed and why
-(`sadensmol-review` → `references/diff.md` → *Changes since the last review*). An empty delta opens the whole
-current uncommitted worktree diff, without a guide. The first review opens the whole diff
-too. Plan and code reviews keep separate baselines. Before a code `review` opens, discard
-the `go.mod`/`go.sum` changes of every repo that has no other real change
-(`sadensmol-review` → `references/diff.md` → *Drop go mod churn before a code review*). The user can still
-ask for `review` or `changes` at any time.
-
-**The local code review runs in the pre-PR preparation, or on the user's request (MUST
-FOLLOW).** Run `sadensmol-code-review` in Local mode in `references/finish.md` §4, before
-the pre-PR diff gate. The user's rule of 2026-11-11 (*Autonomy*) is the request, and the
-mode is Local: do not ask the mode. Never run it at another time: not after each batch,
-not when tests go green, not on pair agreement. There, **fix every P0 and every P1**; report every P2
-and fix it only when it is critical or trivially easy; say which P2s you fixed and which
-you left. Re-run until no P0/P1 remains. Green tests, a clean plannotator review, or an
-agentic PR review never replace it. Each workspace's `finish` places this gate.
+No commit, push or PR before the user approves the exact diff (`references/finish.md` → §4b).
+Do not stop after a batch of code changes: finish the work first. Read `references/finish.md`
+→ *Pre-PR diff gate — the rule* first (MUST FOLLOW) when you are about to stop after code
+changes, open a code `review`, or run the local code review.
 
 ## DB and data migrations — the user approves each one explicitly (MUST FOLLOW)
 
@@ -671,7 +577,9 @@ you write, review or answer. The summary in this skill is not the full rule.
 | A workspace's `new` / `plan` / `finish` / `cleanup` runs | `references/new.md`, `plan.md`, `finish.md`, `cleanup.md` |
 | You need `$root`, `$branch`, `$base`, `$WT` or `real_changes` | `references/worktree-helpers.md` |
 | You spawn a session branch or merge one back | `references/session-branches.md` |
-| You run local checks, reuse verification, or wait for CI | `references/checks.md` |
+| You run any test or local check, reuse verification, or wait for CI | `references/checks.md` (*Test scope* first) |
+| You stop after code changes, open a code `review`, or run the local code review | `references/finish.md` → *Pre-PR diff gate — the rule* |
+| You log a model decision or a question and its answer | `references/logs.md` |
 | You change the task stage, or start, restart or configure a task session, a pair role or its provider | `references/stages.md` |
 | You start, brief or stop a test run or a lane that runs tests | `references/test-sessions.md` |
 | You plan, add, change or drop a DB or data migration; the plan gate; the diff gate | `references/migrations.md` |
