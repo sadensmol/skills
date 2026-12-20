@@ -259,12 +259,14 @@ func (s *RunStarter) Start(ctx context.Context, run domain.Run, product config.P
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, ErrLaneBusy) { return err }
 	s.undo(ctx, made)
 	s.stuck(ctx, run, err.Error())
 	return err
 }
 
 func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.Project, made *startState) error {
+	if err := s.projectWait(ctx, run); err != nil { return err }
 	issue, err := s.d.Linear.IssueByKey(ctx, string(run.IssueKey))
 	if err != nil {
 		return fmt.Errorf("cannot read issue %s: %w", run.IssueKey, err)
@@ -530,6 +532,10 @@ func (s *RunStarter) hasTranscript(ctx context.Context, agentSession string) boo
 func (s *RunStarter) wake(ctx context.Context, run domain.Run) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.projectWait(ctx, run); err != nil {
+		if errors.Is(err, ErrLaneBusy) { return false, nil }
+		return false, err
+	}
 	harness, err := s.d.Sessions.Harness(ctx, run.SessionID)
 	if err != nil {
 		return false, fmt.Errorf("cannot detect the harness of run %s: %w", run.IssueKey, err)
@@ -565,6 +571,10 @@ func (s *RunStarter) Revive(ctx context.Context, run domain.Run, product config.
 }
 
 func (s *RunStarter) revive(ctx context.Context, run domain.Run, product config.Project) (bool, error) {
+	if err := s.projectWait(ctx, run); err != nil {
+		if errors.Is(err, ErrLaneBusy) { return false, nil }
+		return false, err
+	}
 	if run.SessionID != "" {
 		live, err := s.d.Sessions.Realized(ctx, run.SessionID)
 		switch {
@@ -586,6 +596,14 @@ func (s *RunStarter) revive(ctx context.Context, run domain.Run, product config.
 		return true, fmt.Errorf("cannot start the session of run %s again: %w", run.IssueKey, err)
 	}
 	return true, nil
+}
+
+func (s *RunStarter) projectWait(ctx context.Context, run domain.Run) error {
+	if run.Phase == "planning" || run.Phase == "todo" { return nil }
+	active, err := s.d.Runs.ListActive(ctx)
+	if err != nil { return fmt.Errorf("cannot check project completion before starting %s: %w", run.IssueKey, err) }
+	if why := projectBarrier(active, s.d.Projects, run); why != "" { return fmt.Errorf("%w: %s", ErrLaneBusy, why) }
+	return nil
 }
 
 // Deliver puts one line into the run's inbox, which the session's waiter takes. A session that is gone is started
@@ -861,6 +879,7 @@ func (s *RunStarter) undo(ctx context.Context, made startState) {
 func (s *RunStarter) Unstick(ctx context.Context, run domain.Run, product config.Project) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.projectWait(ctx, run); err != nil { return err }
 	if run.SessionID != "" {
 		if err := s.d.Sessions.Close(ctx, run.SessionID); err != nil && !errors.Is(err, agterm.ErrNoSession) {
 			return fmt.Errorf("cannot close the stalled session %s of run %s: %w", run.SessionID, run.IssueKey, err)

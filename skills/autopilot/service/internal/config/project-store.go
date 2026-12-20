@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/rs/zerolog/log"
 	"github.com/sadensmol/autopilot/internal/domain"
 )
 
@@ -25,15 +28,20 @@ const (
 	ProjectPriorityKey = "priority"
 )
 
-// ProjectStore holds the project priorities and the measured memory figures of the repos. A change goes into the
-// project file at once, so it outlives a restart; every other key and the key order of the file stay.
 type ProjectStore struct {
 	mu       sync.Mutex
 	projects []Project
 }
 
 func NewProjectStore(r Registry) *ProjectStore {
-	return &ProjectStore{projects: slices.Clone(r.Projects)}
+	store := &ProjectStore{projects: slices.Clone(r.Projects)}
+	for i := range store.projects {
+		if store.projects[i].policy != nil {
+			policy := *store.projects[i].policy
+			store.projects[i].policy = &policy
+		}
+	}
+	return store
 }
 
 // ProjectLoad is what the resource watch needs of a project.
@@ -46,10 +54,13 @@ type ProjectLoad struct {
 func (m *ProjectStore) Project(channel string) (ProjectLoad, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, p := range m.projects {
+	for i := range m.projects {
+		p := m.projects[i]
 		if p.SlackChannel != channel {
 			continue
 		}
+		m.refreshPriority(i)
+		p = m.projects[i]
 		load := ProjectLoad{Priority: p.Priority}
 		for _, r := range p.Repos {
 			load.Repos = append(load.Repos, r.Name)
@@ -64,8 +75,14 @@ func (m *ProjectStore) Priorities() []ProjectLevel {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := make([]ProjectLevel, 0, len(m.projects))
-	for _, p := range m.projects {
-		out = append(out, ProjectLevel{Project: p.SlackChannel, Priority: p.Priority})
+	for i := range m.projects {
+		m.refreshPriority(i)
+		p := m.projects[i]
+		level := ProjectLevel{Project: p.SlackChannel, Priority: p.Priority, Source: p.File}
+		if p.policy != nil {
+			level.Source, level.Problem, level.Pending = p.policy.source, p.policy.problem, p.policy.pending
+		}
+		out = append(out, level)
 	}
 	return out
 }
@@ -74,28 +91,63 @@ func (m *ProjectStore) Priorities() []ProjectLevel {
 type ProjectLevel struct {
 	Project  string
 	Priority domain.ProjectPriority
+	Source string
+	Problem string
+	Pending bool
 }
 
-// SetPriority writes the priority of the project of a Slack channel into its project file.
-func (m *ProjectStore) SetPriority(channel string, priority domain.ProjectPriority) error {
+type PriorityChange struct {
+	AllowDowngrade bool
+	Reason string
+	Session string
+	RequestID int64
+}
+
+func (m *ProjectStore) SetPriority(channel string, priority domain.ProjectPriority, changes ...PriorityChange) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	i := slices.IndexFunc(m.projects, func(p Project) bool { return p.SlackChannel == channel })
 	if i < 0 {
 		return fmt.Errorf("project %s is not in the registry", channel)
 	}
-	value, err := json.Marshal(priority.String())
-	if err != nil {
-		return fmt.Errorf("cannot write the priority of %s: %w", channel, err)
+	m.refreshPriority(i)
+	if len(changes) > 1 {
+		return errors.New("only one project priority change intent is allowed")
 	}
-	err = editProjectFile(m.projects[i].File, func(top []pair) ([]pair, error) {
-		return setKey(top, ProjectPriorityKey, value), nil
-	})
-	if err != nil {
-		return err
+	if m.projects[i].Priority.Before(priority) &&
+		(len(changes) != 1 || !changes[0].AllowDowngrade || strings.TrimSpace(changes[0].Reason) == "" ||
+			len(changes[0].Reason) > 240 || strings.ContainsAny(changes[0].Reason, "\r\n")) {
+		return errors.New("lowering project priority requires --allow-downgrade and a nonempty --reason")
+	}
+	old := m.projects[i].Priority
+	source := m.projects[i].File
+	if policy := m.projects[i].policy; policy != nil {
+		if policy.problem != "" {
+			return fmt.Errorf("cannot change project priority: %s", policy.problem)
+		}
+		if err := policy.write(priority); err != nil {
+			return err
+		}
+		source = policy.source
+	} else {
+		value, err := json.Marshal(priority.String())
+		if err != nil {
+			return fmt.Errorf("cannot write the priority of %s: %w", channel, err)
+		}
+		err = editProjectFile(m.projects[i].File, func(top []pair) ([]pair, error) {
+			return setKey(top, ProjectPriorityKey, value), nil
+		})
+		if err != nil {
+			return err
+		}
 	}
 	m.projects = slices.Clone(m.projects)
 	m.projects[i].Priority = priority
+	var change PriorityChange
+	if len(changes) == 1 {
+		change = changes[0]
+	}
+	log.Info().Ctx(context.Background()).Msgf("project priority changed project=%s old=%s new=%s source=%s reason_sha256=%x caller_session_sha256=%x request=%d", channel, old, priority, source, sha256.Sum256([]byte(change.Reason)), sha256.Sum256([]byte(change.Session)), change.RequestID)
 	return nil
 }
 

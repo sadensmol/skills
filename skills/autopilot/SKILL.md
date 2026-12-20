@@ -75,12 +75,20 @@ A local proof wait belongs to `qa`, never paused `planning`.
 ## Scheduling order (MUST FOLLOW)
 
 Apply configured project priority first, then issue priority.
+Finish every unfinished run in the highest active project-priority tier before admitting lower-project local execution.
+This completion barrier applies even with spare memory or no higher-project QA waiter.
+PR, dependency, owner and technical waits keep that project's unfinished tier selected.
+Configured projects with no unfinished runs hold no barrier.
 Within equal priority, process the oldest eligible issue first by its tracker creation timestamp.
 Never substitute issue number, phase, QA state, run start, restart, or resume time for issue creation date.
 Fetch missing creation timestamps through the normal tracker path; record unavailable dates rather than claiming a guessed order.
 Pause or stop newer eligible local execution first; start or resume older eligible work first.
-A verified dependency, owner, or technical wait makes work unavailable; it does not change its priority.
+A verified wait makes that issue unavailable; it does not release the project completion barrier.
 Preserve running proofs, owner-test protections, and the critical-only exception in *Planning stays active*.
+Recheck the barrier on phase admission, resume, grants and restart.
+Defer lower-project next steps at safe checkpoints; never cancel busy proofs or tests for project priority.
+Tracked proofs keep their admission through cleanup and result storage.
+Model-only planning stays active in every project and reserves no QA memory.
 Use this order for admission, resource pauses, recovery, and every control-room choice of the next task.
 
 ## Resolve dependencies and complete handoffs (MUST FOLLOW)

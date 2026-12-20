@@ -24,6 +24,7 @@ type IRunProcesses interface {
 	Continue(pids []int) error
 	Kill(pids []int) error
 	Tools(ctx context.Context, dir string) ([]int, error)
+	Execution(ctx context.Context, dir string) ([]int, error)
 	// Memory sums PSS once per PID and fails when a live process cannot be measured.
 	Memory(ctx context.Context, pids []int) (uint64, error)
 }
@@ -412,6 +413,11 @@ func (w *ResourceWatch) resume(ctx context.Context, key domain.IssueKey, why str
 	}
 	if !run.EndedAt.IsZero() || run.Pause == domain.PauseNone {
 		return nil
+	}
+	if run.Phase != "planning" && run.Phase != "todo" {
+		active, err := w.d.Runs.ListActive(ctx)
+		if err != nil { return fmt.Errorf("cannot check project completion before resuming %s: %w", key, err) }
+		if projectBarrier(active, w.d.Projects, run) != "" { return nil }
 	}
 	if err := w.unfreeze(ctx, run); err != nil {
 		return err

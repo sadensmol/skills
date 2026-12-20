@@ -97,9 +97,15 @@ Autopilot decides from measured memory which QA steps and owner tests run at the
 
 | Key | Meaning |
 |---|---|
-| `priority` | Optional, on the project: `highest`, `high`, `normal` (the default) or `low`. A higher project always goes first: the control room takes its Slack requests, test replies and deploy faults first, its QA steps get the memory first, and a lower project's run parks or pauses first. Change it with `autopilot project-priority <project> <level>`. |
+| `priority` | Store this nonsecret project policy in its registered primary/default-branch repository's `.autopilot/config.json`: `{"priority":"normal"}`. Accepted values are `highest`, `high`, `normal`, and `low`. The local registry key is a visible migration fallback only; repository policy wins and adoption removes that legacy key. Change it with `autopilot project-priority <project> <level>`. Lowering requires explicit owner intent plus `--allow-downgrade --reason "<nonsecret reason>"`. An issue-only request never changes unrelated project policy. |
 | `qa_memory_mb` | Optional, on a repo: the measured peak memory in MB of its red proof, gate and QA checks. |
 | `test_memory_mb` | Optional, on a repo: the measured peak memory in MB of the owner's test of the repo. |
+
+Repository policy uses the single registered repo's primary checkout on its declared default branch, never a run branch.
+Multiple registered repos require an explicit source decision; never choose the first one.
+Missing or invalid adopted policy retains the last proven priority and reports an error.
+Keep credentials, machine paths, and measurements local.
+New or changed policy remains pending publication until the owner authorizes its commit and push.
 
 Autopilot measures and writes both memory keys itself. A QA step is measured by the memory
 of its own processes, so a repo without a figure counts as 1024 MB and runs beside other

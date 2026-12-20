@@ -560,6 +560,10 @@ Record the emergency evidence and resume planning when the critical condition cl
 
 The service watches device memory and load. Follow `SKILL.md` → *Scheduling order* for every resource decision.
 Apply project priority, then issue priority, then the oldest eligible issue by its tracker creation timestamp.
+First select the highest project-priority tier with actual unfinished runs.
+Lower-project local execution waits until every unfinished run in that tier ends.
+PR, dependency, owner and technical waits retain this barrier, regardless of spare memory.
+An empty configured project holds nothing. Tied project tiers retain issue priority and tracker-age ordering.
 Phase never gives QA or another stage preference over an older task at the same priority.
 Defer newer eligible local execution first; start or resume older eligible work first.
 Runs in phase `pr` or `blocked` never pause. A paused run goes on when the device has room again, the first
@@ -575,19 +579,21 @@ in that order first. Nothing of this is the run's choice: never check the device
   at once (SIGSTOP) and continues them later (SIGCONT). The session does nothing: it goes
   on where it stopped. A test or a gate that ran over its timeout meanwhile fails; run it
   again once.
-- **QA lane: memory decides (MUST FOLLOW for the service).** Each repo has a measured peak
+- **QA lane: project completion before memory (MUST FOLLOW for the service).** Each repo has a measured peak
   memory of its QA steps (`qa_memory_mb`: a run in phase `qa`, `autopilot red`, `autopilot
   gate`) and of the owner's test (`test_memory_mb`), in its project file. A QA step starts
   when the available memory, less what the other QA steps and the owner's test hold and the
-  share the watch keeps free, covers its figure. So light projects run their QA steps side
-  by side. A QA step alone on the device always starts. A repo with no figure yet counts as
+   share the watch keeps free, covers its figure, and the project completion barrier permits it.
+   Light runs in the selected project tier may share memory.
+   An otherwise eligible QA step alone on the device starts. A repo with no figure yet counts as
   1024 MB and never holds the lane alone: the service measures each QA step by the memory of
    its own processes, beside other steps too, writes the figure and raises it when a later
    step needs more. QA figures include the agents within their measured run scope.
    An owner's test with no startup figure yet counts as 1024 MB. Measure its owned build
    processes and steady runtime separately; unrelated host-memory changes are not test
    consumption. A ready app uses its runtime reservation, not a historical build peak.
-   Planning, implementing and PR work go on beside every QA step.
+    Model-only planning stays active across all projects and reserves no QA memory.
+    Implementing and review execution must pass the same project barrier as QA.
    A request to enter QA records phase `qa` before memory admission; exit 76 means QA waits,
    not planning. Initial red execution from planning also uses QA while waiting or running.
    After successful initial red execution, the service restores planning without charging a gate retry.
@@ -595,15 +601,18 @@ in that order first. Nothing of this is the run's choice: never check the device
    Those waits keep their place and resume only when memory admission permits execution.
   A step that does not fit (`autopilot status <KEY> qa`, `autopilot red`, `autopilot gate`)
   exits `76`: end the turn, and run the same command again after the resume line. A run
-  that waits keeps its session open. When memory is short, use project
+   that waits keeps its session open. Within the selected project tier, use
   priority (`highest`, `high`, `normal`, `low`), then issue priority, then the tracker issue creation timestamp.
   Issue numbers, run-start time, restart time and phase never replace that timestamp. Apply oldest-first within the highest tier too.
-  A waiting run never loses its memory to a later one, and a later run that
-   fits beside it still starts. **Priority orders admission and safe checkpoints, not cancellation of active proofs.**
+   A waiting run never loses its memory to a later one.
+    Spare memory never authorizes lower-project execution.
+    **Priority controls admission and safe checkpoints, not cancellation of active proofs.**
    In Claude Code, OpenCode and Antigravity, a tracked red proof or gate keeps running through verification,
    cleanup and result storage. A higher-priority waiter waits for that step to finish.
-   Two cases park a QA execution session: an earlier eligible waiter needs its memory at
-   a safe checkpoint without a tracked proof, or the owner starts a test that does not fit beside the QA steps.
+    Lower-project execution parks at a safe checkpoint without a busy proof or tool, even without a higher QA waiter.
+    Busy tools finish before handoff; their next step waits.
+    Other parking causes remain: an earlier eligible waiter needs memory, or an owner's test needs room.
+    Phase admission, unused grants, resource resumes, owner resumes and restart recovery recheck the project barrier.
    Owner-test preemption and verified critical-memory freezes keep their separate rules above.
    A parked run starts again from its transcript with the resume line. A background
   tool that a QA step started in the run base, such as a model server, keeps running while

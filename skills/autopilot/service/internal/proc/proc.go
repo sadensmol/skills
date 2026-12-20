@@ -119,6 +119,24 @@ func (s *System) Tools(ctx context.Context, dir string) ([]int, error) {
 	}), nil
 }
 
+func (s *System) Execution(ctx context.Context, dir string) ([]int, error) {
+	found, parents, err := under(ctx, dir)
+	if err != nil { return nil, fmt.Errorf("cannot find local execution: %w", err) }
+	session := map[int]bool{}
+	for pid := range found {
+		idleWaiter := false
+		if command, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil {
+			args := strings.Split(strings.TrimRight(string(command), "\x00"), "\x00")
+			idleWaiter = len(args) >= 3 && filepath.Base(args[0]) == "autopilot" && args[1] == "inbox" && args[2] == "wait"
+		}
+		if !sessionProgram(pid) && !idleWaiter { continue }
+		for ancestor := pid; found[ancestor] && !session[ancestor]; ancestor = parents[ancestor] {
+			session[ancestor] = true
+		}
+	}
+	return sortedKeys(found, func(pid int) bool { return !session[pid] }), nil
+}
+
 // a terminal host such as zmx also hangs under the user's systemd, so a tree that holds the
 // session's own program is the run session, never a tool
 func sessionProgram(pid int) bool {

@@ -75,6 +75,7 @@ type Project struct {
 	AutoMerge bool
 	// File is the project file the project comes from; the service writes the measured memory figures there.
 	File string
+	policy *projectPriorityPolicy
 }
 
 // Repo is one repository of a project.

@@ -121,6 +121,11 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 
 	mux.Register(socket.VerbPing, socket.PingHandler)
 	projects := config.NewProjectStore(registry)
+	for _, level := range projects.Priorities() {
+		if level.Problem != "" {
+			log.Warn().Ctx(ctx).Msgf("project %s priority retained at %s: %s (source %s)", level.Project, level.Priority, level.Problem, level.Source)
+		}
+	}
 	mux.Register(socket.VerbRuns, socket.NewRunsHandler(repository.NewRun(db), projects))
 	mux.Register(socket.VerbProjectPriority, socket.NewProjectPriorityHandler(projects))
 	api := slack.New(settings.SlackBotToken, slack.OptionAppLevelToken(settings.SlackAppToken))
@@ -169,6 +174,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbPostDeploy, socket.NewPostDeployHandler(postDeploy, false))
 	mux.Register(socket.VerbPostDeployDone, socket.NewPostDeployHandler(postDeploy, true))
 	runInbox := usecase.NewRunInbox(usecase.RunInboxData{
+		Projects:   projects,
 		Runs:       repository.NewRun(db),
 		Sessions:   agtermClient,
 		QuotaReady: quotaReady,
@@ -235,6 +241,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbAsk, socket.NewAskHandler(asks))
 	mux.Register(socket.VerbAskWait, socket.NewAskWaitHandler(asks))
 	status := usecase.NewStatus(usecase.StatusData{
+		Projects:     projects,
 		Registry:     registry,
 		LoopCap:      settings.LoopCap,
 		Linear:       linearClient,
