@@ -159,7 +159,7 @@ side" are not passes. **[hook]** the exact commands per repo and language.
   then the page asks again. The suites can run while the question
   waits. The delta has no persisted or contract change (no table, column, migration or
   API field) → do not ask; start the review at once. This check never approves a
-  migration: §4a and §4b still ask for each one (`SKILL.md` → *DB and data migrations*).
+  migration: §4a and §4b still ask for each one (`references/migrations.md`).
 - **Local code-review gate** (SKILL.md → *Pre-PR diff gate*): runs here, before §4b.
   Run `sadensmol-code-review` in Local mode over every changed repo's diff, concurrently
   with the suites, using its compact default, `lint owner: gate` and `docs: 'skip'`
@@ -189,7 +189,7 @@ the comment through the workspace's tracker skill; the task is the one the branc
    each requirement the diff does **not** deliver. Doc updates are not missing here:
    they come in §6a. **List every DB or data migration on its own line**, also when it is
    in scope. A migration that the task does not ask for is **additional**
-   (`SKILL.md` → *DB and data migrations*).
+   (`references/migrations.md`).
 3. **All in scope, nothing missing** → continue to §4b. Migrations still get their
    explicit approval at §4b.
 4. **Any deviation** → a critical decision (`SKILL.md` → *Autonomy*). Ask it through
@@ -224,7 +224,7 @@ message, tell the user in chat:
   asks for it. Ask one `ask-user` per migration in the same stop: approve or drop. An
   unrequested one says "The task does not ask for a migration." Approval of the diff never
   approves a migration; commit only after each migration has its explicit approval
-  (`SKILL.md` → *DB and data migrations*).
+  (`references/migrations.md`).
 
 Approved = the gate returns JSON `decision: "approved"`, or the user says so in chat
 ("approved", "lgtm", "ship"); "go", "go ahead" or an answer to an open question is not

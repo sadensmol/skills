@@ -37,7 +37,7 @@ it with `/hooks`.
 
 | Group | Asserts |
 | --- | --- |
-| Claude Code | every skill is linked under its frontmatter name and resolves into the repository; `agents/` linked; `CLAUDE.md` → `instructions/AGENTS.md`; the plugin installs; the hook injects the router **and** the harness runtime file |
+| Claude Code | every skill is linked under its frontmatter name and resolves into the repository; `agents/` linked; `CLAUDE.md` → `instructions/AGENTS.md`; the plugin installs; the hook directs the model to the router skill **and** names the harness runtime file |
 | Codex | `codex debug prompt-input` lists every skill by its frontmatter name, resolved from this repository's namespace, and carries the standing instructions; the `UserPromptSubmit` hook is in `hooks.json`; `AGENTS.md` → `instructions/AGENTS.md`; every command is linked into `prompts/`; every agent is generated as TOML; `harness/codex/install.test.sh` passes |
 | OpenCode | the namespace link, `AGENTS.md`, `agents/`; `opencode api GET /api/skill` resolves every skill from this repository; no name is registered twice; the router and the runtime file are in `instructions`; `harness/opencode/install.test.sh` passes |
 | Validity | the skills CLI lists every skill (a skipped one has broken frontmatter); both manifests validate; agent frontmatter carries `name`, `description`, `mode: subagent` and no named `color:` |

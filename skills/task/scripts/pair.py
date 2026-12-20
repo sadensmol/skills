@@ -77,7 +77,7 @@ REVIEWER_AGENT = "review"
 REVIEWER_TITLE = "pair reviewer"
 # the rule that keeps an OpenCode reviewer read-only: every file edit tool asks for `edit`
 REVIEWER_EDIT_DENY = {"action": "edit", "resource": "*", "effect": "deny"}
-# the models of each task stage (SKILL.md, Stages). A running session cannot switch its
+# the models of each task stage (references/stages.md, Stage models and harnesses). A running session cannot switch its
 # model, so `stage` restarts the writer and the reviewer with these.
 STAGES = ("plan", "impl")
 MODELS = {
@@ -2149,7 +2149,7 @@ def record_provider(rec: dict, wanted: str | None) -> str:
 
 
 def profile(stage: str, role: str, provider: str = DEFAULT_PROVIDER) -> dict:
-    """What an OpenCode session of a task role starts on (SKILL.md, Stages).
+    """What an OpenCode session of a task role starts on (references/stages.md, Stage models and harnesses).
 
     `{agent, model: {providerID, id, variant}, overlay}`: `model` is the body of
     `session.create` and `session.switchModel`; `overlay` is the config the role needs

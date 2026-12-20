@@ -185,42 +185,11 @@ an agreed approach) into the brief or `PLAN.md`.
 approves `PLAN.md` (`references/plan.md`, step 6). **IMPL** runs after the approval. PLAN →
 IMPL is one-way: the approval ends PLAN for the task. The one exception is the user's
 `reviews` (`sadensmol-review` → `references/plan-steps.md`): it reopens PLAN, and the next approval returns to IMPL. Both main sessions (the
-writer and the pair reviewer, or the single session) run on the stage model:
-
-| Stage | Claude Code | Antigravity (`agy`) | OpenCode, OpenAI (default) | OpenCode, Google (`google-opencode`) |
-|---|---|---|---|---|
-| PLAN | `claude-opus-5-5`, effort `high` | `gemini-4-carbon-high` | `openai/gpt-6.3-astra`, variant `medium` (agent `planning`; reviewer `review`) | writer `google-ai-plan/gemini-4-carbon`, variant `high` (agent `planning`); reviewer `google-ai-plan/gemini-4-neon`, variant `high` |
-| IMPL | `claude-opus-5-5`, effort `medium` | `gemini-4-neon-high` | `openai/gpt-6.1-sol`, variant `high` (agent `main`; reviewer `review`) | `google-ai-plan/gemini-4-neon`, variant `high` (agent `main`; reviewer `review`) |
-
-A task session, a pair writer and a pair reviewer each run in Claude Code, Antigravity
-(`agy`) or OpenCode. An `agy` session gets its model from `--model` at start, and resumes
-its conversation from the id its hook wrote (`references/pair-mode.md` → *The agy start
-line*). It gets peer messages the way Claude Code does: through `pair.py wait` as a
-background command, and the pair hooks.
-
-An OpenCode session gets its agent and model when it is created, not from start flags:
-`pair.py` takes them from the stage profile (`profile(stage, role, provider)`), and
-switches a recorded session to the new stage's agent and model before it resumes. The
-provider (`openai` or `google`) is chosen once, when the pair or the session is created
-(`--provider` of `pair.py init`, `launch` and `opencode-args`), and stored in the record
-(`opencode_provider`): every later launch, stage change, reviewer and thread of the task
-uses it. **Google runs on Antigravity (the user's decision):** `--provider google` starts
-the role in `agy` instead of OpenCode, so a Claude Code writer gets an Antigravity
-reviewer. OpenCode on Google stays reachable only by name: `--provider google-opencode`.
-`--provider claude` makes the reviewer Claude Code, also beside a Claude Code writer. **A
-Claude Code reviewer runs `claude-opus-5-5`, effort `high`, in every stage (the user's
-decision)**; the Claude Code column above is for the writer and the single session.
-Before an OpenCode Google session is created, `pair.py` checks that `opencode auth list`
-has a `google-ai-plan` sign-in; without one it stops with the `opencode auth login
-google-ai-plan` hint and never falls back to OpenAI. It also checks that the OpenCode server
-lists the `provider-follow` plugin at the worktree; without it, it stops with one line that
-names `harness/opencode/install.sh`.
-The Google models come from `harness/opencode/provider-models.json`. OpenAI task sessions run
-the stage models of `pair.py`, and their subagents keep the user's config. A subagent of any
-OpenCode session runs on its parent's provider: the `provider-follow` server plugin picks its
-model from that table. Known limits: a single-agent Google session without a pair has no task
-overlay, so OpenCode titles it with the user's own `small_model`; a re-open that keeps the
-reviewer session refuses another `--provider`.
+writer and the pair reviewer, or the single session) run on the stage model.
+The models per harness and provider, and how each harness gets them (`agy --model`, the
+OpenCode stage profile of `pair.py`, `--provider`, the Claude Code reviewer), are in
+`references/stages.md` → *Stage models and harnesses*. Read it before you start, restart or
+configure a task session, a pair role or its provider.
 
 After the approval (MUST FOLLOW):
 
@@ -389,23 +358,9 @@ MSG
   without `PLAN.md`. The command numbers the entry `Q<n>` and adds the date and stage.
 
 The logs are standalone files and the source of truth: `.task-qa.md`, `.task-decisions.md`
-(single mode) and `.pair/decisions.md` (pair mode). `pair.py qa`, `model-decided` and
-`decided` never write `PLAN.md`. Each time the planner writes or revises `PLAN.md`, it
-copies their entries into the appendix's `### Q&A` and `### Decisions`, using `####` entry
-headings (`references/plan.md`, step 5), so
-the plan gate shows them. After the approval nobody copies them, and the logs keep
-growing. `reviewd` and `reviewq` read the logs, so they work with or without `PLAN.md`.
-An older `pair.py` held PLAN-stage entries in `.scratch/plan-log-pending.json`;
-`pair.py plan-log-flush` moves them into the logs.
-
-**Item links in PLAN-stage entries.** While `PLAN.md` exists on PLAN, an entry that cites
-plan items writes them as `[S3]` in the agent's own fields (`decided`, `done`, `why`,
-`rejected`, `where`, `writer`, `reviewer`, `merged`; `sadensmol-plan` → *Item links*): the
-planner copies the entry into `PLAN.md`, where the links work. Pipe such an entry through
-the read-only filter before `pair.py`: `python3 <sadensmol-plan-skill-dir>/scripts/plan-links.py
-<worktree-base>/PLAN.md resolve <<'MSG' | python3 <pair.py> qa … --stdin`. The user's words
-(`asked`, `question`, `answer`) go in unbracketed and pass unchanged. Old entries keep
-their bytes. Without `PLAN.md`, and on IMPL, entries keep plain ids.
+(single mode) and `.pair/decisions.md` (pair mode); `pair.py` never writes `PLAN.md`. On PLAN,
+read `references/logs.md` before you write an entry that cites plan items (`[S3]` links) or
+copy log entries into `PLAN.md`.
 
 ## Quote the question in every answer (MUST FOLLOW)
 
@@ -473,24 +428,16 @@ about it".
 ## Show the user anything in a page companion — only on request (MUST FOLLOW)
 
 Review documents the user asks for open in Plannotator `annotate`
-(`sadensmol-review` → `references/plannotator.md` → *Review documents*).
+(`sadensmol-review` → `references/plannotator.md` → *Review documents*). Other material goes
+in a local HTML page under the scratch dir, opened as a page companion of the task session:
+the command, the theme and the failure rules are `sadensmol-router` → *ALWAYS-ON SHOW IN A
+COMPANION PAGE*. In a task, also:
 
-Other material the user asks to see to look at or listen to goes in a local HTML page under
-the scratch dir, opened as a page companion of the task session. Never ask the user to
-open a scratch file, an `.md` file or any other path. Chat answers stay in chat.
-
-```bash
-agtermctl session overlay open --html "$F" --companion --target "$AGTERM_SESSION_ID" --socket "$AGTERM_SOCKET"
-```
-
-- Style the page in the plannotator theme (`sadensmol-review` → `references/plannotator.md` → *Theme*).
-- No `--follow` (*Never move the user's focus*). `--cwd DIR` only when the page loads files,
-  and only the directory of those files; `--js` only when the page needs it.
+- `--cwd DIR` only when the page loads files, and only the directory of those files; `--js`
+  only when the page needs it.
 - Save the printed id. Check the node in `tree --json`: `content` is `page`, `parent` is
-  this session, `htmlOverlays[0].state` is `loaded`.
-- After you rewrite the page: `agtermctl session overlay reload --target <saved id>`.
-- A failed open inside agterm is an error: report it. Outside agterm (`AGTERM_ENABLED`
-  unset), run `open "$F"` on the HTML page and say so in chat.
+  this session, `htmlOverlays[0].state` is `loaded`. After you rewrite the page:
+  `agtermctl session overlay reload --target <saved id>`.
 - `pair.py` `stage`, `fresh` and `respawn` exit 5 while a companion is open. Before a
   restart, close only this task's passive pages by saved id. For live reviews, follow
   `sadensmol-review` → `references/plannotator.md`. Never restart while a current gate waits for the user.
@@ -539,25 +486,7 @@ This overrides any workspace skill wording that asks for the whole suite earlier
 
 ## Test sessions — close what is done (MUST FOLLOW)
 
-The user's rule (2026-11-23): "testws should always be closed once done (doesn't matter as
-failed or not)." A finished test session is closed, pass or fail. The result lives in the
-run's log file, never in an open terminal.
-
-- **The session closes itself.** Start a test run with `--command` and WITHOUT `--wait`:
-  agterm then closes the session when the command exits, pass, fail or crash, even when the
-  lane that started it stalls or dies. `tee` the output to a log file under the scratch dir
-  and read the result from that file.
-- Capture each test session id. Before a lane reports, it checks that none of its sessions
-  is left in `agtermctl tree` and closes any that is: `agtermctl session close --target
-  <id>`. Pass `--socket "$AGTERM_SOCKET"` when set.
-- **Stopping or replacing a lane closes its sessions.** The main session lists the lane's
-  test sessions in `agtermctl tree` and closes each whose run has ended. Closing an agent
-  branch does not close its agterm session.
-- A failed run is diagnosed from its log. Name the log path in the report, never an open
-  session.
-- Never hide a close error. Verify that the id left `agtermctl tree`.
-- Close only test sessions that this task opened.
-- Infra teardown and lock release happen on pass or fail.
+The user's rule (2026-11-23): "testws should always be closed once done (doesn't matter as failed or not)." **Read `references/test-sessions.md` first (MUST FOLLOW)** before you start, brief or stop a test run or a lane that runs tests: the session closes itself (`--command`, no `--wait`), how to capture and close ids, and what a report names.
 
 ## A story is split into tasks, never implemented (MUST FOLLOW)
 
@@ -711,25 +640,7 @@ agentic PR review never replace it. Each workspace's `finish` places this gate.
 
 ## DB and data migrations — the user approves each one explicitly (MUST FOLLOW)
 
-The user's rule (2026-12-04): every DB or data migration is named at the gate, its diff is
-shown, and the user approves it explicitly. Agents add migrations that the task does not need.
-
-- A migration is any schema migration file, data migration, backfill, or one-off data-change
-  script, new or changed.
-- **Unrequested = a deviation.** The task (title, description, criteria, comments) and the
-  user's words do not ask for a migration → the migration diverges from the task. Say so in
-  every question about it: "The task does not ask for a migration." Offer the option without
-  the migration too.
-- **Plan gate** (`references/plan.md`, step 6): `PLAN.md` lists each migration. The gate
-  message in chat names each one. An unrequested migration is a critical open question
-  that the user answers before the gate opens.
-- **Diff gate** (`references/finish.md` → §4a, §4b): the chat message lists each migration
-  file and shows its full diff inline. Ask one `ask-user` per migration: approve or drop.
-- A plan approval or a diff approval never approves a migration. Only the user's explicit
-  answer about that migration does. Log it (*User decisions log*).
-- Dropped → remove the migration and its dependent code. It is new code: targeted gate,
-  `review`, then the gate again. A new migration, or a change to an approved one, needs a
-  new approval.
+The user's rule (2026-12-04): every DB or data migration is named at the gate, its diff is shown, and the user approves it explicitly; a plan or diff approval never approves a migration, and an unrequested migration is a deviation. **Read `references/migrations.md` first (MUST FOLLOW)** before you plan, add, change or drop a migration, and at the plan gate and the diff gate.
 
 ## Docs — once, at the end, before the diff gate (MUST FOLLOW)
 
@@ -761,7 +672,10 @@ you write, review or answer. The summary in this skill is not the full rule.
 | You need `$root`, `$branch`, `$base`, `$WT` or `real_changes` | `references/worktree-helpers.md` |
 | You spawn a session branch or merge one back | `references/session-branches.md` |
 | You run local checks, reuse verification, or wait for CI | `references/checks.md` |
-| You change the task stage | `references/stages.md` |
+| You change the task stage, or start, restart or configure a task session, a pair role or its provider | `references/stages.md` |
+| You start, brief or stop a test run or a lane that runs tests | `references/test-sessions.md` |
+| You plan, add, change or drop a DB or data migration; the plan gate; the diff gate | `references/migrations.md` |
+| On PLAN, a log entry cites plan items, or log entries go into `PLAN.md` | `references/logs.md` |
 | You work in a pair session | `references/pair-mode.md` → *Pair programming*, then `pair.md` |
 | You launch plannotator, edit a `.md` that an open `annotate` shows, or generate a page for it (theme) | `sadensmol-review` → `references/plannotator.md` |
 | You start a local stack | `references/infra.md` |

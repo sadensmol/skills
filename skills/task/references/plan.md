@@ -145,7 +145,7 @@ until the user approves the plan.
    data migration → the gate message in chat names each one and says whether the task asks
    for it. An unrequested one is a critical open question (step 2): "The task does not ask
    for a migration. Approve <migration>?", with the option without it. Plan approval never
-   approves a migration (`SKILL.md` → *DB and data migrations*).
+   approves a migration (`references/migrations.md`).
 
    The user approves the plan while a question is still open → first repeat the
    source/noncritical check in step 1. A question's heading is not proof that it needs
