@@ -6,8 +6,11 @@
 
 A skip passes when the current turn (since the last message the user typed) holds an
 answered ask-user question. For the merge, a typed order that names it also passes
-("merge with red", "merge it as is", "skip e2e"): the user's choice, retro 2026-12-19.
-Another chat reply never counts. On any error the hook allows
+("merge with red", "merge it as is"), and "skip e2e" when every failing check is an e2e
+check: the user's choice, retro 2026-12-19. An order under a negation ("don't merge it as
+is") or in a question ("merge anyway?") does not count. A peer message (`[pair#…`) or a
+compaction ends the turn: an answer or an order from before it is stale. Another chat reply
+never counts. On any error the hook allows
 the call: it must never break normal work.
 """
 from __future__ import annotations
@@ -23,9 +26,28 @@ ASK_USER_TOOLS = ("AskUserQuestion",)
 MERGE_RE = re.compile(r"\bgh\s+pr\s+merge\b")
 ALLOW_FILE = ".secret-scan-allow"
 MERGE_ORDER_RE = re.compile(
-    r"\bmerge\b[^.\n]{0,40}\b(as\s+is|anyway|with\s+red|even\s+(if|with)\s+red|red\s+(checks|tests))"
-    r"|\bskip\s+(the\s+)?e2e\b|\bno\s+more\s+e2e\b", re.I)
+    r"\bmerge\b[^.\n]{0,40}\b(as\s+is|anyway|with\s+red|even\s+(if|with)\s+red|red\s+(checks|tests))", re.I)
+SKIP_E2E_RE = re.compile(r"\bskip\s+(the\s+)?e2e\b|\bno\s+more\s+e2e\b", re.I)
+NEGATION_RE = re.compile(r"\b(not|no|never|don'?t|doesn'?t|shouldn'?t|won'?t|can'?t|cannot|without)\b"
+                         r"|n't\b", re.I)
 READ_ONLY_RE = re.compile(r"^\s*(cat|less|head|tail|grep|rg|ls|wc|git\s+(diff|log|show|status))\b")
+
+
+def ordered(pattern: re.Pattern, text: str) -> bool:
+    """True when `pattern` matches a sentence of `text` that is an order: not a question and
+    with no negation before the match."""
+    for sentence in re.findall(r"[^.!?\n]+[.!?]?", text):
+        m = pattern.search(sentence)
+        if m and not sentence.rstrip().endswith("?") and not NEGATION_RE.search(sentence[:m.start()]):
+            return True
+    return False
+
+
+def merge_ordered(text: str, failed: list[str]) -> bool:
+    """True when the user's typed text orders this merge with these failing checks."""
+    if ordered(MERGE_ORDER_RE, text):
+        return True
+    return bool(failed) and all("e2e" in name.lower() for name in failed) and ordered(SKIP_E2E_RE, text)
 
 
 def last_typed(transcript: str) -> str:
@@ -51,7 +73,9 @@ def _scan(transcript: str) -> tuple[bool, str]:
         except ValueError:
             continue
         content = (entry.get("message") or {}).get("content")
-        if entry.get("type") == "user":
+        if entry.get("isCompactSummary"):
+            return answered, ""
+        if entry.get("type") == "user" and not entry.get("isMeta"):
             if isinstance(content, str):
                 typed = content
             else:
@@ -61,7 +85,10 @@ def _scan(transcript: str) -> tuple[bool, str]:
                     if (isinstance(b, dict) and b.get("type") == "tool_result"
                             and not b.get("is_error")):
                         asked_ids.add(b.get("tool_use_id", ""))
-            if typed and not typed.startswith(("<task-notification>", "[pair#")):
+            if typed.startswith("[pair#"):
+                # a peer's message, not the user's: it ends the turn and carries no order
+                return answered, ""
+            if typed and not typed.startswith("<task-notification>"):
                 return answered, typed
             continue
         if entry.get("type") == "assistant" and isinstance(content, list):
@@ -131,7 +158,7 @@ def main() -> int:
     if command and MERGE_RE.search(command):
         failed = failing_checks(command)
         if failed and not asked_this_turn(transcript) \
-                and not MERGE_ORDER_RE.search(last_typed(transcript)):
+                and not merge_ordered(last_typed(transcript), failed):
             return block("⛔ guard: this PR has failing checks: " + ", ".join(failed[:8]) +
                          ". Merging with red checks is a guard skip. Ask the user through "
                          "ask-user first, naming the checks and the risk. Only a typed "

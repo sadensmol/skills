@@ -44,6 +44,14 @@ box (`references/remote.md`), rebuild, restart `serve` (`references/control-room
 and read the answer. The final report says `live (<commit>)`, or `not live: <blocker>`.
 Never end with deploy steps for the owner, and never ask whether to deploy. Commit and merge
 wait for the owner's word: the report says that the skills have uncommitted changes.
+For a host-only attachment repair, deploy by restarting the Mac follower and verifying restored
+rows and box clients. Do not restart the box service when its code and configuration did not change.
+
+**The Mac owns remote row restoration (MUST FOLLOW).** Every `remote` start restores all live box
+run rows and companions in the caller's existing window, verifies them before reporting success,
+and keeps the Mac follower active for new rows and agterm relaunches. The box reports a verified
+attachment fault to its Mac parent; it never opens a window or types into a session to repair one.
+Follow `references/remote.md` → *Mac-owned restoration* in every harness.
 
 **Keep the workflow explicit.** Autopilot starts from `/autopilot` or a service-issued
 run mission. It never starts merely because a task works autonomously or uses permission

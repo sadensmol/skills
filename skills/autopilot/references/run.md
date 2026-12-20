@@ -337,6 +337,13 @@ Only this parent session runs the handoff command and keeps its token, never a s
    It must print `work ok`. It requires final ownership for every incoming path, including
    unchanged imports. It rejects changed pinned parents and deleted/non-descendant remote refs.
    It also rejects index edits, dropped/moved ownership, invalid receipts and out-of-zone QA edits.
+   An automatic upstream deletion does not retire an existing owned input.
+   QA must preserve that input at its original path with the exact bytes and mode from the pinned pre-merge HEAD.
+   This applies to all four ownership lists and helpers, even with empty incoming ownership.
+   The original parent receipt remains valid; never recapture it after restoration.
+   Folded tests and deletion ledgers cannot replace the input.
+   If exact preservation cannot satisfy the current code, stop with the failed invariant and send a tooling fault.
+   Keep original proof and archives unchanged; require fresh native QA, gate evidence, and reviewer approval before publication.
    Earlier product merge differences
    belong to the builder baseline. Never recapture a baseline after QA starts editing.
 5. Only after both checks pass and QA finishes resolving and verifying the merge, stage

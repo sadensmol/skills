@@ -86,6 +86,25 @@ which writes the file anew. The box sessions keep running in the box. An agterm 
 start shows every box session again. When `auto main` ended in the box, the follower closes the rows and stops.
 A box session marked `"ended": true` is gone: it never counts as the running `auto main`.
 
+## Mac-owned restoration
+
+The Mac owns attachment in Claude Code, OpenCode and Antigravity. On every `remote` start,
+`remote.sh` restores every live run and companion in the caller's existing window, then reads
+the Mac tree again. It refuses success if any live box session lacks a row in that workspace.
+It starts the Mac follower for later sessions; `reattach.sh` restarts that follower after agterm
+relaunches. The box never needs Mac attachment permissions.
+
+When the running Mac app rejects `zmx attach --workspace` with
+`zmx.attach --workspace is not supported on this platform`, the Mac retries without that option,
+then moves the new row into the workspace through `session move`. Both startup restoration and
+the follower use this compatibility path. Other attachment errors remain errors.
+
+A box report of zero run clients goes to the Mac parent through *Host requests*. The Mac reads
+`follow.log`, checks the follower process, repairs the exact fault, runs `reattach.sh`, and verifies
+the live run rows, their companion parents, and nonzero box client counts. An accepted attach or a
+running follower alone is not proof. Report the verified result back through an existing inbox channel.
+Never open a window, type into a session, or restart the box service for a host-only attachment repair.
+
 ## Remote
 
 `remote [--harness claude|opencode|antigravity] [--size SIZE]` is the one verb the owner needs, the first time and every time after. Run it from a

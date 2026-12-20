@@ -27,3 +27,4 @@
 - Follow `sadensmol-tests` in the Autopilot gate and agents: allow lower test counts with named deletions while blocking new skips, cap diff-coverage at 80% (50% for manual-QA), report mutation as a non-blocking diagnostic on configured critical modules, and track QA ownership per test inside feature test files.
 - Re-escalate blocked Autopilot runs with no open ask or Linear blocker while resumes remain below the cap, and auto-start unblocked Backlog and Todo Linear issues of served projects in scheduling order.
 - Treat a test thread's Fix command as approval for every report in that thread; close all report controls, update its existing task, and invalidate affected planning and downstream work before continuation.
+- The Mac owns Autopilot remote row restoration; every `autopilot remote` start must restore and verify live run rows and companions before reporting success.

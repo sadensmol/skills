@@ -227,12 +227,29 @@ while :; do
   changed=0
   while read -r rid parent; do
     [ -n "$rid" ] || continue
+    if [ "$parent" != - ]; then
+      mac="$(C tree --json --window "$win" 2>/dev/null)"
+      [ -n "$mac" ] || continue
+      shown="$(tree_shown "$mac")"
+    fi
     has_shown "$rid" "$shown" && continue
     [ "$parent" != - ] && ! has_shown "$parent" "$shown" && continue
     ws_args=()
     [ "$parent" = - ] && [ -n "$wid" ] && ws_args=(--workspace "$wid")
     attach_out="$(C zmx attach "$alias" "$rid" --window "$win" ${ws_args[@]+"${ws_args[@]}"} --json 2>"$err_file")"
     attach_rc=$?
+    err="$(jq -r '.error // empty' <<<"$attach_out" 2>/dev/null || true)"
+    if [ "$attach_rc" -ne 0 ] && [ "${#ws_args[@]}" -gt 0 ] \
+      && { [ "$err" = 'zmx.attach --workspace is not supported on this platform' ] \
+        || grep -qxF 'zmx.attach --workspace is not supported on this platform' "$err_file"; }; then
+      attach_out="$(C zmx attach "$alias" "$rid" --window "$win" --json 2>"$err_file")"
+      attach_rc=$?
+      lid="$(jq -r '.result.id // empty' <<<"$attach_out" 2>/dev/null || true)"
+      if [ "$attach_rc" = 0 ] && [ -n "$lid" ]; then
+        C session move "$wid" --target "$lid" --window "$win" > /dev/null 2>"$err_file"
+        attach_rc=$?
+      fi
+    fi
     lid="$(jq -r '.result.id // empty' <<<"$attach_out" 2>/dev/null || true)"
     if [ "$attach_rc" -ne 0 ] || [ -z "$lid" ] || [ "$lid" = null ]; then
       err="$(tr '\n' ' ' < "$err_file" | sed 's/ *$//')"
