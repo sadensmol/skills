@@ -1,7 +1,7 @@
 {
   "name": "sadensmol",
   "description": "Hooks for the sadensmol skills. Skills and agents install separately as files.",
-  "version": "0.16.20",
+  "version": "0.16.21",
   "author": {
     "name": "saden"
   }
