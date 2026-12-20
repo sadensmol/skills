@@ -38,7 +38,7 @@ READ_ONLY_TOOLS = ("Read", "Glob", "Grep", "LS", "NotebookRead", "WebFetch", "re
 OC_PATCH_TOOLS = ("patch", "apply_patch")
 OC_MESSAGES = 200
 MERGE_RE = re.compile(r"\bgh\s+pr\s+merge\b")
-ALLOW_FILE = ".secret-scan-allow"
+ALLOW_FILE = ".secret-scan-allow"  # compared without case: macOS file names ignore case
 MERGE_ORDER_RE = re.compile(
     r"\bmerge\b[^.\n]{0,40}\b(as\s+is|anyway|with\s+red|even\s+(if|with)\s+red|red\s+(checks|tests))", re.I)
 SKIP_E2E_RE = re.compile(r"\bskip\s+(the\s+)?e2e\b|\bno\s+more\s+e2e\b", re.I)
@@ -204,18 +204,18 @@ def failing_checks(command: str) -> list[str]:
 def touches_allow_file(tool: str, tool_input: dict) -> bool:
     if tool == "Patch":
         # any mention: a patch can also rename or move a file onto it (`*** Move to:`)
-        return ALLOW_FILE in str(tool_input.get("patch", ""))
+        return ALLOW_FILE in str(tool_input.get("patch", "")).casefold()
     if tool in ("Write", "Edit", "MultiEdit"):
-        return Path(str(tool_input.get("file_path", ""))).name == ALLOW_FILE
+        return Path(str(tool_input.get("file_path", ""))).name.casefold() == ALLOW_FILE
     if tool in READ_ONLY_TOOLS:
         return False
     if tool != "Bash":
         # an unknown tool that names the file in any field is treated as touching it
-        return ALLOW_FILE in json.dumps(tool_input, default=str)
+        return ALLOW_FILE in json.dumps(tool_input, default=str).casefold()
     command = str(tool_input.get("command", ""))
     if "SECRET_SCAN_DISABLE" in command:
         return True
-    return ALLOW_FILE in command and not READ_ONLY_RE.match(command)
+    return ALLOW_FILE in command.casefold() and not READ_ONLY_RE.match(command)
 
 
 def opencode_call(tool: str, tool_input: dict) -> tuple[str, dict]:

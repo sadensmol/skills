@@ -18,7 +18,7 @@ export const READ_ONLY = ["read", "glob", "grep", "list", "webfetch"]
 // The reason to refuse a tool call, or undefined. A guard that cannot run allows the call.
 export const reasonFor = (event, cwd, run = spawnSync) => {
   if (READ_ONLY.includes(event?.tool)) return undefined
-  if (!TOOLS.includes(event?.tool) && !JSON.stringify(event?.input ?? {}).includes(ALLOW_FILE)) return undefined
+  if (!TOOLS.includes(event?.tool) && !JSON.stringify(event?.input ?? {}).toLowerCase().includes(ALLOW_FILE)) return undefined
   const payload = { tool_name: event.tool, tool_input: event.input || {}, session_id: event.sessionID || "" }
   const r = run("python3", ["-I", GUARD, "--harness", "opencode"],
     { input: JSON.stringify(payload), encoding: "utf8", timeout: 30000, cwd: cwd || process.cwd() })

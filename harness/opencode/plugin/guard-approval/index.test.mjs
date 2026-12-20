@@ -31,6 +31,7 @@ test("multiedit and unknown tools that name the allow file are checked", () => {
   assert.match(reasonFor({ tool: "multiedit", sessionID: "s1", input: { filePath: "/r/.secret-scan-allow" } }, stub), /guard skip/)
   assert.match(reasonFor({ tool: "some_new_tool", sessionID: "s1", input: { target: "/r/.secret-scan-allow" } }, stub), /guard skip/)
   assert.equal(reasonFor({ tool: "read", sessionID: "s1", input: { filePath: "/r/a.txt" } }, stub), undefined)
+  assert.match(reasonFor({ tool: "some_new_tool", sessionID: "s1", input: { target: "/r/.Secret-Scan-Allow" } }, stub), /guard skip/)
 })
 
 test("an answered question after the user's last message lets it run", () => {

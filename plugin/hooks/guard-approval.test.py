@@ -66,6 +66,11 @@ check("patch moves a file onto the allow file",
       g.touches_allow_file("Patch", {"patch": "*** Update File: a.txt\n*** Move to: repo/" + AF + "\n"}), True)
 check("patch of another file", g.touches_allow_file("Patch", {"patch": "*** Update File: a.txt\n"}), False)
 check("unknown tool naming the allow file", g.touches_allow_file("NotebookEdit", {"path": "/r/" + AF}), True)
+UP = ".Secret-Scan-" + "Allow"
+check("write to a case variant", g.touches_allow_file("Write", {"file_path": "/r/" + UP}), True)
+check("patch naming a case variant", g.touches_allow_file("Patch", {"patch": "*** Add File: " + UP + "\n"}), True)
+check("shell naming a case variant", g.touches_allow_file("Bash", {"command": "echo x >> " + UP}), True)
+check("unknown tool naming a case variant", g.touches_allow_file("NotebookEdit", {"path": "/r/" + UP}), True)
 check("a read of the allow file", g.touches_allow_file("Read", {"file_path": "/r/" + AF}), False)
 check("unknown tool on another file", g.touches_allow_file("NotebookEdit", {"path": "/r/a.txt"}), False)
 check("opencode multiedit maps to a file write",
