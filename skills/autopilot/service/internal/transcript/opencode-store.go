@@ -1,6 +1,7 @@
 package transcript
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	_ "modernc.org/sqlite"
@@ -30,7 +32,7 @@ var (
 )
 
 // openCodeStore reads the OpenCode 2 session tables (session_v2, session_message, session_part) in one read-only
-// snapshot. It is the only code that knows their layout and JSON paths; the tables of OpenCode 1 are not read.
+// snapshot. Migrated task calls also require their retained OpenCode 1 part rows in that same snapshot.
 type openCodeStore struct {
 	db *sql.DB
 	tx *sql.Tx
@@ -45,7 +47,7 @@ type openCodeStoreSession struct {
 	Archived  int64
 }
 
-// openCodeCall is one tool call: a session_part row of type tool.
+// openCodeCall is one indexed tool call or a corroborated migrated task call.
 type openCodeCall struct {
 	raw     string
 	ID      string
@@ -255,6 +257,136 @@ func (s openCodeStore) missionCalls(ctx context.Context, session, name string, l
 	}
 	if len(calls) > limit.rows {
 		return nil, errors.New(limit.overflow)
+	}
+	if name != "subagent" {
+		return calls, nil
+	}
+	messages, err := s.messages(ctx, session, "assistant", 0, limit)
+	if err != nil { return nil, fmt.Errorf("cannot read migrated invocation producers: %w", err) }
+	seen := map[string]bool{}
+	for _, call := range calls {
+		if call.ID == "" || seen[call.ID] { return nil, errors.New("ambiguous native invocation identity") }
+		seen[call.ID] = true
+	}
+	for _, message := range messages {
+		size += len(message.raw)
+		if size > auditLimit { return nil, errors.New(limit.oversize) }
+		var content struct { Content []json.RawMessage `json:"content"` }
+		if err := json.Unmarshal([]byte(message.raw), &content); err != nil { return nil, fmt.Errorf("cannot read migrated invocation content: %w", err) }
+		for _, body := range content.Content {
+			var imported, retained struct {
+				ID string `json:"id"`
+				Type string `json:"type"`
+				Name string `json:"name"`
+				Tool string `json:"tool"`
+				CallID string `json:"callID"`
+				SessionID string `json:"sessionID"`
+				MessageID string `json:"messageID"`
+				State struct {
+					Status string `json:"status"`
+					Input map[string]any `json:"input"`
+					Metadata map[string]any `json:"metadata"`
+					Time struct { Start int64 `json:"start"`; End int64 `json:"end"` } `json:"time"`
+				} `json:"state"`
+				Time struct { Created int64 `json:"created"`; Completed int64 `json:"completed"` } `json:"time"`
+			}
+			var header struct { Type string `json:"type"`; Name string `json:"name"` }
+			if err := json.Unmarshal(body, &header); err != nil { return nil, fmt.Errorf("cannot identify migrated invocation: %w", err) }
+			if header.Type != "tool" || header.Name != "task" { continue }
+			decoder := json.NewDecoder(bytes.NewReader(body))
+			decoder.UseNumber()
+			if err := decoder.Decode(&imported); err != nil { return nil, fmt.Errorf("cannot decode migrated invocation: %w", err) }
+			if imported.SessionID != "" && imported.SessionID != session || imported.MessageID != "" && imported.MessageID != message.ID {
+				return nil, errors.New("migrated invocation belongs to another producer")
+			}
+			if imported.ID == "" || seen[imported.ID] { return nil, errors.New("ambiguous migrated invocation identity") }
+			seen[imported.ID] = true
+			parts, err := s.tx.QueryContext(ctx, `select id, session_id, message_id, time_created, time_updated, data from part
+				where session_id = ? and message_id = ? and json_extract(data, '$.callID') = ? order by id limit 2`, session, message.ID, imported.ID)
+			if err != nil { return nil, fmt.Errorf("cannot corroborate migrated invocation: %w", err) }
+			var part struct { ID, Session, Message, Raw string; Stored, Updated int64 }
+			count := 0
+			for parts.Next() {
+				if err := parts.Scan(&part.ID, &part.Session, &part.Message, &part.Stored, &part.Updated, &part.Raw); err != nil {
+					parts.Close()
+					return nil, fmt.Errorf("cannot read retained invocation: %w", err)
+				}
+				count++
+				size += len(part.Raw)
+			}
+			partErr := parts.Err()
+			closeErr := parts.Close()
+			if partErr != nil { return nil, fmt.Errorf("cannot list retained invocations: %w", partErr) }
+			if closeErr != nil { return nil, fmt.Errorf("cannot close retained invocations: %w", closeErr) }
+			if size > auditLimit { return nil, errors.New(limit.oversize) }
+			if count != 1 { return nil, errors.New("missing or ambiguous retained invocation") }
+			decoder = json.NewDecoder(strings.NewReader(part.Raw))
+			decoder.UseNumber()
+			if err := decoder.Decode(&retained); err != nil { return nil, fmt.Errorf("cannot decode retained invocation: %w", err) }
+			if retained.Type != "tool" || retained.Tool != "task" || retained.CallID != imported.ID ||
+				retained.ID != "" && retained.ID != part.ID || retained.SessionID != "" && retained.SessionID != session ||
+				retained.MessageID != "" && retained.MessageID != message.ID ||
+				!reflect.DeepEqual(imported.State.Input, retained.State.Input) || !reflect.DeepEqual(imported.State.Metadata, retained.State.Metadata) ||
+				imported.State.Status != retained.State.Status || imported.Time.Created != retained.State.Time.Start || imported.Time.Completed != retained.State.Time.End {
+				return nil, errors.New("migrated invocation disagrees with its retained native record")
+			}
+			if part.ID == "" || part.Stored <= 0 || part.Stored > imported.Time.Created || part.Updated < imported.Time.Completed ||
+				imported.Time.Created <= 0 || imported.Time.Completed < imported.Time.Created || imported.State.Status != "completed" {
+				return nil, errors.New("migrated invocation lacks completed native timing")
+			}
+			input, metadata := imported.State.Input, imported.State.Metadata
+			role, validRole := input["subagent_type"].(string)
+			child, validChild := metadata["sessionId"].(string)
+			parent, validParent := metadata["parentSessionId"].(string)
+			if input == nil || !validRole || role == "" || !validChild || child == "" || !validParent || parent != session {
+				return nil, errors.New("migrated invocation lacks native role or ancestry")
+			}
+			if input["background"] != true { return nil, errors.New("migrated invocation is not a native background launch") }
+			if alias, exists := input["agent"]; exists && alias != role { return nil, errors.New("conflicting migrated invocation roles") }
+			if alias, exists := metadata["sessionID"]; exists && alias != child { return nil, errors.New("conflicting migrated child identities") }
+			target := ""
+			if raw, exists := input["task_id"]; exists {
+				value, ok := raw.(string)
+				if !ok || value == "" { return nil, errors.New("invalid migrated continuation target") }
+				target = value
+			}
+			if alias, exists := input["sessionID"]; exists && (target == "" || alias != target) { return nil, errors.New("conflicting migrated continuation targets") }
+			if target != "" && target != child { return nil, errors.New("migrated continuation targets another child") }
+			coordinator, err := s.session(ctx, session)
+			if err != nil { return nil, fmt.Errorf("cannot bind migrated coordinator: %w", err) }
+			if message.Agent != coordinator.Agent || message.Finish != "tool-calls" || message.failed() || message.Created <= 0 ||
+				message.Time.Created != message.Created || part.Stored < message.Created || message.Time.Completed < imported.Time.Completed {
+				return nil, errors.New("migrated invocation lacks authenticated producer boundaries")
+			}
+			worker, err := s.session(ctx, child)
+			if err != nil { return nil, fmt.Errorf("cannot bind migrated child: %w", err) }
+			if worker.Parent != session || worker.Agent != role || realPath(worker.Directory) != realPath(coordinator.Directory) {
+				return nil, errors.New("migrated invocation child ancestry or role mismatch")
+			}
+			promptEvidence := ""
+			if target == "" {
+				prompt, ok := input["prompt"].(string)
+				if !ok || prompt == "" { return nil, errors.New("migrated original lacks its native prompt") }
+				prompts, err := s.messages(ctx, child, "user", 0, messageLimit)
+				if err != nil { return nil, fmt.Errorf("cannot bind migrated original prompt: %w", err) }
+				if len(prompts) == 0 || prompts[0].Text != prompt || prompts[0].Created < imported.Time.Created ||
+					prompts[0].Agent != "" && prompts[0].Agent != role {
+					return nil, errors.New("migrated original child prompt or role mismatch")
+				}
+				for _, prompt := range prompts { size += len(prompt.raw) }
+				promptEvidence = fmt.Sprintf("%s\n%d\n%s", prompts[0].ID, prompts[0].Created, prompts[0].raw)
+			}
+			call := openCodeCall{ID: imported.ID, Session: session, Message: message.ID, Stored: part.Stored, Updated: part.Updated,
+				Name: "subagent", Status: imported.State.Status, Child: child, Created: imported.Time.Created, Completed: imported.Time.Completed}
+			input["agent"], input["sessionID"] = role, target
+			normalized, err := json.Marshal(input)
+			if err != nil { return nil, fmt.Errorf("cannot normalize migrated invocation: %w", err) }
+			if err := json.Unmarshal(normalized, &call.Input); err != nil { return nil, fmt.Errorf("cannot read migrated invocation inputs: %w", err) }
+			call.raw = fmt.Sprintf("%s\n%s\nretained-part %s %s %s %d %d\n%s", body, part.Raw, part.ID, part.Session, part.Message, part.Stored, part.Updated, promptEvidence)
+			if size > auditLimit { return nil, errors.New(limit.oversize) }
+			calls = append(calls, call)
+			if len(calls) > limit.rows { return nil, errors.New(limit.overflow) }
+		}
 	}
 	return calls, nil
 }

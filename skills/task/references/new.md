@@ -41,7 +41,10 @@ mechanics: `references/pair-mode.md`.
 **Pair provider.** A Claude Code writer gets a reviewer of another kind. When the user chose Pair (or
 `--pair`) for a worktree whose `.pair/config.json` does not exist yet, and has not named
 a provider, ask the user once through `ask-user`: **pair with OpenAI (OpenCode)**, **pair
-with Google (agy)** or **pair with Claude Code**. Pass the answer as `--provider openai`,
+with Google (agy)** or **pair with Claude Code**. Run
+`python3 -I <sadensmol-task-skill-dir>/../status/scripts/status.py` (`sadensmol-status`) first, and put each provider's line
+(percent left and reset time per limit window, or `unavailable (…)`) into the description of
+its option, so the user picks by the quota left. Pass the answer as `--provider openai`,
 `--provider google` or `--provider claude` to `new-task.sh` with `--pair`; without `--pair`
 the script refuses it. OpenAI runs the reviewer in OpenCode. Google runs it in Antigravity
 (`agy`), on the Antigravity quota of the Google plan. Claude Code runs it in a second Claude
@@ -81,8 +84,9 @@ python3 <sadensmol-task-skill-dir>/scripts/budget.py show --base <worktree-base>
 ```
 
 The script creates each missing role budget on the harness its launcher recorded (the pair
-config, or `.task-stage` of a single session), and prints one `Budget <role>: …` line per role,
-then its notes. Add these lines to the start line. On `no harness recorded`, run it again with
+config, or `.task-stage` of a single session), and prints one `Budget <role> (<plan>): limit
+<p>% of the week ($<part of the plan price>) · used …` line per role, then its notes. Show the
+lines as they are: never restate them in API dollars or tokens. Add these lines to the start line. On `no harness recorded`, run it again with
 `--harness <claude|antigravity|opencode>`: the harness `new-task.sh` started, never a guess. Any
 other failure prints one error line: add that line instead and go on.
 

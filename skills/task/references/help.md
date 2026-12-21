@@ -53,6 +53,7 @@ rows below, unchanged. Add a workspace-only subcommand at the end.
 | `review` | Opens plannotator on the current diff (or on `PLAN.md` / docs) |
 | `changes` | Shows this task's diffs on one page, a screenful at a time |
 | `discuss [topic]` | Opens a clean chat popup to discuss aside while the agent works; it can read and ask the main session, and sends back action points |
+| `reviewc` | Opens the whole codebase in plannotator for line comments; the comments become rework, in a new task when outside one |
 | `reviewd` | Shows every logged decision, so you can keep, change or revert it |
 | `reviewq` | Shows every question of the task and its answer, so you can comment |
 | `status [--all]` | Where this task stands: phase, PRs, CI, what blocks `finish`; `--all` for every task |

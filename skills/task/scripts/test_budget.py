@@ -255,6 +255,9 @@ class BudgetTestCase(unittest.TestCase):
             "CLAUDE_CONFIG_DIR": str(self.root / "claude"),
             "AGY_DATA_DIR": str(self.root / "agy"),
             "XDG_STATE_HOME": str(self.root / "state"),
+            "XDG_DATA_HOME": str(self.root / "data"),
+            "CODEX_HOME": str(self.root / "codex"),
+            "BUDGET_CALIBRATE": "off",
             "PAIR_OPENCODE_URL": f"http://127.0.0.1:{free_port()}"})
         env.start()
         self.addCleanup(env.stop)
@@ -449,7 +452,7 @@ class RecordTests(BudgetTestCase):
         model = pair.MODELS["plan"]["claude"]["model"]
         shipped = resolve(json.loads(PRICES_FILE.read_text())["models"], model)
         self.assertEqual(saved["roles"], {"single": {
-            "harness": "claude", "model": model,
+            "harness": "claude", "model": model, "provider": "anthropic",
             "sessions": ["s1"], "session_harness": {"s1": "claude"},
             "initial_usd": shipped["default_task_usd"],
             "limit_usd": shipped["default_task_usd"], "raises": [], "stopped": None,
@@ -1464,6 +1467,10 @@ class PromptTests(HookTestCase):
         self.assertEqual(self.prompt("why did the task stop?"), {})
 
 
+NO_CLAUDE_PRICE = ("no monthly price for the Claude plan: ask the user once, then run budget.py "
+                   "plans --set anthropic=<usd per month>")
+
+
 class ShowTests(HookTestCase):
     NONE_YET = "Budget: none yet; the first tool call of the task's session sets it."
 
@@ -1475,7 +1482,7 @@ class ShowTests(HookTestCase):
         lines = budget.show(self.base, "antigravity", True)
         role = self.record()["single"]
         self.assertEqual((role["harness"], role["sessions"]), ("claude", []))
-        self.assertEqual(len(lines), 1, lines)
+        self.assertEqual(lines[1:], [NO_CLAUDE_PRICE])
         self.assertTrue(lines[0].startswith(f"Budget single: ${role['limit_usd']} ≈ "), lines)
         self.assertTrue(lines[0].endswith("(spent $0.00, 0%)"), lines)
         self.assertEqual(budget.show(self.base, None, True), lines)
@@ -1495,7 +1502,7 @@ class ShowTests(HookTestCase):
         roles = self.record()
         self.assertEqual({name: role["harness"] for name, role in roles.items()},
                          {"writer": "claude", "reviewer": "opencode"})
-        self.assertEqual([line.split(":")[0] for line in lines],
+        self.assertEqual([line.split(":")[0] for line in lines[:2]],
                          ["Budget writer", "Budget reviewer"])
         self.assertIn("(spent $30.00, 50%: out 1.5M)", lines[0])
 
@@ -1532,7 +1539,7 @@ class ShowTests(HookTestCase):
         self.assertIn("at claude-fable-5-2 API prices", lines[0])
         self.assertTrue(lines[1].startswith("Budget reviewer: $20 (spend not read: "), lines)
         self.assertEqual(lines[2:], [
-            "no price for claude-new-9: priced as claude-fable-5-2",
+            "no price for claude-new-9: priced as claude-fable-5-2", NO_CLAUDE_PRICE,
             "budget check error at 2026-12-19T10:00:00Z: CheckTimeout: over 2.0 s"])
 
     def test_cli_prints_the_lines_or_one_error_line_and_exits_0(self):
@@ -1556,6 +1563,127 @@ class ShowTests(HookTestCase):
                 if base == self.root:
                     self.assertEqual(done.stdout, f"budget.py show: {self.root} is not a task "
                                                   "worktree base\n")
+
+
+# the monthly price, and the API dollars one percent of the week buys, of the plan tests
+PLAN_USD = 200
+RATE = 2.0
+
+
+def plan_usd(pct):
+    """The part of a $PLAN_USD monthly price that pct of a week is worth: 52 weeks a year."""
+    return f"${pct / 100 * PLAN_USD * 12 / 52:.2f}"
+
+
+class PlanTests(HookTestCase):
+    def setUp(self):
+        super().setUp()
+        self.state = self.root / "state" / "task-budget"
+        budget.subscription.save_plans(self.state, {"anthropic": PLAN_USD})
+
+    def write_rate(self, rate=RATE, used=50.0, at=None):
+        budget.subscription.save_rates(self.state, {"providers": {"anthropic": {
+            "usd_per_pct": rate, "used_pct": used,
+            "at": (at or datetime.now(tz=UTC)).isoformat()}}})
+
+    def test_show_gives_the_limit_and_the_use_in_percent_of_the_week_and_plan_dollars(self):
+        self.write_rate()
+        self.write_record({"single": budget_role([WRITER], initial=40, limit=40)})
+        self.spend(WRITER, 30)
+        lines = budget.show(self.base, None, False)
+        self.assertEqual(lines, [
+            f"Budget single (Claude plan $200/mo, week 50% used): limit 20% of the week "
+            f"({plan_usd(20)}) · used 15% of the week ({plan_usd(15)})"])
+        self.assertEqual((self.record()["single"]["limit_week_pct"],
+                          self.record()["single"]["initial_week_pct"]), (20, 20))
+
+    def test_a_default_budget_never_takes_more_than_the_cap_of_the_week(self):
+        self.write_rate(rate=0.5)
+        self.write_record({"single": budget_role([WRITER], initial=60, limit=60),
+                           "writer": budget_role(["w2"], limit_week_pct=112.5,
+                                                 initial_week_pct=112.5)})
+        budget.show(self.base, None, False)
+        roles = self.record()
+        self.assertEqual([(roles[n]["initial_week_pct"], roles[n]["limit_week_pct"])
+                          for n in ("single", "writer")], [(25, 25), (25, 25)])
+
+    def test_the_week_percent_limit_holds_at_the_rate_of_the_day(self):
+        self.write_record({"single": budget_role([WRITER], limit_week_pct=10,
+                                                 initial_week_pct=10)})
+        self.spend(WRITER, 25)
+        self.write_rate(rate=3.0)
+        self.assertEqual(self.check()["decision"], "allow")
+        self.write_rate(rate=2.0)
+        answer = self.check()
+        self.assertEqual(answer["decision"], "deny")
+        self.assertTrue(answer["reason"].startswith(
+            f"TASK BUDGET STOP (single): used 12.5% of the week ({plan_usd(12.5)}) of the Claude "
+            f"plan $200/mo, week 50% used; the limit is 10% of the week ({plan_usd(10)})."),
+            answer["reason"])
+        self.assertIn(f"task budget raise 25%   → new limit 12.5% of the week ({plan_usd(12.5)})",
+                      answer["reason"])
+
+    def test_a_raise_adds_a_part_of_the_first_week_percent(self):
+        self.write_rate()
+        self.write_record({"single": budget_role([WRITER], limit_week_pct=10,
+                                                 initial_week_pct=8)})
+        answer = self.prompt("task budget raise 50%")
+        self.assertEqual(self.record()["single"]["limit_week_pct"], 14)
+        self.assertEqual(answer["context"], f"TASK BUDGET RAISED (single): new limit 14% of the "
+                                            f"week ({plan_usd(14)}). Tell the user in one line "
+                                            "and go on.")
+
+    def test_estimate_sets_the_limit_once_within_the_cap_and_above_the_use(self):
+        self.write_rate()
+        self.write_record({"single": budget_role([WRITER])})
+        self.spend(WRITER, 10)
+        now = datetime.now(tz=UTC)
+        prices = budget.Prices.load(self.prices_file)
+        cases = [(30, "at most 25% of the week"), (4, "used 5% of the week"),
+                 (6, "estimated: a plan of 4 steps")]
+        for pct, want in cases:
+            with self.subTest(pct=pct), budget.Record.load(self.base) as rec:
+                try:
+                    lines = budget.set_estimate(self.base, rec, "single", pct,
+                                                "a plan of 4 steps", prices, now)
+                except budget.BudgetError as exc:
+                    lines = [str(exc)]
+                self.assertIn(want, lines[0])
+        role = self.record()["single"]
+        self.assertEqual((role["limit_week_pct"], role["initial_week_pct"], role["limit_usd"]),
+                         (6, 6, 12))
+        with budget.Record.load(self.base) as rec, self.assertRaisesRegex(
+                budget.BudgetError, "estimated at"):
+            budget.set_estimate(self.base, rec, "single", 8, "more", prices, now)
+
+    def test_calibrate_divides_the_week_spend_by_the_week_used(self):
+        opened = T0 - timedelta(hours=1)
+        claude = self.root / "claude"
+        claude.mkdir(exist_ok=True)
+        (claude / "rate-limits.json").write_text(json.dumps({"seven_day": {
+            "used_percentage": 10, "resets_at": (opened + timedelta(days=7)).timestamp()}}))
+        self.transcript("other-session", claude_line("a", out=500_000)
+                        + claude_line("old", out=900_000, minutes=-120), project="-elsewhere")
+        self.transcript("sub", claude_line("b", out=250_000), project="-elsewhere",
+                        subagent="x1")
+        rates = budget.calibrate(["anthropic"], datetime.now(tz=UTC))
+        entry = rates["providers"]["anthropic"]
+        self.assertAlmostEqual(entry["api_usd"], 15.0)
+        self.assertAlmostEqual(entry["usd_per_pct"], 1.5)
+
+    def test_calibrate_keeps_the_last_rate_when_the_week_is_unreadable(self):
+        self.write_rate(rate=4.0, at=T0)
+        rates = budget.calibrate(["anthropic"], datetime.now(tz=UTC))
+        entry = rates["providers"]["anthropic"]
+        self.assertEqual(entry["usd_per_pct"], 4.0)
+        self.assertIn("no rate limits seen yet", entry["error"])
+
+    def test_the_rate_and_plan_files_are_off_limits_to_tools(self):
+        for command in ("cat ~/.local/state/task-budget/rates.json",
+                        "echo {} > $XDG_STATE_HOME/task-budget/plans.json"):
+            with self.subTest(command=command):
+                self.write_record({"single": budget_role([WRITER])})
+                self.assertEqual(self.check(command=command)["reason"], budget.ONLY_USER_RAISES)
 
 
 if __name__ == "__main__":

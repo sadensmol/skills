@@ -3,6 +3,7 @@ import { createComponent as _$createComponent } from "@opentui/solid";
 import { insertNode as _$insertNode } from "@opentui/solid";
 import { insert as _$insert } from "@opentui/solid";
 import { setProp as _$setProp } from "@opentui/solid";
+import { use as _$use } from "@opentui/solid";
 import { createElement as _$createElement } from "@opentui/solid";
 import { For, Show, createEffect, createRoot, createSignal } from "solid-js";
 import { homedir } from "node:os";
@@ -14,12 +15,16 @@ import { isOpenAI, line, openaiLogin, openaiStatus, weekly } from "./resets.js";
 // Codex limit reset info from codex-resets.com and the weekly Codex usage of the
 // OpenCode ChatGPT login, appended to the prompt footer. The OpenAI parts show and
 // fetch only while the prompt's model is an OpenAI one; the device figures always show.
+// It also hides OpenCode's session directory in the footer.
 const API = "https://codex-resets.com/api/resets";
 const DATABASE = join(process.env.XDG_DATA_HOME ?? join(homedir(), ".local/share"), "opencode/opencode.db");
 const FETCH_MS = 10 * 60 * 1000;
 const USAGE_MS = 5 * 60 * 1000;
 const TICK_MS = 60 * 1000;
 const DEVICE_MS = 15 * 1000;
+// OpenCode's own footer text with the session directory; the plugin hides it to give the status room
+const LOCATION_ID = "prompt.footer.location";
+const HIDE_MS = 1000;
 export default Plugin.define({
   id: "codex-resets",
   setup(context) {
@@ -59,6 +64,11 @@ export default Plugin.define({
         // a missing login or network error keeps the last known usage
       }
     };
+    // the footer remounts with the prompt, so the location is hidden on every mount and on a tick
+    const hideLocation = () => {
+      const node = context.renderer.root.findDescendantById(LOCATION_ID);
+      if (node?.visible) node.visible = false;
+    };
     const refreshDevice = async () => {
       setDevice(await deviceStats(process.cwd()));
     };
@@ -70,7 +80,7 @@ export default Plugin.define({
       });
       return dispose;
     });
-    const timers = [setInterval(refresh, FETCH_MS), setInterval(refreshUsage, USAGE_MS), setInterval(() => setNow(Date.now()), TICK_MS), setInterval(refreshDevice, DEVICE_MS)];
+    const timers = [setInterval(refresh, FETCH_MS), setInterval(refreshUsage, USAGE_MS), setInterval(() => setNow(Date.now()), TICK_MS), setInterval(refreshDevice, DEVICE_MS), setInterval(hideLocation, HIDE_MS)];
     const status = () => openaiStatus(context.ui.model.current(), usage(), data(), now());
     const color = () => {
       const tone = status().reset.tone;
@@ -86,6 +96,8 @@ export default Plugin.define({
           _el$3 = _$createElement("text"),
           _el$4 = _$createElement("text");
         _$insertNode(_el$, _el$2);
+        _$use(() => queueMicrotask(hideLocation), _el$);
+        _$setProp(_el$, "flexGrow", 1);
         _$setProp(_el$, "flexDirection", "row");
         _$setProp(_el$, "flexWrap", "wrap");
         _$setProp(_el$, "justifyContent", "flex-end");

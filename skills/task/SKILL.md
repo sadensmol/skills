@@ -1,6 +1,6 @@
 ---
 name: sadensmol-task
-description: "Task and worktree flow: /task dispatches to the [workspace]-task skill and runs the generic subcommands. Use for '/task' or 'task [sub]': new, plan, list, status, switch, pair, fresh, budget, changes, discuss, zed, code, console, review, reviewd, reviewq, reviews, finish, cleanup, pull, help, multica; 'new task', 'create worktree', 'show changes', 'review decisions', 'delegate to Multica'."
+description: "Task/worktree flow: /task dispatches to the [workspace]-task skill and runs generic subcommands. Use for '/task' or 'task [sub]': new, plan, list, status, switch, pair, fresh, budget, changes, discuss, zed, code, console, review, reviewc, reviewd, reviewq, reviews, finish, cleanup, pull, help, multica; 'new task', 'create worktree', 'show changes', 'review decisions', 'delegate to Multica'."
 ---
 
 # Task (dispatcher)
@@ -89,6 +89,7 @@ You need the plugin namespace `<workspace>`, which gives `<workspace>-task`. In 
 | `review` (and "open plannotator" / "open annotate") | `sadensmol-review` → `references/diff.md` |
 | `changes` ("show changes") | `references/changes.md` |
 | `discuss [topic]`, and the lines `task discuss #<n> question …` and `task discuss #<n> decided: …` | `references/discuss.md` |
+| `reviewc` ("review the codebase") | `sadensmol-review` → `references/reviewc.md` |
 | `reviewd` ("review decisions") | `sadensmol-review` → `references/decisions.md` |
 | `reviewq` ("review questions") | `sadensmol-review` → `references/questions.md` |
 | `reviews` ("review the plan steps") | `sadensmol-review` → `references/plan-steps.md` |

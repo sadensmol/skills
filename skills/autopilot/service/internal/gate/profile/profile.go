@@ -584,7 +584,7 @@ func (p Profile) tests(ctx context.Context, d Dirs, test string) (TestRun, error
 	command := expand(test, map[string]string{"junit": junit, "coverage": raw, "coverage_dir": filepath.Dir(raw)})
 	logPath := filepath.Join(d.Out, "test.log")
 	start := time.Now()
-	code, err := execute(ctx, d.Repo, logPath, command)
+	code, err := p.executeTests(ctx, d, command)
 	if err != nil {
 		return TestRun{}, &CouldNotRunError{Step: "test command", Log: logPath, Err: err}
 	}

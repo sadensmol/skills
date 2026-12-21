@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """The token budget of a task: the spend of each role, priced at API prices, and its record.
 
+The limit and the display are in percent of the role's subscription plan week and its part of
+the plan's price (subscription.py); the API price stays the unit the check counts in.
+
 Design: docs/superpowers/specs/2026-12-19-task-token-budget-design.md. A role's spend comes
 from its harness's own records: Claude Code transcripts, Antigravity transcripts and the
 OpenCode server. <base>/.task-budget.json holds the budget of each role (writer and
@@ -25,13 +28,14 @@ import os
 import re
 import shlex
 import signal
+import sqlite3
 import statistics
 import subprocess
 import sys
 import threading
 import time
 import urllib.parse
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -40,6 +44,8 @@ from typing import IO
 SCRIPTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPTS))
 import pair  # noqa: E402
+import subscription  # noqa: E402
+from subscription import Plan  # noqa: E402
 
 PRICES_FILE = SCRIPTS.parents[2] / "harness" / "model-prices.json"
 RECORD_FILE = ".task-budget.json"
@@ -100,7 +106,8 @@ RAISE_PATH_RE = re.compile(
     r"|-m\s*budget\b|\bimport\s+budget\b|\bfrom\s+budget\s+import\b"
     r"|(?:^|[\s/'\"=(;&|])budget\.py\b[^\n;|&]*\bprompt\b"
     r"|\.task-budge|\.task(?:-[\w-]*)?[*?\[]"
-    r"|(?:state|XDG_STATE_HOME\}?)/+task-budget\b|task-budget/+\.?(?:sessions|history)\b"
+    r"|(?:state|XDG_STATE_HOME\}?)/+task-budget\b"
+    r"|task-budget/+\.?(?:sessions|history|rates|plans|calibrate)\b"
     r"|\bagtermctl\b[^\n]*\b(?:type|paste|send)\b[^\n]*budget"
     r"|(?:\bopencode\s+api\b[^\n]*/+prompt(?:_async)?"
     r"|/session/+[^\s/]+/+(?:prompt(?:_async)?|command))(?![\w.-])",
@@ -445,6 +452,264 @@ def opencode_usage(roots: list[str], api: pair.OpenCodeApi, cache: dict, now: fl
     return totals
 
 
+CODEX_HOME_ENV = "CODEX_HOME"
+CALIBRATE_LOCK = ".calibrate.lock"
+CALIBRATE_STAMP = ".calibrate.started"
+CALIBRATE_FILES = "calibrate-files.json"
+# a check starts at most one background calibrate in this time
+CALIBRATE_RESPAWN_SECONDS = 5 * 60
+# BUDGET_CALIBRATE=off keeps a check from starting a background calibrate (the tests)
+CALIBRATE_ENV = "BUDGET_CALIBRATE"
+
+
+def provider_of(model: str, prices: Prices) -> str:
+    return str(prices.price_for(model)[0].get("provider") or "")
+
+
+def minus(usage: Usage, start: Usage) -> Usage:
+    return Usage(**{f.name: max(getattr(usage, f.name) - getattr(start, f.name), 0)
+                    for f in fields(Usage)})
+
+
+def changed_since(paths: Iterable[Path], since: datetime) -> list[Path]:
+    """The files written at or after `since`: an older file holds no spend of the window."""
+    floor = since.timestamp()
+    found = []
+    for path in paths:
+        try:
+            if path.stat().st_mtime >= floor:
+                found.append(path)
+        except OSError:
+            continue
+    return found
+
+
+def opencode_store() -> Path:
+    data = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
+    return Path(data) / "opencode" / "opencode.db"
+
+
+# the assistant messages of the OpenCode store: OpenCode 2 (`session_message`) and the
+# messages an OpenCode 1 store kept (`message`)
+OPENCODE_MESSAGE_QUERIES = {
+    "session_message": "SELECT json_extract(data, '$.model.providerID'), "
+                       "json_extract(data, '$.model.id'), json_extract(data, '$.tokens') "
+                       "FROM session_message WHERE type = 'assistant' AND time_created >= ?",
+    "message": "SELECT json_extract(data, '$.providerID'), json_extract(data, '$.modelID'), "
+               "json_extract(data, '$.tokens') FROM message WHERE time_created >= ? "
+               "AND json_extract(data, '$.role') = 'assistant'"}
+
+
+def opencode_week_usage(since: datetime) -> dict[str, Usage]:
+    """Model → spend of every OpenCode assistant message since `since`, read-only from its
+    store."""
+    path = opencode_store()
+    if not path.is_file():
+        return {}
+    rows = []
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)
+        try:
+            tables = {row[0] for row in con.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            for table, query in OPENCODE_MESSAGE_QUERIES.items():
+                if table in tables:
+                    rows += con.execute(query, (int(since.timestamp() * 1000),)).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        raise BudgetError(f"cannot read the OpenCode store: {exc}") from exc
+    totals: dict[str, Usage] = {}
+    for provider, model, raw in rows:
+        try:
+            tokens = json.loads(raw) if isinstance(raw, str) else {}
+        except ValueError:
+            continue
+        if not isinstance(tokens, dict):
+            continue
+        cached = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+        name = f"{provider}/{model}" if provider else str(model or "")
+        totals.setdefault(name, Usage()).add(Usage(
+            input=int(tokens.get("input") or 0), output=int(tokens.get("output") or 0),
+            reasoning=int(tokens.get("reasoning") or 0), cache_read=int(cached.get("read") or 0),
+            cache_write=int(cached.get("write") or 0)))
+    return totals
+
+
+def codex_sessions() -> Path:
+    return Path(os.environ.get(CODEX_HOME_ENV) or Path.home() / ".codex") / "sessions"
+
+
+def codex_tokens(total: Mapping[str, object]) -> Usage:
+    """A Codex token count; its input holds the cached part, its output the reasoning."""
+    cached = int(total.get("cached_input_tokens") or 0)  # type: ignore[call-overload]
+    return Usage(input=max(int(total.get("input_tokens") or 0) - cached, 0),  # type: ignore[call-overload]
+                 output=int(total.get("output_tokens") or 0),  # type: ignore[call-overload]
+                 cache_read=cached)
+
+
+def codex_week_usage(since: datetime) -> dict[str, Usage]:
+    """Model → spend of the Codex sessions since `since`: per session file, its last
+    cumulative token count minus the last one before `since`."""
+    totals: dict[str, Usage] = {}
+    for path in changed_since(codex_sessions().glob("*/*/*/*.jsonl"), since):
+        model, start, end = "", Usage(), None
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw in text.splitlines():
+            if '"turn_context"' not in raw and '"token_count"' not in raw:
+                continue
+            try:
+                line = json.loads(raw)
+            except ValueError:
+                continue
+            payload = line.get("payload") if isinstance(line, dict) else None
+            if not isinstance(payload, dict):
+                continue
+            if line.get("type") == "turn_context":
+                model = str(payload.get("model") or model)
+                continue
+            info = payload.get("info")
+            total = info.get("total_token_usage") if isinstance(info, dict) else None
+            if payload.get("type") != "token_count" or not isinstance(total, dict):
+                continue
+            if before(line.get("timestamp"), since):
+                start = codex_tokens(total)
+            else:
+                end = codex_tokens(total)
+        if end is not None:
+            totals.setdefault(model, Usage()).add(minus(end, start))
+    return totals
+
+
+def week_spend(provider: str, since: datetime, files: dict, prices: Prices) -> float:
+    """The API price of this machine's spend on a provider since `since`: Claude Code
+    transcripts for anthropic; OpenCode and Codex for openai; Antigravity and OpenCode for
+    google. `files` is the read-offset cache of the transcripts."""
+    totals: dict[str, Usage] = {}
+    if provider == "anthropic":
+        root = claude_projects()
+        for path in changed_since([*root.glob("*/*.jsonl"),
+                                   *root.glob("*/*/subagents/agent-*.jsonl")], since):
+            add_usage(totals, CLAUDE_TRANSCRIPT.usage(path, since, files))
+    if provider == "google":
+        brain = pair.agy_data_dir() / "brain"
+        for path in changed_since(brain.glob("*/.system_generated/logs/transcript_full.jsonl"),
+                                  since):
+            add_usage(totals, AGY_TRANSCRIPT.usage(path, since, files))
+    if provider in ("openai", "google"):
+        add_usage(totals, opencode_week_usage(since))
+    if provider == "openai":
+        add_usage(totals, codex_week_usage(since))
+    return sum(usage.usd(prices.price_for(model)[0]) for model, usage in totals.items()
+               if usage.total() and provider_of(model, prices) == provider)
+
+
+def load_json_dict(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def calibrate(providers: Iterable[str], now: datetime) -> dict:
+    """Record each provider's weekly rate: this machine's API-priced spend since its window
+    opened, divided by the percent the plan reports used. Below MIN_USED_PCT, or on an
+    error, the last rate stands. Returns the rates file's content."""
+    state = state_dir()
+    state.mkdir(parents=True, exist_ok=True)
+    with (state / CALIBRATE_LOCK).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rates = subscription.load_rates(state)
+        files = load_json_dict(state / CALIBRATE_FILES)
+        prices = Prices.load(PRICES_FILE)
+        for provider in providers:
+            known = rates["providers"].get(provider) or {}
+            try:
+                window = subscription.read_window(provider)
+                api = week_spend(provider, window.opened, files, prices)
+            except (subscription.PlanError, BudgetError, OSError) as exc:
+                rates["providers"][provider] = {**known, "at": iso(now), "error": str(exc)}
+                continue
+            entry: dict[str, object] = {"api_usd": round(api, 4),
+                                        "used_pct": round(window.used_pct, 2),
+                                        "window_opened": iso(window.opened), "at": iso(now)}
+            if window.used_pct >= subscription.MIN_USED_PCT and api > 0:
+                entry["usd_per_pct"] = round(api / window.used_pct, 6)
+            elif known.get("usd_per_pct"):
+                entry["usd_per_pct"] = known["usd_per_pct"]
+            rates["providers"][provider] = entry
+        subscription.save_rates(state, rates)
+        tmp = state / f"{CALIBRATE_FILES}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(files) + "\n", encoding="utf-8")
+        tmp.replace(state / CALIBRATE_FILES)
+    return rates
+
+
+def calibrate_later(provider: str, rates: Mapping[str, object], now: datetime) -> None:
+    """Start a background calibrate of a stale rate, at most once per
+    CALIBRATE_RESPAWN_SECONDS on this machine. A check never waits for it."""
+    if (os.environ.get(CALIBRATE_ENV) == "off" or provider not in subscription.PROVIDERS
+            or not subscription.is_stale(rates, provider, now)):
+        return
+    stamp = state_dir() / CALIBRATE_STAMP
+    try:
+        if time.time() - stamp.stat().st_mtime < CALIBRATE_RESPAWN_SECONDS:
+            return
+    except FileNotFoundError:
+        pass
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.touch()
+    subprocess.Popen([sys.executable, str(SCRIPTS / "budget.py"), "calibrate", "--provider",
+                      provider], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def role_provider(role: Mapping[str, object], prices: Prices) -> str:
+    return str(role.get("provider") or provider_of(str(role.get("model") or ""), prices))
+
+
+def role_plan(role: Mapping[str, object], prices: Prices, plans: Mapping[str, float],
+              rates: Mapping[str, object]) -> Plan | str:
+    """The plan a role spends, or why it cannot be shown in plan terms."""
+    return subscription.plan_for(role_provider(role, prices), plans, rates)
+
+
+def sync_week_pct(role: dict, plan: Plan) -> None:
+    """Give a role with only API-dollar limits its limits in percent of the week, at the
+    plan's rate now; from then on the percent is the limit. A default (no estimate, no
+    raise) is at most MAX_ESTIMATE_WEEK_PCT: one task never takes the plan's week."""
+    cap = subscription.MAX_ESTIMATE_WEEK_PCT
+    if not isinstance(role.get("limit_week_pct"), (int, float)):
+        initial = min(subscription.round_pct(plan.pct(float(role["initial_usd"]))), cap)
+        raised = max(float(role["limit_usd"]) - float(role["initial_usd"]), 0)
+        role["initial_week_pct"] = initial
+        role["limit_week_pct"] = (initial + subscription.round_pct(plan.pct(raised))
+                                  if raised else initial)
+    elif not role.get("estimate") and not role.get("raises") and role["limit_week_pct"] > cap:
+        role["initial_week_pct"] = role["limit_week_pct"] = cap
+
+
+def week_limit(role: Mapping[str, object], plan: Plan | str) -> float | None:
+    limit = role.get("limit_week_pct")
+    return float(limit) if isinstance(plan, Plan) and isinstance(limit, (int, float)) else None
+
+
+def limit_api_usd(role: Mapping[str, object], plan: Plan | str) -> float:
+    """The API-dollar limit a check compares the spend with: the week percent at the plan's
+    rate now, else the role's recorded dollars."""
+    pct = week_limit(role, plan)
+    return plan.api_usd(pct) if isinstance(plan, Plan) and pct is not None \
+        else float(role["limit_usd"])  # type: ignore[arg-type]
+
+
+def plans_and_rates() -> tuple[dict[str, float], dict]:
+    return subscription.load_plans(state_dir()), subscription.load_rates(state_dir())
+
+
 def load_cache(base: Path) -> dict:
     """The read state of a task's records: `files` (path → offset, seen ids, spend),
     `opencode` (role → last read, spend) and the last `errors`. A broken file starts over."""
@@ -707,14 +972,16 @@ def new_role(base: Path, role: str, harness: str) -> dict:
         print(f"budget.py: the {role} budget uses the most expensive price: {exc}",
               file=sys.stderr)
         model = ""
+    provider = ""
     try:
-        first = initial_usd(harness, model, Prices.load(PRICES_FILE),
-                            past_tasks(load_history(), now))
+        prices = Prices.load(PRICES_FILE)
+        provider = provider_of(model, prices)
+        first = initial_usd(harness, model, prices, past_tasks(load_history(), now))
     except BudgetError as exc:
         print(f"budget.py: the {role} budget is ${FALLBACK_INITIAL_USD}: {exc}",
               file=sys.stderr)
         first = FALLBACK_INITIAL_USD
-    return {"started": iso(now), "harness": harness, "model": model,
+    return {"started": iso(now), "harness": harness, "model": model, "provider": provider,
             "sessions": [], "initial_usd": first, "limit_usd": first, "raises": [],
             "stopped": None, "pass": None}
 
@@ -951,9 +1218,16 @@ def limit_tokens(limit_usd: float, spend: Spend, price: dict) -> int:
     return int(limit_usd / per_token)
 
 
-def budget_line(name: str, rec_role: dict, spend: Spend, prices: Prices) -> str:
-    """`Budget <role>: $<limit> ≈ <tokens> tokens at <model> API prices (spent $<n>, <p>%:
-    <tokens by class>)`."""
+def budget_line(name: str, rec_role: dict, spend: Spend, prices: Prices,
+                plan: Plan | str = "") -> str:
+    """With a plan: `Budget <role> (<provider> plan $<price>/mo, week <p>% used): limit <p>%
+    of the week ($<part of the price>) · used <p>% of the week ($<part>)`. Without one, the
+    API-price line: `Budget <role>: $<limit> ≈ <tokens> tokens at <model> API prices (spent
+    $<n>, <p>%: <tokens by class>)`."""
+    limit_pct = week_limit(rec_role, plan)
+    if isinstance(plan, Plan) and limit_pct is not None:
+        return (f"Budget {name} ({plan.title}): limit {plan.share(limit_pct)} · "
+                f"used {plan.share(plan.pct(spend.usd))}")
     price, _note = prices.price_for(rec_role.get("model") or "")
     limit = rec_role["limit_usd"]
     used = f": {tokens_by_class(spend.usage)}" if spend.usage.total() else ""
@@ -968,22 +1242,35 @@ def recommended_step(tier: str) -> int:
 
 
 def stop_message(role: str, spent: Usage, spent_usd: float, rec_role: dict,
-                 prices: Prices | None) -> str:
+                 prices: Prices | None, plan: Plan | str = "") -> str:
     """What a stopped role's agent reads on every refused tool call: the spend, the raise
     steps from the first budget with the tier's recommended one, and the actions on the
-    cause. Without prices the model's own id stands and the smallest step is recommended."""
+    cause; in percent of the plan's week and its part of the plan's price when the role has
+    a plan. Without prices the model's own id stands and the smallest step is recommended."""
     model = str(rec_role.get("model") or "")
     price, note = prices.price_for(model) if prices else ({"id": model or "this model"}, None)
-    limit, initial = rec_role["limit_usd"], rec_role["initial_usd"]
-    lines = [f"TASK BUDGET STOP ({role}): spent ${spent_usd:.2f} ({tokens_by_class(spent)}) of "
-             f"{fmt_usd(limit)}. Every tool is blocked."]
+    limit_pct = week_limit(rec_role, plan)
+    if isinstance(plan, Plan) and limit_pct is not None:
+        initial_pct = float(rec_role.get("initial_week_pct") or limit_pct)
+        lines = [f"TASK BUDGET STOP ({role}): used {plan.share(plan.pct(spent_usd))} of the "
+                 f"{plan.title}; the limit is {plan.share(limit_pct)}. Every tool is blocked."]
+
+        def new_limit(pct: int) -> str:
+            return plan.share(limit_pct + initial_pct * pct / 100)
+    else:
+        limit, initial = rec_role["limit_usd"], rec_role["initial_usd"]
+        lines = [f"TASK BUDGET STOP ({role}): spent ${spent_usd:.2f} ({tokens_by_class(spent)}) "
+                 f"of {fmt_usd(limit)}. Every tool is blocked."]
+
+        def new_limit(pct: int) -> str:
+            return fmt_usd(limit + initial * pct / 100)
     if note:
         lines.append(f"({note})")
     lines.append("Show the user these choices and end the turn:")
     recommended = recommended_step(str(price.get("tier") or ""))
     for pct in RAISE_STEPS:
         step = f"task budget raise {pct}%"
-        row = f"  {step:<24}→ new limit {fmt_usd(limit + initial * pct / 100)}"
+        row = f"  {step:<24}→ new limit {new_limit(pct)}"
         if pct == recommended:
             row += f"   (recommended for {price['id']})"
         lines.append(row)
@@ -1010,7 +1297,12 @@ def raise_limit(role: dict, pct: int, now: datetime) -> float:
     if limit.is_integer():
         limit = int(limit)
     role["limit_usd"] = limit
-    role.setdefault("raises", []).append({"at": iso(now), "pct": pct, "limit_usd": limit})
+    raised = {"at": iso(now), "pct": pct, "limit_usd": limit}
+    if isinstance(role.get("limit_week_pct"), (int, float)):
+        week = round(role["limit_week_pct"]
+                     + float(role.get("initial_week_pct") or role["limit_week_pct"]) * pct / 100, 2)
+        role["limit_week_pct"] = raised["limit_week_pct"] = week
+    role.setdefault("raises", []).append(raised)
     role["stopped"] = None
     role["pass"] = None
     return limit
@@ -1275,11 +1567,16 @@ def check(payload: Mapping[str, object], harness: str, now: datetime | None = No
                 return decision
             prices = Prices.load(PRICES_FILE)
             spend = Spend.priced(role_spend(base, name, role, cache, now), prices)
-            newly = spend.usd > role["limit_usd"]
+            plans, rates = plans_and_rates()
+            plan = role_plan(role, prices, plans, rates)
+            if isinstance(plan, Plan):
+                sync_week_pct(role, plan)
+            calibrate_later(role_provider(role, prices), rates, now)
+            newly = spend.usd > limit_api_usd(role, plan)
             if newly:
                 role["stopped"] = {"at": iso(now), "spent_usd": round(spend.usd, 2),
                                    "reason": stop_message(name, spend.usage, spend.usd, role,
-                                                          prices)}
+                                                          prices, plan)}
             if json.dumps(rec.data, sort_keys=True) != before:
                 rec.save()
             try:
@@ -1340,16 +1637,17 @@ def prompt(payload: Mapping[str, object], harness: str, now: datetime | None = N
                                    "stays stopped until a raise."}
             limit = raise_limit(role, pct, now)
             rec.save()
-            tokens = raised_tokens(base, name, role, cache, now)
+            share = raised_share(role, cache, now)
             try:
                 tell_peer(base, name, f"BUDGET: The {name} budget was raised to "
-                                      f"{fmt_usd(limit)}; it goes on.")
+                                      f"{share or fmt_usd(limit)}; it goes on.")
             except OSError as exc:
                 add_error(cache, f"{type(exc).__name__}: {exc}", now)
+            shown = share or (f"{fmt_usd(limit)} "
+                              f"(≈ {fmt_tokens(raised_tokens(base, name, role, cache, now))} tokens)")
             save_cache(base, cache)
-        return {"context": f"TASK BUDGET RAISED ({name}): new limit {fmt_usd(limit)} "
-                           f"(≈ {fmt_tokens(tokens)} tokens). Tell the user in one line and "
-                           "go on."}
+        return {"context": f"TASK BUDGET RAISED ({name}): new limit {shown}. Tell the user in "
+                           "one line and go on."}
 
     return guarded(base, cache, now, run, {})
 
@@ -1393,12 +1691,29 @@ def show(base: Path, harness: str | None, create: bool) -> list[str]:
         cache = load_cache(base)
         lines: list[str] = []
         notes: list[str | None] = []
+        plans, rates = plans_and_rates()
+        stale = sorted({provider for role in rec.roles.values()
+                        if (provider := role_provider(role, prices)) in plans
+                        and subscription.is_stale(rates, provider, now)})
+        if stale:
+            try:
+                rates = calibrate(stale, now)
+            except (BudgetError, OSError) as exc:
+                notes.append(f"weekly rate not calibrated: {exc}")
+        changed = False
         for name in (n for n in ROLE_ORDER if n in rec.roles):
             role = rec.roles[name]
             model = str(role.get("model") or "")
             price, note = prices.price_for(model)
             notes.append(note if model else f"no model recorded for the {name}: priced as "
                                             f"{price['id']}")
+            plan = role_plan(role, prices, plans, rates)
+            if isinstance(plan, Plan):
+                had = role.get("limit_week_pct")
+                sync_week_pct(role, plan)
+                changed = changed or had != role.get("limit_week_pct")
+            else:
+                notes.append(plan)
             try:
                 spend = Spend.priced(role_spend(base, name, role, cache, now), prices)
             except (BudgetError, OSError) as exc:
@@ -1406,7 +1721,9 @@ def show(base: Path, harness: str | None, create: bool) -> list[str]:
                 continue
             notes += spend.notes
             stopped = " — stopped until a raise" if role.get("stopped") else ""
-            lines.append(budget_line(name, role, spend, prices) + stopped)
+            lines.append(budget_line(name, role, spend, prices, plan) + stopped)
+        if changed:
+            rec.save()
         save_cache(base, cache)
     if not lines and not problems:
         lines.append("Budget: none yet; the first tool call of the task's session sets it.")
@@ -1415,6 +1732,19 @@ def show(base: Path, harness: str | None, create: bool) -> list[str]:
     lines += [f"budget check error at {error.get('at')}: {error.get('error')}"
               for error in cache["errors"] if isinstance(error, dict)]
     return lines
+
+
+def raised_share(role: dict, cache: dict, now: datetime) -> str | None:
+    """A raised limit in percent of the plan's week and its part of the price; None for a
+    role with no plan."""
+    try:
+        plans, rates = plans_and_rates()
+        plan = role_plan(role, Prices.load(PRICES_FILE), plans, rates)
+    except BudgetError as exc:
+        add_error(cache, f"prompt: {exc}", now)
+        return None
+    pct = week_limit(role, plan)
+    return plan.share(pct) if isinstance(plan, Plan) and pct is not None else None
 
 
 def raised_tokens(base: Path, name: str, role: dict, cache: dict, now: datetime) -> int:
@@ -1711,6 +2041,134 @@ def cmd_seed(write: bool) -> int:
     return 0
 
 
+def past_week_pcts(provider: str, plan: Plan, prices: Prices, now: datetime) -> list[float]:
+    """The spend of this machine's past tasks on a provider, in percent of the week at the
+    plan's rate now."""
+    return [float(entry["spent_usd"]) / plan.usd_per_pct
+            for entry in past_tasks(load_history(), now)
+            if isinstance(entry.get("spent_usd"), (int, float))
+            and provider_of(str(entry.get("model") or ""), prices) == provider]
+
+
+def estimate_reference(base: Path, rec: Record, prices: Prices, now: datetime) -> list[str]:
+    """What an estimate starts from: per role its plan, its limit now and the spend of past
+    tasks on the same plan."""
+    plans, rates = plans_and_rates()
+    lines = []
+    for name in (n for n in ROLE_ORDER if n in rec.roles):
+        role = rec.roles[name]
+        plan = role_plan(role, prices, plans, rates)
+        if not isinstance(plan, Plan):
+            lines.append(f"{name}: {plan}")
+            continue
+        sync_week_pct(role, plan)
+        past = sorted(past_week_pcts(role_provider(role, prices), plan, prices, now))
+        history = (f"past tasks ({len(past)}): median {subscription.fmt_pct(statistics.median(past))}"
+                   f", p90 {subscription.fmt_pct(percentile_usd(past))}, max "
+                   f"{subscription.fmt_pct(past[-1])} of the week" if past else "no past tasks")
+        done = role.get("estimate")
+        state = (f"estimated {done.get('at')}: {done.get('reason')}" if isinstance(done, dict)
+                 else "not estimated yet")
+        lines.append(f"{name} ({plan.title}): limit {plan.share(float(role['limit_week_pct']))}"
+                     f"; {state}; {history}")
+    lines.append(f"Set once per role: budget.py estimate --base {base} --role <role> --week-pct "
+                 f"<n> --reason <why> (at most {subscription.fmt_pct(subscription.MAX_ESTIMATE_WEEK_PCT)}"
+                 " of the week)")
+    return lines
+
+
+def set_estimate(base: Path, rec: Record, name: str, week_pct: float, reason: str,
+                 prices: Prices, now: datetime) -> list[str]:
+    """The task's own estimate of a role's budget, in percent of the week: once per role, up
+    to MAX_ESTIMATE_WEEK_PCT, never on a stopped role and never below its spend."""
+    role = rec.roles.get(name)
+    if role is None:
+        raise BudgetError(f"the task has no {name} budget yet: run budget.py show --create")
+    if isinstance(role.get("estimate"), dict):
+        raise BudgetError(f"the {name} budget was estimated at {role['estimate'].get('at')}; "
+                          "only the user raises it now")
+    if role.get("stopped"):
+        raise BudgetError(f"the {name} is stopped; only the user's raise lifts it")
+    if not reason.strip():
+        raise BudgetError("an estimate needs its reason")
+    if not 0 < week_pct <= subscription.MAX_ESTIMATE_WEEK_PCT:
+        raise BudgetError(f"an estimate is above 0 and at most "
+                          f"{subscription.fmt_pct(subscription.MAX_ESTIMATE_WEEK_PCT)} of the week")
+    plans, rates = plans_and_rates()
+    plan = role_plan(role, prices, plans, rates)
+    if not isinstance(plan, Plan):
+        raise BudgetError(plan)
+    pct = subscription.round_pct(week_pct)
+    cache = load_cache(base)
+    used = plan.pct(Spend.priced(role_spend(base, name, role, cache, now), prices).usd)
+    save_cache(base, cache)
+    if pct <= used:
+        raise BudgetError(f"the {name} used {plan.share(used)} already; estimate above it")
+    usd = round(plan.api_usd(pct), 2)
+    role.update(initial_week_pct=pct, limit_week_pct=pct, initial_usd=usd, limit_usd=usd,
+                estimate={"at": iso(now), "week_pct": pct, "reason": reason.strip()})
+    rec.save()
+    return [f"Budget {name} ({plan.title}): limit {plan.share(pct)}, estimated: {reason.strip()}"]
+
+
+def cmd_estimate(base: Path, name: str | None, week_pct: float | None,
+                 reason: str | None) -> int:
+    now = datetime.now(tz=UTC)
+    try:
+        if find_base(str(base)) != base.resolve():
+            raise BudgetError(f"{base} is not a task worktree base")
+        if (name is None) != (week_pct is None):
+            raise BudgetError("give --role and --week-pct together, or neither")
+        prices = Prices.load(PRICES_FILE)
+        with Record.load(base, wait=SHOW_LOCK_WAIT_SECONDS) as rec:
+            lines = (estimate_reference(base, rec, prices, now) if name is None or week_pct is None
+                     else set_estimate(base, rec, name, week_pct, reason or "", prices, now))
+    except BudgetError as exc:
+        print(f"budget.py estimate: {exc}")
+        return 1
+    print("\n".join(lines))
+    return 0
+
+
+def cmd_plans(settings: list[str]) -> int:
+    state = state_dir()
+    try:
+        plans = subscription.load_plans(state)
+        for text in settings:
+            provider, usd = subscription.parse_plan(text)
+            plans[provider] = usd
+        if settings:
+            subscription.save_plans(state, plans)
+    except subscription.PlanError as exc:
+        print(f"budget.py plans: {exc}")
+        return 1
+    for provider in subscription.PROVIDERS:
+        price = plans.get(provider)
+        print(f"{subscription.label(provider)} plan: "
+              + (f"${price:g}/mo" if price else "no price recorded"))
+    return 0
+
+
+def cmd_calibrate(providers: list[str]) -> int:
+    now = datetime.now(tz=UTC)
+    chosen = providers or sorted(subscription.load_plans(state_dir())) or list(subscription.PROVIDERS)
+    try:
+        rates = calibrate(chosen, now)
+    except BudgetError as exc:
+        print(f"budget.py calibrate: {exc}")
+        return 1
+    for provider in chosen:
+        entry = rates["providers"].get(provider) or {}
+        rate = entry.get("usd_per_pct")
+        text = (f"week {subscription.fmt_pct(float(entry['used_pct']))} used, "
+                f"${float(entry['api_usd']):.2f} at API prices on this machine → "
+                f"${float(rate):.2f} per 1% of the week" if rate and "used_pct" in entry
+                else "no rate")
+        error = f" (last error: {entry['error']})" if entry.get("error") else ""
+        print(f"{subscription.label(provider)}: {text}{error}")
+    return 0
+
+
 def cmd_hook(command: str, harness: str) -> int:
     """`check` or `prompt` for a harness hook: one JSON object out, exit 0 always."""
     fallback = ALLOW if command == "check" else {}
@@ -1754,11 +2212,31 @@ def main(argv: list[str] | None = None) -> int:
     shown.add_argument("--harness", choices=pair.KINDS,
                        help="with --create: the harness of a single session whose launcher "
                             "recorded none")
+    estimate = commands.add_parser(
+        "estimate", help="the task's own estimate of a role's budget, in percent of the week; "
+                         "without --role, what an estimate starts from")
+    estimate.add_argument("--base", required=True, type=Path, help="the task worktree base")
+    estimate.add_argument("--role", choices=ROLE_ORDER)
+    estimate.add_argument("--week-pct", type=float, help="the budget in percent of the plan's week")
+    estimate.add_argument("--reason", help="why the task needs that much, in one line")
+    plans = commands.add_parser("plans", help="print or set the monthly price of each plan")
+    plans.add_argument("--set", nargs="+", default=[], metavar="PROVIDER=USD",
+                       help=f"the monthly price in USD; providers: {', '.join(subscription.PROVIDERS)}")
+    calibrated = commands.add_parser("calibrate", help="read each plan's week and this "
+                                                       "machine's spend in it; record the rate")
+    calibrated.add_argument("--provider", action="append", choices=list(subscription.PROVIDERS),
+                            default=[])
     args = parser.parse_args(argv)
     if args.command in ("check", "prompt"):
         return cmd_hook(args.command, args.harness)
     if args.command == "show":
         return cmd_show(args.base, args.harness, args.create)
+    if args.command == "estimate":
+        return cmd_estimate(args.base, args.role, args.week_pct, args.reason)
+    if args.command == "plans":
+        return cmd_plans(args.set)
+    if args.command == "calibrate":
+        return cmd_calibrate(args.provider)
     try:
         return cmd_seed(args.write_defaults)
     except BudgetError as exc:

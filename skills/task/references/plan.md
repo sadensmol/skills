@@ -108,6 +108,15 @@ until the user approves the plan.
    the current `PLAN.md` and the change. Before the approval the main session never edits
    `PLAN.md` itself. After it, no planner runs: the main session edits `PLAN.md` for a plan
    change that the user asks for (`references/task-session.md` → *Stages*).
+
+   **Estimate the budget of each role from the plan (MUST FOLLOW).** After the first
+   `PLAN.md`, the main session runs `budget.py estimate --base <worktree-base>`. It prints
+   each role's plan, its limit now and the week percent of past tasks on that plan. Size
+   the task from its plan steps, repos and checks against those past tasks, then set each
+   role once: `budget.py estimate --base <worktree-base> --role <role> --week-pct <n>
+   --reason "<steps, repos, why>"`. Never set the cap by habit: a small config task is far
+   below the median. Put the estimate lines in the gate message
+   (`references/task-session.md` → *Task budget*).
 6. **Open the gate — writing the plan does not complete the handoff (MUST FOLLOW).**
    After the planner writes the first `PLAN.md`, start the plan discussion in this same
    session, without another user command. The user's rule (2026-11-25): "we continue on

@@ -8,12 +8,16 @@ import { isOpenAI, line, openaiLogin, openaiStatus, weekly, type Resets, type Wi
 // Codex limit reset info from codex-resets.com and the weekly Codex usage of the
 // OpenCode ChatGPT login, appended to the prompt footer. The OpenAI parts show and
 // fetch only while the prompt's model is an OpenAI one; the device figures always show.
+// It also hides OpenCode's session directory in the footer.
 const API = "https://codex-resets.com/api/resets"
 const DATABASE = join(process.env.XDG_DATA_HOME ?? join(homedir(), ".local/share"), "opencode/opencode.db")
 const FETCH_MS = 10 * 60 * 1000
 const USAGE_MS = 5 * 60 * 1000
 const TICK_MS = 60 * 1000
 const DEVICE_MS = 15 * 1000
+// OpenCode's own footer text with the session directory; the plugin hides it to give the status room
+const LOCATION_ID = "prompt.footer.location"
+const HIDE_MS = 1000
 
 export default Plugin.define({
   id: "codex-resets",
@@ -48,6 +52,11 @@ export default Plugin.define({
         // a missing login or network error keeps the last known usage
       }
     }
+    // the footer remounts with the prompt, so the location is hidden on every mount and on a tick
+    const hideLocation = () => {
+      const node = context.renderer.root.findDescendantById(LOCATION_ID)
+      if (node?.visible) node.visible = false
+    }
     const refreshDevice = async () => {
       setDevice(await deviceStats(process.cwd()))
     }
@@ -65,6 +74,7 @@ export default Plugin.define({
       setInterval(refreshUsage, USAGE_MS),
       setInterval(() => setNow(Date.now()), TICK_MS),
       setInterval(refreshDevice, DEVICE_MS),
+      setInterval(hideLocation, HIDE_MS),
     ]
 
     const status = () => openaiStatus(context.ui.model.current(), usage(), data(), now())
@@ -78,7 +88,7 @@ export default Plugin.define({
       // read the signals inside JSX expressions so the compiled effects track them
       // one line when the width allows; each group wraps whole, so a number never parts from its label
       render: () => (
-        <box flexDirection="row" flexWrap="wrap" justifyContent="flex-end" columnGap={2}>
+        <box ref={() => queueMicrotask(hideLocation)} flexGrow={1} flexDirection="row" flexWrap="wrap" justifyContent="flex-end" columnGap={2}>
           <box flexDirection="row" gap={2}>
             <text fg={context.theme.text.muted}>{status().usage}</text>
             <text fg={color()}>{status().reset.text}</text>

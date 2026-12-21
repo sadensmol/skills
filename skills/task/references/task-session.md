@@ -62,8 +62,8 @@ After the approval (MUST FOLLOW):
    format, `plan-links.py fix`, then `check`), logs the user's words (*User decisions
    log*), and implements the change. The edit needs no question, no decision loop and no
    gate. Only a user request changes `PLAN.md`: a finding or a pair objection does not.
-3. All feedback is implementation work: a chat message, a code review, `reviewd` or
-   `reviewq` annotation, a pair objection, a new request, a schema change. It goes through the
+3. All feedback is implementation work: a chat message, a code review, `reviewc`,
+   `reviewd` or `reviewq` annotation, a pair objection, a new request, a schema change. It goes through the
    decision loop, a builder or fixer, and the pre-PR diff gate with the code delta
    (*Pre-PR diff gate*).
 4. A critical decision (*Autonomy*): ask the user through `ask-user`, then implement. A
@@ -222,10 +222,22 @@ Decide from the code, the ticket and the conventions, log it
 
 ## Task budget (MUST FOLLOW)
 
-Each role (`single`, or the writer and the reviewer of a pair) has its own budget in USD at API
-prices. It is set automatically; never ask the user for it. `task new`, `task status` and a bare
+Each role (`single`, or the writer and the reviewer of a pair) has its own budget in percent of
+its subscription plan's weekly limit, shown with the part of the plan's monthly price it is worth
+(`Budget writer (Claude plan $200/mo, week 67% used): limit 3% of the week ($1.38) · used 0.4% of
+the week ($0.18)`). Never show the user API-price dollars. `task new`, `task status` and a bare
 `task budget` show it (`scripts/budget.py show`). Only the task's own sessions count: one started
 in the task worktree or by a task launcher, and its subagents. No other session is checked.
+
+- **The limit is the task's own estimate.** `task new` sets a default from past tasks, at
+  most 25% of the week. `task plan` replaces it once per role with the estimate from the
+  plan (`references/plan.md`, step 5). Never ask the user for it.
+- **The plan prices are the user's.** `budget.py plans` prints them. A line that names a missing
+  price: ask the user once for that plan's monthly price, then `budget.py plans --set
+  <provider>=<usd>`.
+- **The rate** (API dollars per 1% of the week) is calibrated from this machine's spend in the
+  plan's current window (`budget.py calibrate`; a check refreshes it in the background). Use the
+  plan has elsewhere makes the task's percent read high, so the budget stops early, never late.
 
 - A tool refused with `TASK BUDGET STOP`: show the user the choices in that message, end the turn.
 - Never raise a budget, run the raise path or change the budget files. Only the user raises it, as

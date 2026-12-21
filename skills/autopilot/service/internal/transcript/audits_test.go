@@ -129,3 +129,115 @@ func TestProofMigrationAuditsRequireTheirOwnNativeCompletionAndOriginalRoles(t *
 		}
 	}
 }
+
+func TestOpenCodeOriginalLaunchSupportsCorroboratedMigratedRecords(t *testing.T) {
+	for _, change := range []string{
+		"current V2", "migrated original", "representations disagree", "duplicate originals",
+		"missing retained part", "missing stored timing", "missing call timing", "malformed input",
+		"role mismatch", "parent mismatch", "child mismatch", "producer mismatch", "message mismatch",
+		"call mismatch", "continuation is not original", "malformed continuation", "child prompt mismatch",
+		"unfinished latest write", "missing latest idle", "undelivered latest completion",
+	} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			fx, d := continuedNativeAudit(t, "opencode")
+			const prompt = "Complete the independent role mission."
+			continuation := fmt.Sprintf("continuation-0-%d", tests.StartTime.UnixMilli())
+			_, err := fx.DB.Exec(`update session_message set data=json_set(data,'$.agent','autopilot-qa')
+				where id='prompt-0'`)
+			require.NoError(t, err)
+			var importedBody, retainedBody []byte
+			if change != "current V2" {
+				input := map[string]any{"subagent_type": "autopilot-qa", "description": "Independent fixture role mission", "prompt": prompt, "background": true}
+				metadata := map[string]any{"parentSessionId": "coordinator", "sessionId": "child-0"}
+				imported := tests.OpenCodeV2Tool(tests.OpenCodeV2ToolData{
+					ID: "call-0", Name: "task", Status: "completed", Input: input, Metadata: metadata, Created: 10, Completed: 50,
+				})
+				retained := map[string]any{
+					"id": "prt-original-qa", "sessionID": "coordinator", "messageID": "parent-message",
+					"type": "tool", "callID": "call-0", "tool": "task",
+					"state": map[string]any{"status": "completed", "input": input, "metadata": metadata, "time": map[string]any{"start": 10, "end": 50}},
+				}
+				importedBody, err = json.Marshal(imported)
+				require.NoError(t, err)
+				retainedBody, err = json.Marshal(retained)
+				require.NoError(t, err)
+				_, err = fx.DB.Exec(`create table part (
+					id text primary key, session_id text not null, message_id text not null,
+					time_created integer not null, time_updated integer not null, data text not null
+				);
+				delete from session_part where call_id='call-0';
+				update session_message set data=json_set(data,'$.content',json_array(json(?1)))
+					where id='parent-message';
+				insert into part(id,session_id,message_id,time_created,time_updated,data)
+					values('prt-original-qa','coordinator','parent-message',10,50,?2)`,
+					string(importedBody), string(retainedBody))
+				require.NoError(t, err)
+			}
+			query := ""
+			switch change {
+			case "representations disagree":
+				query = `update part set data=json_set(data,'$.state.metadata.sessionId','different-child')`
+			case "duplicate originals":
+				_, err = fx.DB.Exec(`update session_message set data=json_insert(data,'$.content[#]',json(?1)) where id='parent-message';
+					insert into part(id,session_id,message_id,time_created,time_updated,data)
+					values('prt-duplicate-qa','coordinator','parent-message',10,50,?2)`,
+					strings.ReplaceAll(string(importedBody), `"call-0"`, `"duplicate-call"`),
+					strings.ReplaceAll(strings.ReplaceAll(string(retainedBody), `"call-0"`, `"duplicate-call"`), `"prt-original-qa"`, `"prt-duplicate-qa"`))
+				require.NoError(t, err)
+			case "missing retained part": query = `delete from part`
+			case "missing stored timing": query = `update part set time_created=0`
+			case "missing call timing":
+				query = `update part set data=json_remove(data,'$.state.time.start');
+					update session_message set data=json_remove(data,'$.content[0].time.created') where id='parent-message'`
+			case "malformed input":
+				query = `update part set data=json_set(data,'$.state.input','not an object');
+					update session_message set data=json_set(data,'$.content[0].state.input','not an object') where id='parent-message'`
+			case "role mismatch":
+				query = `update part set data=json_set(data,'$.state.input.subagent_type','general');
+					update session_message set data=json_set(data,'$.content[0].state.input.subagent_type','general') where id='parent-message'`
+			case "parent mismatch": query = `update session_v2 set parent_id='different-coordinator' where id='child-0'`
+			case "child mismatch":
+				query = `update part set data=json_set(data,'$.state.metadata.sessionId','child-1');
+					update session_message set data=json_set(data,'$.content[0].state.metadata.sessionId','child-1') where id='parent-message'`
+			case "producer mismatch": query = `update session_message set data=json_set(data,'$.agent','general') where id='parent-message'`
+			case "message mismatch": query = `update part set message_id='different-producer'`
+			case "call mismatch": query = `update part set data=json_set(data,'$.callID','different-call')`
+			case "continuation is not original":
+				query = `update part set data=json_set(data,'$.state.input.task_id','child-0');
+					update session_message set data=json_set(data,'$.content[0].state.input.task_id','child-0') where id='parent-message'`
+			case "malformed continuation":
+				query = `update part set data=json_set(data,'$.state.input.task_id',7);
+					update session_message set data=json_set(data,'$.content[0].state.input.task_id',7) where id='parent-message'`
+			case "child prompt mismatch": query = `update session_message set data=json_set(data,'$.text','not the original prompt') where id='prompt-0'`
+			case "unfinished latest write":
+				query = `update session_part set data=json_set(data,'$.state.status','running') where call_id='write-'||?1`
+			case "missing latest idle": query = `delete from session_message where id='idle-'||?1`
+			case "undelivered latest completion": query = `delete from session_message where id='notice-'||?1`
+			}
+			if query != "" {
+				_, err = fx.DB.Exec(query, continuation)
+				require.NoError(t, err)
+			}
+
+			audits, err := fx.Activity.VerifyAudits(t.Context(), d)
+			if change != "current V2" && change != "migrated original" {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, audits, 2)
+			require.Equal(t, "coordinator", audits[0].Coordinator)
+			require.Equal(t, "child-0", audits[0].Child)
+			require.Equal(t, continuation, audits[0].Invocation)
+			require.Equal(t, fmt.Sprintf("write-%s", continuation), audits[0].Write)
+			require.Equal(t, fmt.Sprintf("notice-%s", continuation), audits[0].Completion)
+			require.Equal(t, d.Reports[0], audits[0].Report)
+			if change == "migrated original" {
+				require.Contains(t, audits[0].Evidence, "prt-original-qa")
+				require.Contains(t, audits[0].Evidence, `"tool":"task"`)
+				require.Contains(t, audits[0].Evidence, `"name":"task"`)
+			}
+		})
+	}
+}
