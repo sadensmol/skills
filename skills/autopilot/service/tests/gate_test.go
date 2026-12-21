@@ -3473,6 +3473,67 @@ func Idle(s State) State { return s }
 	s.Equal(head, s.git(s.checkout, "rev-parse", "HEAD"))
 }
 
+func (s *GateTestSuite) TestRed_ReProofComposesOverlappingReplacementsFromTheNeutralContractAdaptation() {
+	for _, adaptation := range []string{"matching", "stale"} {
+		s.proofScenario(adaptation, func(s *GateTestSuite) {
+			const original = "package model\n\ntype State struct{ Value int }\n"
+			const contract = "package model\n\ntype State struct{ Value, Combat int }\n"
+			const upstream = "package model\n\ntype State struct{ Value, Outfit int }\n"
+			const adapted = "package model\n\ntype State struct{ Value, Outfit, Combat int }\n"
+			s.git(s.checkout, "checkout", "--quiet", "main")
+			s.commit("original model", map[string]string{"src/model.go": original, "src/version.txt": "one\n"})
+			s.git(s.checkout, "push", "--quiet", "origin", "main")
+			s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+			s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
+			contractSHA := s.commit("neutral contract", map[string]string{"src/model.go": contract})
+			p := &compositionProfile{StubProfile: s.stub}
+			s.uc = usecase.NewGate(usecase.GateData{
+				Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
+				Checker: gate.New(gate.Data{Timeout: gateTimeout, Detect: func(dir string, overrides map[string]string) (gate.Detected, error) {
+					detected, err := s.stub.Detect(dir, overrides)
+					detected.Profile = p
+					return detected, err
+				}}),
+			})
+			s.mixedProofSetup()
+			s.provenRed(nil)
+			s.git(s.checkout, "checkout", "--quiet", "main")
+			older := s.git(s.checkout, "rev-parse", "HEAD")
+			merged := s.commit("upstream model", map[string]string{"src/model.go": upstream, "src/version.txt": "two\n"})
+			s.git(s.checkout, "push", "--quiet", "origin", "main")
+			parent := merged
+			if adaptation == "stale" {
+				parent = older
+			}
+			s.git(s.checkout, "checkout", "--quiet", "--detach", parent)
+			s.commit("resolution", map[string]string{"src/model.go": adapted, "src/version.txt": "not main\n"})
+			tree := s.git(s.checkout, "rev-parse", "HEAD^{tree}")
+			adaptationSHA := s.git(s.checkout, "commit-tree", tree, "-p", parent, "-p", contractSHA, "-m", "contract adaptation")
+			s.git(s.checkout, "update-ref", "refs/autopilot/contract-adaptation/"+contractSHA, adaptationSHA)
+			s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+			s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
+			head := s.commit("integrate model", map[string]string{"src/model.go": adapted})
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+
+			proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+			if adaptation == "stale" {
+				s.Require().ErrorIs(err, gate.ErrRefused)
+				s.Contains(err.Error(), "refs/autopilot/contract-adaptation/"+contractSHA)
+				s.Contains(err.Error(), merged)
+				return
+			}
+			s.Require().NoError(err)
+			s.Equal(strings.TrimSpace(adapted), s.git(s.checkout, "show", fmt.Sprintf("%s:src/model.go", proof.BaseSHA)))
+			s.Equal("two", s.git(s.checkout, "show", fmt.Sprintf("%s:src/version.txt", proof.BaseSHA)), "an adaptation resolves only conflicted files")
+			s.Equal(merged, s.git(s.checkout, "rev-parse", fmt.Sprintf("%s^1", proof.BaseSHA)))
+			s.Equal(contractSHA, s.git(s.checkout, "rev-parse", fmt.Sprintf("%s^2", proof.BaseSHA)))
+			s.Equal(head, proof.TestsSHA)
+			s.Empty(s.git(s.checkout, "status", "--porcelain"))
+		})
+	}
+}
+
 func (s *GateTestSuite) TestRed_ReProofCompositionRefusalPreservesProofAndRefs() {
 	for _, failure := range []string{"overlapping replacements", "incompatible types", "compiler mutation", "compiler index mutation", "compiler untracked source", "passing red"} {
 		s.proofScenario(failure, func(s *GateTestSuite) {

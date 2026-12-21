@@ -592,6 +592,21 @@ it as the first parent of the commit you pass. An all-manual run uses the checkp
    that builds must still be red there, and the rework must keep every test of the proof and
    add no red test: then the tests that do not build keep the stored proof, and the PR body
    lists that. A new red test needs a base that builds.
+7. **Neutral contract adaptation.** The service refuses with `overlapping baseline replacements
+   …; a neutral contract adaptation is required` when the merged default branch and the contract
+   stubs replace the same lines (for example both add a schema field with the same number). The
+   refusal names the merged commit `<merged>` and the contract commit `<contract>`. The builder
+   then writes the adaptation, outside QA's zone:
+   - Resolve the conflicted files of `git merge <contract>` on `<merged>` neutrally: keep what the
+     default branch released as it is, and adapt only the stubs (renumber, rename, regenerate
+     generated code). Add no product behavior.
+   - Commit that tree with exactly the parents `<merged> <contract>`, and point
+     `refs/autopilot/contract-adaptation/<contract>` at it
+     (`git update-ref refs/autopilot/contract-adaptation/<contract> <adaptation>`).
+   - Make the head use the same adapted contract, then run `red` again on the tests commit.
+   The service takes only the conflicted files from the adaptation; every other file comes from
+   the automatic merge. The composed base must still build, and every red test must still fail by
+   assertion there. A ref whose parents do not match the current merge is not used: the refusal says so.
 
 ## QA verify verdicts
 
