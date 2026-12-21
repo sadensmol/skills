@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/sadensmol/autopilot/internal/config"
+	"github.com/sadensmol/autopilot/internal/domain"
 )
 
 const projectSecret = "tok-very-secret-value"
@@ -640,5 +641,87 @@ func TestLoadRegistry_MissingDeployNamesTheRepoTheKeyAndTheFile(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "repo blog-api") || !strings.Contains(err.Error(), "repos[0].deploy") ||
 		!strings.Contains(err.Error(), "blog.json") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestLoadRegistry_TelegramChat_ReadsTheChatID(t *testing.T) {
+	blog := validProject("blog")
+	blog["telegram_chat_id"] = "-1001234567890"
+	shop := validProject("shop")
+	shop["telegram_chat_id"] = "123456789"
+	folder := writeRegistry(t, validRegistrySettings(), map[string]map[string]any{"blog": blog, "shop": shop, "docs": validProject("docs")})
+
+	reg, err := config.LoadRegistry(folder)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	for channel, want := range map[string]domain.TelegramChat{"blog": -1001234567890, "shop": 123456789, "docs": 0} {
+		if got, _ := reg.Project(channel); got.TelegramChat != want {
+			t.Fatalf("%s telegram chat = %d, want %d", channel, got.TelegramChat, want)
+		}
+	}
+}
+
+// telegramRefusals are project files with a bad telegram_chat_id; the second file, when set, is shop.json.
+func telegramRefusals() map[string]struct {
+	blog, shop map[string]any
+	files      []string
+} {
+	withChat := func(channel string, chat any) map[string]any {
+		p := validProject(channel)
+		p["telegram_chat_id"] = chat
+		return p
+	}
+	return map[string]struct {
+		blog, shop map[string]any
+		files      []string
+	}{
+		"number_not_text":   {blog: withChat("blog", -1001234567890), files: []string{"blog.json"}},
+		"not_a_number":      {blog: withChat("blog", "my-group"), files: []string{"blog.json"}},
+		"fraction":          {blog: withChat("blog", "-100.5"), files: []string{"blog.json"}},
+		"trailing_letters":  {blog: withChat("blog", "-1001234567890x"), files: []string{"blog.json"}},
+		"same_chat_twice":   {blog: withChat("blog", "-1001234567890"), shop: withChat("shop", "-1001234567890"), files: []string{"blog.json", "shop.json"}},
+	}
+}
+
+func TestLoadRegistry_TelegramChat_RefusesABadChatAndNamesTheFiles(t *testing.T) {
+	for name, tc := range telegramRefusals() {
+		t.Run(name, func(t *testing.T) {
+			projects := map[string]map[string]any{"blog": tc.blog}
+			if tc.shop != nil {
+				projects["shop"] = tc.shop
+			}
+			folder := writeRegistry(t, validRegistrySettings(), projects)
+
+			_, err := config.LoadRegistry(folder)
+
+			if err == nil || !strings.Contains(err.Error(), "telegram_chat_id") {
+				t.Fatalf("error = %v, want it to name the key telegram_chat_id", err)
+			}
+			for _, f := range tc.files {
+				if !strings.Contains(err.Error(), f) {
+					t.Fatalf("error = %v, want it to name %s", err, f)
+				}
+			}
+		})
+	}
+}
+
+func TestRegistryPy_TelegramChat_RefusesWhatTheServiceRefuses(t *testing.T) {
+	for name, tc := range telegramRefusals() {
+		t.Run(name, func(t *testing.T) {
+			projects := map[string]map[string]any{"blog": tc.blog}
+			if tc.shop != nil {
+				projects["shop"] = tc.shop
+			}
+			folder := writeRegistry(t, validRegistrySettings(), projects)
+
+			ok, out := runRegistryPy(t, folder, "check")
+
+			if ok || !strings.Contains(out, "telegram_chat_id") {
+				t.Fatalf("registry.py check ok=%v (%s), want a refusal that names the key telegram_chat_id", ok, out)
+			}
+		})
 	}
 }
