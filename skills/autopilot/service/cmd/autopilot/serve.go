@@ -204,6 +204,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Worktrees:        git.New(),
 		Sessions:         agtermClient,
 		Inbox:            runInbox,
+		Blockers:         linearClient.BlockersOf,
+		Waits:            repository.NewWait(db),
 		Now:              timeNow,
 		Background:       starterCtx,
 		PollInterval:     startPollInterval,
