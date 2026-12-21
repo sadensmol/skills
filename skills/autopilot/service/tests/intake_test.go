@@ -3042,3 +3042,26 @@ func (s *IntakeTestSuite) TestIntake_AMessageThatStaysUndecided_TellsTheOwnerOnc
 	s.Equal(questionTS, posts[0].ThreadTS)
 	s.Contains(posts[0].Text, "I have your message")
 }
+
+func (s *IntakeTestSuite) TestIssueDetails_CarriesTheLinkedLinearProject() {
+	s.linear.On("IssueByKey", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"issue": map[string]any{"id": "iss-9", "identifier": "ACM-9", "title": "Admin",
+			"description": "Converted to a project [Admin](<https://linear.app/acme/project/admin-7dcf800c7037>)"}}}
+	})
+	s.linear.On("Blockers", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"issue": map[string]any{"inverseRelations": map[string]any{"nodes": []any{}}}}}
+	})
+	s.linear.On("LinkedProject", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"projects": map[string]any{"nodes": []any{map[string]any{
+			"name": "Admin", "content": "Admins grant free tokens.",
+			"issues": map[string]any{"nodes": []any{map[string]any{"identifier": "ACM-10", "title": "Grant tokens"}}},
+		}}}}}
+	})
+
+	issue, _, err := s.intake.IssueDetails(s.Ctx, "ACM-9")
+
+	s.Require().NoError(err)
+	s.Require().Len(issue.Projects, 1)
+	s.Equal("Admins grant free tokens.", issue.Projects[0].Content)
+	s.Equal("ACM-10", issue.Projects[0].Issues[0].Key)
+}

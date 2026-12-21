@@ -81,6 +81,7 @@ type ILinear interface {
 	ProjectByName(ctx context.Context, team linear.Team, name string) (linear.Project, error)
 	CreateIssue(ctx context.Context, d linear.CreateIssueData) (linear.Issue, error)
 	IssueByKey(ctx context.Context, key string) (linear.Issue, error)
+	LinkedProjects(ctx context.Context, description string) ([]linear.LinkedProject, error)
 	SetDescription(ctx context.Context, issueID, description string) error
 	Comment(ctx context.Context, issueID, body string) error
 	UploadFile(ctx context.Context, d linear.UploadFileData) (string, error)
@@ -993,6 +994,9 @@ func (i *Intake) IssueDetails(ctx context.Context, key domain.IssueKey) (linear.
 	blockers, err := i.d.Linear.Blockers(ctx, issue.Key)
 	if err != nil {
 		return linear.Issue{}, nil, fmt.Errorf("cannot read the blockers of %s: %w", key, err)
+	}
+	if issue.Projects, err = i.d.Linear.LinkedProjects(ctx, issue.Description); err != nil {
+		return linear.Issue{}, nil, fmt.Errorf("cannot read the linked project of %s: %w", key, err)
 	}
 	return issue, blockers, nil
 }

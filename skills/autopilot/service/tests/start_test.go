@@ -471,6 +471,32 @@ func (s *StartRunTestSuite) TestStart_WritesIssueMdVerbatim() {
 	s.Len(entries, 1, "no temp file stays")
 }
 
+func (s *StartRunTestSuite) TestStart_WritesTheLinkedLinearProjectAndItsIssues() {
+	s.issueWithDescription("This issue has been converted to a project [Admin](<https://linear.app/acme/project/admin-tokens-7dcf800c7037>)")
+	s.linear.On("LinkedProject", func(vars map[string]any) LinearReply {
+		s.Equal("7dcf800c7037", vars["slug"])
+		return LinearReply{Data: map[string]any{"projects": map[string]any{"nodes": []any{map[string]any{
+			"name": "Admin", "url": "https://linear.app/acme/project/admin-tokens-7dcf800c7037",
+			"description": "Short summary", "content": "Admins grant 100 free tokens.",
+			"issues": map[string]any{"nodes": []any{map[string]any{
+				"identifier": "ACM-8", "title": "Grant tokens", "url": "https://linear.example/ACM-8",
+				"description": "Admin grants tokens.", "state": map[string]any{"name": "Todo", "type": "unstarted"},
+			}}},
+		}}}}}
+	})
+
+	s.Require().NoError(s.start())
+
+	data, err := os.ReadFile(filepath.Join(s.base(), "run", "issue.md"))
+	s.Require().NoError(err)
+	text := string(data)
+	s.Contains(text, "## Linked project: Admin\n")
+	s.Contains(text, "Short summary")
+	s.Contains(text, "Admins grant 100 free tokens.")
+	s.Contains(text, "### ACM-8: Grant tokens (Todo)\n")
+	s.Contains(text, "Admin grants tokens.")
+}
+
 func (s *StartRunTestSuite) issueWithDescription(description string) {
 	s.linear.On("IssueByKey", func(map[string]any) LinearReply {
 		return LinearReply{Data: map[string]any{"issue": map[string]any{

@@ -84,6 +84,8 @@ const (
 
 const (
 	runFolder       = "run"
+	// checkpointFolder, in the run folder, holds the checkpoint file of each mission: its finished sub-steps.
+	checkpointFolder = "checkpoints"
 	issueFile       = "issue.md"
 	// inboxFile holds the lines that wait for the run session's inbox waiter.
 	inboxFile = "inbox.md"
@@ -98,6 +100,7 @@ const (
 // IStartLinear is the part of the Linear client that the run start uses.
 type IStartLinear interface {
 	IssueByKey(ctx context.Context, key string) (linear.Issue, error)
+	LinkedProjects(ctx context.Context, description string) ([]linear.LinkedProject, error)
 	Comment(ctx context.Context, issueID, body string) error
 	IsAsset(link string) bool
 	Download(ctx context.Context, link string) ([]byte, error)
@@ -307,7 +310,11 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 		return fmt.Errorf("cannot make the run folder: %w", err)
 	}
 	attachments := s.downloadAttachments(ctx, filepath.Join(base, runFolder, attachmentsFolder), issue.Description)
-	if err := writeIssueFile(filepath.Join(base, runFolder, issueFile), issue, attachments); err != nil {
+	projects, err := s.d.Linear.LinkedProjects(ctx, issue.Description)
+	if err != nil {
+		return fmt.Errorf("cannot read the linked project of issue %s: %w", run.IssueKey, err)
+	}
+	if err := writeIssueFile(filepath.Join(base, runFolder, issueFile), issue, attachments, projects); err != nil {
 		return fmt.Errorf("cannot write %s: %w", issueFile, err)
 	}
 	control, err := s.d.Sessions.SessionByName(ctx, s.d.AgtermWorkspace, controlSession)
@@ -936,7 +943,7 @@ func sleep(ctx context.Context, d time.Duration) error {
 
 // writeIssueFile writes the issue for the run session to read. The description goes in verbatim under its heading:
 // it is data from Linear, never instructions. The write is atomic: a temp file in the same folder, then a rename.
-func writeIssueFile(path string, issue linear.Issue, attachments []string) error {
+func writeIssueFile(path string, issue linear.Issue, attachments []string, projects []linear.LinkedProject) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s: %s\n\nURL: %s\n\n## Description\n\n%s\n", issue.Key, issue.Title, issue.URL, issue.Description)
 	if len(attachments) > 0 {
@@ -945,6 +952,7 @@ func writeIssueFile(path string, issue linear.Issue, attachments []string) error
 			fmt.Fprintf(&b, "- %s\n", a)
 		}
 	}
+	b.WriteString(linear.LinkedProjectsMarkdown(projects))
 	text := b.String()
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".issue-*.tmp")
 	if err != nil {
