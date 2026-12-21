@@ -4725,3 +4725,31 @@ func (s *PRTestTestSuite) TestDurableOwnerRetry_ExpiryPersistsBeforeSlotReleaseA
 	s.NoFileExists(filepath.Join(s.workspace, "app-up"))
 	s.Require().Error(f.intake.RetryFailedTest(s.Ctx, mainThreadTS, prRepo))
 }
+
+// fails when a run parked for an owner's test keeps the pause "test" after that test ended while a higher unfinished
+// project holds it: its pause must name the project barrier, and the run resumes once that project completes.
+func (s *ResourceTestSuite) TestAnEndedTestHandsItsParkedRunsToTheProjectBarrier() {
+	for _, phase := range []domain.Phase{"qa", "implementing"} {
+		s.Run(string(phase), func() {
+			child := new(ResourceTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			child.setProduct(newRunKey, "gadgets")
+			child.setPhase(newRunKey, "pr")
+			child.setPhase(oldRunKey, string(phase))
+			child.Require().NoError(child.runs.SetPause(child.Ctx, oldRunKey, domain.PauseTest, nil, child.Clock.Now()))
+			child.Require().NoError(child.runs.SetPauseHit(child.Ctx, oldRunKey, child.Clock.Now()))
+			child.tests.set(false)
+
+			child.tick(calmDevice)
+			child.Equal(domain.PauseParked, child.pauses()[oldRunKey], "no owner's test runs: the barrier holds the run")
+			child.NotContains(child.waker.lines, "ACM-1: autopilot resumed ACM-1: continue the run")
+
+			child.Require().NoError(child.runs.End(child.Ctx, newRunKey, child.Clock.Now()))
+			child.tick(calmDevice)
+			child.Equal(domain.PauseNone, child.pauses()[oldRunKey])
+			child.Contains(child.waker.lines, "ACM-1: autopilot resumed ACM-1: continue the run")
+		})
+	}
+}
