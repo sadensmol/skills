@@ -110,7 +110,7 @@ agtermctl session text --target "$sid" --lines 5
   `sadensmol-agterm` → `scripts/agst.sh`; `$AGST` from step 0a) sets
   the sidebar row **active** while the command runs, **completed** on exit 0, **blocked**
   on non-zero, so a stack that died on startup is visible. Prefix any long command with it
-  (`sh "$AGST" make test`, `sh "$AGST" go test -v ./...`; always pass `-v` — local and CI/CD runs alike. It streams each test for one package; with several packages Go holds output until each package ends, unless `-p 1` or `-json` is set, so a silent log does not mean stuck). It passes the exit code through and, outside
+  (`sh "$AGST" go test -v <one package>`; always pass `-v` — local and CI/CD runs alike. One run covers one test package (`sadensmol-programming-go` → *Go test rules*): with several packages Go holds the output until each package ends, and the session looks finished while it still runs). It passes the exit code through and, outside
   agterm, just `exec`s the command. A hang reads as active; Ctrl-C leaves the row active.
   Always call it by its quoted path through `sh` (`sh "$AGST" …`), never a bare `agst`:
   it is not on `PATH`, and `sh` works even when an install dropped the `+x` bit.
@@ -118,8 +118,8 @@ agtermctl session text --target "$sid" --lines 5
 ## 2. One infra session at a time, serving ONE related test run
 
 A service's stack provisions only that service's schema and binds the shared host
-ports, so only that service's tests may run against it, one run at a time — pass
-`-p 1` to `go test -v ./...` (Go runs packages in parallel by default). **Never two infra
+ports, so only that service's tests may run against it, one run at a time — one
+package per run, the packages one after another. **Never two infra
 sessions in parallel**: they fight over ports, and the second one's migrations land on
 the first one's database.
 
