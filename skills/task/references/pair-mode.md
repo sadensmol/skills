@@ -1,8 +1,10 @@
 # Pair mode — launch and mode mechanics
 
 The protocol both agents follow is `../pair.md` (each agent gets its path in its start
-brief). A liaison subagent reads only `../pair-liaison.md`; a thread reviewer reads only
-`../pair-thread.md`. This file is for the workspace skills' `new` and for mode changes.
+brief). The reviewer also reads `../pair-reviewer.md`, how it reviews (its brief names it). A
+liaison subagent reads only `../pair-liaison.md`; a thread reviewer reads `../pair-thread.md`
+and the *Rubric* and *Evidence* of `../pair-reviewer.md`. This file is for the workspace
+skills' `new` and for mode changes.
 
 `--pair` makes the workspace's `new-task.sh` open the task session as a split: the
 **writer** (driver, the only agent that edits) in the left pane, a read-only **reviewer**
@@ -74,9 +76,18 @@ work (`pair.md` → *Idle*).
   checked folder and renames it into place, and excludes the file from git. It prints
   nothing. A pair without an OpenCode role (Claude Code with Antigravity) gets no
   OpenCode config and no OpenCode sign-in check.
-- `end`: the end of a pair. It removes the overlay that pair mode wrote (never another
-  file, never through a link) and the `.opencode` folder when nothing else is in it.
-  `cleanup-task.sh` runs it before it removes the base.
+- `end`: the end of a pair. It appends the pair's scorecard (below) as one JSON line to
+  `pair-scorecards.jsonl` in the workspace's `.workspace/` folder (the first one above the
+  base; none → no archive), for the weekly retro. Then it removes the overlay that pair
+  mode wrote (never another file, never through a link) and the `.opencode` folder when
+  nothing else is in it. `cleanup-task.sh` runs it before it removes the base.
+- `reviewed --stdin`: the reviewer logs one review batch in `.pair/review-ledger.md`
+  (`files:` and `checked:` required, one `- P<n> …` line per finding; `pair-reviewer.md` →
+  *Review ledger*). It sends nothing.
+- `scorecard`: how the reviewer performed, as JSON: the messages per role and kind, `stops`,
+  `counters`, `reviewer_merges_taken`, the thread decisions, `premortem`, the ledger entries
+  and findings per priority, `landed_files`, `unreviewed` (landed files no ledger entry
+  names) and `reviewer_restarts`. The writer's final check and the retro read it.
 - `brief`: the start text for a role.
 - `launch`: with an OpenCode reviewer it rewrites the config, waits until the server
   lists the `review` agent there (the server watches the location's config and reloads
@@ -154,7 +165,7 @@ work (`pair.md` → *Idle*).
   batch and the agent starts it again; it wakes on each append (kqueue), with no polling. An OpenCode agent
   gets each delivery as ONE prompt. `send` holds an `FYI:` or `LANDED:` and releases the
   held ones as ONE message with the next other message to that role, a forwarded user
-  message, `idle`, `flush`, or at `PAIR_FYI_BATCH` (default 5) items: every delivery
+  message, `idle`, `flush`, the `Stop` of the holder's turn (`guard`), or at `PAIR_FYI_BATCH` (default 5) items: every delivery
   costs the peer a turn. Any `thread send` also releases the FYIs held for the writer.
   `thread close` exits 8 while the thread has an unread reviewer reply. `log` prints the
   journal (`--ch`, `--last`). An old task's per-file inboxes move into the journal once,
@@ -168,8 +179,11 @@ work (`pair.md` → *Idle*).
   `session.execution.failed`,
   or a stream refused for `PAIR_DOWN_GRACE_SECONDS` (default 15), becomes `ERROR:` /
   `DOWN:` or exit 10 (`pair.md` → *Reviewer health*).
-- `guard` (PostToolUse) also holds `LANDED: <file>` for the reviewer after each edit of
-  a Claude or Antigravity writer or its subagents, inside the base and outside `.pair/` and `.scratch/`.
+- `guard` (PostToolUse) also holds `LANDED: <files>` for the reviewer after each tool call of
+  a Claude or Antigravity writer or its subagents that changed a worktree file, by any tool: it
+  compares `git status` of each repo of the base with `.pair/landed-snapshot.json` (the first
+  scan is the baseline), and adds the file of an Edit outside every repo. `.pair/`, `.scratch/`
+  and `.task-*` never land. `guard` (Stop) releases what the agent held for its peer.
 - `edit-guard`: the `PreToolUse` hook of a Claude or Antigravity writer (`Edit|Write|MultiEdit|
   NotebookEdit`, and the `agy` file writes; subagents included). It denies an edit to a file an `open` thread
   covers; an agreed or closed thread, `.pair/` and paths outside the base pass. It

@@ -44,7 +44,7 @@ Always send with `pair.py`:
   into `<base>/.pair/files/` first: the peer may be denied reads outside `<base>`.
 - Do not write a sender label. `pair.py` adds the header `[pair#<id> <from>]`.
 - Start the body with its kind: `DECISION:`, `VIEW:`, `MERGE:`, `AGREE:`, `COUNTER:`,
-  `QUESTION:`, `ANSWER:`, `STOP:` or `FYI:` (see *The decision loop*). A writer message
+  `QUESTION:`, `ANSWER:`, `STOP:`, `PREMORTEM:` or `FYI:` (see *The decision loop*). A writer message
   of any kind except `FYI:`, `ANSWER:` and `AGREE:` waits for a reviewer reply:
   `pair.py` tracks it (*Reviewer health*).
 - `BUDGET:` comes only from the budget hook: the peer hit its task budget and is stopped, or
@@ -54,15 +54,18 @@ Always send with `pair.py`:
   the user already approved, and logs each decision it would have sent (`SKILL.md` → *Model
   decisions log*).
 - **Landed code is announced for you.** With a Claude Code or Antigravity writer, the `guard` hook holds
-  `LANDED: <file>` for the reviewer after every edit of the writer or its subagents. Do
+  `LANDED: <files>` for the reviewer after every tool call of the writer or its subagents
+  that changed a worktree file: an Edit, and also a shell edit, a generator or a `git rm`
+  (it compares `git status` of each repo with its last scan). Do
   not send an `FYI:` that only says what you changed. Send an `FYI:` only for what the
   diff does not show (the intent of a change, a test result, a surprise you are typing
-  around). An OpenCode writer has no hook: it sends `LANDED: <file>, <file>` itself.
+  around). An OpenCode writer has no hook: it sends `LANDED: <file>, <file>` itself, and
+  ends each turn with `pair.py flush --to reviewer`.
 - `"queued": true` means the peer (a Claude Code or Antigravity agent) is handling its previous batch;
   the message arrives with its next wait. Nothing to do.
 - `"held": true` means an `FYI:` (or `LANDED:`) waits in the bus state. It goes out with
   your next other message to that peer, with a forwarded user message, with `idle` or
-  `flush`, or when 5 items pile up (each landed file counts once), as ONE message whose
+  `flush`, when your turn ends (the `Stop` hook of a Claude Code or Antigravity agent), or when 5 items pile up (each landed file counts once), as ONE message whose
   last line merges the landed files. Each delivery costs the peer a turn, so FYIs need
   no reply. Anything the peer must see now is not an `FYI:`: a surprise that changes a
   decision is a `DECISION:`, a reviewer's objection to landed code is a `STOP:`.
@@ -221,15 +224,22 @@ The reviewer takes the time the research needs, and ends its turn with the reply
 (*Reviewer health*). A quick view that repeats the obvious approach is worth less than a
 slow one that checked the code.
 
-The reviewer always reviews the code (MUST FOLLOW):
+The reviewer always reviews the code, as a critic (MUST FOLLOW). **How it reviews is
+`pair-reviewer.md`:** the skills it loads first, the rubric, the evidence line, the severity
+gate, the review ledger and the pre-mortem. The reviewer reads that file at its start.
 
 - It reads the ticket and the code as soon as it starts, so its views are ready when a
   `DECISION:` arrives.
-- It reads each change as it lands (`git diff`) and checks it against the agreed
-  decisions, `PLAN.md`, the project conventions and the existing code. A change that is
-  wrong, or a hard decision the writer took alone, gets `STOP: <what and where>`. The
-  writer stops editing that part at once and frames it as a `DECISION:`. A correct
-  change gets no reply.
+- It reads each change as it lands (`git diff`) and checks it against the rubric. A P0 or
+  P1 finding, or a hard decision the writer took alone, gets one `STOP:` with at most 5
+  findings, each with its proof. A P2 goes only to the ledger. Every batch, a clean one
+  too, gets a ledger entry (`pair.py reviewed`), which costs the writer no turn.
+- **The writer on a `STOP:`.** A finding whose fix is clear: fix it at once (a clear
+  case), or answer it with evidence. A finding about a hard decision: stop editing that
+  part and frame it as a `DECISION:`. Never ignore a `STOP:`.
+- **The writer on `PREMORTEM: <path>`** (the reviewer sends it at the start of IMPL): read
+  it before you type each plan step. Cover each failure mode with a test or a check, or
+  give a one-line reason in the final-check request.
 
 **Running a command is not a decision — just run it (MUST FOLLOW).** A user message
 that only runs a command, a subcommand or a skill (`/task finish`, `task plan`,
@@ -362,8 +372,11 @@ its first entry: a missing file means no decisions yet, so do not read it.
 ## Before finish
 
 When the pre-PR preparation starts (`references/finish.md`), or the user asks for a
-review: the writer says "ready for the final check". The reviewer reads the full diff
-once for completeness: missing tests or docs, leftovers, scope creep. Then the
+review: the writer runs `python3 <pair.py> scorecard --base <base>` and says "ready for the
+final check", with the `unreviewed` files of the scorecard and its answer to each
+pre-mortem item. The reviewer first reviews the unreviewed files, then reads the full diff
+once for completeness: missing tests or docs, leftovers, scope creep, an uncovered
+pre-mortem item. It logs the final check in the ledger. Then the
 code-review gate runs, with the reviewer in it (see *Code review*). Peer messages never
 start them.
 
@@ -454,7 +467,10 @@ the request → step 3.
 | "The reviewer is dead, so I decide alone" | Run `restart-reviewer` first and redo the topic in a new thread. Decide alone only when the restart fails. |
 | "The user asks about the retry again, I start a new liaison" | Route it: the retry thread is open → `SendMessage` its liaison; settled → `thread: resume <id>`. |
 | "I will skip the reviewer in the code review, the change is small" | Never. The reviewer is in every code review: the landed diff, the final check and every code-review run. |
-| (reviewer) "Clear cases are the writer's, so I skip its diff" | Review every change as it lands. A wrong one gets `STOP:`. |
+| (reviewer) "Clear cases are the writer's, so I skip its diff" | Review every change as it lands. A P0 or P1 gets `STOP:`. |
+| (reviewer) "The change looks fine, I send nothing" | Log the batch with `pair.py reviewed`: the files and what you checked. Silence tells nobody what was reviewed. |
+| (reviewer) "I will flag this naming nit right away" | A P2 goes to the ledger only. A `STOP:` is for P0 and P1. |
+| (reviewer) "This might be a problem" | A guess is a `QUESTION:`. A finding has proof: a code line, a command output or a skill line. |
 
 ## Code review
 
@@ -468,7 +484,8 @@ before it reaches the user.
    Ask for implementation, quality, simplicity, test, docs and security-screen coverage;
    at finish, docs stay with the caller's later docs step.
 2. **Reviewer:** check the whole final change, using landed-code reviews as context.
-   Return one numbered report with evidence and coverage. If a specialist is needed,
+   Return one numbered report with evidence and coverage, by the rubric of
+   `pair-reviewer.md`; it holds the P2 findings of the ledger too. If a specialist is needed,
    name the precise unresolved question and paths. The writer starts only that specialist.
 3. **Specialist or explicit full fan-out:** the writer collects all reports into
    `<base>/.pair/files/cr-batch-<n>.md`, then sends its path ONCE. Include empty and

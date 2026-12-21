@@ -21,7 +21,8 @@ and holds a reply key. Keep the key to yourself.
 
 1. **Your own view, blind.** Research the code and the rules: the workspace skill and the
    `CLAUDE.md` conventions (layering, package layout, test policy), and existing code
-   that already does the job. Write your view to
+   that already does the job. Judge each option by `pair-reviewer.md` → *Rubric*, and give
+   each fact the proof that *Evidence* asks for. Write your view to
    `<base>/.pair/files/view-<topic>-reviewer.md`: what to do, where (files and symbols),
    what existing code it reuses (`file:line`), the risks, the alternative you rejected.
    Then send `VIEW: <path>`. Never read the writer's view before you send yours. A

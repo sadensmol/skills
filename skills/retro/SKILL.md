@@ -125,6 +125,13 @@ For each incident, record:
 
 Do not treat reviewer agreement as proof. A finding still needs direct evidence.
 
+### 3a. Pair reviewer check (MUST FOLLOW)
+
+Check how the pair reviewers of the window performed: real defects caught, noise, changes
+never reviewed, pre-mortems, and forced OpenCode server restarts. Read
+`references/pair-review.md` and run its `scripts/pair-scores.py` over the window. Each
+confirmed flag joins the incidents of step 3. Its table goes into the report.
+
 ### 4. Workspace retro steps (hook)
 
 When a `<workspace>-retro` skill exists for the workspace of *Scope*, load it and run its
@@ -184,7 +191,9 @@ proposes to change, from the skill-cost measurement.
 | Skill or hook | Loads (window) | Chars per load: before → after | Saved per week (~tokens) | Change or decision |
 |---|---|---|---|---|
 
-Then add every table that a workspace retro skill asks for in step 4.
+Then add the pair reviewer table of step 3a (`pair-scores.py` output, with a `Verdict` column
+per pair: healthy, or the incident it became), and every table that a workspace retro skill
+asks for in step 4.
 
 Link each changed file or configuration path. Mark unresolved incidents as `needs user decision`.
 Include the workspace, the reviewed time window and separate Claude Code, OpenCode and Antigravity
