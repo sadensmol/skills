@@ -501,7 +501,7 @@ func workFiles(ctx context.Context, base string) ([sha256.Size]byte, map[string]
 		if filepath.Dir(rel) == "." && d.Name() != "PLAN.md" {
 			return nil
 		}
-		if strings.HasPrefix(rel, fmt.Sprintf("run%c", filepath.Separator)) {
+		if strings.HasPrefix(rel, fmt.Sprintf("run%c", filepath.Separator)) && filepath.Dir(rel) != filepath.Join(runFolder, checkpointFolder) {
 			name := d.Name()
 			if filepath.Dir(rel) != runFolder {
 				return nil

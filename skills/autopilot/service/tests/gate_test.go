@@ -38,6 +38,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/transcript"
 	"github.com/sadensmol/autopilot/internal/usecase"
 	"github.com/sadensmol/autopilot/tests"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -5828,5 +5829,114 @@ func (s *GateTestSuite) TestFixtureGenerationGateRefusesProtectedStaleAndRacingC
 				s.Empty(f.steps.Running())
 			})
 		}
+	}
+}
+
+type detachedRuns struct {
+	mu    sync.Mutex
+	ended bool
+}
+
+func (r *detachedRuns) FindByKey(context.Context, domain.IssueKey) (domain.Run, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ended {
+		return domain.Run{IssueKey: gateKey, EndedAt: time.Now()}, nil
+	}
+	return domain.Run{IssueKey: gateKey}, nil
+}
+
+func (r *detachedRuns) SetPauseHit(context.Context, domain.IssueKey, time.Time) error { return nil }
+
+func (r *detachedRuns) end() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ended = true
+}
+
+const detachedVerdict = "gate PASS for acme-api at abc1234"
+
+type detachedStep struct {
+	starts  atomic.Int32
+	release chan struct{}
+	stopped chan error
+}
+
+func newDetachedStep() *detachedStep {
+	return &detachedStep{release: make(chan struct{}), stopped: make(chan error, 1)}
+}
+
+func (s *detachedStep) handle(ctx context.Context, _ socket.Request) socket.Response {
+	s.starts.Add(1)
+	select {
+	case <-s.release:
+		return socket.Response{Output: detachedVerdict}
+	case <-ctx.Done():
+		s.stopped <- context.Cause(ctx)
+		return socket.Response{Code: socket.CodeError, Error: "stopped"}
+	}
+}
+
+func detachedGateRequest(sha string) socket.Request {
+	return socket.Request{Verb: socket.VerbGate, Key: string(gateKey), Repo: gateRepo, SHA: sha}
+}
+
+func TestDetachedGate_ARestartedSessionTakesTheAnswerOfTheGateItsDeadSessionStarted(t *testing.T) {
+	step := newDetachedStep()
+	handler := socket.NewDetached(context.Background(), &detachedRuns{}, time.Hour).Wrap(step.handle)
+	session, die := context.WithCancel(context.Background())
+	left := make(chan socket.Response)
+	go func() { left <- handler(session, detachedGateRequest("abc1234")) }()
+	require.Eventually(t, func() bool { return step.starts.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+
+	die()
+	require.Equal(t, socket.CodeError, (<-left).Code)
+	close(step.release)
+	resp := handler(context.Background(), detachedGateRequest("abc1234"))
+
+	require.Equal(t, detachedVerdict, resp.Output)
+	require.Equal(t, int32(1), step.starts.Load())
+	require.Empty(t, step.stopped)
+}
+
+func TestDetachedGate_ANewSHARunsAgainAfterTheAnswerWasTaken(t *testing.T) {
+	step := newDetachedStep()
+	close(step.release)
+	handler := socket.NewDetached(context.Background(), &detachedRuns{}, time.Hour).Wrap(step.handle)
+
+	handler(context.Background(), detachedGateRequest("abc1234"))
+	handler(context.Background(), detachedGateRequest("abc1234"))
+	handler(context.Background(), detachedGateRequest("def5678"))
+
+	require.Equal(t, int32(3), step.starts.Load())
+}
+
+func TestDetachedGate_TheStepStopsWhenNothingWillReadItsAnswer(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		stop func(runs *detachedRuns, service context.CancelFunc)
+	}{
+		{"the run ended", func(runs *detachedRuns, _ context.CancelFunc) { runs.end() }},
+		{"the service stops", func(_ *detachedRuns, service context.CancelFunc) { service() }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			runs := &detachedRuns{}
+			service, stopService := context.WithCancel(context.Background())
+			defer stopService()
+			step := newDetachedStep()
+			handler := socket.NewDetached(service, runs, 10*time.Millisecond).Wrap(step.handle)
+			session, die := context.WithCancel(context.Background())
+			go handler(session, detachedGateRequest("abc1234"))
+			require.Eventually(t, func() bool { return step.starts.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+			die()
+
+			tt.stop(runs, stopService)
+
+			select {
+			case <-step.stopped:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the step went on with no reader")
+			}
+		})
 	}
 }

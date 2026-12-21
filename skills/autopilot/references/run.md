@@ -42,6 +42,26 @@ All work runs in three subagents of this session (`spawn-subagent`, as a `backgr
 - A mission names files by path. Never copy the issue, the plan, a report or code into it.
 - Send one mission for all known failures and requests, never one mission for each.
 
+## Checkpoints: close the session at any time (MUST FOLLOW)
+
+The owner may close a run session, or the box may stop it, at any moment. A restart loses at most
+one small step of work, never a whole phase:
+
+- **The phase and the finished missions** are in the service and in `run/run-log.md`.
+- **A mission in progress** has its checkpoint file `<base>/run/checkpoints/<role>-<n>.md` (`<n>` as
+  in its report file). The worker appends one line per finished sub-step and keeps its work on disk
+  as it goes (the agent file → *Checkpoints*). The service counts a checkpoint line as progress.
+- **Log the start.** Right after you start or continue a mission, append to the run log:
+  `mission started: <mission> <repo> <role> <worker id> report <path> checkpoint <path>`. After a
+  restart this line names the mission that ran, even when its worker cannot be continued.
+- **A lost worker.** Continue the same worker first. When it is gone, start a new one with the same
+  mission, report file and checkpoint file, and the line `Resume from: <checkpoint file>`. It
+  skips the steps that are on disk. Never start such a mission from zero, and never clean the
+  worktree before it: the uncommitted files are the mission's work.
+- **`red` and `gate`** run in the service. When the session dies, they go on. After the restart,
+  run the same command with the same SHA: it joins the running step, or prints its stored answer.
+  Never change the SHA to start a new one.
+
 ## Recover a stalled mission (MUST FOLLOW)
 
 A service health nudge is a recovery event, not permission to start a second worker.
@@ -60,7 +80,8 @@ Unanswered nudges escalate to the control room; do not reset recovery by merely 
 - A complete report exists: validate it with `work check`, then take the next step.
 - The worker ended without its report or completion: continue that same worker id with
   the unfinished mission and required report. Replace it only if continuation proves the
-  worker is gone. Preserve role separation and every completed artifact.
+  worker is gone, with `Resume from: <checkpoint file>` (*Checkpoints*). Preserve role
+  separation and every completed artifact.
 - The worker still makes meaningful progress: keep its mission running and record that
   evidence. Do not poll it or send a concurrent continuation. Wait for its notification.
 - A real wait still applies: record the exact wait and next event. Never bypass an owner
@@ -83,7 +104,7 @@ When `autopilot quota reset <KEY>: continue the run …` arrives after provider 
 3. **Preserve active work and valid waits.** Do not interrupt a running red proof, gate, test, owner approval, dependency wait, or active resource pause (`Pause` set or exit `76` waiting for `autopilot resumed`).
 4. **Handle completed or interrupted worker state.**
    - If the coordinator stopped right after a worker's `Status: done` notice (or a valid completed report already exists on disk), validate it with `autopilot work check` and advance immediately to the next step.
-   - If an `autopilot-builder`, `autopilot-qa`, or `autopilot-reviewer` subagent stopped on a quota error before finishing its mission or report, continue that same subagent by its existing worker ID using the harness's native same-worker continuation (`send_message` in Antigravity, `subagent` with `sessionID` in OpenCode, `SendMessage` / resume in Claude Code) with its unfinished mission and report path. Start a replacement only if continuation fails because the worker is gone.
+   - If an `autopilot-builder`, `autopilot-qa`, or `autopilot-reviewer` subagent stopped on a quota error before finishing its mission or report, continue that same subagent by its existing worker ID using the harness's native same-worker continuation (`send_message` in Antigravity, `subagent` with `sessionID` in OpenCode, `SendMessage` / resume in Claude Code) with its unfinished mission and report path. Start a replacement only if continuation fails because the worker is gone, with `Resume from: <checkpoint file>` (*Checkpoints*).
 5. **Confirm and continue.** Record the resumed worker ID and step in `<base>/run/run-log.md`, then end the turn to wait for the worker's completion notice.
 
 ## Rows
@@ -173,7 +194,9 @@ autopilot item close <base>                                  # close every row t
     - **Next step.** Validate the report's status and required sections before accepting completion.
       A partial file or old `running` record proves neither completion nor live work.
       Confirm actual activity through *Recover a stalled mission*, then continue the unfinished
-      mission with its saved worker id. Otherwise take the step after the last completed mission.
+      mission with its saved worker id, or with a new worker and `Resume from:` its checkpoint
+      (*Checkpoints*). An unfinished `red` or `gate`: run it again at the same SHA. Otherwise
+      take the step after the last completed mission.
    - Phase `pr` with nothing open → end the turn.
 
 ## Inbox (MUST FOLLOW)
@@ -232,6 +255,8 @@ Repo: <repo> (<base>/<repo>), default branch <default_branch>, HEAD <SHA>
 Manual QA: <yes | no>                     (qa only)
 Write zone: <the repo's qa_zone>          (qa only)
 Report file: <base>/run/<name>-<n>.md     (<n> counts the missions of this subagent)
+Checkpoint file: <base>/run/checkpoints/<name>-<n>.md
+Resume from: <the checkpoint file>        (only for a new worker after a lost one, *Checkpoints*)
 Skills to load: <list>                    (first mission of a subagent only)
 Read first: <paths: <repo>/AGENTS.md, run/issue.md, PLAN.md, earlier reports, gate output>
 Task: <one or two lines>

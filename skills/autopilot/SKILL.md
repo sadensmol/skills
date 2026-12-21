@@ -66,6 +66,10 @@ running. Handle its health alerts through `references/control-room.md` → *Run 
 Run coordinators handle health nudges through `references/run.md` → *Recover a stalled mission*.
 A delivered ping, changing status line or waiting process does not prove recovery.
 
+**A run session is safe to close at any time (MUST FOLLOW).** Each mission keeps a checkpoint of its
+finished sub-steps, and a restart goes on from it, never from the start of a phase. `red` and `gate`
+go on in the service. Follow `references/run.md` → *Checkpoints* in every harness.
+
 **Owner tests expire after one hour (MUST FOLLOW).** Every PR or default-branch test has
 one hour from its original start. The service stops it and releases its resources through
 the normal lifecycle without another approval. Restarting the service or showing another

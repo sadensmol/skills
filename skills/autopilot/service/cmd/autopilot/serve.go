@@ -365,8 +365,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Checker:  gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: time.Duration(settings.GateTimeoutMinutes) * time.Minute}),
 		Now:      timeNow,
 	})
-	mux.Register(socket.VerbRed, socket.InitialProofStage(status, repository.NewRun(db),
-		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewRedHandler(gates))))
+	detached := socket.NewDetached(ctx, repository.NewRun(db), detachedRunCheck)
+	mux.Register(socket.VerbRed, detached.Wrap(socket.InitialProofStage(status, repository.NewRun(db),
+		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewRedHandler(gates)))))
 	mux.Register(socket.VerbFixtureAccept, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewFixtureHandler(gates)))
 	mux.Register(socket.VerbProofMigrationState, socket.NewProofMigrationHandler(gates))
 	mux.Register(socket.VerbProofMigrationReserve, socket.PauseGuard(repository.NewRun(db), asks, timeNow, socket.NewProofMigrationHandler(gates)))
@@ -375,7 +376,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	for _, verb := range []string{socket.VerbFixtureReplace, socket.VerbFixturePrepare, socket.VerbFixtureReview} {
 		mux.Register(verb, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewFixtureGenerationHandler(gates)))
 	}
-	mux.Register(socket.VerbGate, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates)))
+	mux.Register(socket.VerbGate, detached.Wrap(socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates))))
 	mux.Register(socket.VerbManualPolicyRefresh, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewManualPolicyHandler(gates)))
 	ghClient := gh.New("gh", ghTimeout)
 	pageURL, appURLs := openTunnels(ctx, settings, registry)
@@ -1006,6 +1007,8 @@ const (
 	// stallTick is the pause between two looks for run sessions that make no progress.
 	stallTick = time.Minute
 	stallQuiet = 10 * time.Minute
+	// detachedRunCheck is the pause between two checks that the run of a detached red proof or gate has not ended.
+	detachedRunCheck = 30 * time.Second
 	// heardFile, in the settings folder, holds when the service last listened to Slack.
 	heardFile = "slack-heard"
 	// missedTick is the pause between two records of it.
