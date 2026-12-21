@@ -456,6 +456,39 @@ var specs = map[string]verbSpec{
 			return socket.Request{Verb: socket.VerbRelate, Key: pos[0], Text: pos[1], After: []string{pos[2]}}, nil
 		},
 	},
+	socket.VerbIssueNew: {
+		usage:      `autopilot issue-new <project> "<title>" --file <md> [--related <KEY> ...] [--after <KEY> ...]`,
+		valueFlags: []string{"file", "related", "after"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if err := exactly(2)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			if strings.TrimSpace(pos[0]) == "" || strings.TrimSpace(pos[1]) == "" {
+				return socket.Request{}, fmt.Errorf("the project or the title is empty: %w", errArgs)
+			}
+			if err := required(flags, "file"); err != nil {
+				return socket.Request{}, err
+			}
+			body, err := readBody(flags["file"][0])
+			if err != nil {
+				return socket.Request{}, err
+			}
+			req := socket.Request{Verb: socket.VerbIssueNew, Project: pos[0], Text: pos[1], Body: string(body)}
+			for _, name := range []string{"related", "after"} {
+				for _, key := range flags[name] {
+					if strings.TrimSpace(key) == "" {
+						return socket.Request{}, fmt.Errorf("--%s needs an issue key: %w", name, errArgs)
+					}
+					if name == "related" {
+						req.Related = append(req.Related, strings.TrimSpace(key))
+					} else {
+						req.After = append(req.After, strings.TrimSpace(key))
+					}
+				}
+			}
+			return req, nil
+		},
+	},
 	socket.VerbProjectPriority: {
 		usage: "autopilot project-priority [<project> <highest|high|normal|low> [--allow-downgrade --reason <nonsecret reason>]]",
 		valueFlags: []string{"reason"},

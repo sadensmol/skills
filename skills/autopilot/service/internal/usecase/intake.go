@@ -1209,6 +1209,33 @@ func linkedIssueKey(text, team string) (string, bool) {
 	return key, true
 }
 
+// NewIssue creates an issue in the registered project named by its Slack channel or its project file, in the same
+// team and Linear project as a request's issue. It starts no run.
+func (i *Intake) NewIssue(ctx context.Context, project, title, body string) (linear.Issue, error) {
+	if strings.TrimSpace(title) == "" {
+		return linear.Issue{}, fmt.Errorf("the title of the new issue is empty")
+	}
+	p, ok := i.registeredProject(project)
+	if !ok {
+		return linear.Issue{}, fmt.Errorf("project %q is not registered: %w", project, domain.ErrNotFound)
+	}
+	report := ProductReport{Project: p}
+	if report.Team, report.ProjectID, report.LinearErr = linearProject(ctx, i.d.Linear, p); report.LinearErr != nil {
+		return linear.Issue{}, report.LinearErr
+	}
+	return i.createIssue(ctx, report, strings.TrimSpace(title), body)
+}
+
+func (i *Intake) registeredProject(name string) (config.Project, bool) {
+	name = strings.TrimSpace(name)
+	for _, p := range i.d.Registry.Projects {
+		if p.SlackChannel == name || (p.File != "" && strings.TrimSuffix(filepath.Base(p.File), ".json") == name) {
+			return p, true
+		}
+	}
+	return config.Project{}, false
+}
+
 func (i *Intake) createIssue(ctx context.Context, product ProductReport, title, description string) (linear.Issue, error) {
 	viewer, err := i.d.Linear.Viewer(ctx)
 	if err != nil {
@@ -1747,12 +1774,8 @@ func (i *Intake) fix(ctx context.Context, m controllerslack.Message, product con
 	thread := controllerslack.Message{ChannelID: m.ChannelID, TS: m.ThreadTS}
 	if req.State == domain.IntakeDone { return i.closeTestBugCards(ctx, req) }
 	if req.FixRequested == domain.FixNone { return nil }
-	if req.FixRequested == domain.FixAutomatic {
-		if i.d.TestSlots == nil { return nil }
-		slot, active, err := i.d.TestSlots.Current()
-		if err != nil { return fmt.Errorf("cannot check the owner test before automatic fix: %w", err) }
-		if active && slot.IssueKey == "" { return nil }
-	}
+	// an automatic fix starts at once beside the owner's test: model-only planning never waits for it, and the
+	// resource watch keeps the run's local execution behind the test
 	if err := i.closeTestBugCards(ctx, req); err != nil { return err }
 	pending, err := i.pendingTestReports(ctx, m.ChannelID, m.ThreadTS)
 	if err != nil { return err }

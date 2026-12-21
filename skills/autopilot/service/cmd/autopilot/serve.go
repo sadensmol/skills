@@ -602,6 +602,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})))
 	relation := usecase.NewRelation(linearClient)
 	mux.Register(socket.VerbRelate, socket.NewRelateHandler(relation))
+	mux.Register(socket.VerbIssueNew, socket.NewIssueNewHandler(testReplies, relation))
 	mux.Register(socket.VerbFix, socket.NewFixHandler(usecase.NewFixMerge(usecase.FixMergeData{
 		Registry: registry,
 		GH:       ghClient,
@@ -931,6 +932,14 @@ func (s *startingIntake) StartIssue(ctx context.Context, key domain.IssueKey) er
 		return errIntakeStarting
 	}
 	return intake.StartIssue(ctx, key)
+}
+
+func (s *startingIntake) NewIssue(ctx context.Context, project, title, body string) (linear.Issue, error) {
+	intake := s.intake.Load()
+	if intake == nil {
+		return linear.Issue{}, errIntakeStarting
+	}
+	return intake.NewIssue(ctx, project, title, body)
 }
 
 func (s *startingIntake) DecideAnswer(ctx context.Context, id int64, answer string) error {

@@ -309,6 +309,10 @@ run. Then report what was wrong and what you changed. Never ask the owner whethe
 fault, and never answer a run's question for it: fix the rule that made it ask. Only the
 ask rule of `run.md` (*Ask the owner*) names what still needs the owner.
 
+A run that reports an owner decision that needs an issue in another project (a cross-project request) gets it from
+the control room at once: create it with `autopilot issue-new <project> … --related <KEY>`, start it with
+`autopilot start <new KEY>`, and `autopilot tell <KEY>` the new key.
+
 A run that waits on a release only the control room can give (a prerequisite merge, a dependency, a deploy or
 capture step) is the control room's job at once: send the release or start the prerequisite, never leave it for the
 owner to notice. The owner never has to type "fix it" or "go ahead" into a run or this session. When a run asked the
@@ -591,8 +595,8 @@ message, as in *Requests*.
    it spoken too. The summary names the bug in a few
    words, so the owner need not open the issue. The reason is one short sentence: what the app does, and what it
    should do instead. The service adds the bug to the thread's issue and posts a card with both and the **Fix** and
-   **Cancel** buttons. With `auto_fix` on for the project it starts the fix run at once instead, in the same thread:
-   never ask the owner to press **Fix**. A later bug in that thread goes to the run as an owner message, which adds it
+   **Cancel** buttons. With `auto_fix` on for the project it starts the fix run at once instead, in the same thread, also while the
+   owner's test runs: planning starts now, and local execution waits for the test. Never ask the owner to press **Fix**. A later bug in that thread goes to the run as an owner message, which adds it
    to the task (`run.md` → *Owner message*).
    **Every finding gets an answer (MUST FOLLOW).** A reply with several findings is one `test-bug` call: the summary
    and the reason name each finding, and `--say` is a short numbered list, one line per finding in the owner's own
@@ -619,6 +623,7 @@ Run each verb from this session only. Never run a control-room verb from a run w
 | `start <KEY>` | `autopilot start <KEY>` starts a run on an existing issue with no Slack message of the owner. The service finds the project by the issue's team and Linear project, posts `▶️ <KEY> <title>: started from the control room.` in the project's channel and runs the issue in that line's thread. Use it when the owner asks a session to hand an issue to autopilot. A key that runs or ran already is refused. A start ends the wait of a waiting issue (*Work requests*). Report its answer. |
 | `priority <KEY> <level>` | `autopilot priority <KEY> <urgent\|high\|medium\|low\|none>` sets the Linear priority of a run's issue and of the run at once. Waiting execution follows project priority, issue priority (urgent, high, medium, low, then none), then tracker issue creation timestamp, oldest first. Never substitute phase, issue number or run-start time. The service also copies the Linear priority of every run each minute, so a priority the owner sets in Linear counts too. Use it when the owner asks to prioritize an issue, or to start a waiting run now. Report its answer. Never kill the processes of a gate or red proof to free the device: a signal makes the tool end with no result, and the run loses the step. |
 | `relate <KEY> <blocked-by\|related> <KEY>` | `autopilot relate …` marks the relation of two issues in Linear (*Order the tasks*). It refuses two issues that would wait for each other. Report its answer. |
+| `issue-new <project> "<title>" --file <md> [--related <KEY> ...] [--after <KEY> ...]` | `autopilot issue-new …` creates an issue with no Slack request in the registered project (its Slack channel or project file name), in the same team, Linear project, label and status as a request's issue. `--related` relates it, `--after` makes that issue block it. It prints the new key and URL and starts no run: run `autopilot start <KEY>` next. |
 | `cancel <KEY>` | `autopilot cancel <KEY>`. The service cancels the issue, closes the run's sessions and keeps the worktree. Report its answer. |
 | `resume <KEY>` | See *Resume a blocked run*. |
 | `pr-test <KEY> --repo <repo>` | Start the registered, open PR head through the service. See *PR preview and test stop*. |

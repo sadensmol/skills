@@ -119,7 +119,7 @@ Pending reports keep their classification queue; their cards show accepted or qu
 The service stops the test through its normal lifecycle and starts or reuses the associated issue's run.
 An existing run in another thread must not cause duplicate creation or block cleanup.
 Later findings join the same task and trigger affected planning refresh before affected work continues.
-With `auto_fix` on, the card says `Auto fix` without buttons; automatic execution still waits for an active owner test.
+With `auto_fix` on, the card says `Auto fix` without buttons, and the run starts at once in model-only planning beside an active owner test; its local execution waits for the test through resource admission.
 **Cancel** cancels the issue in Linear and keeps the test running; the next bug starts a new issue.
 Repeated Fix reconciles all controls without duplicate work. The accepted test thread continues to route replies to its associated run.
 A `test` message that finds the device busy ends there.
