@@ -77,6 +77,8 @@ type IRunWaker interface {
 }
 
 type AskData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	OwnerID  string
 	Registry config.Registry
 	Linear   IAskLinear

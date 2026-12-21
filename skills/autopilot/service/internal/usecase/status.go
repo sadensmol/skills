@@ -51,6 +51,8 @@ type IRunGuard interface {
 }
 
 type StatusData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	Registry config.Registry
 	// LoopCap is the count of gate or review loops a run may pass; the next loop blocks the run.
 	LoopCap int

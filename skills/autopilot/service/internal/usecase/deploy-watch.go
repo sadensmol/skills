@@ -63,6 +63,8 @@ type IDeployTests interface {
 }
 
 type DeployWatchData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	Registry config.Registry
 	// Interval is the pause between two polls of the pending deploys.
 	Interval time.Duration

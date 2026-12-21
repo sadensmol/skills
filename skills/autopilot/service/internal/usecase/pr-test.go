@@ -156,6 +156,8 @@ type ITestRuns interface {
 }
 
 type PRTestData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	// Workspace is the agterm workspace of this service; the device slot names it.
 	Workspace       string
 	WorkspaceFolder string

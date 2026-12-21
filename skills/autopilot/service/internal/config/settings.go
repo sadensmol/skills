@@ -26,6 +26,8 @@ var requiredSecrets = []string{"SLACK_APP_TOKEN", "SLACK_BOT_TOKEN", "LINEAR_API
 type Settings struct {
 	Owner struct {
 		SlackUserID string `yaml:"slack_user_id"`
+		// WhatsAppUserID is the owner's business-scoped WhatsApp user id, the from_user_id of the owner's messages.
+		WhatsAppUserID string `yaml:"whatsapp_user_id"`
 	} `yaml:"owner"`
 	Service struct {
 		SourceDir string `yaml:"source_dir"`
@@ -56,6 +58,7 @@ type Settings struct {
 	} `yaml:"resources"`
 	// Voice holds the speech commands; with both empty, voice messages are off.
 	Voice              Voice             `yaml:"voice"`
+	WhatsApp           WhatsApp          `yaml:"whatsapp"`
 	RepoPaths          map[string]string `yaml:"repo_paths"`
 	HeartbeatMinutes   int               `yaml:"heartbeat_minutes"`
 	LoopCap            int               `yaml:"loop_cap"`
@@ -66,6 +69,9 @@ type Settings struct {
 	SlackAppToken      string            `yaml:"-"`
 	SlackBotToken      string            `yaml:"-"`
 	LinearAPIKey       string            `yaml:"-"`
+	WhatsAppAccessToken string           `yaml:"-"`
+	WhatsAppAppSecret   string           `yaml:"-"`
+	WhatsAppVerifyToken string           `yaml:"-"`
 	WorkspaceFolder    string            `yaml:"-"`
 }
 
@@ -75,6 +81,29 @@ type Voice struct {
 	Transcribe []string `yaml:"transcribe"`
 	// Speak reads a text on stdin and writes its speech to the file that replaces {out}.
 	Speak []string `yaml:"speak"`
+}
+
+// WhatsApp is the official WhatsApp Business Cloud API channel; with the block absent, WhatsApp is off.
+type WhatsApp struct {
+	PhoneNumberID     string `yaml:"phone_number_id"`
+	BusinessAccountID string `yaml:"business_account_id"`
+	// Listen is the local address of the webhook; a public TLS address forwards to it.
+	Listen string `yaml:"listen"`
+	// GraphURL is the Cloud API base URL; empty means whatsapp.DefaultGraphURL.
+	GraphURL string `yaml:"graph_url"`
+	// ConvertAudio turns the WAV file that replaces {in} into the Ogg/Opus file that replaces {out}, without a shell.
+	ConvertAudio  []string      `yaml:"convert_audio"`
+	EventTemplate EventTemplate `yaml:"event_template"`
+}
+
+// EventTemplate is the approved message template for run events outside the group's service window.
+type EventTemplate struct {
+	Name     string `yaml:"name"`
+	Language string `yaml:"language"`
+}
+
+func (w WhatsApp) Enabled() bool {
+	return false
 }
 
 // TunnelCloudflared is the one test_page.tunnel kind.

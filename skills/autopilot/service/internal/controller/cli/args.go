@@ -452,6 +452,15 @@ var specs = map[string]verbSpec{
 			return socket.Request{Verb: socket.VerbRelate, Key: pos[0], Text: pos[1], After: []string{pos[2]}}, nil
 		},
 	},
+	socket.VerbWhatsAppGroup: {
+		usage: "autopilot whatsapp-group <project>",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+				return socket.Request{}, errArgs
+			}
+			return socket.Request{Verb: socket.VerbWhatsAppGroup, Key: strings.TrimPrefix(pos[0], "#")}, nil
+		},
+	},
 	socket.VerbProjectPriority: {
 		usage: "autopilot project-priority [<project> <highest|high|normal|low>]",
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {

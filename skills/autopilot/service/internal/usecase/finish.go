@@ -25,6 +25,8 @@ type IFinishRuns interface {
 }
 
 type FinisherData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	Registry config.Registry
 	Linear   ICancelLinear
 	Slack    ICancelSlack

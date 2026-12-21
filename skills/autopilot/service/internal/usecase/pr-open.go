@@ -51,6 +51,8 @@ type IPROpenSlack interface {
 }
 
 type PROpenData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	FixtureCheck func(context.Context, domain.IssueKey, string, string) error
 	// Registry names the repos a PR may belong to.
 	Registry config.Registry

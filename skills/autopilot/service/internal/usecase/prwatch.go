@@ -75,6 +75,8 @@ type IPRAsks interface {
 }
 
 type PRWatchData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	Registry config.Registry
 	// Interval is the pause between two polls of the open PRs.
 	Interval time.Duration

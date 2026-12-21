@@ -59,6 +59,8 @@ type Registry struct {
 // Project is one project autopilot serves: its Slack channel, its Linear team and its repos.
 type Project struct {
 	SlackChannel string
+	// WhatsAppGroup is the id of the project's WhatsApp group, from whatsapp.group_id; empty when it has none.
+	WhatsAppGroup string
 	LinearTeam   string
 	// LinearProject is the Linear project of LinearTeam that new issues go to; it is required only when
 	// several projects share LinearTeam. Empty: new issues get no Linear project.

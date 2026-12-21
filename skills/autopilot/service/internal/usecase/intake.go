@@ -181,6 +181,8 @@ type IThreadReplies interface {
 }
 
 type IntakeData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	// Control queues the lines for the control room by project priority; nil types them at once.
 	Control IControlRoom
 	// BotUserID is the Slack user id of the app; a mention of it does not stop a request.
