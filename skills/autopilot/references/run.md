@@ -787,6 +787,15 @@ test, a design. Two limits stay, and they are not questions: never weaken a guar
 writes the tests), and never delete data of users or production. When the work seems to need one of them, take the
 way that does not, or send `autopilot fault`.
 
+**Never ask in the session, and never wait for the owner to push (MUST FOLLOW).** A run session and its subagents
+never use the harness's own question tool (`ask-user`), an agterm dialog or a question in chat text; a hook refuses
+it. A message the owner types into the run session ("go ahead", "fix it") is an owner message: act on it, never answer
+it with a choice. A missing, canceled or unmerged prerequisite, a scope split, a dependency order, a new child issue
+or an extended scope is a planning decision, not an ask: take the option that keeps every guard and the issue's
+goal (by default a separate prerequisite issue, requested through `autopilot fault` so the control room relates it and
+starts it), write the decision and the reason in the run log, and go on. A wait that only the control room can release
+goes to `autopilot fault` at once; never end a turn with a report that leaves the next step to the owner.
+
 Everything else is yours, also when it is a choice between options. Pick the option that
 keeps every guard, write the decision and the reason in the run log, and go on. Examples
 that are never asks: giving a QA part new test files in its zone (QA still owns only

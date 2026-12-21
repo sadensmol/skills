@@ -251,6 +251,9 @@ installed, go on with this skill alone.
 
 ## Rules for both modes
 
+- **Fully autonomous: never ask the owner (MUST FOLLOW).** No session asks the owner to choose, approve or push:
+  only a critical business-logic question goes through `autopilot ask` (`references/run.md` → *Ask the owner*).
+  Control-room releases, dependency moves and faults are the control room's own work.
 - **Intent before mutation.** Replies to completed work go to control-room intent triage first.
   A question, status request, or reminder never automatically files a bug, reopens an issue, or starts a run.
   Create or restart work only after a clear work/fix request receives the normal decision.

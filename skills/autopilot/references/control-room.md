@@ -309,6 +309,11 @@ run. Then report what was wrong and what you changed. Never ask the owner whethe
 fault, and never answer a run's question for it: fix the rule that made it ask. Only the
 ask rule of `run.md` (*Ask the owner*) names what still needs the owner.
 
+A run that waits on a release only the control room can give (a prerequisite merge, a dependency, a deploy or
+capture step) is the control room's job at once: send the release or start the prerequisite, never leave it for the
+owner to notice. The owner never has to type "fix it" or "go ahead" into a run or this session. When a run asked the
+owner anyway (a harness question, a choice in chat), treat it as a fault of the rule that allowed it and fix that rule.
+
 Keep a fault fix small, so product tasks keep moving. Fix inline only what blocks a run, with the smallest
 change that unblocks it. File any other hardening as a work issue (*Work requests*), and autopilot runs it like
 any task. When an inline fix takes longer than 1 hour, tell the owner once what it is and why it blocks.
