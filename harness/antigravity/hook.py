@@ -23,7 +23,8 @@ What they do, the same jobs the Claude Code plugin and the pair settings do ther
   staged finding (secret-scan.py), a command that prints secret-bearing config
   (secret-output-guard.py), `go test` outside run-check.py in a task worktree
   (test-wrapper-guard.py), and a secret-scan bypass or a red-check merge with no
-  `ask_question` answer this turn (guard-approval.py);
+  `ask_question` answer this turn (guard-approval.py), and `ask_question` inside an
+  autopilot run worktree (autopilot-ask-guard.py);
 - session file: when the launcher set AGY_SESSION_FILE, keep the main conversation id in
   it, because `agy` cannot be started with a chosen id;
 - pair mode: when PAIR_BASE and PAIR_ROLE are set, run `pair.py user-prompt | guard |
@@ -568,7 +569,7 @@ def on_pre_tool(p: dict) -> dict:
         return {"decision": "deny", "reason": reason}
     call = p.get("toolCall") or {}
     name, cwd = call.get("name"), p.get("cwd")
-    if name == "run_command" or name in FILE_TOOLS:
+    if name in ("run_command", "ask_question") or name in FILE_TOOLS:
         # the plugin's Bash and file guards, in this process (plugin/hooks/pretool-guards.py)
         guards = load_plugin_hook("pretool-guards")
         if guards is not None:

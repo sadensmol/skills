@@ -199,6 +199,13 @@ payload 'git commit -m x' | H pre-tool > "$T/h"
 [ "$(payload 'git commit -m x' | H pre-tool)" = "{}" ] && ok "a clean commit is allowed" || bad "clean commit"
 payload 'opencode debug config' | H pre-tool > "$T/h"
 [ "$(jget "$T/h" "d.get('decision')")" = deny ] && ok "a secret-bearing config dump is denied" || bad "config dump deny" "$(cat "$T/h")"
+# autopilot-ask-guard: ask_question inside an autopilot run worktree is denied, elsewhere allowed
+AR="$T/repo/.autopilot-runs/abc-1"; mkdir -p "$AR"
+printf '{"toolCall":{"name":"ask_question","args":{}},"cwd":"%s"}' "$AR" | H pre-tool > "$T/h"
+[ "$(jget "$T/h" "d.get('decision')")" = deny ] && grep -q "never ask the owner here" "$T/h" \
+  && ok "ask_question in an autopilot run is denied" || bad "autopilot ask deny" "$(cat "$T/h")"
+[ "$(printf '{"toolCall":{"name":"ask_question","args":{}},"cwd":"%s"}' "$G" | H pre-tool)" = "{}" ] \
+  && ok "…and allowed outside a run" || bad "ask_question outside a run"
 # guard-approval: a write to the scan's allow file needs an answered ask_question this turn
 TR="$T/agy-turn.jsonl"
 allow_write() { printf '{"toolCall":{"name":"write_file","args":{"Path":"%s/.secret-scan-allow"}},"cwd":"%s","transcriptPath":"%s"}' "$G" "$G" "$TR"; }

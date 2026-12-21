@@ -7,7 +7,7 @@
 # Code plugin covers with its UserPromptSubmit hook — and its own entries in the
 # server plugin list (plugin/task-decisions, plugin/quote-question,
 # plugin/provider-follow, plugin/secret-output-guard, plugin/cleanup-notify, plugin/test-wrapper-guard,
-# plugin/task-budget, plugin/guard-approval, as plugin directories). The list keeps the spelling the file already uses (`plugin` or
+# plugin/task-budget, plugin/guard-approval, plugin/autopilot-ask-guard, as plugin directories). The list keeps the spelling the file already uses (`plugin` or
 # `plugins`), else `plugins`. Everything else in the config (models, agents,
 # permissions, mcp) is yours and is left untouched unless --workspace-mcp
 # explicitly registers a workspace-selected server; it only migrates the known
@@ -105,6 +105,8 @@ BUDGET_PLUGIN="$REPO/harness/opencode/plugin/task-budget"
 [ -f "$BUDGET_PLUGIN/index.js" ] || BUDGET_PLUGIN=""
 APPROVAL_PLUGIN="$REPO/harness/opencode/plugin/guard-approval"
 [ -f "$APPROVAL_PLUGIN/index.js" ] || APPROVAL_PLUGIN=""
+ASK_PLUGIN="$REPO/harness/opencode/plugin/autopilot-ask-guard"
+[ -f "$ASK_PLUGIN/index.js" ] || ASK_PLUGIN=""
 
 CONFIG_NEW=0
 if [ -f "$CONFIG" ]; then
@@ -136,6 +138,7 @@ MERGED="$(jq \
   --arg wrapper "$WRAPPER_PLUGIN" \
   --arg budget "$BUDGET_PLUGIN" \
   --arg approval "$APPROVAL_PLUGIN" \
+  --arg ask "$ASK_PLUGIN" \
   --argjson servers "$WORKSPACE_MCPS" \
   '(.["$schema"] //= $schema)
     | if .agent.planner.mode == "subagent"
@@ -157,7 +160,8 @@ MERGED="$(jq \
       + (if $cleanup == "" then [] else ["file://" + $cleanup] end)
       + (if $wrapper == "" then [] else ["file://" + $wrapper] end)
       + (if $budget == "" then [] else ["file://" + $budget] end)
-      + (if $approval == "" then [] else ["file://" + $approval] end)) as $ours
+      + (if $approval == "" then [] else ["file://" + $approval] end)
+      + (if $ask == "" then [] else ["file://" + $ask] end)) as $ours
    | def foreign: map(select((type == "string" and startswith("file://" + $harness)) | not));
      if ($ours | length) == 0 then .
      else .[$key] = (((.[$key] // []) | foreign) + $ours)
