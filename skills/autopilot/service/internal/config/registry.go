@@ -59,6 +59,8 @@ type Registry struct {
 // Project is one project autopilot serves: its Slack channel, its Linear team and its repos.
 type Project struct {
 	SlackChannel string
+	// TelegramChat is the Telegram chat of the project, from the key telegram_chat_id; zero when it has none.
+	TelegramChat domain.TelegramChat
 	LinearTeam   string
 	// LinearProject is the Linear project of LinearTeam that new issues go to; it is required only when
 	// several projects share LinearTeam. Empty: new issues get no Linear project.

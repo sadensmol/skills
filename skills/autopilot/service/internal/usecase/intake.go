@@ -191,6 +191,8 @@ type IntakeData struct {
 	BotUserID       string
 	Registry        config.Registry
 	ChannelProducts map[string]config.Project
+	// TelegramChats are the projects of the mapped Telegram chats.
+	TelegramChats map[domain.TelegramChat]config.Project
 	RepoPath        func(repo string) string
 	Linear          ILinear
 	Slack           ISlack

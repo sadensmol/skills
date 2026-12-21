@@ -56,6 +56,8 @@ type Settings struct {
 	} `yaml:"resources"`
 	// Voice holds the speech commands; with both empty, voice messages are off.
 	Voice              Voice             `yaml:"voice"`
+	// Telegram is the Telegram text channel; it is on with TELEGRAM_BOT_TOKEN in secrets.env.
+	Telegram           Telegram          `yaml:"telegram"`
 	RepoPaths          map[string]string `yaml:"repo_paths"`
 	HeartbeatMinutes   int               `yaml:"heartbeat_minutes"`
 	LoopCap            int               `yaml:"loop_cap"`
@@ -66,6 +68,7 @@ type Settings struct {
 	SlackAppToken      string            `yaml:"-"`
 	SlackBotToken      string            `yaml:"-"`
 	LinearAPIKey       string            `yaml:"-"`
+	TelegramBotToken   string            `yaml:"-"`
 	WorkspaceFolder    string            `yaml:"-"`
 }
 
@@ -75,6 +78,16 @@ type Voice struct {
 	Transcribe []string `yaml:"transcribe"`
 	// Speak reads a text on stdin and writes its speech to the file that replaces {out}.
 	Speak []string `yaml:"speak"`
+}
+
+// Telegram holds the Telegram user ids whose messages the service takes.
+type Telegram struct {
+	AllowedUserIDs []int64 `yaml:"allowed_user_ids"`
+}
+
+// Enabled reports whether the Telegram channel is on.
+func (t Telegram) Enabled() bool {
+	return false
 }
 
 // TunnelCloudflared is the one test_page.tunnel kind.

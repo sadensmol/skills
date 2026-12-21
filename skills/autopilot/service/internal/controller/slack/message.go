@@ -29,6 +29,8 @@ type Message struct {
 	Files    []File
 	// Voice is true when Text holds the transcript of an audio file of the message.
 	Voice bool
+	// Quote is the text of the message that a Telegram message replies to; Slack messages have none.
+	Quote string
 }
 
 // File is a file attached to a message; URL needs the bot token and the files:read scope.
