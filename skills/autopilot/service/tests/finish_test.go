@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/sadensmol/autopilot/internal/agterm"
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/git"
 	"github.com/sadensmol/autopilot/internal/linear"
 	"github.com/sadensmol/autopilot/internal/slackpost"
 	"github.com/sadensmol/autopilot/internal/usecase"
@@ -33,9 +35,13 @@ func (s *FinishTestSuite) SetupTest() {
 }
 
 func (s *FinishTestSuite) newFinisher(ask *usecase.Ask) *usecase.Finisher {
+	return s.newFinisherWith(ask, func(*usecase.FinisherData) {})
+}
+
+func (s *FinishTestSuite) newFinisherWith(ask *usecase.Ask, change func(*usecase.FinisherData)) *usecase.Finisher {
 	fakeBin, err := filepath.Abs(filepath.Join("testdata", "fake-agtermctl.sh"))
 	s.Require().NoError(err)
-	return usecase.NewFinisher(usecase.FinisherData{
+	d := usecase.FinisherData{
 		Registry: testRegistry(),
 		Linear:   linear.NewClient(s.linear.URL(), "k", nil),
 		Slack:    slackpost.NewPoster(s.slack.API()),
@@ -43,8 +49,11 @@ func (s *FinishTestSuite) newFinisher(ask *usecase.Ask) *usecase.Finisher {
 		Asks:     ask,
 		Sessions: agterm.New(fakeBin, "/tmp/ap-test.sock"),
 		Guard:    ask,
+		Git:      git.New(),
 		Now:      s.Clock.Now,
-	})
+	}
+	change(&d)
+	return usecase.NewFinisher(d)
 }
 
 func (s *FinishTestSuite) agtermLog() string {
@@ -81,6 +90,32 @@ func (s *FinishTestSuite) TestFinish_PlanningRunWithoutAPREndsDone() {
 	s.FileExists(filepath.Join(s.base, "run", "run-log.md"), "the worktree stays")
 }
 
+// cancelOnClose cancels the caller's request when the run session closes, as the CLI in that session then exits.
+type cancelOnClose struct {
+	usecase.ISessionCloser
+	cancel context.CancelFunc
+}
+
+func (c cancelOnClose) Close(ctx context.Context, sessionID string) error {
+	err := c.ISessionCloser.Close(ctx, sessionID)
+	c.cancel()
+	return err
+}
+
+func (s *FinishTestSuite) TestFinish_SlackUpdatesSurviveTheCallerClosingWithItsSession() {
+	ctx, cancel := context.WithCancel(s.Ctx)
+	defer cancel()
+	f := s.newFinisherWith(s.newAsk(), func(d *usecase.FinisherData) {
+		d.Sessions = cancelOnClose{ISessionCloser: d.Sessions, cancel: cancel}
+	})
+
+	s.Require().NoError(f.Finish(ctx, statusRunKey))
+
+	s.Contains(s.slack.Reactions(), SlackReaction{Method: "add", Name: slackpost.ReactionDone, Channel: statusChannelID, TS: statusThreadTS})
+	s.Contains(s.slack.Reactions(), SlackReaction{Method: "remove", Name: slackpost.ReactionWorking, Channel: statusChannelID, TS: statusThreadTS})
+	s.Require().Len(s.slack.Updates(), 1, "the done card is written although the caller's request ended")
+}
+
 func (s *FinishTestSuite) TestFinish_RunWithAPRIsRefused() {
 	s.Require().NoError(s.runs.SetPR(s.Ctx, statusRunKey, "acme-api", "https://github.com/acme/acme-api/pull/7", s.Clock.Now()))
 
@@ -91,14 +126,85 @@ func (s *FinishTestSuite) TestFinish_RunWithAPRIsRefused() {
 	s.assertRunning()
 }
 
-func (s *FinishTestSuite) TestFinish_RunPastPlanningIsRefused() {
-	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "implementing", s.Clock.Now()))
+func (s *FinishTestSuite) TestFinish_RunInReviewIsRefused() {
+	s.cloneRunCheckout()
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "review", s.Clock.Now()))
 
 	err := s.newFinisher(s.newAsk()).Finish(s.Ctx, statusRunKey)
 
 	s.Require().Error(err)
-	s.Contains(err.Error(), "implementing")
+	s.Contains(err.Error(), "review")
 	s.assertRunning()
+}
+
+func (s *FinishTestSuite) TestFinish_QARunWithoutChangesEndsDone() {
+	checkout := s.cloneRunCheckout()
+	s.Require().NoError(os.MkdirAll(filepath.Join(checkout, ".autopilot"), 0o755))
+	s.Require().NoError(os.WriteFile(filepath.Join(checkout, ".autopilot", "state.json"), []byte("{}"), 0o644))
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "qa", s.Clock.Now()))
+
+	s.Require().NoError(s.newFinisher(s.newAsk()).Finish(s.Ctx, statusRunKey))
+
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.False(run.EndedAt.IsZero())
+	s.Equal(domain.Phase("done"), run.Phase)
+	s.Equal([]string{"st-Done"}, s.stateChanges())
+}
+
+func (s *FinishTestSuite) TestFinish_QARunWithCodeChangeIsRefused() {
+	cases := []struct {
+		name   string
+		change func(checkout string)
+		reason string
+	}{
+		{
+			name: "commit ahead of the default branch",
+			change: func(checkout string) {
+				s.Require().NoError(os.WriteFile(filepath.Join(checkout, "fix.go"), []byte("package fix\n"), 0o644))
+				s.runGit(checkout, "add", "fix.go")
+				s.runGit(checkout, "commit", "-m", "fix")
+			},
+			reason: "ahead",
+		},
+		{
+			name: "uncommitted file outside .autopilot",
+			change: func(checkout string) {
+				s.Require().NoError(os.WriteFile(filepath.Join(checkout, "a.txt"), []byte("changed\n"), 0o644))
+			},
+			reason: "a.txt",
+		},
+	}
+	for _, c := range cases {
+		s.Run(c.name, func() {
+			s.SetupTest()
+			c.change(s.cloneRunCheckout())
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "qa", s.Clock.Now()))
+
+			err := s.newFinisher(s.newAsk()).Finish(s.Ctx, statusRunKey)
+
+			s.Require().Error(err)
+			s.Contains(err.Error(), "acme-api")
+			s.Contains(err.Error(), c.reason)
+			s.assertRunning()
+		})
+	}
+}
+
+// cloneRunCheckout puts the run's checkout of acme-api, on a run branch at origin's main, under the run's worktree base.
+func (s *FinishTestSuite) cloneRunCheckout() string {
+	origin := filepath.Join(s.T().TempDir(), "acme-api.git")
+	s.runGit(s.T().TempDir(), "init", "--bare", "-b", "main", origin)
+	seed := s.T().TempDir()
+	s.runGit(seed, "init", "-b", "main")
+	s.Require().NoError(os.WriteFile(filepath.Join(seed, "a.txt"), []byte("base\n"), 0o644))
+	s.runGit(seed, "add", "a.txt")
+	s.runGit(seed, "commit", "-m", "base")
+	s.runGit(seed, "push", origin, "main")
+	checkout := filepath.Join(s.base, "acme-api")
+	s.runGit(s.T().TempDir(), "clone", "-b", "main", origin, checkout)
+	s.runGit(checkout, "checkout", "-b", "kim/acm-9")
+	return checkout
 }
 
 func (s *FinishTestSuite) TestFinish_SecondFinishChangesNothing() {

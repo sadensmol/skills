@@ -30,6 +30,8 @@ func closeState(record domain.DocumentReview) string {
 	switch {
 	case record.Decision == "approved" && record.DecidedIn == "slack":
 		return fmt.Sprintf("Approved by <@%s> for %s", record.DecidedBy, shortSHA(record.SHA))
+	case record.Decision == "approved" && record.DecidedIn == "thread":
+		return fmt.Sprintf("Approved by <@%s> in this thread for %s", record.DecidedBy, shortSHA(record.SHA))
 	case record.Decision == "approved":
 		return "Approved on the review page"
 	case record.Decision == "annotated" && record.DecidedIn == "slack":

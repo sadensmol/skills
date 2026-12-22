@@ -33,11 +33,12 @@ type IDocumentReviewGit interface {
 	SetDocumentReviewStatus(ctx context.Context, prURL, sha, state string) error
 }
 
-// IDocumentReviewSlack posts review links and removes their buttons.
+// IDocumentReviewSlack posts review links, removes their buttons and reads a person's reply in a run thread.
 type IDocumentReviewSlack interface {
 	Thread(ctx context.Context, channelID, threadTS, text string) error
 	ReviewCard(ctx context.Context, channelID, threadTS string, c slackpost.ReviewCard) (string, error)
 	CloseCard(ctx context.Context, location slackpost.CardLocation, state string) error
+	Reply(ctx context.Context, channelID, threadTS, ts string) (slackpost.Message, error)
 }
 
 type DocumentReviewsData struct {
@@ -88,6 +89,14 @@ type liveDocumentReview struct {
 	start plannotator.StartData
 	done chan struct{}
 	end reviewEnd
+}
+
+// reviewInterrupted is the decision of a review that ended with the service before the owner decided.
+const reviewInterrupted = "interrupted"
+
+// relaunchable reports whether an unchanged review must start again: the service ended it before the owner decided.
+func (r *DocumentReviews) relaunchable(current domain.DocumentReview) bool {
+	return current.Decision == reviewInterrupted && r.live[current.ID] == nil
 }
 
 type DocumentReviews struct {
@@ -174,7 +183,7 @@ func (r *DocumentReviews) Start(ctx context.Context, key domain.IssueKey, name s
 			return doc.Path == source.path && doc.SHA256 == source.digest
 		})
 	}
-	if unchanged {
+	if unchanged && !r.relaunchable(current) {
 		if current.SHA != slot.SHA && !slices.Contains(current.EquivalentHeads, slot.SHA) {
 			current.EquivalentHeads = append(current.EquivalentHeads, slot.SHA)
 			current.StatusReported = false
@@ -429,6 +438,9 @@ func (r *DocumentReviews) sessionEnded(live *liveDocumentReview, exit error) boo
 	if decided {
 		record.Decision, record.Feedback = outcome.Decision, outcome.Feedback
 	}
+	if record.Decision == "dismissed" && live.end == endShutdown && readErr != nil {
+		record.Decision, record.Feedback = reviewInterrupted, "the service restarted before the owner decided; preserved drafts remain in the review folder"
+	}
 	if record.Decision == "approved" && exit != nil {
 		record.Decision, record.Feedback = "failed", "Plannotator approval did not exit successfully"
 	}
@@ -442,7 +454,11 @@ func (r *DocumentReviews) sessionEnded(live *liveDocumentReview, exit error) boo
 			}
 		}
 	}
-	pageDecision := record.Local && (record.Decision == "approved" || record.Decision == "annotated")
+	if record.ChatApproval != "" {
+		// the owner's approval in the run thread binds the same draft, so closing the page never undoes it
+		record.Decision, record.Feedback = live.record.Decision, live.record.Feedback
+	}
+	pageDecision := record.Local && record.ChatApproval == "" && (record.Decision == "approved" || record.Decision == "annotated")
 	if pageDecision {
 		record.DecidedIn, record.DecidedAt = "page", time.Now().UTC()
 	}
@@ -591,12 +607,12 @@ func (r *DocumentReviews) Deliver(ctx context.Context) error {
 			if record.Local {
 				continue
 			}
-			record.Decision = "dismissed"
+			record.Decision = reviewInterrupted
 			body, err := os.ReadFile(filepath.Join(record.Dir, "result.json"))
 			var outcome struct { Decision string `json:"decision"`; Feedback string `json:"feedback"` }
 			if err == nil && json.Unmarshal(body, &outcome) == nil {
 				record.Feedback = outcome.Feedback
-				if outcome.Decision == "annotated" { record.Decision = "annotated" }
+				if outcome.Decision == "annotated" || outcome.Decision == "dismissed" { record.Decision = outcome.Decision }
 			}
 			if err := r.store.Save(record, false); err != nil {
 				return err
@@ -641,7 +657,9 @@ func (r *DocumentReviews) Deliver(ctx context.Context) error {
 		}
 		if record.Delivered { continue }
 		line := fmt.Sprintf("Document review %s for %s/%s at %s; decision and comments: %s; preserve product and QA ownership rules.", record.Decision, record.IssueKey, record.Repo, record.SHA, filepath.Join(record.Dir, "review.json"))
-		if localOnly {
+		if record.Decision == reviewInterrupted {
+			line = fmt.Sprintf("Document review of %s/%s at %s was interrupted by a service restart before the owner decided; start it again for the same commit with autopilot local-review (or the PR review), and keep waiting for the owner.", record.IssueKey, record.Repo, record.SHA)
+		} else if localOnly {
 			line = fmt.Sprintf("Local review feedback on %s: %s", record.IssueKey, line)
 		} else if record.Decision == "annotated" {
 			line = fmt.Sprintf("PR feedback on %s: run the follow-up loop; %s", record.PRURL, line)

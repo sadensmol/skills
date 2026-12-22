@@ -656,6 +656,122 @@ func (s *DocumentReviewTestSuite) TestLocalReviewNeedsNoPRGitHubRemoteOrTestSlot
 	s.Equal(posts+1, len(s.slack.Posts()))
 }
 
+func (s *DocumentReviewTestSuite) threadReply(threadTS, author string, at time.Time) string {
+	ts := fmt.Sprintf("%d.%06d", at.Unix(), at.Nanosecond()/1000)
+	s.slack.AddReply(statusChannelID, threadTS, ts, fmt.Sprintf(`{"type":"message",%s,"text":"Approved, publish it.","ts":%q,"thread_ts":%q}`, author, ts, threadTS))
+	return ts
+}
+
+func (s *DocumentReviewTestSuite) TestOwnerApprovalInTheRunThreadApprovesTheUnchangedLocalDraft() {
+	_, head, _ := s.localDraft(false)
+	_, err := s.reviews.StartLocal(s.Ctx, statusRunKey, usecase.LocalReviewData{Repo: prRepo, File: reviewedArticle, SHA: head})
+	s.Require().NoError(err)
+	ts := s.threadReply(statusThreadTS, `"user":"UOWNER"`, time.Now().Add(time.Second))
+
+	record, err := s.reviews.ApproveLocalInThread(s.Ctx, statusRunKey, usecase.ThreadApprovalData{Repo: prRepo, SHA: head, MessageTS: ts})
+
+	s.Require().NoError(err)
+	s.Equal("approved", record.Decision)
+	s.Equal(ts, record.ChatApproval)
+	s.Require().NoError(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+	s.Require().NoError(s.reviews.Stop(s.Ctx, statusRunKey, prRepo))
+	s.Require().NoError(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head), "closing the review page keeps the thread approval")
+}
+
+func (s *DocumentReviewTestSuite) TestThreadApprovalRefusesWhatTheOwnerDidNotApprove() {
+	tests := []struct {
+		name    string
+		refusal string
+		arrange func(c *DocumentReviewTestSuite, checkout, head string) (string, string)
+	}{
+		{"bot message", "", func(c *DocumentReviewTestSuite, _, head string) (string, string) {
+			return head, c.threadReply(statusThreadTS, `"user":"UBOT","bot_id":"BBOT"`, time.Now().Add(time.Second))
+		}},
+		{"message outside the run thread", "", func(c *DocumentReviewTestSuite, _, head string) (string, string) {
+			return head, c.threadReply("1700009000.000100", `"user":"UOWNER"`, time.Now().Add(time.Second))
+		}},
+		{"message older than the review", "", func(c *DocumentReviewTestSuite, _, head string) (string, string) {
+			return head, c.threadReply(statusThreadTS, `"user":"UOWNER"`, time.Now().Add(-time.Hour))
+		}},
+		{"changed draft", "", func(c *DocumentReviewTestSuite, checkout, _ string) (string, string) {
+			c.Require().NoError(os.WriteFile(filepath.Join(checkout, reviewedArticle), []byte("# A changed draft\n"), 0o600))
+			c.fixture.git(checkout, "commit", "--quiet", "-am", "unreviewed revision")
+			changed, err := exec.Command("git", "-C", checkout, "rev-parse", "HEAD").Output()
+			c.Require().NoError(err)
+			return strings.TrimSpace(string(changed)), c.threadReply(statusThreadTS, `"user":"UOWNER"`, time.Now().Add(time.Second))
+		}},
+		{"no message ts", "the owner's message ts", func(_ *DocumentReviewTestSuite, _, head string) (string, string) {
+			return head, ""
+		}},
+		{"malformed message ts", "invalid slack message ts", func(_ *DocumentReviewTestSuite, _, head string) (string, string) {
+			return head, "yesterday"
+		}},
+		{"commit other than the checkout head", "must equal the current local HEAD", func(c *DocumentReviewTestSuite, _, _ string) (string, string) {
+			return strings.Repeat("a", 40), c.threadReply(statusThreadTS, `"user":"UOWNER"`, time.Now().Add(time.Second))
+		}},
+		{"review snapshot that is gone", "cannot read when the local review opened", func(c *DocumentReviewTestSuite, _, head string) (string, string) {
+			state, err := c.reviews.State(statusRunKey, prRepo)
+			c.Require().NoError(err)
+			c.Require().NoError(os.Remove(state.Documents[0].Snapshot))
+			return head, c.threadReply(statusThreadTS, `"user":"UOWNER"`, time.Now().Add(time.Second))
+		}},
+		{"reply that belongs to another thread", "must be a reply in the run thread", func(c *DocumentReviewTestSuite, _, head string) (string, string) {
+			at := time.Now().Add(time.Second)
+			ts := fmt.Sprintf("%d.%06d", at.Unix(), at.Nanosecond()/1000)
+			c.slack.AddReply(statusChannelID, statusThreadTS, ts, fmt.Sprintf(`{"type":"message","user":"UOWNER","text":"Approved, publish it.","ts":%q,"thread_ts":"1700009000.000100"}`, ts))
+			return head, ts
+		}},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			child := &DocumentReviewTestSuite{statusBase: new(statusBase)}
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			checkout, head, _ := child.localDraft(false)
+			_, err := child.reviews.StartLocal(child.Ctx, statusRunKey, usecase.LocalReviewData{Repo: prRepo, File: reviewedArticle, SHA: head})
+			child.Require().NoError(err)
+			sha, ts := tt.arrange(child, checkout, head)
+
+			_, err = child.reviews.ApproveLocalInThread(child.Ctx, statusRunKey, usecase.ThreadApprovalData{Repo: prRepo, SHA: sha, MessageTS: ts})
+
+			child.Require().Error(err)
+			if tt.refusal != "" {
+				child.Require().ErrorContains(err, tt.refusal)
+			}
+			child.Require().Error(child.reviews.RequireLocal(child.Ctx, statusRunKey, prRepo, sha))
+		})
+	}
+}
+
+func (s *DocumentReviewTestSuite) TestThreadApprovalButtonsThatCannotBeClosedAreClosedOnALaterPass() {
+	_, head, _ := s.localDraft(false)
+	record := s.startLocalReview(head)
+	card := s.firstCardTS(record.ID)
+	ts := s.threadReply(statusThreadTS, `"user":"UOWNER"`, time.Now().Add(time.Second))
+	s.rejectChat("internal_error")
+
+	approved, err := s.reviews.ApproveLocalInThread(s.Ctx, statusRunKey, usecase.ThreadApprovalData{Repo: prRepo, SHA: head, MessageTS: ts})
+
+	s.Require().NoError(err)
+	s.Equal("approved", approved.Decision)
+	defer s.runService(s.reviews)()
+	s.Never(func() bool { return s.localState().ButtonsClosed }, time.Second, 20*time.Millisecond, "Slack still refuses the update")
+	s.rejectChat("")
+	s.Require().Eventually(func() bool { return s.localState().ButtonsClosed }, 10*time.Second, 20*time.Millisecond)
+	s.True(s.closedWith(card, "Approved by <@UOWNER> in this thread"))
+	s.Require().NoError(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+}
+
+func (s *DocumentReviewTestSuite) TestThreadApprovalNeedsAnOpenedLocalReview() {
+	_, head, _ := s.localDraft(false)
+	ts := s.threadReply(statusThreadTS, `"user":"UOWNER"`, time.Now().Add(time.Second))
+
+	_, err := s.reviews.ApproveLocalInThread(s.Ctx, statusRunKey, usecase.ThreadApprovalData{Repo: prRepo, SHA: head, MessageTS: ts})
+
+	s.Require().Error(err)
+}
+
 func (s *DocumentReviewTestSuite) TestLocalPolicyMaintenancePRRegistersThroughBothNativeHarnessFlows() {
 	for _, harness := range []string{"claude", "opencode"} {
 		s.Run(harness, func() {
@@ -746,6 +862,38 @@ func (s *DocumentReviewTestSuite) TestLocalPolicyCommitAndFrozenPRCheckpointDoNo
 	s.Require().Len(repos, 1)
 	s.Equal(oldHead, repos[0].RedTestsSHA)
 	s.Equal(oldRequirement, repos[0].RedCriteriaTests[0].Manual)
+}
+
+func (s *DocumentReviewTestSuite) TestLocalReviewEndedByAServiceRestartStartsAgainForTheSameDraft() {
+	_, head, _ := s.localDraft(false)
+	ctx, cancel := context.WithCancel(s.Ctx)
+	running := make(chan struct{})
+	go func() { defer close(running); s.reviews.Run(ctx) }()
+	first, err := s.reviews.StartLocal(s.Ctx, statusRunKey, usecase.LocalReviewData{Repo: prRepo, File: reviewedArticle, SHA: head})
+	s.Require().NoError(err)
+	posts := len(s.slack.Posts())
+
+	cancel()
+	<-running
+	ended, err := s.reviews.State(statusRunKey, prRepo)
+	s.Require().NoError(err)
+	s.Equal("open", ended.Decision, "a restart is not the owner's dismissal")
+	again, err := s.reviews.StartLocal(s.Ctx, statusRunKey, usecase.LocalReviewData{Repo: prRepo, File: reviewedArticle, SHA: head})
+	s.Require().NoError(err)
+	s.Equal(first.ID, again.ID, "the open review of the same draft stays the review")
+	s.Equal(posts, len(s.slack.Posts()), "the review waits for the service start to post its new link")
+
+	restarted, stop := context.WithCancel(s.Ctx)
+	defer func() { stop(); <-running }()
+	running = make(chan struct{})
+	go func() { defer close(running); s.reviews.Run(restarted) }()
+
+	s.Require().Eventually(func() bool { return len(s.slack.Posts()) == posts+1 }, 5*time.Second, 10*time.Millisecond, "the service start posts the new link of the same review")
+	state, err := s.reviews.State(statusRunKey, prRepo)
+	s.Require().NoError(err)
+	s.Equal(first.ID, state.ID)
+	s.Equal("open", state.Decision)
+	s.Require().Error(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head), "a restarted review never approves")
 }
 
 func (s *DocumentReviewTestSuite) TestLocalStopPreservesUnsentCommentsWithoutATestSlot() {
