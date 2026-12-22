@@ -797,6 +797,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Merger:     prMerge,
 		Tester:     prTest,
 		Board:      board,
+		Reviewer:   reviews,
 	})
 	starter.ReviveStuck(ctx, served)
 	stallWatch := usecase.NewStallWatch(usecase.StallWatchData{

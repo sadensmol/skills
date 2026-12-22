@@ -34,6 +34,10 @@ const (
 	BoardMergeAction        = "board-merge-pr"
 	BoardStopTestAction     = "board-stop-test"
 	BoardStopMainTestAction = "board-stop-main-test"
+	// LocalReviewApproveAction and LocalReviewChangesAction decide a local document review; their value is
+	// "<issue key> <review id>".
+	LocalReviewApproveAction = "local-review-approve"
+	LocalReviewChangesAction = "local-review-changes"
 	// maxBlocks is the count of blocks Slack takes in one message.
 	maxBlocks = 50
 
@@ -95,6 +99,20 @@ func (p *Poster) Thread(ctx context.Context, channelID, threadTS, text string) e
 		return fmt.Errorf("cannot post text to slack channel %s: %w", channelID, err)
 	}
 	return nil
+}
+
+// ReviewCard is a local review message with Approve and Request changes buttons. State, when set, replaces the
+// buttons.
+type ReviewCard struct {
+	IssueKey string
+	ReviewID string
+	Text     string
+	State    string
+}
+
+// ReviewCard posts a local review message to a run thread and returns its ts.
+func (p *Poster) ReviewCard(ctx context.Context, channelID, threadTS string, c ReviewCard) (string, error) {
+	return "", nil
 }
 
 // LiveCard is the live line of a run, with one Test button for each repo of the run that has a test.

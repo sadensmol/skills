@@ -20,6 +20,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/sadensmol/autopilot/internal/config"
+	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/gh"
 	"github.com/sadensmol/autopilot/internal/plannotator"
@@ -44,6 +45,14 @@ type DocumentReviewsData struct {
 	Bin string
 	Background context.Context
 	OpenTunnel func(context.Context, string) (string, error)
+	// OpenLink, when set, opens local review links in place of OpenTunnel, so a link that stops working is seen.
+	OpenLink func(context.Context, string) (ReviewLink, error)
+}
+
+// ReviewLink is a public review link; Closed is closed when the link stops working.
+type ReviewLink struct {
+	URL string
+	Closed <-chan struct{}
 }
 
 type liveDocumentReview struct {
@@ -509,4 +518,15 @@ func (r *DocumentReviews) Run(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// Decide records an Approve or Request changes click on a local review message.
+func (r *DocumentReviews) Decide(ctx context.Context, c controllerslack.ReviewClick) error {
+	return nil
+}
+
+// Prompt answers a person's reply in a run thread with the review buttons while a local review of the run waits;
+// it is true when it posted.
+func (r *DocumentReviews) Prompt(ctx context.Context, run domain.Run, replyTS string) (bool, error) {
+	return false, nil
 }

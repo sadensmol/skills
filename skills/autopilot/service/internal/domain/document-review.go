@@ -39,4 +39,10 @@ type DocumentReview struct {
 	Delivered bool `json:"delivered,omitempty"`
 	StatusReported bool `json:"status_reported,omitempty"`
 	Adoption *NativeReviewAdoption `json:"adoption,omitempty"`
+	DecidedBy string `json:"decided_by,omitempty"`
+	DecidedAt time.Time `json:"decided_at,omitzero"`
+	DecidedIn string `json:"decided_in,omitempty"`
+	Messages []string `json:"messages,omitempty"`
+	PromptedReplies []string `json:"prompted_replies,omitempty"`
+	ButtonsClosed bool `json:"buttons_closed,omitempty"`
 }

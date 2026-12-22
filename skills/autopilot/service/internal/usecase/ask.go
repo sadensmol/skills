@@ -76,6 +76,11 @@ type IRunWaker interface {
 	Deliver(ctx context.Context, key domain.IssueKey, line string) error
 }
 
+// IReviewPrompt answers a thread reply with the local review buttons; it is true when it posted.
+type IReviewPrompt interface {
+	Prompt(ctx context.Context, run domain.Run, replyTS string) (bool, error)
+}
+
 type AskData struct {
 	OwnerID  string
 	Registry config.Registry
@@ -87,6 +92,8 @@ type AskData struct {
 	Waker    IRunWaker
 	// VoiceReplies gets the run whose owner sent a voice reply to the run session.
 	VoiceReplies *VoiceReplies
+	// Reviews, when set, answers a thread reply with the review buttons while a local review waits.
+	Reviews IReviewPrompt
 	Now          func() time.Time
 	// Sleep pauses between two polls; it returns the context's error when the context ends.
 	Sleep func(ctx context.Context, d time.Duration) error
