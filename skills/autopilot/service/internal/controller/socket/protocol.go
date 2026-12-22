@@ -38,6 +38,7 @@ const (
 	VerbLocalReviewCheck = "local-review-check"
 	VerbLocalReviewStop = "local-review-stop"
 	VerbLocalReviewAdopt = "local-review-adopt"
+	VerbLocalReviewApprove = "local-review-approve"
 	VerbMerge = "merge"
 	VerbPostDeploy = "post-deploy"
 	VerbPostDeployDone = "post-deploy-done"
@@ -91,7 +92,7 @@ var Verbs = []string{
 	VerbRequestTestRetry,
 	VerbCardsReconcile,
 	VerbBugCorrect,
-	VerbLocalReviewAdopt, VerbMerge,
+	VerbLocalReviewAdopt, VerbLocalReviewApprove, VerbMerge,
 	VerbLocalReview, VerbLocalReviewStatus, VerbLocalReviewCheck, VerbLocalReviewStop,
 	VerbManualPolicyRefresh,
 	VerbPing, VerbPost, VerbStatus, VerbAsk, VerbAskWait, VerbRed, VerbGate,

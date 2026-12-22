@@ -423,7 +423,8 @@ Only the run session commits. Subagents never commit.
    (`linear-protocol.md` → *Child issues*), post the result in the thread, then run
    `autopilot finish <KEY>`. The service sets the issue and the run to done and closes the
    sessions. Never wait for the owner to close such a run: no PR merge ever ends it. The
-   service refuses `finish` once the run left `planning` or has a PR.
+   service refuses `finish` for a run with a PR. A run past planning may finish only when QA
+   proved the issue needs no change and every repo has no commit ahead of its default branch.
 
 ### 2. Each changed repo, one after another
 
