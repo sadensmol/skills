@@ -1,14 +1,20 @@
 package tests
 
 import (
+	"bufio"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1011,4 +1017,535 @@ func TestStallWatch_BlockedRunWithoutAskOrBlockerReEscalates(t *testing.T) {
 		require.Empty(t, r.fakes.faults)
 		require.Empty(t, r.fakes.nudged)
 	})
+}
+
+const (
+	stallCommand    = 1 << 30
+	stallOtherKey   domain.IssueKey = "ACM-10"
+	stallBurn       = "while :; do :; done"
+	stallRealQuiet  = time.Minute
+	stallRealStep   = 6 * time.Second
+	stallStrongRate = 2 * time.Second
+)
+
+type stallCommands struct {
+	mu      sync.Mutex
+	dirs    map[string][]int
+	cpu     map[int]time.Duration
+	listErr error
+	cpuErr  error
+}
+
+func newStallCommands(dir string) *stallCommands {
+	return &stallCommands{dirs: map[string][]int{dir: {stallCommand}}, cpu: map[int]time.Duration{stallCommand: time.Minute}}
+}
+
+func (c *stallCommands) Execution(_ context.Context, dir string) ([]int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.listErr != nil {
+		return nil, c.listErr
+	}
+	return slices.Clone(c.dirs[dir]), nil
+}
+
+func (c *stallCommands) CPUTimes(_ context.Context, pids []int) (map[int]time.Duration, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cpuErr != nil {
+		return nil, c.cpuErr
+	}
+	times := map[int]time.Duration{}
+	for _, pid := range pids {
+		if used, ok := c.cpu[pid]; ok {
+			times[pid] = used
+		}
+	}
+	return times, nil
+}
+
+func (c *stallCommands) grow(pid int, used time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.cpu[pid] += used
+}
+
+func (c *stallCommands) replace(dir string, pid int, used time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dirs[dir] = []int{pid}
+	c.cpu[pid] = used
+}
+
+func (c *stallCommands) fail(listErr, cpuErr error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.listErr, c.cpuErr = listErr, cpuErr
+}
+
+func (c *stallCommands) owns(dir string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, ok := c.dirs[dir]
+	return ok
+}
+
+type stallMixedCommands struct {
+	fake *stallCommands
+}
+
+func (m stallMixedCommands) Execution(ctx context.Context, dir string) ([]int, error) {
+	if m.fake.owns(dir) {
+		return m.fake.Execution(ctx, dir)
+	}
+	return proc.New().Execution(ctx, dir)
+}
+
+func (m stallMixedCommands) CPUTimes(ctx context.Context, pids []int) (map[int]time.Duration, error) {
+	times, err := proc.New().CPUTimes(ctx, pids)
+	if err != nil {
+		return nil, err
+	}
+	fake, err := m.fake.CPUTimes(ctx, pids)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(times, fake)
+	return times, nil
+}
+
+func watchStallCommands(f *stallFixture, processes usecase.IStallProcesses) {
+	f.data.Processes = processes
+	f.watch = usecase.NewStallWatch(f.data)
+}
+
+func addStallRun(f *stallFixture, key domain.IssueKey) string {
+	run := f.fakes.runs[0]
+	run.IssueKey = key
+	run.WorktreeBase = f.t.TempDir()
+	f.fakes.runs = append(f.fakes.runs, run)
+	return run.WorktreeBase
+}
+
+func busyStallProgress(context.Context, domain.Run) (transcript.Progress, error) {
+	return transcript.Progress{Busy: true}, nil
+}
+
+func stallProgram(t *testing.T, name string) string {
+	t.Helper()
+	program := filepath.Join(t.TempDir(), name)
+	if out, err := exec.Command("cp", "/bin/sh", program).CombinedOutput(); err != nil {
+		t.Fatalf("cannot copy the shell as %s: %v: %s", name, err, out)
+	}
+	return program
+}
+
+func startStallProcess(t *testing.T, dir, program string, args ...string) int {
+	t.Helper()
+	command := exec.Command(program, args...)
+	command.Dir = dir
+	require.NoError(t, command.Start())
+	t.Cleanup(func() {
+		if err := command.Process.Kill(); err != nil {
+			t.Logf("cannot stop process %d: %v", command.Process.Pid, err)
+		}
+		if err := command.Wait(); err != nil {
+			t.Logf("process %d ended: %v", command.Process.Pid, err)
+		}
+	})
+	return command.Process.Pid
+}
+
+func startStallSessionChild(t *testing.T, dir, program string) int {
+	t.Helper()
+	session := exec.Command(program, "-c", fmt.Sprintf("sh -c '%s' & echo $!; wait", stallBurn))
+	session.Dir = dir
+	output, err := session.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, session.Start())
+	t.Cleanup(func() {
+		if err := session.Process.Kill(); err != nil {
+			t.Logf("cannot stop session %d: %v", session.Process.Pid, err)
+		}
+		if err := session.Wait(); err != nil {
+			t.Logf("session %d ended: %v", session.Process.Pid, err)
+		}
+	})
+	line, err := bufio.NewReader(output).ReadString('\n')
+	require.NoError(t, err)
+	child, err := strconv.Atoi(strings.TrimSpace(line))
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if err := syscall.Kill(child, syscall.SIGKILL); err != nil {
+			t.Logf("cannot stop child %d: %v", child, err)
+		}
+	})
+	return child
+}
+
+type stallBurners struct {
+	t    *testing.T
+	pids []int
+	used map[int]time.Duration
+}
+
+func newStallBurners(t *testing.T, pids ...int) *stallBurners {
+	b := &stallBurners{t: t, pids: pids, used: map[int]time.Duration{}}
+	b.mark()
+	return b
+}
+
+func (b *stallBurners) cpu(pid int) time.Duration {
+	used, err := proc.New().CPUTime(b.t.Context(), []int{pid})
+	require.NoError(b.t, err)
+	return used
+}
+
+func (b *stallBurners) mark() {
+	for _, pid := range b.pids {
+		b.used[pid] = b.cpu(pid)
+	}
+}
+
+func (b *stallBurners) look(f *stallFixture, step time.Duration) {
+	deadline := time.Now().Add(30 * time.Second)
+	for _, pid := range b.pids {
+		for b.cpu(pid) < b.used[pid]+step/60 {
+			require.True(b.t, time.Now().Before(deadline), "process %d did not use %s of cpu", pid, step/60)
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	f.look(step)
+	b.mark()
+}
+
+func TestStallWatch_GrowingCPUOfARunCommandIsProgress(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name     string
+		progress func(context.Context, domain.Run) (transcript.Progress, error)
+	}{
+		{name: "no shell record"},
+		{name: "busy shell record", progress: busyStallProgress},
+		{name: "native store unavailable", progress: func(context.Context, domain.Run) (transcript.Progress, error) {
+			return transcript.Progress{}, errors.New("native store unavailable")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			if c.progress != nil {
+				f.data.Progress = c.progress
+			}
+			commands := newStallCommands(f.base)
+			watchStallCommands(f, commands)
+			f.look(0)
+
+			for range 60 {
+				commands.grow(stallCommand, stallStrongRate)
+				f.look(time.Minute)
+			}
+
+			require.Empty(t, f.fakes.nudged, "a command with growing cpu time is progress")
+			require.Empty(t, f.fakes.faults, "a command with growing cpu time must not escalate")
+		})
+	}
+}
+
+func TestStallWatch_OnlyCPUGrowthOfTheSameProcessCountsAsProgress(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	commands := newStallCommands(f.base)
+	watchStallCommands(f, commands)
+	f.look(0)
+	for range 15 {
+		commands.grow(stallCommand, stallStrongRate)
+		f.look(time.Minute)
+	}
+	require.Empty(t, f.fakes.nudged)
+
+	for n := range stallQuiet / time.Minute {
+		commands.replace(f.base, stallCommand+1+int(n), time.Hour)
+		f.look(time.Minute)
+	}
+
+	require.Len(t, f.fakes.nudged, 1, "the cpu total of a process unseen at the last scan is no growth")
+	require.Contains(t, f.fakes.lines[0], "health check 1")
+}
+
+func TestStallWatch_SessionProgramAndInboxWaiterCPUIsNoProgressInEveryHarness(t *testing.T) {
+	t.Parallel()
+	for _, harness := range []string{"claude", "opencode", "agy"} {
+		t.Run(harness, func(t *testing.T) {
+			f := newStallFixture(t)
+			f.data.Quiet = stallRealQuiet
+			other := addStallRun(f, stallOtherKey)
+			require.NoError(t, os.WriteFile(filepath.Join(other, "inbox"), []byte(stallBurn), 0o644))
+			child := startStallSessionChild(t, f.base, stallProgram(t, harness))
+			session := startStallProcess(t, other, stallProgram(t, harness), "-c", stallBurn)
+			waiter := startStallProcess(t, other, stallProgram(t, "autopilot"), "inbox", "wait")
+			watchStallCommands(f, proc.New())
+			f.look(0)
+			burners := newStallBurners(t, child, session, waiter)
+
+			for range stallRealQuiet/stallRealStep + 2 {
+				burners.look(f, stallRealStep)
+			}
+
+			require.Equal(t, []domain.IssueKey{stallOtherKey}, f.fakes.nudged, "a session child's cpu is progress; the session program's and the inbox waiter's are not")
+			require.Empty(t, f.fakes.faults)
+		})
+	}
+}
+
+func TestStallWatch_NonGrowingCommandWithABusyShellRecordKeepsTheLivenessAudit(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"blocked command", "exited command"} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			f.data.Progress = busyStallProgress
+			other := addStallRun(f, stallOtherKey)
+			testFile := filepath.Join(f.base, "repo", "long-test")
+			require.NoError(t, os.MkdirAll(filepath.Dir(testFile), 0o755))
+			require.NoError(t, os.WriteFile(testFile, []byte("#!/bin/sh\nread line || true\n"), 0o755))
+			command := exec.Command("sh", testFile)
+			command.Dir = f.base
+			input, err := command.StdinPipe()
+			require.NoError(t, err)
+			require.NoError(t, command.Start())
+			if state == "exited command" {
+				require.NoError(t, input.Close())
+				require.NoError(t, command.Wait())
+			} else {
+				defer func() {
+					require.NoError(t, input.Close())
+					require.NoError(t, command.Wait())
+				}()
+			}
+			commands := newStallCommands(other)
+			watchStallCommands(f, stallMixedCommands{fake: commands})
+			f.look(0)
+
+			for range 24 {
+				commands.grow(stallCommand, 5*stallStrongRate)
+				f.look(5 * time.Minute)
+			}
+
+			require.Len(t, f.fakes.faults, 4, "a command without cpu growth keeps the audit and its 30-minute reminders")
+			for _, fault := range f.fakes.faults {
+				require.Contains(t, fault, "autopilot fault ACM-9:")
+				require.Contains(t, fault, "read-only liveness audit")
+			}
+			require.Empty(t, f.fakes.nudged)
+			require.Empty(t, f.fakes.killed)
+			require.Empty(t, f.fakes.unstuck)
+			if state == "blocked command" {
+				pids, err := proc.New().Under(t.Context(), f.base)
+				require.NoError(t, err)
+				require.Contains(t, pids, command.Process.Pid, "the audit must leave the blocked command alive")
+			}
+		})
+	}
+}
+
+func TestStallWatch_QuietWindowStartsAtTheLastCPUGrowth(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name     string
+		progress func(context.Context, domain.Run) (transcript.Progress, error)
+		quiet    time.Duration
+	}{
+		{name: "no shell record", quiet: stallQuiet},
+		{name: "busy shell record", progress: busyStallProgress, quiet: 30 * time.Minute},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			if c.progress != nil {
+				f.data.Progress = c.progress
+			}
+			commands := newStallCommands(f.base)
+			watchStallCommands(f, commands)
+			f.look(0)
+			for range 40 {
+				commands.grow(stallCommand, stallStrongRate)
+				f.look(time.Minute)
+			}
+			require.Empty(t, f.fakes.nudged)
+			require.Empty(t, f.fakes.faults)
+
+			f.look(c.quiet - time.Second)
+			require.Empty(t, f.fakes.nudged, "the quiet window starts at the last cpu growth")
+			require.Empty(t, f.fakes.faults, "the quiet window starts at the last cpu growth")
+			f.look(time.Second)
+
+			if c.progress == nil {
+				require.Len(t, f.fakes.nudged, 1)
+				require.Contains(t, f.fakes.lines[0], "health check 1")
+				require.Empty(t, f.fakes.faults)
+			} else {
+				require.Empty(t, f.fakes.nudged)
+				require.Len(t, f.fakes.faults, 1)
+				require.Contains(t, f.fakes.faults[0], "read-only liveness audit")
+			}
+		})
+	}
+}
+
+func TestStallWatch_CPUGrowthAtTheFloorIsProgress(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		step   time.Duration
+		growth time.Duration
+	}{
+		{name: "one second each minute", step: time.Minute, growth: time.Second},
+		{name: "five seconds across a late five-minute scan", step: 5 * time.Minute, growth: 5 * time.Second},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			commands := newStallCommands(f.base)
+			watchStallCommands(f, commands)
+			f.look(0)
+
+			for range time.Hour / c.step {
+				commands.grow(stallCommand, c.growth)
+				f.look(c.step)
+			}
+
+			require.Empty(t, f.fakes.nudged, "one cpu-second per minute is progress")
+			require.Empty(t, f.fakes.faults)
+		})
+	}
+}
+
+func TestStallWatch_CPUGrowthBelowTheFloorIsNoProgress(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		step   time.Duration
+		growth time.Duration
+	}{
+		{name: "half a second each minute", step: time.Minute, growth: 500 * time.Millisecond},
+		{name: "four seconds across a late five-minute scan", step: 5 * time.Minute, growth: 4 * time.Second},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			commands := newStallCommands(f.base)
+			watchStallCommands(f, commands)
+			f.look(0)
+			for range 15 {
+				commands.grow(stallCommand, stallStrongRate)
+				f.look(time.Minute)
+			}
+			require.Empty(t, f.fakes.nudged)
+
+			for range 30 * time.Minute / c.step {
+				commands.grow(stallCommand, c.growth)
+				f.look(c.step)
+			}
+
+			require.Len(t, f.fakes.nudged, 2, "cpu growth below the floor is no progress")
+			require.Len(t, f.fakes.faults, 1)
+			require.Contains(t, f.fakes.faults[0], "no meaningful work after 2 health nudges")
+		})
+	}
+}
+
+func TestStallWatch_CPUGrowthAfterANudgeOrFaultConfirmsRecovery(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name   string
+		nudges int
+		faults int
+	}{
+		{name: "after a nudge", nudges: 1},
+		{name: "after a fault", nudges: 2, faults: 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			commands := newStallCommands(f.base)
+			watchStallCommands(f, commands)
+			f.look(0)
+			f.look(stallQuiet)
+			if c.faults > 0 {
+				f.look(5 * time.Minute)
+				f.look(5 * time.Minute)
+			}
+			require.Len(t, f.fakes.nudged, c.nudges)
+			require.Len(t, f.fakes.faults, c.faults)
+
+			for range 60 {
+				commands.grow(stallCommand, stallStrongRate)
+				f.look(time.Minute)
+			}
+			require.Len(t, f.fakes.nudged, c.nudges, "growing cpu time must stop further nudges")
+			require.Len(t, f.fakes.faults, c.faults, "growing cpu time must stop fault reminders")
+
+			f.look(stallQuiet)
+
+			require.Len(t, f.fakes.nudged, c.nudges+1)
+			require.Contains(t, f.fakes.lines[c.nudges], "health check 1", "cpu growth resets the nudge count")
+			require.Len(t, f.fakes.faults, c.faults)
+		})
+	}
+}
+
+func TestStallWatch_CPUOutsideTheWorktreeIsNoProgress(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	f.data.Quiet = stallRealQuiet
+	addStallRun(f, stallOtherKey)
+	inside := startStallProcess(t, f.base, "sh", "-c", stallBurn)
+	outside := startStallProcess(t, t.TempDir(), "sh", "-c", stallBurn)
+	watchStallCommands(f, proc.New())
+	f.look(0)
+	burners := newStallBurners(t, inside, outside)
+
+	for range stallRealQuiet/stallRealStep + 2 {
+		burners.look(f, stallRealStep)
+	}
+
+	require.Equal(t, []domain.IssueKey{stallOtherKey}, f.fakes.nudged, "only cpu growth under the run's own worktree is its progress")
+	require.Empty(t, f.fakes.faults)
+}
+
+func TestStallWatch_FailedProcessReadsAreNoProgressAndNoFailedCheck(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		name    string
+		listErr error
+		cpuErr  error
+	}{
+		{name: "process list fails", listErr: errors.New("process list unavailable")},
+		{name: "cpu read fails", cpuErr: errors.New("cpu time unavailable")},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := newStallFixture(t)
+			commands := newStallCommands(f.base)
+			watchStallCommands(f, commands)
+			f.look(0)
+			for range 15 {
+				commands.grow(stallCommand, stallStrongRate)
+				f.look(time.Minute)
+			}
+			require.Empty(t, f.fakes.nudged)
+
+			commands.fail(c.listErr, c.cpuErr)
+			for range 20 {
+				commands.grow(stallCommand, stallStrongRate)
+				f.look(time.Minute)
+			}
+
+			require.Len(t, f.fakes.nudged, 2, "a failed process read is no progress")
+			require.Contains(t, f.fakes.lines[0], "health check 1")
+			require.Len(t, f.fakes.faults, 1)
+			require.Contains(t, f.fakes.faults[0], "no meaningful work after 2 health nudges", "a failed process read must not fail the health check")
+		})
+	}
 }
