@@ -125,6 +125,9 @@ func (s *DocumentReviewTestSuite) SetupTest() {
 	s.T().Setenv("AUTOPILOT_REVIEW_TEST_BINARY", bin)
 	s.T().Setenv("AUTOPILOT_FAKE_PLANNOTATOR", "1")
 	s.tunnelStopped = make(chan struct{})
+	s.linkMu.Lock()
+	s.links = nil
+	s.linkMu.Unlock()
 	s.reviews = s.newReviews()
 	d := s.fixture.testerData("acme", s.reviewConfig)
 	d.GH, d.Reviews = s.reviewGit, s.reviews
