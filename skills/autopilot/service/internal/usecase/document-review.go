@@ -425,7 +425,7 @@ func (r *DocumentReviews) sessionEnded(live *liveDocumentReview, exit error) boo
 		r.mu.Unlock()
 		return r.restartPage(live)
 	}
-	record.Decision, record.Feedback = "dismissed", "review ended without explicit approval; preserved drafts remain in the review folder"
+	record.Decision, record.Feedback = "dismissed", noDecisionFeedback
 	if decided {
 		record.Decision, record.Feedback = outcome.Decision, outcome.Feedback
 	}
@@ -471,7 +471,7 @@ func (r *DocumentReviews) restartPage(live *liveDocumentReview) bool {
 		}
 		r.mu.Lock()
 		if live.end != "" || live.reviewCtx.Err() != nil {
-			r.forget(live)
+			r.settle(live)
 			r.mu.Unlock()
 			return false
 		}
@@ -492,7 +492,7 @@ func (r *DocumentReviews) replaceLink(live *liveDocumentReview) bool {
 	defer r.mu.Unlock()
 	live.cancel()
 	if live.end != "" {
-		r.forget(live)
+		r.settle(live)
 		return false
 	}
 	record := live.record
@@ -518,6 +518,22 @@ func (r *DocumentReviews) replaceLink(live *liveDocumentReview) bool {
 	r.retryAt[record.ID] = time.Now().Add(relaunchPause)
 	r.forget(live)
 	return false
+}
+
+// noDecisionFeedback is the feedback of a review page that ended with no decision of a person.
+const noDecisionFeedback = "review ended without explicit approval; preserved drafts remain in the review folder"
+
+// settle ends live while its page is not running: a stopped review records that it ended with no decision, as a
+// stopped page does; the caller holds the lock.
+func (r *DocumentReviews) settle(live *liveDocumentReview) {
+	if live.end == endStop {
+		record := live.record
+		record.Decision, record.Feedback = "dismissed", noDecisionFeedback
+		if err := r.keep(record); err != nil {
+			log.Error().Err(err).Msg("cannot preserve the end of the stopped document review")
+		}
+	}
+	r.forget(live)
 }
 
 // forget ends the link of live and drops it from the live reviews; the caller holds the lock.
