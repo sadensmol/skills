@@ -45,6 +45,13 @@ type IStallAsks interface {
 	FindOpen(ctx context.Context, key domain.IssueKey) (domain.Ask, error)
 }
 
+// IStallHostWaits reads and ends the host waits of the runs, and marks their one escalation.
+type IStallHostWaits interface {
+	FindOpen(ctx context.Context, key domain.IssueKey) (domain.HostWait, error)
+	Escalate(ctx context.Context, wait domain.HostWait, now time.Time) error
+	End(ctx context.Context, key domain.IssueKey) error
+}
+
 type StallWatchData struct {
 	Runs         IStallRuns
 	Steps        IStallSteps
@@ -54,6 +61,10 @@ type StallWatchData struct {
 	Progress     func(context.Context, domain.Run) (transcript.Progress, error)
 	Waiting      func(domain.Run) (bool, error)
 	Blockers     func(context.Context, []string) (map[string][]linear.IssueRef, error)
+	HostWaits    IStallHostWaits
+	// HostWaitEscalate is the age of a host wait that sends its one control-room line; HostWaitLimit ends it.
+	HostWaitEscalate time.Duration
+	HostWaitLimit    time.Duration
 	BlockerTTL   time.Duration
 	Tick         time.Duration
 	Quiet        time.Duration

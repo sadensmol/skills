@@ -239,7 +239,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:          timeNow,
 		Sleep:        sleepContext,
 	})
-	mux.Register(socket.VerbTell, socket.NewTellHandler(starter))
+	hostWaits := repository.NewHostWait(db)
+	mux.Register(socket.VerbTell, socket.NewTellHandler(starter, hostWaits))
+	mux.Register(socket.VerbHostWait, socket.NewHostWaitHandler(repository.NewRun(db), hostWaits, timeNow))
 	mux.Register(socket.VerbAsk, socket.NewAskHandler(asks))
 	mux.Register(socket.VerbAskWait, socket.NewAskWaitHandler(asks))
 	status := usecase.NewStatus(usecase.StatusData{

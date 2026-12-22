@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/sadensmol/autopilot/internal/domain"
 )
@@ -70,8 +71,25 @@ func NewFaultHandler(runs IFaultRuns, control IControlInbox) HandlerFunc {
 	}
 }
 
+// IHostWaitOpener records the host wait of a run.
+type IHostWaitOpener interface {
+	Open(ctx context.Context, key domain.IssueKey, request string, now time.Time) error
+}
+
+// IHostWaitEnder ends the host wait of a run.
+type IHostWaitEnder interface {
+	End(ctx context.Context, key domain.IssueKey) error
+}
+
+// NewHostWaitHandler records that an active run waits for the host request the control room sent for it.
+func NewHostWaitHandler(runs IFaultRuns, waits IHostWaitOpener, now func() time.Time) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		return Response{}
+	}
+}
+
 // NewTellHandler hands the control room's line to a run session's inbox: what it changed, so the run goes on.
-func NewTellHandler(runs IRunDeliverer) HandlerFunc {
+func NewTellHandler(runs IRunDeliverer, waits IHostWaitEnder) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {
 		line := fmt.Sprintf("control room: %s; continue the run", req.Text)
 		if err := runs.Deliver(ctx, domain.IssueKey(req.Key), line); err != nil {

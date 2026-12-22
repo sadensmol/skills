@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# host-request.sh "<request>" | --event — a session in the remote box asks the host for what only the host has: a
+# host-request.sh [--run <KEY>] "<request>" | --event — a session in the remote box asks the host for what only the host has: a
 # GitHub permission, a sign-in, a browser, an MCP server. The box session that runs it sends a notification; the
 # Mac's agterm mirrors it, and its hook (`on notify`, hooks.conf, which remote.sh installs) runs --event.
 # --event: the title "autopilot host request" only. Anything in the box can send that, so the owner decides in a
@@ -9,6 +9,9 @@ set -uo pipefail
 
 title="autopilot host request"
 if [ "${1:-}" != --event ]; then
+  if [ "${1:-}" = --run ]; then
+    shift 2
+  fi
   text="${1:?usage: host-request.sh \"<what the box needs from the host, and why>\"}"
   # a run session names its run, so the host can tell it the result
   case "$PWD" in */.autopilot-runs/*) key="${PWD#*/.autopilot-runs/}"; text="run ${key%%/*}: $text" ;; esac
