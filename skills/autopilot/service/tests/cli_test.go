@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -1105,5 +1106,228 @@ func (s *CLISuite) TestGateVerdictRoundTripsWithItsExitCode() {
 		s.Equal(1, code, tt.name)
 		s.Contains(errOut, "passes on the red base", tt.name)
 		s.stop()
+	}
+}
+
+const cliHostRequest = "add the Linear app to the project channel; needs the browser"
+
+func (s *CLISuite) startHostWaitService() *repository.HostWait {
+	waits := repository.NewHostWait(s.DB)
+	mux := socket.NewMux()
+	mux.Register(socket.VerbHostWait, socket.NewHostWaitHandler(repository.NewRun(s.DB), waits, s.Clock.Now))
+	s.start(mux)
+	return waits
+}
+
+func (s *CLISuite) createHostWaitRun(key domain.IssueKey, ts string) {
+	_, err := repository.NewRun(s.DB).Create(s.Ctx, domain.Run{IssueKey: key, Product: "widgets", ChannelID: "C1", RequestTS: ts, ThreadTS: ts, Phase: "implementing"}, s.Clock.Now())
+	s.Require().NoError(err)
+}
+
+func (s *CLISuite) TestHostWaitRecordsTheWaitOfAnActiveRun() {
+	waits := s.startHostWaitService()
+	s.createHostWaitRun("ACM-7", "1.1")
+
+	code, out, errOut := s.viaEnv("host-wait", "ACM-7", cliHostRequest)
+
+	s.Require().Equal(0, code, errOut)
+	s.Contains(out, "autopilot tell ACM-7")
+	wait, err := waits.FindOpen(s.Ctx, "ACM-7")
+	s.Require().NoError(err)
+	s.Equal(cliHostRequest, wait.Request)
+	s.True(s.Clock.Now().Equal(wait.CreatedAt), "created at %s", wait.CreatedAt)
+	s.True(wait.EscalatedAt.IsZero())
+}
+
+func (s *CLISuite) TestHostWaitOfAnUnknownOrEndedRunIsRefused() {
+	waits := s.startHostWaitService()
+	s.createHostWaitRun("ACM-8", "2.2")
+	s.Require().NoError(repository.NewRun(s.DB).End(s.Ctx, "ACM-8", s.Clock.Now()))
+
+	for _, key := range []string{"ACM-404", "ACM-8"} {
+		code, _, errOut := s.viaEnv("host-wait", key, cliHostRequest)
+
+		s.Equal(1, code, key)
+		s.Contains(errOut, key)
+		_, err := waits.FindOpen(s.Ctx, domain.IssueKey(key))
+		s.ErrorIs(err, domain.ErrNotFound, key)
+	}
+}
+
+func (s *CLISuite) TestHostWaitFromARunWorktreeIsRefusedWithoutCallingService() {
+	rec := new(recorder)
+	mux := socket.NewMux()
+	for _, v := range socket.Verbs {
+		mux.Register(v, rec.Handle)
+	}
+	s.start(mux)
+	env := map[string]string{"AUTOPILOT_SOCKET": s.sockPath}
+
+	code, _, errOut := s.cliRun(env, "/ws/.autopilot-runs/ACM-7/acme-api", "host-wait", "ACM-7", cliHostRequest)
+
+	s.Equal(1, code)
+	s.Contains(errOut, "owner")
+	s.Empty(rec.reqs)
+	code, _, errOut = s.cliRun(env, "/ws", "host-wait", "ACM-7", cliHostRequest)
+	s.Require().Equal(0, code, errOut)
+	s.Equal(socket.Request{Verb: socket.VerbHostWait, Key: "ACM-7", Text: cliHostRequest}, rec.last())
+}
+
+func (s *CLISuite) TestHostWaitWithWrongArgumentsExits2WithoutCallingService() {
+	rec := new(recorder)
+	mux := socket.NewMux()
+	for _, v := range socket.Verbs {
+		mux.Register(v, rec.Handle)
+	}
+	s.start(mux)
+
+	for _, args := range [][]string{{"host-wait"}, {"host-wait", "ACM-7"}, {"host-wait", "ACM-7", "a", "b"}} {
+		code, _, errOut := s.viaEnv(args...)
+		s.Equal(2, code, "%v: %s", args, errOut)
+		s.Contains(errOut, "usage", "%v", args)
+	}
+	s.Empty(rec.reqs)
+}
+
+// hostScript runs scripts/host-request.sh with fake agtermctl and autopilot commands that log their arguments.
+type hostScript struct {
+	t    *testing.T
+	dir  string
+	bin  string
+	exit map[string]int
+}
+
+func newHostScript(t *testing.T) *hostScript {
+	dir, err := os.MkdirTemp("/tmp", "host-request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	bin := filepath.Join(dir, "home", ".local", "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fake := `#!/usr/bin/env bash
+name="$(basename "$0")"
+(IFS=$'\t'; printf '%s\n' "$*") >> "$FAKE_DIR/$name.log"
+code="FAKE_EXIT_$name"
+exit "${!code:-0}"
+`
+	for _, name := range []string{"agtermctl", "autopilot"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(fake), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return &hostScript{t: t, dir: dir, bin: bin, exit: map[string]int{}}
+}
+
+func (h *hostScript) run(args ...string) (int, string) {
+	script, err := filepath.Abs(filepath.Join("..", "..", "scripts", "host-request.sh"))
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	cmd := exec.Command("bash", append([]string{script}, args...)...)
+	cmd.Dir = h.dir
+	cmd.Env = []string{
+		fmt.Sprintf("HOME=%s", filepath.Join(h.dir, "home")),
+		fmt.Sprintf("PATH=%s:%s", h.bin, os.Getenv("PATH")),
+		"AGTERM_SESSION_ID=box-session-1",
+		fmt.Sprintf("AGTERM_SOCKET=%s", filepath.Join(h.dir, "agterm.sock")),
+		fmt.Sprintf("FAKE_DIR=%s", h.dir),
+	}
+	for name, code := range h.exit {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("FAKE_EXIT_%s=%d", name, code))
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return exitErr.ExitCode(), stderr.String()
+	}
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return 0, stderr.String()
+}
+
+// calls returns the argument lists of every call of the named fake.
+func (h *hostScript) calls(name string) [][]string {
+	body, err := os.ReadFile(filepath.Join(h.dir, fmt.Sprintf("%s.log", name)))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var calls [][]string
+	for _, line := range strings.Split(strings.TrimRight(string(body), "\n"), "\n") {
+		calls = append(calls, strings.Split(line, "\t"))
+	}
+	return calls
+}
+
+func TestHostRequestScript_NamesTheRunAndRecordsItsHostWait(t *testing.T) {
+	t.Parallel()
+	h := newHostScript(t)
+
+	code, stderr := h.run("--run", "ACM-9", cliHostRequest)
+
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	notes := h.calls("agtermctl")
+	if len(notes) != 1 || len(notes[0]) < 2 || notes[0][0] != "notify" || notes[0][1] != fmt.Sprintf("run ACM-9: %s", cliHostRequest) {
+		t.Fatalf("want one notification with the text %q, got %q", fmt.Sprintf("run ACM-9: %s", cliHostRequest), notes)
+	}
+	records := h.calls("autopilot")
+	if len(records) != 1 || len(records[0]) != 3 || records[0][0] != "host-wait" || records[0][1] != "ACM-9" || !strings.Contains(records[0][2], cliHostRequest) {
+		t.Fatalf("want one autopilot host-wait ACM-9 call with the request, got %q", records)
+	}
+}
+
+func TestHostRequestScript_AFailedRecordExitsNonZeroWithTheCommandToRunAgain(t *testing.T) {
+	t.Parallel()
+	h := newHostScript(t)
+	h.exit["autopilot"] = 1
+
+	code, stderr := h.run("--run", "ACM-9", cliHostRequest)
+
+	if code == 0 {
+		t.Fatalf("a host wait that was not recorded must fail the script, stderr: %s", stderr)
+	}
+	if !strings.Contains(stderr, "autopilot host-wait ACM-9") {
+		t.Errorf("stderr must name the command to run again, got %q", stderr)
+	}
+	if notes := h.calls("agtermctl"); len(notes) != 1 {
+		t.Errorf("the notification still goes out once, got %q", notes)
+	}
+}
+
+func TestHostRequestScript_RecordsAHostWaitOnlyWhenTheRunIsNamed(t *testing.T) {
+	t.Parallel()
+	h := newHostScript(t)
+
+	code, stderr := h.run(cliHostRequest)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	if notes := h.calls("agtermctl"); len(notes) != 1 || len(notes[0]) < 2 || notes[0][1] != cliHostRequest {
+		t.Fatalf("without --run the text goes out as given, got %q", notes)
+	}
+	if records := h.calls("autopilot"); len(records) != 0 {
+		t.Fatalf("without --run nothing is recorded, got %q", records)
+	}
+
+	code, stderr = h.run("--run", "ACM-9", cliHostRequest)
+	if code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	if records := h.calls("autopilot"); len(records) != 1 || len(records[0]) < 2 || records[0][1] != "ACM-9" {
+		t.Errorf("with --run the host wait of ACM-9 is recorded, got %q", records)
 	}
 }

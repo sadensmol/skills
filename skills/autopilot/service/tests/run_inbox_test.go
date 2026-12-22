@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -462,4 +463,76 @@ func TestRunInbox_AntigravityWakesOnlyAnIdlePrompt(t *testing.T) {
 			require.Empty(t, f.room.lines())
 		})
 	}
+}
+
+const tellText = "the Linear app is in the project channel"
+
+// tellRuns is a fake run deliverer: the lines it delivered, or the error it fails with.
+type tellRuns struct {
+	lines []string
+	err   error
+}
+
+func (r *tellRuns) Deliver(_ context.Context, _ domain.IssueKey, line string) error {
+	if r.err != nil {
+		return r.err
+	}
+	r.lines = append(r.lines, line)
+	return nil
+}
+
+// tellHostWaits is a fake host-wait store: the runs whose wait it closed, or the error it fails with.
+type tellHostWaits struct {
+	ended []domain.IssueKey
+	err   error
+}
+
+func (h *tellHostWaits) End(_ context.Context, key domain.IssueKey) error {
+	if h.err != nil {
+		return h.err
+	}
+	h.ended = append(h.ended, key)
+	return nil
+}
+
+func TestTellHandler_DeliversTheLineAndClosesTheHostWait(t *testing.T) {
+	t.Parallel()
+	runs := &tellRuns{}
+	waits := &tellHostWaits{}
+
+	resp := socket.NewTellHandler(runs, waits)(t.Context(), socket.Request{Verb: socket.VerbTell, Key: string(inboxRunKey), Text: tellText})
+
+	require.Equal(t, socket.CodeOK, resp.Code, resp.Error)
+	require.Equal(t, []string{fmt.Sprintf("control room: %s; continue the run", tellText)}, runs.lines)
+	require.Equal(t, []domain.IssueKey{inboxRunKey}, waits.ended)
+}
+
+func TestTellHandler_AFailedDeliveryKeepsTheHostWaitForTheNextTell(t *testing.T) {
+	t.Parallel()
+	runs := &tellRuns{err: errors.New("the run session is gone")}
+	waits := &tellHostWaits{}
+	tell := socket.NewTellHandler(runs, waits)
+	req := socket.Request{Verb: socket.VerbTell, Key: string(inboxRunKey), Text: tellText}
+
+	resp := tell(t.Context(), req)
+	require.Equal(t, socket.CodeError, resp.Code)
+	require.Empty(t, waits.ended, "a line that did not arrive must keep the host wait")
+
+	runs.err = nil
+	resp = tell(t.Context(), req)
+
+	require.Equal(t, socket.CodeOK, resp.Code, resp.Error)
+	require.Equal(t, []domain.IssueKey{inboxRunKey}, waits.ended)
+}
+
+func TestTellHandler_AHostWaitThatCannotCloseIsAnErrorAfterTheLineArrived(t *testing.T) {
+	t.Parallel()
+	runs := &tellRuns{}
+	waits := &tellHostWaits{err: errors.New("database is locked")}
+
+	resp := socket.NewTellHandler(runs, waits)(t.Context(), socket.Request{Verb: socket.VerbTell, Key: string(inboxRunKey), Text: tellText})
+
+	require.Equal(t, socket.CodeError, resp.Code)
+	require.Contains(t, resp.Error, string(inboxRunKey))
+	require.Len(t, runs.lines, 1, "the line is delivered before the wait closes")
 }
