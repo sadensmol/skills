@@ -45,12 +45,18 @@ type IStallAsks interface {
 	FindOpen(ctx context.Context, key domain.IssueKey) (domain.Ask, error)
 }
 
+type IStallProcesses interface {
+	Execution(ctx context.Context, dir string) ([]int, error)
+	CPUTimes(ctx context.Context, pids []int) (map[int]time.Duration, error)
+}
+
 type StallWatchData struct {
 	Runs         IStallRuns
 	Steps        IStallSteps
 	Asks         IStallAsks
 	Inbox        IRunLines
 	Control      IControlRoom
+	Processes    IStallProcesses
 	Progress     func(context.Context, domain.Run) (transcript.Progress, error)
 	Waiting      func(domain.Run) (bool, error)
 	Blockers     func(context.Context, []string) (map[string][]linear.IssueRef, error)

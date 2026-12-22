@@ -243,6 +243,10 @@ func (s *System) Memory(_ context.Context, pids []int) (uint64, error) {
 	return total, nil
 }
 
+func (s *System) CPUTimes(_ context.Context, _ []int) (map[int]time.Duration, error) {
+	return map[int]time.Duration{}, nil
+}
+
 // CPUTime sums the user and system time that the processes used so far; a process that is gone is skipped. Off
 // Linux it is zero.
 func (s *System) CPUTime(_ context.Context, pids []int) (time.Duration, error) {
