@@ -226,6 +226,29 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	}()
 	speech := voice.New(voice.Commands{Transcribe: settings.Voice.Transcribe, Speak: settings.Voice.Speak})
 	voiceReplies := usecase.NewVoiceReplies()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("cannot find the home folder for the test slot: %w", err)
+	}
+	testSlots := testslot.New(filepath.Join(home, testSlotFolder))
+	ghClient := gh.New("gh", ghTimeout)
+	reviewCtx, stopReviews := context.WithCancel(ctx)
+	reviews := usecase.NewDocumentReviews(usecase.DocumentReviewsData{
+		Dir: filepath.Join(settingsDir, "document-reviews"), Workspace: registry.AgtermWorkspace,
+		Registry: registry, Runs: repository.NewRun(db), Slots: testSlots, GH: ghClient, Slack: poster,
+		Waker: starter, Bin: "plannotator", Background: reviewCtx,
+		OpenTunnel: func(ctx context.Context, origin string) (string, error) {
+			quick, err := tunnel.Open(ctx, "cloudflared", origin, tunnelWait)
+			return quick.URL, err
+		},
+		OpenLink: func(ctx context.Context, origin string) (usecase.ReviewLink, error) {
+			quick, err := tunnel.Open(ctx, "cloudflared", origin, tunnelWait)
+			return usecase.ReviewLink{URL: quick.URL, Closed: quick.Ended}, err
+		},
+	})
+	reviewsDone := make(chan struct{})
+	go func() { reviews.Run(reviewCtx); close(reviewsDone) }()
+	defer func() { stopReviews(); <-reviewsDone }()
 	asks := usecase.NewAsk(usecase.AskData{
 		OwnerID:      settings.Owner.SlackUserID,
 		Registry:     registry,
@@ -236,6 +259,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Sessions:     agtermClient,
 		Waker:        starter,
 		VoiceReplies: voiceReplies,
+		Reviews:      reviews,
 		Now:          timeNow,
 		Sleep:        sleepContext,
 	})
@@ -299,11 +323,6 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			log.Error().Err(err).Msg("quota watch stopped with an error")
 		}
 	}()
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return fmt.Errorf("cannot find the home folder for the test slot: %w", err)
-	}
-	testSlots := testslot.New(filepath.Join(home, testSlotFolder))
 	resourceWatch := usecase.NewResourceWatch(usecase.ResourceWatchData{
 		Limits: domain.ResourceLimits{
 			MemoryCriticalPercent: settings.Resources.MemoryCriticalPercent,
@@ -380,21 +399,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	}
 	mux.Register(socket.VerbGate, detached.Wrap(socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates))))
 	mux.Register(socket.VerbManualPolicyRefresh, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewManualPolicyHandler(gates)))
-	ghClient := gh.New("gh", ghTimeout)
 	pageURL, appURLs := openTunnels(ctx, settings, registry)
 	testPages := usecase.NewLiveTestPages(pageURL, registry)
-	reviewCtx, stopReviews := context.WithCancel(ctx)
-	reviews := usecase.NewDocumentReviews(usecase.DocumentReviewsData{
-		Dir: filepath.Join(settingsDir, "document-reviews"), Workspace: registry.AgtermWorkspace,
-		Registry: registry, Runs: repository.NewRun(db), Slots: testSlots, GH: ghClient, Slack: poster,
-		Waker: starter, Bin: "plannotator", Background: reviewCtx,
-		OpenTunnel: func(ctx context.Context, origin string) (string, error) {
-			return tunnel.Open(ctx, "cloudflared", origin, tunnelWait)
-		},
-	})
-	reviewsDone := make(chan struct{})
-	go func() { reviews.Run(reviewCtx); close(reviewsDone) }()
-	defer func() { stopReviews(); <-reviewsDone }()
 	mux.Register(socket.VerbPRReview, socket.NewDocumentReviewHandler(reviews, true))
 	mux.Register(socket.VerbPRReviewStatus, socket.NewDocumentReviewHandler(reviews, false))
 	mux.Register(socket.VerbLocalReview, socket.NewLocalReviewHandler(reviews, false))

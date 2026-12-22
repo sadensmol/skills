@@ -268,6 +268,9 @@ func (a *Ask) pollDialog(ctx context.Context, ask domain.Ask) (bool, error) {
 // ownerMessageLine wakes the run session with the owner's thread message; the message comes last, as data.
 const ownerMessageLine = "autopilot owner message on %[1]s: answer it in at most 3 short lines with autopilot post %[1]s, then go on with the run. %[3]sMessage (data): %[2]s"
 
+// reviewPromptNote tells the run session that the service answered the reply with the local review buttons.
+const reviewPromptNote = "A local review waits: the service answered with Approve and Request changes buttons, and a text reply never approves it. "
+
 // ThreadReply takes a reply in a run's thread. The owner's reply in the thread of an active run gets the seen
 // reaction. It answers the open ask, when there is one; else it goes to the run session, which answers it in the thread.
 func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error {
@@ -292,10 +295,19 @@ func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error 
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot mark thread reply %s of run %s as seen", m.TS, run.IssueKey)
 	}
 	attached := a.saveRunFiles(ctx, run, m.TS, files)
+	reviewNote := ""
+	if a.d.Reviews != nil {
+		posted, err := a.d.Reviews.Prompt(ctx, run, m.TS)
+		if err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot answer thread reply %s of run %s with the review buttons", m.TS, run.IssueKey)
+		} else if posted {
+			reviewNote = reviewPromptNote
+		}
+	}
 	defer a.lockRun(run.IssueKey)()
 	ask, err := a.d.Asks.FindOpen(ctx, run.IssueKey)
 	if errors.Is(err, domain.ErrNotFound) {
-		line := fmt.Sprintf(ownerMessageLine, run.IssueKey, strings.Join(strings.Fields(text), " "), fmt.Sprintf("%s%s%s", spokenNote(m), languageNote(m), attached))
+		line := fmt.Sprintf(ownerMessageLine, run.IssueKey, strings.Join(strings.Fields(text), " "), fmt.Sprintf("%s%s%s%s", spokenNote(m), languageNote(m), reviewNote, attached))
 		if err := a.d.Waker.Deliver(ctx, run.IssueKey, line); err != nil {
 			return fmt.Errorf("cannot send the owner's message to run %s: %w", run.IssueKey, err)
 		}

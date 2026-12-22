@@ -46,3 +46,8 @@ type DocumentReview struct {
 	PromptedReplies []string `json:"prompted_replies,omitempty"`
 	ButtonsClosed bool `json:"buttons_closed,omitempty"`
 }
+
+// AwaitsDecision reports whether a local review still waits for a person's Approve or Request changes.
+func (r DocumentReview) AwaitsDecision() bool {
+	return r.Local && (r.Decision == "open" || r.Decision == "dismissed")
+}

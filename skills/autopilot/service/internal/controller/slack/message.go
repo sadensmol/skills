@@ -189,6 +189,7 @@ type Handler struct {
 	merger     IMerger
 	tester     ITester
 	board      IBoard
+	reviewer   IReviewer
 	connection IConnection
 	background context.Context
 	pending    sync.WaitGroup
@@ -204,6 +205,7 @@ func NewHandler(background context.Context, d HandlerData) *Handler {
 		merger:     d.Merger,
 		tester:     d.Tester,
 		board:      d.Board,
+		reviewer:   d.Reviewer,
 		connection: d.Connection,
 		background: background,
 	}

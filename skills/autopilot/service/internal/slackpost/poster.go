@@ -58,6 +58,8 @@ const (
 	openAppAction    = "open-test-app"
 	openAppText      = "Open app"
 	fixButtonText    = "Fix"
+	approveButtonText  = "Approve"
+	requestChangesText = "Request changes"
 	channelPageSize  = 200
 )
 
@@ -112,7 +114,31 @@ type ReviewCard struct {
 
 // ReviewCard posts a local review message to a run thread and returns its ts.
 func (p *Poster) ReviewCard(ctx context.Context, channelID, threadTS string, c ReviewCard) (string, error) {
-	return "", nil
+	_, ts, err := p.api.PostMessageContext(ctx, channelID,
+		slack.MsgOptionText(Escape(c.Text), false),
+		slack.MsgOptionBlocks(reviewCardBlocks(c)...),
+		slack.MsgOptionTS(threadTS),
+		slack.MsgOptionDisableLinkUnfurl(),
+		slack.MsgOptionDisableMediaUnfurl(),
+	)
+	if err != nil {
+		return "", fmt.Errorf("cannot post the review of %s to slack: %w", c.IssueKey, err)
+	}
+	return ts, nil
+}
+
+func reviewCardBlocks(c ReviewCard) []slack.Block {
+	section := slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, Escape(c.Text), false, false), nil, nil)
+	if c.State != "" {
+		return []slack.Block{section, slack.NewContextBlock("card-closed", slack.NewTextBlockObject(slack.PlainTextType, c.State, false, false))}
+	}
+	value := fmt.Sprintf("%s %s", c.IssueKey, c.ReviewID)
+	return []slack.Block{section, slack.NewActionBlock("local-review",
+		slack.NewButtonBlockElement(LocalReviewApproveAction, value,
+			slack.NewTextBlockObject(slack.PlainTextType, approveButtonText, false, false)).WithStyle(slack.StylePrimary),
+		slack.NewButtonBlockElement(LocalReviewChangesAction, value,
+			slack.NewTextBlockObject(slack.PlainTextType, requestChangesText, false, false)),
+	)}
 }
 
 // LiveCard is the live line of a run, with one Test button for each repo of the run that has a test.
