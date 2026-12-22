@@ -16,9 +16,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1896,6 +1898,252 @@ func (s *DocumentReviewTestSuite) TestSlackApprovalReachesClaudeCodeOpenCodeAndA
 	}
 }
 
+func (s *DocumentReviewTestSuite) rejectChat(code string) {
+	s.slack.mu.Lock()
+	defer s.slack.mu.Unlock()
+	s.slack.RejectWith = code
+}
+
+func (s *DocumentReviewTestSuite) TestPageDecidedBeforeItsRestartWasSeenReadyStillRecordsTheDecision() {
+	// regression: Start reported a failed page when a person decided before the readiness poll saw the restart.
+	_, head, _ := s.localDraft(false)
+	record := s.startLocalReview(head)
+	s.T().Setenv("AUTOPILOT_FAKE_PLANNOTATOR_DECIDED", "approved")
+
+	s.closeTab()
+
+	s.Require().Eventually(func() bool {
+		state, err := s.reviews.State(statusRunKey, prRepo)
+		return err == nil && state.Decision == "approved"
+	}, 10*time.Second, 20*time.Millisecond)
+	s.Len(launchesOf(record), 2)
+	s.Equal("page", s.localState().DecidedIn)
+	s.Require().NoError(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+}
+
+func (s *DocumentReviewTestSuite) TestPageThatCannotStartAgainIsReplacedByANewLinkOnce() {
+	_, head, _ := s.localDraft(false)
+	s.reviews = s.newLinkedReviews()
+	record := s.startLocalReview(head)
+	oldTS := s.firstCardTS(record.ID)
+	posts := len(s.slack.Posts())
+	s.T().Setenv("AUTOPILOT_FAKE_PLANNOTATOR_FAIL_LAUNCHES", "2 3 4")
+
+	s.closeTab()
+
+	s.Require().Eventually(func() bool {
+		state, err := s.reviews.State(statusRunKey, prRepo)
+		return err == nil && state.URL == "https://review-2.example" && len(s.reviewCards(posts, record.ID)) == 1
+	}, 20*time.Second, 20*time.Millisecond)
+	s.Equal("open", s.localState().Decision)
+	s.Len(launchesOf(record), 5)
+	s.Eventually(func() bool { return s.closedWith(oldTS, "replaced") }, 5*time.Second, 20*time.Millisecond)
+	s.Eventually(s.pageServes, 10*time.Second, 20*time.Millisecond)
+	s.Never(func() bool { return len(s.slack.Posts()) > posts+1 }, 500*time.Millisecond, 50*time.Millisecond)
+}
+
+func (s *DocumentReviewTestSuite) TestFailedReopenAfterServiceRestartPostsNothingAndWaitsBeforeTheNextTry() {
+	_, head, _ := s.localDraft(false)
+	s.reviews = s.newLinkedReviews()
+	stopFirst := s.runService(s.reviews)
+	record := s.startLocalReview(head)
+	stopFirst()
+	posts := len(s.slack.Posts())
+	var opens atomic.Int32
+	d := s.reviewsData()
+	d.OpenLink = func(context.Context, string) (usecase.ReviewLink, error) {
+		opens.Add(1)
+		return usecase.ReviewLink{}, fmt.Errorf("cloudflared is unavailable")
+	}
+	s.reviews = usecase.NewDocumentReviews(d)
+
+	defer s.runService(s.reviews)()
+
+	s.Require().Eventually(func() bool { return opens.Load() == 1 }, 5*time.Second, 20*time.Millisecond)
+	s.Never(func() bool { return opens.Load() > 1 || len(s.slack.Posts()) > posts }, 3*time.Second, 100*time.Millisecond)
+	state := s.localState()
+	s.Equal(record.ID, state.ID)
+	s.Equal("open", state.Decision)
+	s.Equal(record.URL, state.URL)
+}
+
+func (s *DocumentReviewTestSuite) TestApprovalButtonsThatCannotBeClosedAreClosedOnALaterPass() {
+	_, head, _ := s.localDraft(false)
+	record := s.startLocalReview(head)
+	click := s.reviewClick(record, true)
+	s.rejectChat("internal_error")
+	s.Require().NoError(s.reviews.Decide(s.Ctx, click))
+	s.Require().NoError(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+	s.False(s.localState().ButtonsClosed)
+	s.Len(reviewButtons(s.reviewMessage(click.MessageTS).Blocks), 2)
+	s.rejectChat("")
+
+	defer s.runService(s.reviews)()
+
+	s.Require().Eventually(func() bool { return s.localState().ButtonsClosed }, 10*time.Second, 20*time.Millisecond)
+	s.True(s.closedWith(click.MessageTS, "Approved by", reviewMember))
+	s.Equal("approved", s.localState().Decision)
+}
+
+func (s *DocumentReviewTestSuite) TestANewerReviewClosesTheButtonsOfTheOlderReview() {
+	checkout, first, _ := s.localDraft(false)
+	old := s.startLocalReview(first)
+	oldTS := s.firstCardTS(old.ID)
+	s.Require().NoError(s.reviews.Stop(s.Ctx, statusRunKey, prRepo))
+	current := s.startLocalReview(s.commitArticle(checkout, "# A revised draft\n\nThe newest version.\n"))
+
+	defer s.runService(s.reviews)()
+
+	s.Require().Eventually(func() bool { return s.closedWith(oldTS, "outdated") }, 10*time.Second, 20*time.Millisecond)
+	s.Len(reviewButtons(s.reviewMessage(s.firstCardTS(current.ID)).Blocks), 2)
+}
+
+func (s *DocumentReviewTestSuite) TestApproveClickWhileTheCheckoutIsDirtyRecordsNothing() {
+	checkout, head, _ := s.localDraft(false)
+	record := s.startLocalReview(head)
+	click := s.reviewClick(record, true)
+	s.Require().NoError(os.WriteFile(filepath.Join(checkout, reviewedArticle), []byte("An uncommitted edit.\n"), 0o600))
+
+	s.refusedClick(click)
+
+	s.Equal("open", s.localState().Decision)
+	s.Empty(s.localState().DecidedBy)
+	s.Eventually(func() bool { return s.closedWith(click.MessageTS, "changed") }, 5*time.Second, 20*time.Millisecond)
+	s.fixture.git(checkout, "checkout", "--", reviewedArticle)
+	s.Require().Error(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+}
+
+func (s *DocumentReviewTestSuite) TestClickNamingAnotherRunOrAnUnknownReviewRecordsNothing() {
+	_, head, _ := s.localDraft(false)
+	record := s.startLocalReview(head)
+	_, err := s.runs.Create(s.Ctx, domain.Run{IssueKey: "ACM-10", Product: "widgets", ChannelID: statusChannelID, RequestTS: "1700003000.000100", ThreadTS: "1700003000.000100", Phase: "implementing"}, s.Clock.Now())
+	s.Require().NoError(err)
+	otherRun, unknown := s.reviewClick(record, true), s.reviewClick(record, true)
+	otherRun.IssueKey = "ACM-10"
+	unknown.ReviewID = "6f1c2b8e-3d4a-4f5b-9c6d-7e8f9a0b1c2d"
+
+	s.refusedClick(otherRun)
+	s.refusedClick(unknown)
+
+	s.Equal("open", s.localState().Decision)
+	s.Empty(s.localState().DecidedBy)
+	s.Require().Error(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+	s.Len(reviewButtons(s.reviewMessage(otherRun.MessageTS).Blocks), 2)
+}
+
+func (s *DocumentReviewTestSuite) TestButtonAnswerIsRecordedOnlyWhenItWasPostedToAnActiveRun() {
+	_, head, _ := s.localDraft(false)
+	s.startLocalReview(head)
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.rejectChat("internal_error")
+
+	_, err = s.reviews.Prompt(s.Ctx, run, reviewReplyTS)
+
+	s.Require().Error(err)
+	s.Empty(s.localState().PromptedReplies)
+	s.rejectChat("")
+	posted, err := s.reviews.Prompt(s.Ctx, run, reviewReplyTS)
+	s.Require().NoError(err)
+	s.True(posted)
+	s.Require().NoError(s.runs.End(s.Ctx, statusRunKey, s.Clock.Now()))
+	ended, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	posts := len(s.slack.Posts())
+	posted, err = s.reviews.Prompt(s.Ctx, ended, "1700002400.000100")
+	s.Require().NoError(err)
+	s.False(posted)
+	s.Equal(posts, len(s.slack.Posts()))
+}
+
+func (s *DocumentReviewTestSuite) TestFailedLinkReplacementKeepsTheReviewOpenAndPostsNothing() {
+	_, head, _ := s.localDraft(false)
+	var opens atomic.Int32
+	closed := make(chan struct{})
+	d := s.reviewsData()
+	d.OpenLink = func(context.Context, string) (usecase.ReviewLink, error) {
+		if opens.Add(1) == 1 { return usecase.ReviewLink{URL: "https://review-1.example", Closed: closed}, nil }
+		return usecase.ReviewLink{}, fmt.Errorf("cloudflared is unavailable")
+	}
+	s.reviews = usecase.NewDocumentReviews(d)
+	record := s.startLocalReview(head)
+	posts := len(s.slack.Posts())
+
+	close(closed)
+
+	s.Require().Eventually(func() bool { return opens.Load() == 2 }, 5*time.Second, 20*time.Millisecond)
+	s.Never(func() bool { return len(s.slack.Posts()) > posts }, time.Second, 50*time.Millisecond)
+	state := s.localState()
+	s.Equal(record.ID, state.ID)
+	s.Equal("open", state.Decision)
+	s.Equal("https://review-1.example", state.URL)
+}
+
+func (s *DocumentReviewTestSuite) TestStopDuringAPageRestartEndsTheReviewForGood() {
+	_, head, _ := s.localDraft(false)
+	record := s.startLocalReview(head)
+	s.T().Setenv("AUTOPILOT_FAKE_PLANNOTATOR_FAIL_LAUNCHES", "2 3 4")
+	s.closeTab()
+	s.Require().Eventually(func() bool { return len(launchesOf(record)) == 2 }, 10*time.Second, 20*time.Millisecond)
+	posts := len(s.slack.Posts())
+
+	s.Require().NoError(s.reviews.Stop(s.Ctx, statusRunKey, prRepo))
+
+	s.Equal("dismissed", s.localState().Decision)
+	defer s.runService(s.reviews)()
+	s.Never(func() bool { return len(launchesOf(record)) > 2 || len(s.slack.Posts()) > posts }, 7*time.Second, 100*time.Millisecond)
+	s.False(s.pageServes())
+}
+
+func (s *DocumentReviewTestSuite) TestServiceTickKeepsAPageClosedReviewAsItIs() {
+	_, head, _ := s.localDraft(false)
+	record := s.startLocalReview(head)
+	ts := s.firstCardTS(record.ID)
+	s.decide("dismissed", "")
+	posts := len(s.slack.Posts())
+
+	defer s.runService(s.reviews)()
+
+	s.Never(func() bool {
+		return len(reviewButtons(s.reviewMessage(ts).Blocks)) != 2 || len(s.slack.Posts()) > posts || len(launchesOf(record)) > 1
+	}, 3*time.Second, 100*time.Millisecond)
+	s.Equal("dismissed", s.localState().Decision)
+}
+
+func (s *DocumentReviewTestSuite) TestPageDecisionButtonsThatCannotBeClosedAreClosedOnALaterPass() {
+	_, head, _ := s.localDraft(false)
+	record := s.startLocalReview(head)
+	ts := s.firstCardTS(record.ID)
+	s.rejectChat("internal_error")
+	s.decide("approved", "")
+	s.False(s.localState().ButtonsClosed)
+	s.rejectChat("")
+
+	defer s.runService(s.reviews)()
+
+	s.Require().Eventually(func() bool { return s.localState().ButtonsClosed }, 10*time.Second, 20*time.Millisecond)
+	s.True(s.closedWith(ts, "Approved on the review page"))
+}
+
+func (s *DocumentReviewTestSuite) TestServiceRestartPostsNoLinkForAReviewWhoseRepoLeftTheProject() {
+	_, head, _ := s.localDraft(false)
+	s.reviews = s.newLinkedReviews()
+	stopFirst := s.runService(s.reviews)
+	record := s.startLocalReview(head)
+	stopFirst()
+	posts := len(s.slack.Posts())
+	projects := slices.Clone(s.reviewConfig.Projects)
+	projects[0].Repos = slices.Clone(projects[0].Repos)
+	projects[0].Repos[0].Name = "a-removed-repo"
+	s.reviewConfig.Projects = projects
+	s.reviews = s.newLinkedReviews()
+
+	defer s.runService(s.reviews)()
+
+	s.Never(func() bool { return len(s.slack.Posts()) > posts || len(launchesOf(record)) > 1 }, 3*time.Second, 100*time.Millisecond)
+	s.Equal("open", s.localState().Decision)
+}
+
 func TestDocumentReviewProcess(t *testing.T) {
 	if os.Getenv("AUTOPILOT_FAKE_PLANNOTATOR") != "1" { return }
 	var args []string
@@ -1915,6 +2163,15 @@ func TestDocumentReviewProcess(t *testing.T) {
 	if err != nil { os.Exit(2) }
 	if _, err := fmt.Fprintln(launches, os.Getenv("PLANNOTATOR_DATA_DIR")); err != nil { os.Exit(2) }
 	if launches.Close() != nil { os.Exit(2) }
+	count, err := os.ReadFile(filepath.Join(filepath.Dir(result), "launches.log"))
+	if err != nil { os.Exit(2) }
+	if slices.Contains(strings.Fields(os.Getenv("AUTOPILOT_FAKE_PLANNOTATOR_FAIL_LAUNCHES")), strconv.Itoa(strings.Count(string(count), "\n"))) { os.Exit(2) }
+	if decided := os.Getenv("AUTOPILOT_FAKE_PLANNOTATOR_DECIDED"); decided != "" {
+		body, _ := json.Marshal(map[string]string{"decision": decided})
+		if os.WriteFile(result, body, 0o600) != nil { os.Exit(2) }
+		if decided == "approved" { os.Exit(0) }
+		os.Exit(1)
+	}
 	port, _ := strconv.Atoi(os.Getenv("PLANNOTATOR_PORT"))
 	decisions := make(chan map[string]string, 1)
 	mux := http.NewServeMux()
