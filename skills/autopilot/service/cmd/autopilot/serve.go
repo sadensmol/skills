@@ -402,6 +402,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbLocalReviewStatus, socket.NewDocumentReviewHandler(reviews, false))
 	mux.Register(socket.VerbLocalReviewStop, socket.NewLocalReviewStopHandler(reviews))
 	mux.Register(socket.VerbLocalReviewAdopt, socket.NewNativeReviewAdoptHandler(reviews))
+	mux.Register(socket.VerbLocalReviewApprove, socket.NewThreadReviewApproveHandler(reviews))
 	prTest := usecase.NewPRTest(usecase.PRTestData{
 		Cleanup:         testCleanup,
 		Workspace:       registry.AgtermWorkspace,
@@ -582,6 +583,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Asks:     asks,
 		Sessions: agtermClient,
 		Guard:    asks,
+		Git:      git.New(),
 		Now:      timeNow,
 	})))
 	mux.Register(socket.VerbTestAnswer, socket.NewTestAnswerHandler(testReplies))

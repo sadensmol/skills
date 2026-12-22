@@ -39,4 +39,5 @@ type DocumentReview struct {
 	Delivered bool `json:"delivered,omitempty"`
 	StatusReported bool `json:"status_reported,omitempty"`
 	Adoption *NativeReviewAdoption `json:"adoption,omitempty"`
+	ChatApproval string `json:"chat_approval,omitempty"`
 }

@@ -426,7 +426,7 @@ func findMessage(messages []slack.Message, channelID, ts string) (Message, error
 }
 
 func sent(m slack.Message) Message {
-	out := Message{Text: m.Text, UserID: m.User}
+	out := Message{Text: m.Text, UserID: m.User, BotID: m.BotID, ThreadTS: m.ThreadTimestamp}
 	for _, f := range m.Files {
 		out.Files = append(out.Files, File{Name: f.Name, Mimetype: f.Mimetype, URL: f.URLPrivateDownload})
 	}
@@ -435,9 +435,11 @@ func sent(m slack.Message) Message {
 
 // Message is a channel message that Poster.Message read back.
 type Message struct {
-	Text   string
-	UserID string
-	Files  []File
+	Text     string
+	UserID   string
+	BotID    string
+	ThreadTS string
+	Files    []File
 }
 
 // File is a file attached to a Message.

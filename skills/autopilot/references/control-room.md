@@ -776,6 +776,10 @@ autopilot local-review-check <KEY> --repo <repo> --sha <HEAD>
 
 The service preserves snapshots, image assets, comments, and the explicit decision. Deliver one verified Slack link, headlessly.
 Apply feedback locally and start the next ready revision. Reuse unchanged reviews; never repeatedly open or announce them.
+An explicit owner approval written as a reply in the run's thread also counts: record it with
+`autopilot local-review-approve <KEY> --repo <repo> --sha <HEAD> --message-ts <ts>`, and the service
+verifies that the message is the owner's own reply, posted after the review opened, for the unchanged draft.
+Never infer approval from a reaction or a vague reply.
 Only current-version approval allows GitHub sharing. After the normal gate, reviewer, and push, an explicit owner publish request uses:
 
 ```bash

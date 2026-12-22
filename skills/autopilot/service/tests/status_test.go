@@ -469,7 +469,7 @@ func (f *fakeControlRoom) Send(_ context.Context, project, line string) error {
 	return f.err
 }
 
-func (s *StatusTestSuite) runGit(dir string, args ...string) string {
+func (s *statusBase) runGit(dir string, args ...string) string {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = append(os.Environ(),
 		"GIT_AUTHOR_NAME=Test",
