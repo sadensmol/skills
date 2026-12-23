@@ -22,12 +22,13 @@ const (
 	// windowCode is the Graph error code of a free-form message sent outside the service window.
 	windowCode = 131047
 	// maxMedia is the largest audio file WhatsApp accepts.
-	maxMedia     = 16 << 20
-	maxResponse  = 1 << 20
-	callTimeout  = 30 * time.Second
-	audioMIME    = "audio/ogg"
-	product      = "whatsapp"
-	approvalMode = "auto_approve"
+	maxMedia    = 16 << 20
+	maxResponse = 1 << 20
+	callTimeout = 30 * time.Second
+	audioMIME   = "audio/ogg"
+	product     = "whatsapp"
+	// approvalMode makes each join by invite link wait for an approval: the webhook approves only the owner.
+	approvalMode = "approval_required"
 )
 
 // ErrOutsideWindow is a free-form send that Meta refused because the group's service window is closed.
@@ -194,6 +195,15 @@ func (c *Client) CreateGroup(ctx context.Context, subject string) error {
 	body := map[string]any{"messaging_product": product, "subject": subject, "join_approval_mode": approvalMode}
 	if err := c.callJSON(ctx, http.MethodPost, fmt.Sprintf("%s/%s/groups", c.base, c.phone), body, nil); err != nil {
 		return fmt.Errorf("cannot create WhatsApp group %q: %w", subject, err)
+	}
+	return nil
+}
+
+// ApproveJoinRequest lets one pending join request into a group.
+func (c *Client) ApproveJoinRequest(ctx context.Context, groupID, requestID string) error {
+	body := map[string]any{"messaging_product": product, "join_requests": []string{requestID}}
+	if err := c.callJSON(ctx, http.MethodPost, fmt.Sprintf("%s/%s/join_requests", c.base, url.PathEscape(groupID)), body, nil); err != nil {
+		return fmt.Errorf("cannot approve join request %s of WhatsApp group %s: %w", requestID, groupID, err)
 	}
 	return nil
 }

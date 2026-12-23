@@ -29,7 +29,11 @@ const (
 	// voiceName names the audio file of a voice note, so intake takes it as voice.
 	voiceName       = "voice.ogg"
 	unsupportedText = "Only text and voice messages work here."
-	signaturePrefix = "sha256="
+	messagesField   = "messages"
+	// participantsField carries the join requests of a group that needs approval.
+	participantsField = "group_participants_update"
+	joinRequestType   = "group_join_request_created"
+	signaturePrefix   = "sha256="
 )
 
 type IMessageStore interface {
@@ -50,6 +54,11 @@ type INotices interface {
 	Thread(ctx context.Context, channelID, threadTS, text string) error
 }
 
+// IJoinApprover approves a join request of a group.
+type IJoinApprover interface {
+	ApproveJoinRequest(ctx context.Context, groupID, requestID string) error
+}
+
 type HandlerData struct {
 	AppSecret         string
 	VerifyToken       string
@@ -61,7 +70,9 @@ type HandlerData struct {
 	Taken             ITakenStore
 	Intake            IIntake
 	Notices           INotices
-	Now               func() time.Time
+	// Joins approves the owner's join requests; nil approves none.
+	Joins IJoinApprover
+	Now   func() time.Time
 }
 
 // Handler serves the WhatsApp webhook: the subscription check and the signed message calls.
@@ -116,7 +127,8 @@ type call struct {
 				Metadata struct {
 					PhoneNumberID string `json:"phone_number_id"`
 				} `json:"metadata"`
-				Messages []message `json:"messages"`
+				Messages []message    `json:"messages"`
+				Groups   []groupEvent `json:"groups"`
 			} `json:"value"`
 		} `json:"changes"`
 	} `json:"entry"`
@@ -134,6 +146,14 @@ type message struct {
 		ID       string `json:"id"`
 		MimeType string `json:"mime_type"`
 	} `json:"audio"`
+}
+
+// groupEvent is a participant change of a group; a join request names its requester by user_id.
+type groupEvent struct {
+	GroupID       string `json:"group_id"`
+	Type          string `json:"type"`
+	JoinRequestID string `json:"join_request_id"`
+	UserID        string `json:"user_id"`
 }
 
 // taken is an accepted message and what happens to it after the reply.
@@ -178,6 +198,9 @@ func (h *Handler) receive(w http.ResponseWriter, r *http.Request) {
 	for _, t := range work {
 		h.pending.Go(func() { h.hand(t) })
 	}
+	for _, j := range h.ownerJoins(c) {
+		h.pending.Go(func() { h.approve(j) })
+	}
 }
 
 func (h *Handler) signed(body []byte, header string) bool {
@@ -202,7 +225,7 @@ func (h *Handler) ownerMessages(c call) []message {
 			continue
 		}
 		for _, ch := range e.Changes {
-			if ch.Field != "messages" || ch.Value.Metadata.PhoneNumberID != h.d.PhoneNumberID {
+			if ch.Field != messagesField || ch.Value.Metadata.PhoneNumberID != h.d.PhoneNumberID {
 				log.Debug().Msgf("skipped a WhatsApp %s change", ch.Field)
 				continue
 			}
@@ -215,6 +238,47 @@ func (h *Handler) ownerMessages(c call) []message {
 		}
 	}
 	return out
+}
+
+// ownerJoins are the join requests of the owner in a served group of this business number. Any other request stays
+// pending: only the owner may read the group's run events.
+func (h *Handler) ownerJoins(c call) []groupEvent {
+	var out []groupEvent
+	for _, e := range c.Entry {
+		if e.ID != h.d.BusinessAccountID {
+			continue
+		}
+		for _, ch := range e.Changes {
+			if ch.Field != participantsField || ch.Value.Metadata.PhoneNumberID != h.d.PhoneNumberID {
+				continue
+			}
+			for _, g := range ch.Value.Groups {
+				if g.Type != joinRequestType || g.JoinRequestID == "" || !slices.Contains(h.d.GroupIDs, g.GroupID) {
+					continue
+				}
+				if g.UserID == "" || g.UserID != h.d.OwnerUserID {
+					log.Warn().Msgf("left join request %s of WhatsApp group %s pending: it is not the owner's", g.JoinRequestID, g.GroupID)
+					continue
+				}
+				out = append(out, g)
+			}
+		}
+	}
+	return out
+}
+
+func (h *Handler) approve(g groupEvent) {
+	ctx, cancel := context.WithTimeout(h.background, workTimeout)
+	defer cancel()
+	if h.d.Joins == nil {
+		log.Ctx(ctx).Warn().Msgf("cannot approve the owner's join request %s of WhatsApp group %s: no approver is set", g.JoinRequestID, g.GroupID)
+		return
+	}
+	if err := h.d.Joins.ApproveJoinRequest(ctx, g.GroupID, g.JoinRequestID); err != nil {
+		log.Ctx(ctx).Error().Err(err).Msgf("cannot approve the owner's join request %s of WhatsApp group %s", g.JoinRequestID, g.GroupID)
+		return
+	}
+	log.Ctx(ctx).Info().Msgf("approved the owner's join request %s of WhatsApp group %s", g.JoinRequestID, g.GroupID)
 }
 
 // take stores a message and keeps it for a restart, before the reply to Meta; fresh is false for a known message.

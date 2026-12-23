@@ -23,7 +23,7 @@ func NewWhatsAppGroupHandler(groups IWhatsAppGroups) HandlerFunc {
 		if err != nil {
 			return Response{Code: CodeError, Error: fmt.Sprintf("cannot create the WhatsApp group of %s: %v", req.Key, err)}
 		}
-		return Response{Output: fmt.Sprintf("group\t%s\nid\t%s\ninvite\t%s\nadd to projects/%s.json: \"whatsapp\": {\"group_id\": %q}\nthen restart the service and join the group with the invite link\n",
+		return Response{Output: fmt.Sprintf("group\t%s\nid\t%s\ninvite\t%s\nadd to projects/%s.json: \"whatsapp\": {\"group_id\": %q}\nthen restart the service and join the group with the invite link: the service approves only the owner's join request\n",
 			g.Subject, g.ID, g.InviteLink, g.Subject, g.ID)}
 	}
 }

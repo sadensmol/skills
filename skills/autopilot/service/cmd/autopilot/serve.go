@@ -812,6 +812,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			Taken:             repository.NewIntakeRequest(db),
 			Intake:            intake,
 			Notices:           router,
+			Joins:             waClient,
 			Now:               timeNow,
 		})
 		webhookCtx, stopWebhook := context.WithCancel(ctx)

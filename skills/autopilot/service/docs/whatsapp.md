@@ -21,6 +21,8 @@ The group also gets each general run event of the project as plain text: a run s
 a ready PR, a rework, a live merge, a stuck run, a cancel, a closed PR, a done run and a test that is up. An answer to a
 Slack question goes only to Slack; an answer to a WhatsApp question goes only to the group.
 
+Only the owner joins the group: the service approves no one else (see *Create the group of a project*).
+
 Limits of WhatsApp groups: no buttons, no edits of sent messages, at most 8 participants. Use the text commands, or
 Slack for the buttons.
 
@@ -68,15 +70,21 @@ whatsapp:
 
 ## Create the group of a project
 
-1. Run `autopilot whatsapp-group <project>`. The service creates the group with the project's Slack channel name,
-   waits until Meta lists it (up to two minutes) and prints its id and invite link.
+1. Run `autopilot whatsapp-group <project>`. The service creates the group with the project's Slack channel name and
+   `join_approval_mode` `approval_required`, waits until Meta lists it (up to two minutes) and prints its id and
+   invite link.
 2. Add the id to the project file `.workspace/projects/<project>.json`:
 
    ```json
    "whatsapp": {"group_id": "<id>"}
    ```
 
-3. Run `registry.py check`, then restart the service. Join the group with the invite link.
+3. Run `registry.py check`, then restart the service. Ask to join the group with the invite link from the phone of
+   `owner.whatsapp_user_id`.
+
+Each join by the invite link needs an approval, because every member reads the project's run events. The webhook
+approves a join request (`group_participants_update`, type `group_join_request_created`) only when its `user_id` is
+`owner.whatsapp_user_id` and the group is a served one. Every other request stays pending; nobody else joins.
 
 Two groups with the project name are an error that names both ids: put the right one in the project file.
 One group id in two project files is an error that names both files.
