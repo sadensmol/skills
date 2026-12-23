@@ -377,7 +377,8 @@ func (s *WhatsAppTestSuite) TestGroup_CreatesTheProjectGroupAndReturnsItsIDAndIn
 
 	s.Require().NoError(err)
 	s.Equal(usecase.CreatedGroup{Subject: "widgets", ID: "G-new", InviteLink: "https://chat.whatsapp.com/LINK1"}, got)
-	s.Equal([]WhatsAppGroupCreate{{MessagingProduct: "whatsapp", Subject: "widgets", JoinApprovalMode: "auto_approve"}}, s.wa.Creates())
+	// sec-join: with auto_approve anyone who has the invite link joins and reads every run event of the project.
+	s.Equal([]WhatsAppGroupCreate{{MessagingProduct: "whatsapp", Subject: "widgets", JoinApprovalMode: "approval_required"}}, s.wa.Creates())
 	s.GreaterOrEqual(s.wa.ListCalls(), 3, "the list is read again until the new group shows")
 }
 
