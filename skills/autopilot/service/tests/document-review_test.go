@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/suite"
 
 	"github.com/sadensmol/autopilot/internal/agterm"
@@ -33,6 +34,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/gh"
 	"github.com/sadensmol/autopilot/internal/linear"
+	"github.com/sadensmol/autopilot/internal/proc"
 	"github.com/sadensmol/autopilot/internal/repository"
 	"github.com/sadensmol/autopilot/internal/slackpost"
 	"github.com/sadensmol/autopilot/internal/testslot"
@@ -147,6 +149,7 @@ func (s *DocumentReviewTestSuite) reviewsData() usecase.DocumentReviewsData {
 	d := usecase.DocumentReviewsData{
 		Dir: s.reviewDir, Workspace: "acme", Registry: s.reviewConfig, Runs: s.runs, Slots: testslot.New(s.fixture.slots),
 		GH: s.reviewGit, Slack: slackpost.NewPoster(s.slack.API()), Waker: s.newWaker(), Bin: s.reviewBin, Background: s.Ctx,
+		Events: repository.NewDocumentReviewEvent(s.DB),
 		OpenTunnel: func(ctx context.Context, _ string) (string, error) {
 			stopped := make(chan struct{})
 			s.tunnelStopped = stopped
@@ -2346,4 +2349,415 @@ func TestDocumentReviewProcess(t *testing.T) {
 	server.Shutdown(context.Background())
 	if outcome["decision"] == "approved" { os.Exit(0) }
 	os.Exit(1)
+}
+
+const reviewedImage = "static/images/frame.jpg"
+
+func fileDigest(body []byte) string {
+	return fmt.Sprintf("%x", sha256.Sum256(body))
+}
+
+func reviewContentDigest(record domain.DocumentReview) string {
+	var lines []string
+	for _, doc := range append(append([]domain.ReviewedDocument{}, record.Documents...), record.Assets...) {
+		lines = append(lines, fmt.Sprintf("%s\x00%s\n", doc.Path, doc.SHA256))
+	}
+	slices.Sort(lines)
+	return fileDigest([]byte(strings.Join(lines, "")))
+}
+
+func (s *DocumentReviewTestSuite) storeReview(record domain.DocumentReview) {
+	s.Require().NoError(repository.NewDocumentReview(s.reviewDir).Save(record, true))
+}
+
+func (s *DocumentReviewTestSuite) forgeLocalReview(checkout, head, decision string, assets ...string) domain.DocumentReview {
+	id := uuid.NewString()
+	record := domain.DocumentReview{ID: id, IssueKey: statusRunKey, Repo: prRepo, SHA: head, Local: true, Dir: filepath.Join(s.reviewDir, id), Decision: decision}
+	for _, file := range append([]string{reviewedArticle}, assets...) {
+		body, err := exec.Command("git", "-C", checkout, "show", fmt.Sprintf("%s:%s", head, file)).Output()
+		s.Require().NoError(err)
+		snapshot := filepath.Join(record.Dir, "documents", filepath.FromSlash(file))
+		s.Require().NoError(os.MkdirAll(filepath.Dir(snapshot), 0o700))
+		s.Require().NoError(os.WriteFile(snapshot, body, 0o600))
+		doc := domain.ReviewedDocument{Path: file, SHA256: fileDigest(body), Snapshot: snapshot, SnapshotSHA256: fileDigest(body)}
+		if file == reviewedArticle {
+			record.Documents = append(record.Documents, doc)
+		} else {
+			record.Assets = append(record.Assets, doc)
+		}
+	}
+	s.storeReview(record)
+	return record
+}
+
+func (s *DocumentReviewTestSuite) forgePRApproval(decision string) domain.DocumentReview {
+	id := uuid.NewString()
+	record := domain.DocumentReview{ID: id, IssueKey: statusRunKey, Repo: prRepo, PRURL: prURL, SHA: s.reviewGit.head, Dir: filepath.Join(s.reviewDir, id), Decision: decision}
+	snapshot := filepath.Join(record.Dir, "documents", filepath.FromSlash(reviewedArticle))
+	s.Require().NoError(os.MkdirAll(filepath.Dir(snapshot), 0o700))
+	s.Require().NoError(os.WriteFile(snapshot, []byte(reviewedContent), 0o600))
+	record.Documents = []domain.ReviewedDocument{{Path: reviewedArticle, SHA256: fileDigest([]byte(reviewedContent)), Snapshot: snapshot}}
+	s.storeReview(record)
+	return record
+}
+
+func (s *DocumentReviewTestSuite) requireApprovalEvent(record domain.DocumentReview, source domain.ReviewApprovalSource, evidence string) {
+	event, err := repository.NewDocumentReviewEvent(s.DB).Find(s.Ctx, record.ID, domain.ReviewApproved)
+	s.Require().NoError(err, "the service records the owner approval of review %s", record.ID)
+	s.Equal(record.ID, event.ReviewID)
+	s.Equal(domain.ReviewApproved, event.Kind)
+	s.Equal(statusRunKey, event.IssueKey)
+	s.Equal(prRepo, event.Repo)
+	s.Equal(record.SHA, event.SHA)
+	s.Equal(reviewContentDigest(record), event.ContentSHA256)
+	s.Equal(source, event.Source)
+	s.Equal(evidence, event.Evidence)
+}
+
+func (s *DocumentReviewTestSuite) noApprovalEvent(id string) {
+	_, err := repository.NewDocumentReviewEvent(s.DB).Find(s.Ctx, id, domain.ReviewApproved)
+	s.ErrorIs(err, domain.ErrNotFound, "review %s has no service approval", id)
+}
+
+func (s *DocumentReviewTestSuite) publication(reviews *usecase.DocumentReviews, head string) map[string]error {
+	s.reviewGit.head = head
+	verdicts := repository.NewVerdict(s.DB)
+	s.Require().NoError(verdicts.Save(s.Ctx, domain.Verdict{IssueKey: statusRunKey, Repo: prRepo, SHA: head, Checks: []domain.CheckResult{{Name: "tests-pass", Status: domain.CheckPass}}}, s.Clock.Now()))
+	open := usecase.NewPROpen(usecase.PROpenData{Registry: s.reviewConfig, GH: s.reviewGit, Runs: s.runs, Reviews: reviews, Verdicts: verdicts, Guard: s.newAsk(), Slack: slackpost.NewPoster(s.slack.API()), Now: s.Clock.Now})
+	results := map[string]error{"publication check": reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head), "PR registration": open.Open(s.Ctx, statusRunKey, prURL)}
+	s.Require().NoError(s.runs.SetPR(s.Ctx, statusRunKey, prRepo, prURL, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPRWatch(s.Ctx, statusRunKey, prRepo, domain.PRWatch{State: "open"}, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPRCard(s.Ctx, statusRunKey, prRepo, domain.PRCard{}, s.Clock.Now()))
+	merger := usecase.NewPRMerge(usecase.PRMergeData{GH: s.reviewGit, Runs: s.runs, Slack: slackpost.NewPoster(s.slack.API()), Reviews: reviews, Verdicts: verdicts, Now: s.Clock.Now})
+	results["merge"] = merger.Request(s.Ctx, statusRunKey, prRepo, head)
+	return results
+}
+
+func (s *DocumentReviewTestSuite) publicationRefused(reviews *usecase.DocumentReviews, head string) {
+	for step, err := range s.publication(reviews, head) {
+		s.Error(err, "%s must refuse an approval the service did not record", step)
+	}
+	s.Empty(s.reviewGit.merges)
+}
+
+func (s *DocumentReviewTestSuite) childSuite() *DocumentReviewTestSuite {
+	child := &DocumentReviewTestSuite{statusBase: new(statusBase)}
+	child.SetT(s.T())
+	child.SetupTest()
+	return child
+}
+
+func (s *DocumentReviewTestSuite) TestEachOwnerApprovalIsRecordedByTheServiceAndPublishesAfterARestart() {
+	for _, source := range []domain.ReviewApprovalSource{domain.ApprovedOnPage, domain.ApprovedByButton, domain.ApprovedInThread, domain.ApprovedByAdoption} {
+		s.Run(string(source), func() {
+			child := s.childSuite()
+			defer child.TearDownTest()
+			checkout, head, _ := child.localDraft(true)
+			var record domain.DocumentReview
+			var evidence string
+			switch source {
+			case domain.ApprovedOnPage:
+				child.startLocalReview(head)
+				child.decide("approved", "Approve this exact revision.")
+				record = child.localState()
+				result, err := os.ReadFile(filepath.Join(record.Dir, "result.json"))
+				child.Require().NoError(err)
+				evidence = fileDigest(result)
+			case domain.ApprovedByButton:
+				opened := child.startLocalReview(head)
+				child.Require().NoError(child.reviews.Decide(child.Ctx, child.reviewClick(opened, true)))
+				record, evidence = child.localState(), reviewMember
+			case domain.ApprovedInThread:
+				child.startLocalReview(head)
+				evidence = child.threadReply(statusThreadTS, `"user":"UOWNER"`, time.Now().Add(time.Second))
+				var err error
+				record, err = child.reviews.ApproveLocalInThread(child.Ctx, statusRunKey, usecase.ThreadApprovalData{Repo: prRepo, SHA: head, MessageTS: evidence})
+				child.Require().NoError(err)
+			case domain.ApprovedByAdoption:
+				d := child.nativeApprovalFiles(checkout, head)
+				binding, err := os.ReadFile(d.Binding)
+				child.Require().NoError(err)
+				evidence = fileDigest(binding)
+				record, err = child.reviews.AdoptLocal(child.Ctx, statusRunKey, d)
+				child.Require().NoError(err)
+			}
+			child.Require().Equal("approved", record.Decision)
+
+			child.requireApprovalEvent(record, source, evidence)
+			for step, err := range child.publication(child.newReviews(), head) {
+				child.NoError(err, "%s after a service restart", step)
+			}
+			child.Equal([]string{head}, child.reviewGit.merges)
+		})
+	}
+}
+
+func (s *DocumentReviewTestSuite) TestRepeatedAdoptionKeepsTheRecordedApproval() {
+	checkout, head, _ := s.localDraft(true)
+	d := s.nativeApprovalFiles(checkout, head)
+	binding, err := os.ReadFile(d.Binding)
+	s.Require().NoError(err)
+	first, err := s.reviews.AdoptLocal(s.Ctx, statusRunKey, d)
+	s.Require().NoError(err)
+
+	again, err := s.newReviews().AdoptLocal(s.Ctx, statusRunKey, d)
+
+	s.Require().NoError(err)
+	s.Equal(first.ID, again.ID)
+	s.requireApprovalEvent(again, domain.ApprovedByAdoption, fileDigest(binding))
+	s.Require().NoError(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+}
+
+func (s *DocumentReviewTestSuite) TestApprovalWithoutTheServiceRecordFailsClosed() {
+	checkout, head, _ := s.localDraft(true)
+	d := s.reviewsData()
+	d.Events = nil
+	reviews := usecase.NewDocumentReviews(d)
+
+	_, err := reviews.AdoptLocal(s.Ctx, statusRunKey, s.nativeApprovalFiles(checkout, head))
+
+	s.Error(err, "an approval that the service cannot record is refused")
+	s.Require().Error(reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+}
+
+func (s *DocumentReviewTestSuite) TestAdoptionFromARunWorktreeProcessRecordsNoApproval() {
+	checkout, head, _ := s.localDraft(true)
+	d := s.nativeApprovalFiles(checkout, head)
+	control := new(CLISuite)
+	control.SetT(s.T())
+	control.SetupTest()
+	defer control.TearDownTest()
+	mux := socket.NewMux()
+	mux.Register(socket.VerbLocalReviewAdopt, socket.OutsideRunFolders(proc.New(), s.base, socket.NewNativeReviewAdoptHandler(s.reviews)))
+	control.start(mux)
+	request := socket.Request{Verb: socket.VerbLocalReviewAdopt, Key: string(statusRunKey), Repo: prRepo, File: d.Binding, Body: d.Result, Text: d.Reason, ExitCode: d.ExitCode}
+
+	answer := callAsPeer(s.T(), peerCall{Socket: control.sockPath, Harness: "claude", Worktree: checkout, ClientDir: "/", Request: request})
+
+	s.Equal(socket.CodeError, answer.Code, answer.Output)
+	_, err := s.reviews.State(statusRunKey, prRepo)
+	s.ErrorIs(err, domain.ErrNotFound, "a refused adoption stores no review")
+	s.Require().Error(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+}
+
+func (s *DocumentReviewTestSuite) TestThreadApprovalFromARunWorktreeProcessRecordsNothing() {
+	checkout, head, _ := s.localDraft(false)
+	record := s.startLocalReview(head)
+	ts := s.threadReply(statusThreadTS, `"user":"UOWNER"`, time.Now().Add(time.Second))
+	control := new(CLISuite)
+	control.SetT(s.T())
+	control.SetupTest()
+	defer control.TearDownTest()
+	mux := socket.NewMux()
+	mux.Register(socket.VerbLocalReviewApprove, socket.OutsideRunFolders(proc.New(), s.base, socket.NewThreadReviewApproveHandler(s.reviews)))
+	control.start(mux)
+	request := socket.Request{Verb: socket.VerbLocalReviewApprove, Key: string(statusRunKey), Repo: prRepo, SHA: head, ThreadTS: ts}
+
+	answer := callAsPeer(s.T(), peerCall{Socket: control.sockPath, Harness: "opencode", Worktree: checkout, ClientDir: "/", Request: request})
+
+	s.Equal(socket.CodeError, answer.Code, answer.Output)
+	s.Equal("open", s.localState().Decision)
+	s.Empty(s.localState().ChatApproval)
+	s.noApprovalEvent(record.ID)
+	s.Require().Error(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+}
+
+func (s *DocumentReviewTestSuite) TestStoreOnlyLocalApprovalIsRefusedByCheckRegistrationAndMerge() {
+	checkout, head, _ := s.localDraft(true)
+	s.forgeLocalReview(checkout, head, "approved", reviewedImage)
+
+	s.publicationRefused(s.reviews, head)
+}
+
+func (s *DocumentReviewTestSuite) TestEditedLocalApprovalIsRefusedByCheckRegistrationAndMerge() {
+	for _, edit := range []string{"an open review edited to approved", "an approval moved to a newer commit", "an approval with an edited document hash", "an approval with an edited image hash"} {
+		s.Run(edit, func() {
+			child := s.childSuite()
+			defer child.TearDownTest()
+			checkout, head, _ := child.localDraft(true)
+			opened := child.startLocalReview(head)
+			if edit != "an open review edited to approved" {
+				child.Require().NoError(child.reviews.Decide(child.Ctx, child.reviewClick(opened, true)))
+			}
+			child.Require().NoError(child.reviews.Stop(child.Ctx, statusRunKey, prRepo))
+			record := child.localState()
+			switch edit {
+			case "an open review edited to approved":
+				record.Decision = "approved"
+			case "an approval moved to a newer commit":
+				child.Require().NoError(os.WriteFile(filepath.Join(checkout, "unrelated.txt"), []byte("A change outside the review paths.\n"), 0o600))
+				head = child.commitLocalScope(checkout)
+				record.SHA = head
+			case "an approval with an edited document hash":
+				body := "# Local draft\n\n![Full frame](/images/frame.jpg)\n\nA sentence the owner never read.\n"
+				head = child.commitArticle(checkout, body)
+				record.SHA, record.Documents[0].SHA256 = head, fileDigest([]byte(body))
+			case "an approval with an edited image hash":
+				picture := []byte("an image the owner never saw")
+				child.Require().NoError(os.WriteFile(filepath.Join(checkout, reviewedImage), picture, 0o600))
+				head = child.commitLocalScope(checkout)
+				record.SHA, record.Assets[0].SHA256 = head, fileDigest(picture)
+			}
+			child.storeReview(record)
+
+			child.publicationRefused(child.reviews, head)
+		})
+	}
+}
+
+func (s *DocumentReviewTestSuite) TestAdoptionDoesNotReuseAForgedAdoptedRecord() {
+	checkout, head, _ := s.localDraft(true)
+	d := s.nativeApprovalFiles(checkout, head)
+	binding, err := os.ReadFile(d.Binding)
+	s.Require().NoError(err)
+	result, err := os.ReadFile(d.Result)
+	s.Require().NoError(err)
+	forged := s.forgeLocalReview(checkout, head, "approved", reviewedImage)
+	forged.Adoption = &domain.NativeReviewAdoption{BindingFile: d.Binding, BindingSHA256: fileDigest(binding), ResultFile: d.Result, ResultSHA256: fileDigest(result), Reason: d.Reason}
+	s.storeReview(forged)
+
+	record, err := s.reviews.AdoptLocal(s.Ctx, statusRunKey, d)
+
+	s.Require().NoError(err)
+	s.NotEqual(forged.ID, record.ID, "a forged adopted record is never reused")
+	s.requireApprovalEvent(record, domain.ApprovedByAdoption, fileDigest(binding))
+}
+
+func (s *DocumentReviewTestSuite) prMerger(reviews *usecase.DocumentReviews) *usecase.PRMerge {
+	return usecase.NewPRMerge(usecase.PRMergeData{GH: s.reviewGit, OwnerID: statusOwnerID, Slack: slackpost.NewPoster(s.slack.API()), Runs: s.runs, Reviews: reviews, Now: s.Clock.Now})
+}
+
+func (s *DocumentReviewTestSuite) TestStoreOnlyPRApprovalIsRefusedAtMerge() {
+	s.forgePRApproval("approved")
+	click := controllerslack.MergeClick{IssueKey: string(statusRunKey), PRURL: prURL, ChannelID: statusChannelID}
+
+	err := s.prMerger(s.reviews).Merge(s.Ctx, click)
+
+	s.Error(err)
+	s.Empty(s.reviewGit.merges)
+	s.Require().Error(s.approval(s.reviewGit.head))
+}
+
+func (s *DocumentReviewTestSuite) TestPRReviewEditedToApprovedInTheStoreIsRefusedAtMerge() {
+	record, err := s.reviews.Start(s.Ctx, statusRunKey, prRepo)
+	s.Require().NoError(err)
+	stored := s.localState()
+	stored.Decision = "approved"
+	s.storeReview(stored)
+	click := controllerslack.MergeClick{IssueKey: string(statusRunKey), PRURL: prURL, ChannelID: statusChannelID}
+
+	err = s.prMerger(s.reviews).Merge(s.Ctx, click)
+
+	s.Error(err)
+	s.Empty(s.reviewGit.merges)
+	s.noApprovalEvent(record.ID)
+}
+
+func (s *DocumentReviewTestSuite) TestPRPageApprovalIsRecordedAndMergesAfterARestart() {
+	_, err := s.reviews.Start(s.Ctx, statusRunKey, prRepo)
+	s.Require().NoError(err)
+	s.decide("approved", "")
+	record := s.localState()
+	result, err := os.ReadFile(filepath.Join(record.Dir, "result.json"))
+	s.Require().NoError(err)
+	click := controllerslack.MergeClick{IssueKey: string(statusRunKey), PRURL: prURL, ChannelID: statusChannelID}
+
+	s.requireApprovalEvent(record, domain.ApprovedOnPage, fileDigest(result))
+	s.Require().NoError(s.prMerger(s.newReviews()).Merge(s.Ctx, click))
+	s.Equal([]string{s.reviewGit.head}, s.reviewGit.merges)
+}
+
+func (s *DocumentReviewTestSuite) approveForged(approval string, record domain.DocumentReview, head string) {
+	switch approval {
+	case "Slack Approve button":
+		click := controllerslack.ReviewClick{IssueKey: string(statusRunKey), ReviewID: record.ID, UserID: reviewMember, ChannelID: statusChannelID, MessageTS: s.firstCardTS(record.ID), Approve: true}
+		s.refusedClick(click)
+	case "owner thread reply":
+		ts := s.threadReply(statusThreadTS, `"user":"UOWNER"`, time.Now().Add(time.Second))
+		_, err := s.reviews.ApproveLocalInThread(s.Ctx, statusRunKey, usecase.ThreadApprovalData{Repo: prRepo, SHA: head, MessageTS: ts})
+		s.Error(err, "a thread approval of a review the service did not open with this content is refused")
+	}
+}
+
+func (s *DocumentReviewTestSuite) TestApprovalOfAReviewTheServiceNeverOpenedIsRefused() {
+	for _, approval := range []string{"Slack Approve button", "owner thread reply"} {
+		s.Run(approval, func() {
+			child := s.childSuite()
+			defer child.TearDownTest()
+			checkout, head, _ := child.localDraft(false)
+			forged := child.forgeLocalReview(checkout, head, "open")
+
+			child.approveForged(approval, forged, head)
+
+			child.NotEqual("approved", child.localState().Decision)
+			child.noApprovalEvent(forged.ID)
+			child.Require().Error(child.reviews.RequireLocal(child.Ctx, statusRunKey, prRepo, head))
+		})
+	}
+}
+
+func (s *DocumentReviewTestSuite) TestApprovalOfAReviewEditedAfterItOpenedIsRefused() {
+	for _, approval := range []string{"Slack Approve button", "owner thread reply"} {
+		s.Run(approval, func() {
+			child := s.childSuite()
+			defer child.TearDownTest()
+			checkout, first, _ := child.localDraft(false)
+			opened := child.startLocalReview(first)
+			body := "# An edited draft\n\nText the owner never saw on the page.\n"
+			head := child.commitArticle(checkout, body)
+			edited := child.localState()
+			edited.SHA, edited.Documents[0].SHA256, edited.Documents[0].SnapshotSHA256 = head, fileDigest([]byte(body)), fileDigest([]byte(body))
+			child.Require().NoError(os.Chmod(edited.Documents[0].Snapshot, 0o600))
+			child.Require().NoError(os.WriteFile(edited.Documents[0].Snapshot, []byte(body), 0o600))
+			child.storeReview(edited)
+
+			child.approveForged(approval, opened, head)
+
+			child.NotEqual("approved", child.localState().Decision)
+			child.noApprovalEvent(opened.ID)
+			child.Require().Error(child.reviews.RequireLocal(child.Ctx, statusRunKey, prRepo, head))
+		})
+	}
+}
+
+func (s *DocumentReviewTestSuite) TestServiceNeverReopensAReviewThatExistsOnlyInTheStore() {
+	checkout, head, _ := s.localDraft(false)
+	forged := s.forgeLocalReview(checkout, head, "open")
+	posts := len(s.slack.Posts())
+	s.reviews = s.newLinkedReviews()
+
+	stop := s.runService(s.reviews)
+	defer stop()
+
+	s.Never(func() bool { return len(s.reviewCards(posts, forged.ID)) > 0 || s.pageServes() }, 3*time.Second, 50*time.Millisecond, "the service opens no page and posts no link for a review it never opened")
+	s.Require().Error(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+}
+
+func (s *DocumentReviewTestSuite) TestUnchangedDraftWithAStoreOnlyApprovalGetsOneNewReviewLink() {
+	checkout, head, _ := s.localDraft(false)
+	forged := s.forgeLocalReview(checkout, head, "approved")
+	posts := len(s.slack.Posts())
+
+	record := s.startLocalReview(head)
+
+	s.NotEqual(forged.ID, record.ID, "a store-only approval is never reused")
+	s.Equal("open", record.Decision)
+	s.Len(s.reviewCards(posts, record.ID), 1)
+	again := s.startLocalReview(head)
+	s.Equal(record.ID, again.ID)
+	s.Len(s.slack.Posts(), posts+1, "the new review posts exactly one link")
+	s.Require().Error(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+}
+
+func (s *DocumentReviewTestSuite) TestUnchangedPRDraftWithAStoreOnlyApprovalOpensANewReview() {
+	forged := s.forgePRApproval("approved")
+	posts := len(s.slack.Posts())
+
+	record, err := s.reviews.Start(s.Ctx, statusRunKey, prRepo)
+
+	s.Require().NoError(err)
+	s.NotEqual(forged.ID, record.ID, "a store-only PR approval is never reused")
+	s.Equal("open", record.Decision)
+	s.Len(s.slack.Posts(), posts+1)
+	s.Require().Error(s.approval(s.reviewGit.head))
 }

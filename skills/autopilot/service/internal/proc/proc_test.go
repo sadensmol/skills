@@ -365,3 +365,124 @@ func TestCPUTimeGrowsWithWork(t *testing.T) {
 		t.Fatalf("the cpu time did not grow with work: %s then %s", before, after)
 	}
 }
+
+func startEchoingPID(t *testing.T, dir, program string, args ...string) int {
+	t.Helper()
+	cmd := exec.Command(program, args...)
+	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+			t.Logf("cannot kill the test process group: %v", err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Logf("test process group ended: %v", err)
+		}
+	})
+	line, err := bufio.NewReader(output).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pid
+}
+
+func runWorktree(t *testing.T) (string, string) {
+	t.Helper()
+	runs := filepath.Join(t.TempDir(), ".autopilot-runs")
+	worktree := filepath.Join(runs, "ACM-7", "acme-api")
+	if err := os.MkdirAll(worktree, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return runs, worktree
+}
+
+func harnessProgram(t *testing.T, name string) string {
+	t.Helper()
+	program := filepath.Join(t.TempDir(), name)
+	if out, err := exec.Command("cp", "/bin/sh", program).CombinedOutput(); err != nil {
+		t.Fatalf("cannot copy the harness helper: %v: %s", err, out)
+	}
+	return program
+}
+
+func TestWorksInSeesAProcessInTheFolderButNotInASiblingFolder(t *testing.T) {
+	runs, worktree := runWorktree(t)
+	sibling := fmt.Sprintf("%s-old", runs)
+	if err := os.MkdirAll(sibling, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	inside := startEchoingPID(t, worktree, "sh", "-c", "echo $$; exec sleep 60")
+	beside := startEchoingPID(t, sibling, "sh", "-c", "echo $$; exec sleep 60")
+	sys := proc.New()
+
+	for _, dir := range []string{runs, worktree} {
+		works, err := sys.WorksIn(t.Context(), inside, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !works {
+			t.Errorf("process %d works in %s, but WorksIn(%s) = false", inside, worktree, dir)
+		}
+	}
+	works, err := sys.WorksIn(t.Context(), beside, runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if works {
+		t.Errorf("process %d works in the sibling folder %s, but WorksIn(%s) = true", beside, sibling, runs)
+	}
+}
+
+func TestWorksInSeesAChildThatLeftTheFolder(t *testing.T) {
+	runs, worktree := runWorktree(t)
+	child := startEchoingPID(t, worktree, "sh", "-c", "sh -c 'cd / && echo $$ && exec sleep 60'; exit $?")
+
+	works, err := proc.New().WorksIn(t.Context(), child, runs)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !works {
+		t.Errorf("process %d left %s with cd, but its parent still works there: WorksIn = false", child, worktree)
+	}
+}
+
+func TestWorksInStopsAtTheHarnessSessionOfEachHarness(t *testing.T) {
+	for _, harness := range []string{"claude", "opencode", "agy"} {
+		t.Run(harness, func(t *testing.T) {
+			t.Parallel()
+			runs, worktree := runWorktree(t)
+			outside := t.TempDir()
+			program := harnessProgram(t, harness)
+			inSession := startEchoingPID(t, worktree, program, "-c", "sh -c 'cd / && echo $$ && exec sleep 60'; exit $?")
+			underHost := startEchoingPID(t, worktree, "sh", "-c", `(cd "$1" && exec "$2" -c "$3"); exit $?`, "host", outside, program, "sh -c 'echo $$; exec sleep 60'; exit $?")
+			sys := proc.New()
+
+			works, err := sys.WorksIn(t.Context(), inSession, runs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !works {
+				t.Errorf("the %s session works in %s, but its child %d that left it is not seen", harness, worktree, inSession)
+			}
+			works, err = sys.WorksIn(t.Context(), underHost, runs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if works {
+				t.Errorf("the %s session works outside the runs folder; its host above the session must not count for %d", harness, underHost)
+			}
+		})
+	}
+}
