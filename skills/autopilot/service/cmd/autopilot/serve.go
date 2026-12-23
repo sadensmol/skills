@@ -25,11 +25,13 @@ import (
 
 	"github.com/sadensmol/autopilot/internal/agterm"
 	"github.com/sadensmol/autopilot/internal/antigravity"
+	"github.com/sadensmol/autopilot/internal/channel"
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/domain"
 	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	controllertestpage "github.com/sadensmol/autopilot/internal/controller/testpage"
+	controllerwhatsapp "github.com/sadensmol/autopilot/internal/controller/whatsapp"
 	"github.com/sadensmol/autopilot/internal/gate"
 	"github.com/sadensmol/autopilot/internal/gate/profile"
 	"github.com/sadensmol/autopilot/internal/gh"
@@ -45,6 +47,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/tunnel"
 	"github.com/sadensmol/autopilot/internal/usecase"
 	"github.com/sadensmol/autopilot/internal/voice"
+	"github.com/sadensmol/autopilot/internal/whatsapp"
 )
 
 // serve loads the configuration, runs the start checks and listens to Slack until ctx ends.
@@ -126,6 +129,18 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	api := slack.New(settings.SlackBotToken, slack.OptionAppLevelToken(settings.SlackAppToken))
 	poster := slackpost.NewPoster(api)
 	mux.Register(socket.VerbChannelHistory, socket.NewChannelHistoryHandler(poster, registry))
+	// the router sends each line to the transport of its channel and copies the run events to the WhatsApp groups
+	var waClient *whatsapp.Client
+	var waGroups socket.IWhatsAppGroups
+	if settings.WhatsApp.Enabled() {
+		waClient = whatsapp.NewClient(whatsapp.ClientData{GraphURL: settings.WhatsApp.GraphURL, PhoneNumberID: settings.WhatsApp.PhoneNumberID,
+			Token: settings.WhatsAppAccessToken})
+		waGroups = usecase.NewWhatsAppGroups(usecase.WhatsAppGroupsData{Client: waClient, Registry: registry, Sleep: sleepContext, Now: timeNow})
+	}
+	mux.Register(socket.VerbWhatsAppGroup, socket.NewWhatsAppGroupHandler(waGroups))
+	channelMessages := repository.NewChannelMessage(db)
+	router := channel.NewRouter(channel.RouterData{Slack: poster, WhatsApp: waClient, Messages: channelMessages, Registry: registry,
+		ConvertAudio: settings.WhatsApp.ConvertAudio, EventTemplate: settings.WhatsApp.EventTemplate, Now: timeNow})
 	linearClient := linear.NewClient(linear.DefaultEndpoint, settings.LinearAPIKey, nil)
 	agtermClient := agterm.New("agtermctl", agtermSocket)
 	var quotaGate atomic.Pointer[usecase.QuotaWatch]
@@ -219,6 +234,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	speech := voice.New(voice.Commands{Transcribe: settings.Voice.Transcribe, Speak: settings.Voice.Speak})
 	voiceReplies := usecase.NewVoiceReplies()
 	asks := usecase.NewAsk(usecase.AskData{
+		Channels:     router,
 		OwnerID:      settings.Owner.SlackUserID,
 		Registry:     registry,
 		Linear:       linearClient,
@@ -235,6 +251,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbAsk, socket.NewAskHandler(asks))
 	mux.Register(socket.VerbAskWait, socket.NewAskWaitHandler(asks))
 	status := usecase.NewStatus(usecase.StatusData{
+		Channels:     router,
 		Registry:     registry,
 		LoopCap:      settings.LoopCap,
 		Linear:       linearClient,
@@ -386,6 +403,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbLocalReviewStop, socket.NewLocalReviewStopHandler(reviews))
 	mux.Register(socket.VerbLocalReviewAdopt, socket.NewNativeReviewAdoptHandler(reviews))
 	prTest := usecase.NewPRTest(usecase.PRTestData{
+		Channels:        router,
 		Cleanup:         testCleanup,
 		Workspace:       registry.AgtermWorkspace,
 		WorkspaceFolder: settings.WorkspaceFolder,
@@ -436,6 +454,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbMerge, socket.NewMergeRequestHandler(prMerge))
 	prOpen := usecase.NewPROpen(usecase.PROpenData{
+		Channels:     router,
 		FixtureCheck: gates.RequireCurrentGate,
 		Reviews:   reviews,
 		Registry:  registry,
@@ -512,6 +531,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbCardsReconcile, socket.NewCardReconciliationHandler(cards))
 	prWatch := usecase.NewPRWatch(usecase.PRWatchData{
+		Channels:   router,
 		Cards:      cards,
 		PostDeploy: postDeploy,
 		Reviews:   reviews,
@@ -533,6 +553,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Sleep:     sleepContext,
 	})
 	canceller := usecase.NewCanceller(usecase.CancellerData{
+		Channels: router,
 		Registry: registry,
 		Linear:   linearClient,
 		Slack:    poster,
@@ -553,6 +574,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})))
 	mux.Register(socket.VerbCancel, socket.NewCancelHandler(canceller))
 	mux.Register(socket.VerbFinish, socket.NewFinishHandler(usecase.NewFinisher(usecase.FinisherData{
+		Channels: router,
 		Registry: registry,
 		Linear:   linearClient,
 		Slack:    poster,
@@ -599,6 +621,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		}
 	}()
 	deployWatch := usecase.NewDeployWatch(usecase.DeployWatchData{
+		Channels:   router,
 		PostDeploy: postDeploy,
 		Registry:        registry,
 		Interval:        time.Duration(settings.PRPollMinutes) * time.Minute,
@@ -661,7 +684,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 
 	board := usecase.NewBoard(usecase.BoardData{
 		Linear: linearClient,
-		Slack:  poster,
+		Slack:  router,
 		Runs:   repository.NewRun(db),
 		Waits:  repository.NewWait(db),
 		Asks:   repository.NewAsk(db),
@@ -670,12 +693,13 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:    timeNow,
 	})
 	intake := usecase.NewIntake(usecase.IntakeData{
+		Channels:        router,
 		BotUserID:       auth.UserID,
 		Registry:        registry,
-		ChannelProducts: served,
+		ChannelProducts: withWhatsApp(served, settings.WhatsApp.Enabled()),
 		RepoPath:        settings.RepoPath,
 		Linear:          linearClient,
-		Slack:           poster,
+		Slack:           router,
 		Runs:            repository.NewRun(db),
 		Requests:        repository.NewIntakeRequest(db),
 		Waits:           repository.NewWait(db),
@@ -776,6 +800,32 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Board:      board,
 	})
 	starter.ReviveStuck(ctx, served)
+	if settings.WhatsApp.Enabled() {
+		webhook := controllerwhatsapp.NewHandler(ctx, controllerwhatsapp.HandlerData{
+			AppSecret:         settings.WhatsAppAppSecret,
+			VerifyToken:       settings.WhatsAppVerifyToken,
+			PhoneNumberID:     settings.WhatsApp.PhoneNumberID,
+			BusinessAccountID: settings.WhatsApp.BusinessAccountID,
+			OwnerUserID:       settings.Owner.WhatsAppUserID,
+			GroupIDs:          whatsAppGroups(registry),
+			Messages:          channelMessages,
+			Taken:             repository.NewIntakeRequest(db),
+			Intake:            intake,
+			Notices:           router,
+			Now:               timeNow,
+		})
+		webhookCtx, stopWebhook := context.WithCancel(ctx)
+		webhookDone := make(chan error, 1)
+		go func() { webhookDone <- controllerwhatsapp.Serve(webhookCtx, settings.WhatsApp.Listen, webhook) }()
+		defer func() {
+			stopWebhook()
+			if err := <-webhookDone; err != nil {
+				log.Error().Err(err).Msg("the WhatsApp webhook stopped with an error")
+			}
+			webhook.Wait()
+		}()
+		log.Info().Msgf("serving the WhatsApp webhook on %s%s for %d group(s)", settings.WhatsApp.Listen, controllerwhatsapp.Path, len(whatsAppGroups(registry)))
+	}
 	stallWatch := usecase.NewStallWatch(usecase.StallWatchData{
 		Runs:           repository.NewRun(db),
 		Steps:          steps,
@@ -1114,4 +1164,27 @@ func openTunnels(ctx context.Context, settings config.Settings, registry config.
 		}
 	}
 	return pageURL, urls
+}
+
+// withWhatsApp adds the WhatsApp group of each served project to the channels that intake takes messages from.
+func withWhatsApp(served map[string]config.Project, enabled bool) map[string]config.Project {
+	products := make(map[string]config.Project, len(served))
+	for id, p := range served {
+		products[id] = p
+		if enabled && p.WhatsAppGroup != "" {
+			products[string(domain.WhatsAppChannel(p.WhatsAppGroup))] = p
+		}
+	}
+	return products
+}
+
+// whatsAppGroups are the WhatsApp group ids of the registry's projects.
+func whatsAppGroups(registry config.Registry) []string {
+	var groups []string
+	for _, p := range registry.Projects {
+		if p.WhatsAppGroup != "" {
+			groups = append(groups, p.WhatsAppGroup)
+		}
+	}
+	return groups
 }

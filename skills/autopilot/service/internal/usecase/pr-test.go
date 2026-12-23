@@ -642,6 +642,7 @@ func (t *PRTest) run(ctx context.Context, run domain.Run, repo config.Repo, d st
 	}
 	t.measureReadyTest(ctx, d.slot)
 	log.Info().Ctx(ctx).Msgf("test of %s in run %s is up at %s", repo.Name, run.IssueKey, appURL)
+	broadcast(ctx, t.d.Channels, run.Product, fmt.Sprintf("🧪 Test of %s in %s is up: %s", repo.Name, run.IssueKey, appURL))
 	prCards{slack: t.d.Slack, ownerID: t.d.OwnerID, testPages: t.d.TestPages, runs: t.d.Runs, gh: t.d.GH}.redraw(ctx, run, d.card, "", appURL)
 }
 
@@ -926,6 +927,9 @@ func (t *PRTest) runMain(ctx context.Context, m MainTest, slot domain.TestSlot) 
 	if err != nil {
 		log.Error().Ctx(ctx).Err(err).Msgf("cannot post the card of the test of %s to thread %s", m.Repo.Name, m.ThreadTS)
 		return
+	}
+	if product, ok := ownerOfRepo(t.d.Registry, m.Repo.Name); ok {
+		broadcast(ctx, t.d.Channels, product, card.Text)
 	}
 	t.mu.Lock()
 	t.cards[k] = postedTestCard{channelID: m.ChannelID, ts: ts, card: card}
@@ -1426,4 +1430,18 @@ func testKey(key domain.IssueKey, repo string) string {
 // mainTestKey is the test key of a default branch test; a thread ts holds a dot, which no issue key does.
 func mainTestKey(threadTS, repo string) string {
 	return fmt.Sprintf("%s/%s", threadTS, repo)
+}
+
+// ownerOfRepo is the Slack channel name of the one project that has the repo; a repo name in two projects has none.
+func ownerOfRepo(registry config.Registry, repo string) (string, bool) {
+	var owners []string
+	for _, p := range registry.Projects {
+		if _, ok := p.Repo(repo); ok {
+			owners = append(owners, p.SlackChannel)
+		}
+	}
+	if len(owners) != 1 {
+		return "", false
+	}
+	return owners[0], true
 }

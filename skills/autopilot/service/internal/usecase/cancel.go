@@ -145,9 +145,11 @@ func (c *Canceller) endLocked(ctx context.Context, run domain.Run) (linear.Issue
 			return linear.Issue{}, false, fmt.Errorf("cannot set the linear status of run %s to canceled: %w", run.IssueKey, err)
 		}
 	}
-	if err := c.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, fmt.Sprintf("🚫 %s canceled.", run.IssueKey)); err != nil {
+	line := fmt.Sprintf("🚫 %s canceled.", run.IssueKey)
+	if err := c.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, line); err != nil {
 		return linear.Issue{}, false, fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 	}
+	broadcast(ctx, c.d.Channels, run.Product, line)
 	if err := c.d.Runs.SetLastPostAt(ctx, run.IssueKey, c.d.Now()); err != nil {
 		return linear.Issue{}, false, fmt.Errorf("cannot store the post time of run %s: %w", run.IssueKey, err)
 	}

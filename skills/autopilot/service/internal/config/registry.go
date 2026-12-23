@@ -212,6 +212,7 @@ func LoadRegistry(workspaceFolder string) (Registry, error) {
 		return Registry{}, fmt.Errorf("no project file in %s", dir)
 	}
 	fileOf := make(map[string]string, len(files))
+	groupFile := map[string]string{}
 	for _, file := range files {
 		obj, err := readObject(file)
 		if err != nil {
@@ -225,6 +226,12 @@ func LoadRegistry(workspaceFolder string) (Registry, error) {
 			return Registry{}, fmt.Errorf("slack_channel %s is in both %s and %s", p.SlackChannel, other, file)
 		}
 		fileOf[p.SlackChannel] = file
+		if p.WhatsAppGroup != "" {
+			if other, ok := groupFile[p.WhatsAppGroup]; ok {
+				return Registry{}, fmt.Errorf("whatsapp.group_id %s is in both %s and %s", p.WhatsAppGroup, other, file)
+			}
+			groupFile[p.WhatsAppGroup] = file
+		}
 		p.File = file
 		r.Projects = append(r.Projects, p)
 	}
@@ -354,6 +361,15 @@ func projectOf(o jsonObject, workspace Registry) (Project, error) {
 	}
 	if p.LinearProject, err = o.str("linear_project"); err != nil {
 		return Project{}, err
+	}
+	wa, err := o.object("whatsapp")
+	if err != nil {
+		return Project{}, err
+	}
+	if wa.keys != nil {
+		if p.WhatsAppGroup, err = wa.required("group_id"); err != nil {
+			return Project{}, err
+		}
 	}
 	level, err := o.str(ProjectPriorityKey)
 	if err != nil {

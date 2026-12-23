@@ -1,6 +1,12 @@
 package domain
 
-import "time"
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+const whatsAppPrefix = "whatsapp:"
 
 type ChannelKind string
 
@@ -13,15 +19,23 @@ const (
 type ChannelID string
 
 func (c ChannelID) Kind() ChannelKind {
-	return ""
+	if strings.HasPrefix(string(c), whatsAppPrefix) {
+		return ChannelWhatsApp
+	}
+	return ChannelSlack
 }
 
+// WhatsAppGroup is the group id of a WhatsApp channel; empty for any other channel.
 func (c ChannelID) WhatsAppGroup() string {
-	return ""
+	group, ok := strings.CutPrefix(string(c), whatsAppPrefix)
+	if !ok {
+		return ""
+	}
+	return group
 }
 
 func WhatsAppChannel(groupID string) ChannelID {
-	return ""
+	return ChannelID(fmt.Sprintf("%s%s", whatsAppPrefix, groupID))
 }
 
 // ChannelMessage is an accepted owner message of a channel that has no API to read it again.

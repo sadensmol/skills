@@ -190,6 +190,22 @@ as its first step, before any slow work such as a voice transcript or the contro
 the owner that the service read the message. A message in the thread of an active run that answers no open ask
 goes to the run session, which answers it in the thread.
 
+## Other channels
+
+Slack is the main channel. A project can also have a WhatsApp group (`service/docs/whatsapp.md`). Two rules route
+every line:
+
+- A general run event goes to every channel of the project: the run start, a question that needs the owner, a ready
+  PR, a rework, the live line, a stuck run, a cancel, a closed PR, a done run and a test that is up. The Slack post
+  stays the main copy; the group gets the same line as plain text, or the event template outside the 24-hour window.
+  A failed WhatsApp copy is logged and never stops the run.
+- An answer goes only to the channel where the owner asked: a WhatsApp question gets its answer in the group, a
+  Slack question in its Slack thread.
+
+A request from the group runs in a new line of the project's Slack channel: `▶️ <KEY> <title>: started from
+WhatsApp.` or `🧪 Test of <repo> asked from WhatsApp.` Its card, buttons and bug thread are there. `status` in the
+group gets a text board of the Slack channel, with `merge <KEY>` in place of the buttons.
+
 ## Notes
 
 Post a note for one reason only: a stop that the run cannot get past, and no ask covers
