@@ -145,6 +145,22 @@ type IBoard interface {
 	StopTestClick(ctx context.Context, c BoardStopTestClick) error
 }
 
+// ReviewClick is a click on the Approve or Request changes button of a local review message. Approve is false for
+// Request changes.
+type ReviewClick struct {
+	IssueKey  string
+	ReviewID  string
+	UserID    string
+	ChannelID string
+	MessageTS string
+	Approve   bool
+}
+
+// IReviewer takes the decisions on local document reviews.
+type IReviewer interface {
+	Decide(ctx context.Context, c ReviewClick) error
+}
+
 // IConnection hears when the connection to Slack comes and goes: no event arrives in between.
 type IConnection interface {
 	Connected()
@@ -161,6 +177,7 @@ type HandlerData struct {
 	Merger     IMerger
 	Tester     ITester
 	Board      IBoard
+	Reviewer   IReviewer
 }
 
 // Handler gates events to the owner and the served channels, then runs the work after the ack.
@@ -172,6 +189,7 @@ type Handler struct {
 	merger     IMerger
 	tester     ITester
 	board      IBoard
+	reviewer   IReviewer
 	connection IConnection
 	background context.Context
 	pending    sync.WaitGroup
@@ -187,6 +205,7 @@ func NewHandler(background context.Context, d HandlerData) *Handler {
 		merger:     d.Merger,
 		tester:     d.Tester,
 		board:      d.Board,
+		reviewer:   d.Reviewer,
 		connection: d.Connection,
 		background: background,
 	}
