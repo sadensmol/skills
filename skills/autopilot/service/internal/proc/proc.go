@@ -84,6 +84,12 @@ func (s *System) Sample(ctx context.Context) (domain.Resources, error) {
 	return r, nil
 }
 
+// WorksIn reports whether pid, or one of its ancestors up to and including its harness session (Claude Code,
+// OpenCode, Antigravity), has its working folder at dir or inside it; ancestors above the session never count.
+func (s *System) WorksIn(ctx context.Context, pid int, dir string) (bool, error) {
+	return false, nil
+}
+
 // Under lists the processes whose working folder is dir or inside it, with all their descendants. The service
 // itself and its ancestors are never listed.
 func (s *System) Under(ctx context.Context, dir string) ([]int, error) {

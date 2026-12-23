@@ -55,6 +55,8 @@ type DocumentReviewsData struct {
 	OpenTunnel func(context.Context, string) (string, error)
 	// OpenLink, when set, opens local review links in place of OpenTunnel, so a link that stops working is seen.
 	OpenLink func(context.Context, string) (ReviewLink, error)
+	// Events is the service's own record of opened reviews and verified owner approvals.
+	Events *repository.DocumentReviewEvent
 }
 
 // ReviewLink is a public review link; Closed is closed when the link stops working.

@@ -52,3 +52,40 @@ type DocumentReview struct {
 func (r DocumentReview) AwaitsDecision() bool {
 	return r.Local && (r.Decision == "open" || r.Decision == "dismissed")
 }
+
+// ReviewEventKind is what the service saw happen to a document review: it opened the review, or the owner approved it.
+type ReviewEventKind string
+
+const (
+	ReviewOpened   ReviewEventKind = "opened"
+	ReviewApproved ReviewEventKind = "approved"
+)
+
+// ReviewApprovalSource is the owner action that the service verified for an approval.
+type ReviewApprovalSource string
+
+const (
+	ApprovedOnPage     ReviewApprovalSource = "review-page"
+	ApprovedByButton   ReviewApprovalSource = "slack-button"
+	ApprovedInThread   ReviewApprovalSource = "thread-reply"
+	ApprovedByAdoption ReviewApprovalSource = "native-adoption"
+)
+
+// DocumentReviewEvent is the service's own record of a review it opened or of an owner approval it verified; the
+// review store alone never proves an approval.
+type DocumentReviewEvent struct {
+	ReviewID      string
+	Kind          ReviewEventKind
+	IssueKey      IssueKey
+	Repo          string
+	SHA           string
+	ContentSHA256 string
+	Source        ReviewApprovalSource
+	Evidence      string
+	CreatedAt     time.Time
+}
+
+// ContentSHA256 is one digest of every reviewed document and image, by path and hash.
+func (r DocumentReview) ContentSHA256() string {
+	return ""
+}
