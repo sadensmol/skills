@@ -85,9 +85,19 @@ type Telegram struct {
 	AllowedUserIDs []int64 `yaml:"allowed_user_ids"`
 }
 
-// Enabled reports whether the Telegram channel is on.
+// Enabled reports whether the Telegram channel is on; LoadSettings allows an allow-list only with a token.
 func (t Telegram) Enabled() bool {
-	return false
+	return len(t.AllowedUserIDs) > 0
+}
+
+// validate accepts no allow-list, or one of Telegram user ids, which are above zero; a chat id may be negative.
+func (t Telegram) validate(path string) error {
+	for _, id := range t.AllowedUserIDs {
+		if id <= 0 {
+			return fmt.Errorf("key telegram.allowed_user_ids holds %d in %s: a Telegram user id is above zero", id, path)
+		}
+	}
+	return nil
 }
 
 // TunnelCloudflared is the one test_page.tunnel kind.
@@ -160,6 +170,15 @@ func LoadSettings(dir string) (Settings, error) {
 	s.SlackAppToken = secrets["SLACK_APP_TOKEN"]
 	s.SlackBotToken = secrets["SLACK_BOT_TOKEN"]
 	s.LinearAPIKey = secrets["LINEAR_API_KEY"]
+	s.TelegramBotToken = secrets["TELEGRAM_BOT_TOKEN"]
+	switch {
+	case s.TelegramBotToken != "" && !s.Telegram.Enabled():
+		return Settings{}, fmt.Errorf("key telegram.allowed_user_ids is missing in %s: TELEGRAM_BOT_TOKEN of secrets.env needs it",
+			filepath.Join(dir, configFile))
+	case s.TelegramBotToken == "" && s.Telegram.Enabled():
+		return Settings{}, fmt.Errorf("key TELEGRAM_BOT_TOKEN is missing in %s: telegram.allowed_user_ids of config.yaml needs it",
+			filepath.Join(dir, secretsFile))
+	}
 	return s, nil
 }
 
@@ -211,6 +230,9 @@ func (s Settings) validate(path string) error {
 		if p == "" {
 			return fmt.Errorf("key repo_paths.%s is empty in %s", repo, path)
 		}
+	}
+	if err := s.Telegram.validate(path); err != nil {
+		return err
 	}
 	return s.Voice.validate(path)
 }

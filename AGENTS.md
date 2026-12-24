@@ -29,3 +29,5 @@
 - Re-escalate blocked Autopilot runs with no open ask or Linear blocker while resumes remain below the cap, and auto-start unblocked Backlog and Todo Linear issues of served projects in scheduling order.
 - Treat a test thread's Fix command as approval for every report in that thread; close all report controls, update its existing task, and invalidate affected planning and downstream work before continuation.
 - The Mac owns Autopilot remote row restoration; every `autopilot remote` start must restore and verify live run rows and companions before reporting success.
+- Slack is the main channel of the Autopilot service; Telegram is a secondary text channel, and adding to it never changes Slack behaviour.
+- Accept Telegram messages only from allow-listed sender ids in chats that a project maps in the workspace registry; ignore every other message without a reply.

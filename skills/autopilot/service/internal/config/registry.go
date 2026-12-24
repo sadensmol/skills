@@ -27,6 +27,10 @@ const (
 	autoTestKey  = "auto_test"
 )
 
+// telegramChatKey maps a Telegram chat to a project in a project file.
+const telegramChatKey = "telegram_chat_id"
+
+
 // phases are the run phases that need a Linear status name.
 var phases = []string{"todo", "planning", "implementing", "qa", "review", "pr", "blocked", "done", "canceled"}
 
@@ -212,6 +216,7 @@ func LoadRegistry(workspaceFolder string) (Registry, error) {
 		return Registry{}, fmt.Errorf("no project file in %s", dir)
 	}
 	fileOf := make(map[string]string, len(files))
+	chatFileOf := map[domain.TelegramChat]string{}
 	for _, file := range files {
 		obj, err := readObject(file)
 		if err != nil {
@@ -225,6 +230,12 @@ func LoadRegistry(workspaceFolder string) (Registry, error) {
 			return Registry{}, fmt.Errorf("slack_channel %s is in both %s and %s", p.SlackChannel, other, file)
 		}
 		fileOf[p.SlackChannel] = file
+		if p.TelegramChat != 0 {
+			if other, ok := chatFileOf[p.TelegramChat]; ok {
+				return Registry{}, fmt.Errorf("key %s %d is in both %s and %s: a chat maps to one project", telegramChatKey, p.TelegramChat, other, file)
+			}
+			chatFileOf[p.TelegramChat] = file
+		}
 		p.File = file
 		r.Projects = append(r.Projects, p)
 	}
@@ -349,6 +360,9 @@ func projectOf(o jsonObject, workspace Registry) (Project, error) {
 	if p.SlackChannel, err = o.required("slack_channel"); err != nil {
 		return Project{}, err
 	}
+	if p.TelegramChat, err = telegramChatOf(o); err != nil {
+		return Project{}, err
+	}
 	if p.LinearTeam, err = o.required("linear_team"); err != nil {
 		return Project{}, err
 	}
@@ -377,6 +391,19 @@ func projectOf(o jsonObject, workspace Registry) (Project, error) {
 		p.Repos = append(p.Repos, r)
 	}
 	return p, nil
+}
+
+// telegramChatOf reads telegram_chat_id: text that holds a whole number other than zero; a missing key is no chat.
+func telegramChatOf(o jsonObject) (domain.TelegramChat, error) {
+	text, err := o.str(telegramChatKey)
+	if err != nil || text == "" {
+		return 0, err
+	}
+	id, err := strconv.ParseInt(text, 10, 64)
+	if err != nil || id == 0 || strings.HasPrefix(text, "+") {
+		return 0, fmt.Errorf("key %s must be the text of a whole number other than zero, such as \"-1001234567890\", in %s", o.key(telegramChatKey), o.path)
+	}
+	return domain.TelegramChat(id), nil
 }
 
 func repoOf(o jsonObject) (Repo, error) {

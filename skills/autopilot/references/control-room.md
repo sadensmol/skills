@@ -432,6 +432,13 @@ additions of `request-duplicate` and `test-duplicate`, and every line in this se
 6. Work: follow *Work requests* below. Only work creates an issue.
 7. Not clear: ask the owner one short question with `autopilot request-answer <id> "<question>"`, for example
    "Do you want an answer, or should I fix it?". Do nothing else. The owner's reply comes back as a new line.
+   **A Telegram request (MUST FOLLOW).** A line that says `It came from the project's Telegram chat` holds a text
+   message of an allowed sender in the project's Telegram chat. Decide it as above: `request-answer` and the
+   `--say` of `request-issue` reach the owner in that chat, and work starts its run in a new line of the project's
+   Slack channel. Slack stays the main channel: `request-test` refuses a Telegram request, so answer with
+   `request-answer` that the test starts from the Slack channel. A Telegram message has no thread: `In reply to
+   (data): …` holds the text of the message it replies to, often your own question. `request-reopen` takes Slack
+   links only; a Telegram message that a restart forgot is asked for again in its chat by the service.
 8. Exit 1 names what is wrong. A request that is not open any more (a service restart forgets it, and a decided
    message closes it) cannot be decided. When the message still waits for a decision (an answer closed it by
    mistake, or a restart forgot it), `autopilot request-reopen <slack message link>` hands it to this session
