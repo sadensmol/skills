@@ -40,6 +40,12 @@ type IMessageStore interface {
 	Save(ctx context.Context, m domain.ChannelMessage) (bool, error)
 }
 
+// IKeepingStore is a message store that also keeps the message for a restart in the same write, so a retry of Meta
+// finds both records or neither. The handler uses it when Messages has it.
+type IKeepingStore interface {
+	SaveAndKeep(ctx context.Context, m domain.ChannelMessage) (bool, error)
+}
+
 type ITakenStore interface {
 	Keep(ctx context.Context, m domain.TakenMessage, now time.Time) (bool, error)
 }
@@ -188,6 +194,8 @@ func (h *Handler) receive(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Error().Err(err).Msgf("cannot take WhatsApp message %s of group %s: Meta sends it again", m.ID, m.GroupID)
 			w.WriteHeader(http.StatusInternalServerError)
+			// the retry finds the messages taken before this one stored, so it hands them over only now
+			h.dispatch(work)
 			return
 		}
 		if fresh {
@@ -195,11 +203,15 @@ func (h *Handler) receive(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(http.StatusOK)
-	for _, t := range work {
-		h.pending.Go(func() { h.hand(t) })
-	}
+	h.dispatch(work)
 	for _, j := range h.ownerJoins(c) {
 		h.pending.Go(func() { h.approve(j) })
+	}
+}
+
+func (h *Handler) dispatch(work []taken) {
+	for _, t := range work {
+		h.pending.Go(func() { h.hand(t) })
 	}
 }
 
@@ -294,6 +306,10 @@ func (h *Handler) take(ctx context.Context, m message) (taken, bool, error) {
 		t.msg.Files = []controllerslack.File{{Name: voiceName, Mimetype: m.Audio.MimeType, URL: m.Audio.ID}}
 	default:
 		t.unsupported = true
+	}
+	if keeping, ok := h.d.Messages.(IKeepingStore); ok && !t.unsupported {
+		fresh, err := keeping.SaveAndKeep(ctx, stored)
+		return t, fresh, err
 	}
 	fresh, err := h.d.Messages.Save(ctx, stored)
 	if err != nil || !fresh || t.unsupported {

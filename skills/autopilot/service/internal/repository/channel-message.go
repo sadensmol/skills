@@ -28,6 +28,31 @@ type storedFile struct {
 
 // Save stores the message once; it reports false when the message is stored already.
 func (r *ChannelMessage) Save(ctx context.Context, m domain.ChannelMessage) (bool, error) {
+	return saveMessage(ctx, r.db, m)
+}
+
+// SaveAndKeep stores the message and keeps it for a restart in one transaction, so a retry finds both rows or
+// neither; it reports false, and keeps nothing again, when the message is stored already.
+func (r *ChannelMessage) SaveAndKeep(ctx context.Context, m domain.ChannelMessage) (bool, error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("cannot take message %s in %s: %w", m.TS, m.ChannelID, err)
+	}
+	defer tx.Rollback() //nolint:errcheck // a no-op after the commit
+	fresh, err := saveMessage(ctx, tx, m)
+	if err != nil || !fresh {
+		return false, err
+	}
+	if _, err := keepTaken(ctx, tx, domain.TakenMessage{ChannelID: string(m.ChannelID), TS: m.TS}, m.TakenAt); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("cannot take message %s in %s: %w", m.TS, m.ChannelID, err)
+	}
+	return true, nil
+}
+
+func saveMessage(ctx context.Context, db execer, m domain.ChannelMessage) (bool, error) {
 	files := make([]storedFile, 0, len(m.Files))
 	for _, f := range m.Files {
 		files = append(files, storedFile{Name: f.Name, Mimetype: f.Mimetype, URL: f.URL})
@@ -36,7 +61,7 @@ func (r *ChannelMessage) Save(ctx context.Context, m domain.ChannelMessage) (boo
 	if err != nil {
 		return false, fmt.Errorf("cannot encode the files of message %s in %s: %w", m.TS, m.ChannelID, err)
 	}
-	result, err := r.db.ExecContext(ctx, `
+	result, err := db.ExecContext(ctx, `
 INSERT INTO channel_message (channel_id, ts, user_id, text, files, taken_at) VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT (channel_id, ts) DO NOTHING`, string(m.ChannelID), m.TS, m.UserID, m.Text, string(raw), formatTime(m.TakenAt))
 	if err != nil {
