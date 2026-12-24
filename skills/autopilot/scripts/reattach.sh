@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # reattach.sh — on the Mac, after agterm starts (`on app.launched`, hooks.conf): agterm never saves a session
 # attached from a box, so start the follower (follow.sh) of every workspace that has a box. The follower attaches
-# every live session of that box workspace again, companions under their parents, and keeps following new ones.
+# live terminal sessions of that box workspace again, companions under their parents, and keeps following new ones.
 #   Each workspace of ~/.agents/sadensmol-workspaces.json with .workspace/autopilot/remote-session.json (remote.sh
 #   writes it). The follower waits for the network itself.
 set -uo pipefail

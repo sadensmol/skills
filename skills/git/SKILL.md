@@ -1,6 +1,6 @@
 ---
 name: sadensmol-git
-description: "Local git safety net — take a restore point BEFORE any destructive change, and restore from it when something breaks. Default-on for code work: load it BEFORE the FIRST `git` command of the session, whatever that command is, including read-only ones like `git status` — once a destructive command (`reset --hard`, `rebase`, `push --force`) is recognised, the snapshot is too late. Load it equally before any BULK automated edit that rewrites many files (mass `sed -i`, codemod, formatter/linter --fix, code regeneration, mass rename, deleting or moving a directory), and when lost work must be recovered (stash list, reflog, dangling commits). Do NOT load it for a turn that never touches git and never bulk-edits files."
+description: "Git safety net: snapshot BEFORE destructive change, restore when it breaks. Load BEFORE the FIRST git command of the session (git status too), BEFORE any bulk edit (sed -i, codemod, --fix, regeneration, mass rename, moving or deleting a directory), and to recover lost work (stash, reflog, dangling commits). Not for a turn without git or bulk edits."
 ---
 
 # Git Safety Net

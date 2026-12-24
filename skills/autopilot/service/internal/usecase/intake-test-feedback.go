@@ -11,6 +11,7 @@ import (
 
 	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/slackpost"
 )
 
 const recoveryItemTimeout = 30 * time.Second
@@ -29,19 +30,59 @@ func bugSourceNumber(description, source string) int {
 func (i *Intake) closeTestBugCards(ctx context.Context, req domain.IntakeRequest) error {
 	cards, err := i.d.Requests.TestBugCards(ctx, req.ChannelID, req.RequestTS, req.Issue.Key)
 	if err != nil { return fmt.Errorf("cannot find cards of started fix: %w", err) }
-	state := fmt.Sprintf("Fix started: the run of %s works in this thread.", req.Issue.Key)
-	if req.FixRequested == domain.FixAutomatic { state = fmt.Sprintf("Auto fix: the run of %s works in this thread.", req.Issue.Key) }
+	state := fmt.Sprintf("Fix accepted: %s covers every recorded report in this test thread.", req.Issue.Key)
+	if req.FixRequested == domain.FixAutomatic { state = fmt.Sprintf("Auto fix accepted: %s covers every recorded report in this test thread.", req.Issue.Key) }
+	var firstErr error
 	for _, card := range cards {
-		if err := i.d.Slack.CloseBugCard(ctx, req.ChannelID, card.ReplyCardTS, card.ReplyCardText, state); err != nil {
-			return fmt.Errorf("cannot close card of started fix: %w", err)
+		if card.ReplyCardText == "" { continue }
+		if err := i.d.Slack.CloseCard(ctx, slackpost.CardLocation{ChannelID: req.ChannelID, ThreadTS: req.RequestTS, TS: card.ReplyCardTS}, state); err != nil {
+			if firstErr == nil { firstErr = fmt.Errorf("cannot close card of started fix: %w", err) }
+			continue
 		}
 		receipt, err := i.d.Requests.Find(ctx, card.ChannelID, card.RequestTS)
 		if err != nil { return fmt.Errorf("cannot read closed bug card receipt: %w", err) }
-		receipt.ReplyCardTS, receipt.ReplyCardText = "", ""
+		receipt.ReplyCardText = ""
 		if err := i.d.Requests.SetTestReplyDelivery(ctx, receipt, i.d.Now()); err != nil { return err }
 	}
+	if firstErr != nil { return firstErr }
+	if req.State != domain.IntakeDone { return nil }
 	req.FixRequested = domain.FixNone
 	return i.d.Requests.SetFixRequested(ctx, req, i.d.Now())
+}
+
+func (i *Intake) ReconcileTestFix(ctx context.Context, key domain.IssueKey, diagnose bool) (string, error) {
+	i.testMu.Lock()
+	defer i.testMu.Unlock()
+	req, err := i.d.Requests.TestByIssue(ctx, key)
+	if err != nil { return "", fmt.Errorf("cannot find the original test thread: %w", err) }
+	run, err := i.d.Runs.FindByKey(ctx, key)
+	if err != nil { return "", fmt.Errorf("cannot find the existing fix run: %w", err) }
+	product, served := i.d.ChannelProducts[req.ChannelID]
+	if !served || run.ChannelID != req.ChannelID || run.Product != product.SlackChannel {
+		return "", errors.New("the test and fix run do not belong to the same served project")
+	}
+	cards, err := i.d.Requests.TestBugCards(ctx, req.ChannelID, req.RequestTS, req.Issue.Key)
+	if err != nil { return "", fmt.Errorf("cannot find test report cards: %w", err) }
+	if diagnose {
+		var report strings.Builder
+		fmt.Fprintf(&report, "%s original test thread %s; %d stored report cards\n", key, req.RequestTS, len(cards))
+		for _, card := range cards {
+			summary, err := i.d.Slack.CardSummary(ctx, slackpost.CardLocation{ChannelID: req.ChannelID, ThreadTS: req.RequestTS, TS: card.ReplyCardTS})
+			if err != nil { return "", fmt.Errorf("cannot read test report card %s: %w", card.ReplyCardTS, err) }
+			fmt.Fprintf(&report, "report card %s pending=%t: %s\n", card.ReplyCardTS, card.ReplyCardText != "", summary)
+		}
+		return report.String(), nil
+	}
+	if req.FixRequested == domain.FixNone && req.State != domain.IntakeDone {
+		return "", errors.New("the original test thread has no accepted Fix to reconcile")
+	}
+	if err := i.fix(ctx, controllerslack.Message{ChannelID: req.ChannelID, ThreadTS: req.RequestTS}, product, req); err != nil { return "", err }
+	current, err := i.d.Requests.Find(ctx, req.ChannelID, req.RequestTS)
+	if err != nil { return "", fmt.Errorf("cannot read reconciled test Fix: %w", err) }
+	if current.State != domain.IntakeDone || current.FixRequested != domain.FixNone {
+		return "", errors.New("test Fix still waits for report classification or card repair")
+	}
+	return fmt.Sprintf("reconciled %s original test thread %s: every report control closed with Slack readback; existing run and proofs unchanged", key, req.RequestTS), nil
 }
 
 func (i *Intake) acknowledgeTestReply(ctx context.Context, m controllerslack.Message, receipt domain.IntakeRequest) error {

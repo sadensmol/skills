@@ -428,6 +428,40 @@ func mergeWorkChanges(ctx context.Context, d WorkData) ([]string, error) {
 	if state.Index != receipt.State.Index {
 		return nil, errors.New("merge baseline index changed: only the parent may stage after both role checks")
 	}
+	tree, err := mergeGit(ctx, parents.Repo, "ls-tree", "-r", "-z", "--full-tree", parents.Head)
+	if err != nil {
+		return nil, fmt.Errorf("cannot bind preserved QA inputs to the original head: %w", err)
+	}
+	ownedFiles := receipt.QA.AllOwnedFiles()
+	var unpreserved []string
+	for _, entry := range strings.Split(tree, "\x00") {
+		meta, path, ok := strings.Cut(entry, "\t")
+		fields := strings.Fields(meta)
+		if !ok || len(fields) != 3 || fields[1] != "blob" {
+			continue
+		}
+		owned := slices.IndexFunc(ownedFiles, func(f string) bool { return SameFile(f, path) })
+		if owned < 0 {
+			continue
+		}
+		original, recorded := receipt.State.Files[path]
+		if !recorded {
+			original = receipt.State.Files[ownedFiles[owned]]
+		}
+		if original.Mode != "" {
+			continue
+		}
+		body, err := mergeGit(ctx, parents.Repo, "show", fmt.Sprintf("%s:%s", parents.Head, path))
+		if err != nil {
+			return nil, fmt.Errorf("cannot read original QA input %s: %w", path, err)
+		}
+		if state.Files[path] != (workFile{Mode: fields[0], Digest: fmt.Sprintf("%x", sha256.Sum256([]byte(body)))}) {
+			unpreserved = append(unpreserved, path)
+		}
+	}
+	if len(unpreserved) > 0 {
+		return nil, fmt.Errorf("merge baseline requires exact original QA inputs at %s; missing or changed: %s; an incoming deletion or folded test is not proof-preservation authority", parents.Head, strings.Join(unpreserved, ", "))
+	}
 	var changed []string
 	for _, f := range unionWorkFiles(receipt.State.Files, state.Files) {
 		if receipt.State.Files[f] != state.Files[f] {

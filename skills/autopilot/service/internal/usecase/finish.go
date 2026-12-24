@@ -2,20 +2,28 @@ package usecase
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/rs/zerolog/log"
 
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/git"
 	"github.com/sadensmol/autopilot/internal/linear"
 	"github.com/sadensmol/autopilot/internal/slackpost"
 )
 
 const (
-	doneCardState = "done"
-	planningPhase = "planning"
+	doneCardState     = "done"
+	planningPhase     = "planning"
+	implementingPhase = "implementing"
+	runPolicyFolder   = ".autopilot"
 )
 
 // IFinishRuns is the part of the run store that a finish uses.
@@ -34,11 +42,15 @@ type FinisherData struct {
 	Asks     IPRAsks
 	Sessions ISessionCloser
 	Guard    IRunGuard
+	Git      *git.Git
 	Now      func() time.Time
 }
 
 // Finisher ends a run whose work changes no code, such as a story split into child issues: it has no PR whose merge
 // would end it. The worktree stays.
+// finishSlackTimeout bounds the Slack writes of a finish after the caller's request has ended.
+const finishSlackTimeout = time.Minute
+
 type Finisher struct {
 	d FinisherData
 }
@@ -57,8 +69,9 @@ func (f *Finisher) Finish(ctx context.Context, key domain.IssueKey) error {
 	if !run.EndedAt.IsZero() {
 		return nil
 	}
-	if run.Phase != planningPhase {
-		return fmt.Errorf("run %s is in phase %s: only a run that changes no code finishes without a PR, in phase %s", key, run.Phase, planningPhase)
+	if run.Phase != planningPhase && run.Phase != implementingPhase && run.Phase != qaPhase {
+		return fmt.Errorf("run %s is in phase %s: only a run that changes no code finishes without a PR, in phase %s, %s or %s",
+			key, run.Phase, planningPhase, implementingPhase, qaPhase)
 	}
 	repos, err := f.d.Runs.Repos(ctx, key)
 	if err != nil {
@@ -69,6 +82,11 @@ func (f *Finisher) Finish(ctx context.Context, key domain.IssueKey) error {
 			return fmt.Errorf("run %s has the PR %s: it ends when its PRs are merged or closed", key, r.PRURL)
 		}
 	}
+	if run.Phase != planningPhase {
+		if err := f.verifyNoCodeChange(ctx, run, repos); err != nil {
+			return err
+		}
+	}
 	// CloseAllForRun takes the run lock itself, so the lock below starts after it
 	if err := f.d.Asks.CloseAllForRun(ctx, key); err != nil {
 		return fmt.Errorf("cannot close the asks of run %s: %w", key, err)
@@ -77,6 +95,10 @@ func (f *Finisher) Finish(ctx context.Context, key domain.IssueKey) error {
 	if err != nil || !ended {
 		return err
 	}
+	// the caller usually runs in the run session, so closing it ends the caller's request; the Slack writes below
+	// must outlive it
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finishSlackTimeout)
+	defer cancel()
 	closeRunSessions(ctx, f.d.Sessions, run)
 	clearWorking(ctx, f.d.Slack, run)
 	if err := f.d.Slack.React(ctx, run.ChannelID, run.RequestTS, slackpost.ReactionDone); err != nil {
@@ -89,6 +111,51 @@ func (f *Finisher) Finish(ctx context.Context, key domain.IssueKey) error {
 		}
 	}
 	log.Info().Ctx(ctx).Msgf("finished run %s without a PR", key)
+	return nil
+}
+
+// verifyNoCodeChange refuses a run past planning unless every repo checkout of the run has no commit ahead of its
+// default branch and no uncommitted change outside the run's policy folder. A repo the run recorded must have a
+// checkout, and at least one checkout must be verified.
+func (f *Finisher) verifyNoCodeChange(ctx context.Context, run domain.Run, repos []domain.RunRepo) error {
+	project, err := runProject(f.d.Registry, run)
+	if err != nil {
+		return err
+	}
+	for _, r := range repos {
+		if _, ok := project.Repo(r.Repo); !ok {
+			return fmt.Errorf("run %s cannot finish: repo %s is not in the registry, so its changes cannot be verified", run.IssueKey, r.Repo)
+		}
+	}
+	if run.WorktreeBase == "" {
+		return fmt.Errorf("run %s cannot finish in phase %s: it has no worktree to verify that it changes no code", run.IssueKey, run.Phase)
+	}
+	verified := 0
+	for _, repo := range project.Repos {
+		checkout := filepath.Join(run.WorktreeBase, repo.Name)
+		recorded := slices.ContainsFunc(repos, func(r domain.RunRepo) bool { return r.Repo == repo.Name })
+		if _, err := os.Stat(checkout); errors.Is(err, fs.ErrNotExist) && !recorded {
+			continue
+		}
+		state, err := f.d.Git.BaseState(ctx, checkout, repo.DefaultBranch)
+		if err != nil {
+			return fmt.Errorf("run %s cannot finish: cannot verify the commits of repo %s: %w", run.IssueKey, repo.Name, err)
+		}
+		if state.Ahead {
+			return fmt.Errorf("run %s cannot finish: repo %s has commits ahead of origin/%s", run.IssueKey, repo.Name, repo.DefaultBranch)
+		}
+		changes, err := f.d.Git.ChangesOutside(ctx, checkout, runPolicyFolder)
+		if err != nil {
+			return fmt.Errorf("run %s cannot finish: cannot verify the uncommitted changes of repo %s: %w", run.IssueKey, repo.Name, err)
+		}
+		if changes != "" {
+			return fmt.Errorf("run %s cannot finish: repo %s has uncommitted changes outside %s: %s", run.IssueKey, repo.Name, runPolicyFolder, changes)
+		}
+		verified++
+	}
+	if verified == 0 {
+		return fmt.Errorf("run %s cannot finish in phase %s: it has no repo checkout to verify that it changes no code", run.IssueKey, run.Phase)
+	}
 	return nil
 }
 

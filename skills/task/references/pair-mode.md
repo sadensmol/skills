@@ -1,8 +1,10 @@
 # Pair mode — launch and mode mechanics
 
 The protocol both agents follow is `../pair.md` (each agent gets its path in its start
-brief). A liaison subagent reads only `../pair-liaison.md`; a thread reviewer reads only
-`../pair-thread.md`. This file is for the workspace skills' `new` and for mode changes.
+brief). The reviewer also reads `../pair-reviewer.md`, how it reviews (its brief names it). A
+liaison subagent reads only `../pair-liaison.md`; a thread reviewer reads `../pair-thread.md`
+and the *Rubric* and *Evidence* of `../pair-reviewer.md`. This file is for the workspace
+skills' `new` and for mode changes.
 
 `--pair` makes the workspace's `new-task.sh` open the task session as a split: the
 **writer** (driver, the only agent that edits) in the left pane, a read-only **reviewer**
@@ -12,7 +14,7 @@ Antigravity writer gets a Claude Code reviewer, unless `pair.py init --reviewer`
 `--provider claude` names another. Only Claude Code may run twice: a Claude Code writer with
 a Claude Code reviewer (`--provider claude`); each role keeps its own settings file and
 conversation. The reviewer runs on the model of the task stage, as the writer does, except a
-Claude Code reviewer: it runs `claude-opus-5-5`, effort `high`, in every stage (`../SKILL.md`
+Claude Code reviewer: it runs `claude-opus-5-5`, effort `high`, in every stage (`references/task-session.md`
 → *Stages*; the ids are in `MODELS` and `CLAUDE_REVIEWER_MODEL` in `scripts/pair.py`). Without `--pair` nothing changes. Apart from the decision loop it is
 the same task flow with two agents: the writer is seeded with `task plan` by the same
 rule as a solo session, every user gate is unchanged, and the plan gate opens only after
@@ -34,7 +36,7 @@ with a fast default (MUST FOLLOW):
   only after naming the strongest objection it checked. A hard opinion question is
   answered to the user at once (labelled `reviewer check pending`); after the loop the
   user gets only `Reviewer agreed.` or the changed answer. A disagreement after two
-  exchanges goes to the user only when it is critical (`SKILL.md` → *Autonomy*);
+  exchanges goes to the user only when it is critical (`references/task-session.md` → *Autonomy*);
   otherwise the writer decides from the evidence and logs both positions.
 - **Code review → always the reviewer.** It reviews each change as it lands (a wrong one
   gets `STOP:`), reviews `PLAN.md`, does the final check, and is in every code-review
@@ -50,7 +52,7 @@ work (`pair.md` → *Idle*).
 ## Mechanics — `scripts/pair.py`
 
 - `--provider openai|google|claude|google-opencode` (`init`, `launch`, `opencode-args`): the
-  provider of the task's OpenCode role, stored as `opencode_provider` (`../SKILL.md` →
+  provider of the task's OpenCode role, stored as `opencode_provider` (`references/task-session.md` →
   *Stages*). `google` runs that role in Antigravity instead: `init --writer claude
   --provider google` makes the reviewer an `agy` agent. `claude` makes the reviewer Claude
   Code for every writer kind and sets no OpenCode provider; it fails with one line together
@@ -74,9 +76,18 @@ work (`pair.md` → *Idle*).
   checked folder and renames it into place, and excludes the file from git. It prints
   nothing. A pair without an OpenCode role (Claude Code with Antigravity) gets no
   OpenCode config and no OpenCode sign-in check.
-- `end`: the end of a pair. It removes the overlay that pair mode wrote (never another
-  file, never through a link) and the `.opencode` folder when nothing else is in it.
-  `cleanup-task.sh` runs it before it removes the base.
+- `end`: the end of a pair. It appends the pair's scorecard (below) as one JSON line to
+  `pair-scorecards.jsonl` in the workspace's `.workspace/` folder (the first one above the
+  base; none → no archive), for the weekly retro. Then it removes the overlay that pair
+  mode wrote (never another file, never through a link) and the `.opencode` folder when
+  nothing else is in it. `cleanup-task.sh` runs it before it removes the base.
+- `reviewed --stdin`: the reviewer logs one review batch in `.pair/review-ledger.md`
+  (`files:` and `checked:` required, one `- P<n> …` line per finding; `pair-reviewer.md` →
+  *Review ledger*). It sends nothing.
+- `scorecard`: how the reviewer performed, as JSON: the messages per role and kind, `stops`,
+  `counters`, `reviewer_merges_taken`, the thread decisions, `premortem`, the ledger entries
+  and findings per priority, `landed_files`, `unreviewed` (landed files no ledger entry
+  names) and `reviewer_restarts`. The writer's final check and the retro read it.
 - `brief`: the start text for a role.
 - `launch`: with an OpenCode reviewer it rewrites the config, waits until the server
   lists the `review` agent there (the server watches the location's config and reloads
@@ -103,7 +114,7 @@ work (`pair.md` → *Idle*).
   keeps the bound session. `send` to a dead or unbound OpenCode reviewer runs the
   same restart itself; a failed restart exits 1 with `REVIEWER DOWN`, marks the pane
   blocked and sends an agterm notification.
-- `stage plan|impl`: the stage change (`../SKILL.md` → *Stages*). It respawns the writer
+- `stage plan|impl`: the stage change (`references/task-session.md` → *Stages*). It respawns the writer
   with the command the workspace launcher prints (`new-task.sh <branch> --print-command`),
   then runs `launch --reopen`. Before the launcher switches a recorded OpenCode session,
   `stage` and `fresh` interrupt its running turn (`fresh` of a single session also the
@@ -146,7 +157,7 @@ work (`pair.md` → *Idle*).
   read, and passes the first prompt of the purpose to the launcher as `TASK_CONTINUE`.
 - `plan-open`: exit 1 on IMPL. `plan`, `review` and the gate scripts call it.
 - `user-decided --stdin`: appends a user decision made on IMPL to
-  `.task-user-decisions.md`. It works in both modes (`../SKILL.md` → *User decisions log*).
+  `.task-user-decisions.md`. It works in both modes (`references/task-session.md` → *User decisions log*).
 - `send` / `wait` / `status` / `log`: the message bus. Every message (main channel and
   threads) is one JSON line of `.pair/bus.jsonl`; `.pair/bus-state.json` holds the read
   cursor of each box (`<ch>:<role>`), the held FYIs and the `pending` writer request. A
@@ -154,7 +165,7 @@ work (`pair.md` → *Idle*).
   batch and the agent starts it again; it wakes on each append (kqueue), with no polling. An OpenCode agent
   gets each delivery as ONE prompt. `send` holds an `FYI:` or `LANDED:` and releases the
   held ones as ONE message with the next other message to that role, a forwarded user
-  message, `idle`, `flush`, or at `PAIR_FYI_BATCH` (default 5) items: every delivery
+  message, `idle`, `flush`, the `Stop` of the holder's turn (`guard`), or at `PAIR_FYI_BATCH` (default 5) items: every delivery
   costs the peer a turn. Any `thread send` also releases the FYIs held for the writer.
   `thread close` exits 8 while the thread has an unread reviewer reply. `log` prints the
   journal (`--ch`, `--last`). An old task's per-file inboxes move into the journal once,
@@ -168,8 +179,11 @@ work (`pair.md` → *Idle*).
   `session.execution.failed`,
   or a stream refused for `PAIR_DOWN_GRACE_SECONDS` (default 15), becomes `ERROR:` /
   `DOWN:` or exit 10 (`pair.md` → *Reviewer health*).
-- `guard` (PostToolUse) also holds `LANDED: <file>` for the reviewer after each edit of
-  a Claude or Antigravity writer or its subagents, inside the base and outside `.pair/` and `.scratch/`.
+- `guard` (PostToolUse) also holds `LANDED: <files>` for the reviewer after each tool call of
+  a Claude or Antigravity writer or its subagents that changed a worktree file, by any tool: it
+  compares `git status` of each repo of the base with `.pair/landed-snapshot.json` (the first
+  scan is the baseline), and adds the file of an Edit outside every repo. `.pair/`, `.scratch/`
+  and `.task-*` never land. `guard` (Stop) releases what the agent held for its peer.
 - `edit-guard`: the `PreToolUse` hook of a Claude or Antigravity writer (`Edit|Write|MultiEdit|
   NotebookEdit`, and the `agy` file writes; subagents included). It denies an edit to a file an `open` thread
   covers; an agreed or closed thread, `.pair/` and paths outside the base pass. It
@@ -254,6 +268,15 @@ stashes and rebases every repo. All of them behave like this:
 `switch --single` on a worktree started in pair mode opens a separate single-agent
 session and keeps the paired one open; the pair plugin never forwards its prompts or moves its pane. The workspace skill gives it a distinct name and
 includes it in cleanup.
+
+## One budget per role
+
+Each role has its own task budget (`references/task-session.md` → *Task budget*): the writer on its harness
+and model, the reviewer on its own. Its subagents and pair threads spend from it. A role over
+its budget stops alone: every tool of that role is refused until the user types `task budget
+raise <n>%` in that role's pane, and `pair.py` sends it no message or thread prompt (exit 11).
+Its peer gets one `BUDGET:` message (`../pair.md`) and goes on.
+`task switch --pair` turns the single budget into the writer's; `--single` uses the writer's.
 
 ## `pair`
 

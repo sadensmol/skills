@@ -506,15 +506,15 @@ fi
 # stop any stale follower before updating remote-session.json and attaching live sessions
 bash "$here/follow.sh" --stop "$W"
 record_main "$main_id"
-# attach already-live box sessions (top-level runs first, then companions) immediately in this window
+# attach already-live terminal sessions (top-level runs first, then companions) immediately in this window
 attach_live_sessions() {
-  local box mac live shown wid rid parent lid attach_out attach_rc err attached=0
+   local box mac live shown wid rid parent lid attach_out attach_rc err clients parent_lid attached=0 missing=""
   local err_file="$data/attach.err"
   local ws_args=()
   box="$(B "$bctl tree --json" 2>/dev/null || true)"
-  [ -n "$box" ] || return 0
+   [ -n "$box" ] || die "cannot read the box sessions for attachment"
   mac="$(L tree --json --window "$AGTERM_WINDOW_ID" 2>/dev/null || true)"
-  [ -n "$mac" ] || return 0
+   [ -n "$mac" ] || die "cannot read the Mac window for attachment"
   wid="$(jq -r --arg n "$ws" '[.result.tree.workspaces[]? | select(.name == $n) | .id] | first // empty' <<<"$mac")"
   shown="$(jq -r --arg h "$alias" '.. | objects | select(.remoteSessionID? != null and (.remoteHost // $h) == $h)
     | "\(.id) \(.remoteSessionID)"' <<<"$mac")"
@@ -522,16 +522,32 @@ attach_live_sessions() {
     shown="${shown:+$shown$'\n'}$local_id $main_id"
   fi
   live="$(jq -r --arg ws "$ws" '[.result.tree.workspaces[]? | select(.name == $ws) | .sessions[]?
-    | select((.ended // false) | not)] | sort_by(.parent != null) | .[] | "\(.id) \(.parent // "-")"' <<<"$box")"
-  while read -r rid parent; do
-    [ -n "$rid" ] || continue
-    [ "$rid" = "$main_id" ] && continue
-    awk -v r="$rid" '$2 == r {f=1; exit} END {exit !f}' <<<"$shown" && continue
+    | select(.content != "page") | select((.ended // false) | not)] | sort_by(.parent != null) | .[] | "\(.id) \(.parent // "-")"' <<<"$box")"
+   while read -r rid parent; do
+     [ -n "$rid" ] || continue
+     [ "$rid" = "$main_id" ] && continue
+     if [ "$parent" != - ]; then
+       mac="$(L tree --json --window "$AGTERM_WINDOW_ID")" || die "cannot read restored companion rows"
+       shown="$(jq -r --arg h "$alias" '.. | objects | select(.remoteSessionID? != null and (.remoteHost // $h) == $h)
+         | "\(.id) \(.remoteSessionID)"' <<<"$mac")"
+     fi
+     awk -v r="$rid" '$2 == r {f=1; exit} END {exit !f}' <<<"$shown" && continue
     [ "$parent" != - ] && ! awk -v r="$parent" '$2 == r {f=1; exit} END {exit !f}' <<<"$shown" && continue
     ws_args=()
     [ "$parent" = - ] && [ -n "$wid" ] && ws_args=(--workspace "$wid")
-    attach_rc=0
-    attach_out="$(L zmx attach "$alias" "$rid" --window "$AGTERM_WINDOW_ID" ${ws_args[@]+"${ws_args[@]}"} --json 2>"$err_file")" || attach_rc=$?
+     attach_rc=0
+     attach_out="$(L zmx attach "$alias" "$rid" --window "$AGTERM_WINDOW_ID" ${ws_args[@]+"${ws_args[@]}"} --json 2>"$err_file")" || attach_rc=$?
+     err="$(jq -r '.error // empty' <<<"$attach_out" 2>/dev/null || true)"
+     if [ "$attach_rc" -ne 0 ] && [ "${#ws_args[@]}" -gt 0 ] \
+       && { [ "$err" = 'zmx.attach --workspace is not supported on this platform' ] \
+         || grep -qxF 'zmx.attach --workspace is not supported on this platform' "$err_file"; }; then
+       attach_rc=0
+       attach_out="$(L zmx attach "$alias" "$rid" --window "$AGTERM_WINDOW_ID" --json 2>"$err_file")" || attach_rc=$?
+       lid="$(jq -r '.result.id // empty' <<<"$attach_out" 2>/dev/null || true)"
+       if [ "$attach_rc" = 0 ] && [ -n "$lid" ]; then
+         L session move "$wid" --target "$lid" --window "$AGTERM_WINDOW_ID" > /dev/null 2>"$err_file" || attach_rc=$?
+       fi
+     fi
     lid="$(jq -r '.result.id // empty' <<<"$attach_out" 2>/dev/null || true)"
     if [ "$attach_rc" -ne 0 ] || [ -z "$lid" ] || [ "$lid" = null ]; then
       err="$(tr '\n' ' ' < "$err_file" | sed 's/ *$//')"
@@ -542,12 +558,43 @@ attach_live_sessions() {
     shown="${shown:+$shown$'\n'}$lid $rid"
     attached=1
     echo "   attached live box session $rid as agterm://session/$lid"
-  done <<<"$live"
-  [ "$attached" = 0 ] || L session select --target "$local_id" --window "$AGTERM_WINDOW_ID" >/dev/null 2>&1 || true
-}
+   done <<<"$live"
+   [ "$attached" = 0 ] || L session select --target "$local_id" --window "$AGTERM_WINDOW_ID" >/dev/null 2>&1 || true
+   mac="$(L tree --json --window "$AGTERM_WINDOW_ID")" || die "cannot verify the restored Mac rows"
+   shown="$(jq -r --arg h "$alias" --arg ws "$ws" \
+     '.result.tree.workspaces[]? | select(.name == $ws) | .sessions[]?
+      | select(.remoteSessionID? != null and (.remoteHost // $h) == $h)
+      | "\(.id) \(.remoteSessionID)"' <<<"$mac")"
+   while read -r rid parent; do
+     [ -n "$rid" ] || continue
+     if ! awk -v r="$rid" '$2 == r {f=1; exit} END {exit !f}' <<<"$shown"; then
+       missing="${missing:+$missing }$rid"
+     elif [ "$parent" != - ]; then
+       parent_lid="$(awk -v r="$parent" '$2 == r {print $1; exit}' <<<"$shown")"
+       jq -e --arg rid "$rid" --arg parent "$parent_lid" \
+         'any(.result.tree.workspaces[]?.sessions[]?; .remoteSessionID == $rid and .parent == $parent)' \
+         <<<"$mac" >/dev/null || die "restored companion $rid has the wrong parent on this Mac"
+     fi
+   done <<<"$live"
+   [ -z "$missing" ] || die "live box sessions remain unattached in workspace $ws: $missing"
+   for _ in $(seq 10); do
+     clients="$(B "$bctl zmx list --json")" || die "cannot verify the restored box clients"
+     missing=""
+     while read -r rid parent; do
+       [ -n "$rid" ] || continue
+       jq -e --arg rid "$rid" \
+         '.result.zmx.inventoryComplete == true and any(.result.zmx.entries[]?; .sessionID == $rid and .clients > 0)' \
+         <<<"$clients" >/dev/null || missing="${missing:+$missing }$rid"
+     done <<<"$live"
+     [ -n "$missing" ] || break
+     sleep 1
+   done
+   [ -z "$missing" ] || die "restored box sessions still have no connected client: $missing"
+   echo "   verified every live terminal session has a Mac row and connected client in workspace $ws"
+ }
 attach_live_sessions
-# follow.sh shows every session of the box workspace here, now and after each start of agterm (reattach.sh)
+# follow.sh shows terminal sessions of the box workspace here, now and after each start of agterm (reattach.sh)
 nohup bash "$here/follow.sh" "$W" >> "$W/.workspace/autopilot/follow.log" 2>&1 < /dev/null &
-echo "   every session of the box workspace is shown here as it starts (follow.sh, pid $!)"
+echo "   terminal sessions of the box workspace are shown here as they start (follow.sh, pid $!)"
 echo "== auto main runs in the box"
 echo "AUTO_MAIN=$local_id"

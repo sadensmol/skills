@@ -192,6 +192,8 @@ func (r *Run) Reopen(ctx context.Context, key domain.IssueKey, phase domain.Phas
 	var generations int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM fixture_generation WHERE issue_key = ?`, key).Scan(&generations); err != nil { return fmt.Errorf("cannot check fixture history before reopening: %w", err) }
 	if generations != 0 { return errors.New("cannot reopen a run with immutable fixture generations") }
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM proof_migration WHERE issue_key = ?`, key).Scan(&generations); err != nil { return fmt.Errorf("cannot check migration history before reopening: %w", err) }
+	if generations != 0 { return errors.New("cannot reopen a run with immutable proof migrations") }
 	res, err := tx.ExecContext(ctx, `
 UPDATE run SET ended_at = NULL, phase = ?, previous_phase = '', card_ts = '', session_id = '', worktree_base = '',
     agent_session = '', pause = '', pause_hit = 0, paused_pids = '[]', last_post_at = NULL,
@@ -270,6 +272,8 @@ func (r *Run) SetRedBase(ctx context.Context, key domain.IssueKey, red domain.Re
 	var generations int
 	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM fixture_generation WHERE issue_key = ? AND repo = ?`, key, red.Repo).Scan(&generations); err != nil { return fmt.Errorf("cannot check fixture proof mode: %w", err) }
 	if generations != 0 { return errors.New("fixture generations require their explicit acceptance command") }
+	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proof_migration WHERE issue_key = ? AND repo = ?`, key, red.Repo).Scan(&generations); err != nil { return fmt.Errorf("cannot check ordinary migration proof mode: %w", err) }
+	if generations != 0 { return errors.New("ordinary migrations preserve their original proof and require explicit acceptance") }
 	lists := make([]string, 4)
 	for i, list := range []any{red.TestIDs, red.QAFiles, red.CriteriaTests, red.ReProofs} {
 		encoded, err := encodeList(list)
@@ -481,6 +485,9 @@ FROM run_repo WHERE issue_key = ? ORDER BY repo`, key)
 	}
 	rows.Close()
 	for i := range repos {
+		migration, err := NewProofMigration(r.db).Latest(ctx, key, repos[i].Repo)
+		if err != nil { return nil, fmt.Errorf("cannot read active ordinary migration: %w", err) }
+		if migration.ID != "" { repos[i].Migration = &migration }
 		generation, err := NewFixture(r.db).Latest(ctx, key, repos[i].Repo)
 		if err != nil { return nil, err }
 		if generation.ID == "" { continue }

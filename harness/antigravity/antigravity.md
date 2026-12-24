@@ -19,14 +19,12 @@ not simulate it, say so and take the stated fallback.
 - Never load or inspect files under `~/.claude`, `~/.codex` or `~/.config/opencode` — those trees
   belong to other harnesses.
 
-`~/.gemini/GEMINI.md` is a symlink to `instructions/AGENTS.md` in the skills repository, the same
-file Claude Code reads as `~/.claude/CLAUDE.md` and OpenCode as `~/.config/opencode/AGENTS.md`,
-so the standing instructions are identical everywhere. Anything that holds only for Antigravity
-belongs in this file, never in that shared one.
-
 The router and this file reach you through a `PreInvocation` hook at the start of every user
 turn (`hook.py pre-invocation`, registered by `harness/antigravity/install.sh`). The same hook
 runs the commit secret scan and, in a pair pane (`PAIR_BASE`, `PAIR_ROLE`), the pair hooks.
+Before every tool it runs the task budget check: a `TASK BUDGET STOP` deny means show the user
+its choices and end the turn. Only `task budget raise <n>%`, typed in the task's own interactive
+`agy` session, raises the budget; a print-mode run, `agy acp` or a subagent never does.
 
 ## load-skill
 
@@ -36,9 +34,9 @@ here that is what invoking a skill means, and it is not optional when a skill na
 one. Skill ids are flat and namespace-prefixed (`sadensmol-programming-go`). The user can also
 type `/<skill-name>`; the short commands from `commands/` arrive as skills of the same name.
 
-Do not read a skill again when its full instructions are already present in the current
-context. Apply them to the new request. Reload only when they are absent, such as in a fresh
-subagent or after compaction.
+## load-deferred-tools
+
+No deferred-tool loader. Call MCP tools through `call_mcp_tool`, as *browser* shows.
 
 ## ask-user
 
@@ -53,6 +51,8 @@ Inside agterm (`AGTERM_ENABLED=1`), a question longer than 3 lines is an HTML qu
 not `ask_question` or `agtermctl ask` (MUST FOLLOW). Read `harness/README.md` → *ask-user inside
 agterm* first. Start the blocking open call with `run_command` and `WaitMsBeforeAsync` 500: it
 continues as a background task, and you are notified when the user answers.
+
+In an autopilot run worktree (a path part `.autopilot-runs`), the `autopilot-ask-guard` hook refuses `ask_question` and `agtermctl ask|pick`: decide yourself; only a critical business-logic question goes through `autopilot ask <KEY>`.
 
 ## track-todos
 
@@ -155,9 +155,7 @@ Read the file; do not paste it into the reply.
 Hooks (`SessionStart`, `PreInvocation`, `PreToolUse`, `PostToolUse`, `Stop`), which is how the
 router reaches you each turn and how a `git commit` is secret-scanned. `schedule` sets a one-shot
 timer or a cron job that wakes you with a prompt. Plan mode is a launch setting (`--mode plan`).
-`agy usage` shows the plan quota. `statusline.py` renders task mode, model, context %, effort,
-5-hour and weekly quota limits with reset times, and remote device stats on Linux or over SSH
-(`AGY_STATUSLINE_DEVICE=1|0` forces them on or off).
+`agy usage` shows the plan quota.
 The `run_command` sandbox blocks the agterm socket and outbound network such as `ssh`. Run
 `agtermctl`, `ssh` and the scripts that call them with `BypassSandbox: true` on the first try.
 

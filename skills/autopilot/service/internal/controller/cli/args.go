@@ -43,6 +43,10 @@ func required(flags map[string][]string, names ...string) error {
 }
 
 var specs = map[string]verbSpec{
+	socket.VerbProofMigrationState: proofMigrationSpec(socket.VerbProofMigrationState),
+	socket.VerbProofMigrationReserve: proofMigrationSpec(socket.VerbProofMigrationReserve),
+	socket.VerbProofMigrationAccept: proofMigrationSpec(socket.VerbProofMigrationAccept),
+	socket.VerbProofMigrationReview: proofMigrationSpec(socket.VerbProofMigrationReview),
 	socket.VerbFixtureReplace: {
 		usage: "autopilot fixture-replace <KEY> --repo <repo> --receipt <rejected receipt> --review <run-relative full review.md>",
 		valueFlags: []string{"repo", "receipt", "review"},
@@ -110,6 +114,19 @@ var specs = map[string]verbSpec{
 			code, err := strconv.Atoi(flags["exit-code"][0])
 			if err != nil || code != 0 || strings.TrimSpace(flags["reason"][0]) == "" { return socket.Request{}, errArgs }
 			return socket.Request{Verb: socket.VerbLocalReviewAdopt, Key: pos[0], Repo: flags["repo"][0], File: flags["binding"][0], Body: flags["result"][0], Text: flags["reason"][0], ExitCode: &code}, nil
+		},
+	},
+	socket.VerbLocalReviewApprove: {
+		usage:      "autopilot local-review-approve <KEY> --repo <repo> --sha <local HEAD> --message-ts <owner's Slack reply ts>",
+		valueFlags: []string{"repo", "sha", "message-ts"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 {
+				return socket.Request{}, errArgs
+			}
+			if err := required(flags, "repo", "sha", "message-ts"); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbLocalReviewApprove, Key: pos[0], Repo: flags["repo"][0], SHA: flags["sha"][0], ThreadTS: flags["message-ts"][0]}, nil
 		},
 	},
 	socket.VerbLocalReviewStatus: reviewSpec(socket.VerbLocalReviewStatus),
@@ -461,16 +478,62 @@ var specs = map[string]verbSpec{
 			return socket.Request{Verb: socket.VerbWhatsAppGroup, Key: strings.TrimPrefix(pos[0], "#")}, nil
 		},
 	},
+	socket.VerbIssueNew: {
+		usage:      `autopilot issue-new <project> "<title>" --file <md> [--related <KEY> ...] [--after <KEY> ...]`,
+		valueFlags: []string{"file", "related", "after"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if err := exactly(2)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			if strings.TrimSpace(pos[0]) == "" || strings.TrimSpace(pos[1]) == "" {
+				return socket.Request{}, fmt.Errorf("the project or the title is empty: %w", errArgs)
+			}
+			if err := required(flags, "file"); err != nil {
+				return socket.Request{}, err
+			}
+			body, err := readBody(flags["file"][0])
+			if err != nil {
+				return socket.Request{}, err
+			}
+			req := socket.Request{Verb: socket.VerbIssueNew, Project: pos[0], Text: pos[1], Body: string(body)}
+			for _, name := range []string{"related", "after"} {
+				for _, key := range flags[name] {
+					if strings.TrimSpace(key) == "" {
+						return socket.Request{}, fmt.Errorf("--%s needs an issue key: %w", name, errArgs)
+					}
+					if name == "related" {
+						req.Related = append(req.Related, strings.TrimSpace(key))
+					} else {
+						req.After = append(req.After, strings.TrimSpace(key))
+					}
+				}
+			}
+			return req, nil
+		},
+	},
 	socket.VerbProjectPriority: {
-		usage: "autopilot project-priority [<project> <highest|high|normal|low>]",
-		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+		usage: "autopilot project-priority [<project> <highest|high|normal|low> [--allow-downgrade --reason <nonsecret reason>]]",
+		valueFlags: []string{"reason"},
+		boolFlags: []string{"allow-downgrade"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
 			if len(pos) == 0 {
+				if len(flags) != 0 { return socket.Request{}, errArgs }
 				return socket.Request{Verb: socket.VerbProjectPriority}, nil
 			}
 			if err := exactly(2)(pos); err != nil {
 				return socket.Request{}, err
 			}
-			return socket.Request{Verb: socket.VerbProjectPriority, Key: pos[0], Text: pos[1]}, nil
+			req := socket.Request{Verb: socket.VerbProjectPriority, Key: pos[0], Text: pos[1]}
+			if len(flags["reason"]) > 0 {
+				if err := required(flags, "reason"); err != nil { return socket.Request{}, err }
+				req.Reason = strings.TrimSpace(flags["reason"][0])
+				if req.Reason == "" || len(req.Reason) > 240 || strings.ContainsAny(req.Reason, "\r\n") { return socket.Request{}, errArgs }
+			}
+			if len(flags["allow-downgrade"]) > 0 {
+				if len(flags["allow-downgrade"]) != 1 || req.Reason == "" { return socket.Request{}, errArgs }
+				req.AllowDowngrade = true
+			}
+			return req, nil
 		},
 	},
 	socket.VerbRestart: {

@@ -164,9 +164,9 @@ func (g *Gate) manualScope(ctx context.Context, d ManualPolicyData) (domain.Manu
 }
 
 func (g *Gate) RequirePolicyMetadata(ctx context.Context, d RunData, verdict domain.Verdict) error {
-	criteria, ownership, err := loadRunTests(d.RunBase)
-	if err != nil { return fmt.Errorf("cannot read the current gate policy: %w", err) }
 	r := &gateRun{d: d, sha: d.SHA}
+	criteria, ownership, err := r.runTests()
+	if err != nil { return fmt.Errorf("cannot read the current gate policy: %w", err) }
 	files, err := r.qaFiles(ctx)
 	if err != nil { return fmt.Errorf("cannot resolve the publication QA files: %w", err) }
 	dirs, err := testDirs(d.Checkout, "", d.Overrides, files)

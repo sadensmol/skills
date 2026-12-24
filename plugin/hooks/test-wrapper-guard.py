@@ -40,18 +40,22 @@ def finding(command: str, cwd: str) -> str | None:
     return None
 
 
+def pretooluse_reason(payload: dict) -> str | None:
+    """The refusal for a Claude Code PreToolUse payload, or None (pretool-guards.py calls it too)."""
+    if payload.get("tool_name") not in ("Bash", None):
+        return None
+    return finding(str((payload.get("tool_input") or {}).get("command", "")),
+                   str(payload.get("cwd") or os.getcwd()))
+
+
 def main() -> int:
     try:
         if "--pretooluse" in sys.argv:
-            payload = json.load(sys.stdin)
-            if payload.get("tool_name") not in ("Bash", None):
-                return 0
-            command = str((payload.get("tool_input") or {}).get("command", ""))
-            cwd = str(payload.get("cwd") or os.getcwd())
+            reason = pretooluse_reason(json.load(sys.stdin))
         else:
             command = sys.stdin.read()
             cwd = sys.argv[sys.argv.index("--cwd") + 1] if "--cwd" in sys.argv else os.getcwd()
-        reason = finding(command, cwd)
+            reason = finding(command, cwd)
     except Exception:  # never break normal work
         return 0
     if reason:

@@ -14,9 +14,11 @@ sadensmol for a colliding name, layered **on top of** sadensmol's base:
 | `linear` | `<workspace>-linear` + `sadensmol-linear` base if the workspace defines one, else `sadensmol-linear` | `sadensmol-linear` |
 | `router` | `<workspace>-router` | `sadensmol-router` |
 
-- **defaults session** (only as Section A defines it: no workspace router or hook detects its
-  own workspace for the session): `task` → `sadensmol-task` alone (it runs its default flow with
-  the registry (`.workspace/settings.json` and `.workspace/projects/<project>.json`); load no `<workspace>-task`), `linear` →
+- **defaults session**: no workspace router or hook detects its own workspace for the session,
+  so no workspace skill loads. The `sadensmol-` domain skills (loaded by intent, C–G) run their
+  defaults with the registry (`.workspace/settings.json` and `.workspace/projects/<project>.json`)
+  of the workspace folder. Here `task` → `sadensmol-task` alone (its default flow with that registry;
+  load no `<workspace>-task`), `linear` →
   `sadensmol-linear` alone (never another workspace's `<workspace>-linear`, or Jira), `router` →
   `sadensmol-router`.
   In a session that a workspace detected (its agterm workspace, router or hook, or a cwd under

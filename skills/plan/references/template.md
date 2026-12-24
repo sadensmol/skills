@@ -39,16 +39,16 @@ Status: draft · Stage: PLAN · Mode: single | pair · Updated: <YYYY-MM-DD>
 ### Q1 — <topic> (<YYYY-MM-DD>, PLAN)
 
 - question: <one concrete question the user can answer in one line>
-- recommendation: <answer> — <short reason>
-- assumed: <the answer this plan uses>
-- affects: <item ids that change if the answer differs>
+- recommendation: <the option you advise> — <the reason, with ids or `path:line`>
+- assumed: <the option this plan is written on — normally the recommendation>
+- affects: <the plan ids that change when the answer differs from `assumed`>
 
 <details>
 <summary>Q1 details</summary>
 
 - options: <alternatives and their effects>
 - checked: <sources read and any access blocker>
-- answer:
+- answer: <empty — the user's answer goes here>
 
 </details>
 
@@ -196,16 +196,16 @@ none yet
 
 #### U1 — <topic> (<YYYY-MM-DD>)
 
-- asked: <date, source>: “<the user's words, verbatim>”
-- decided: <what was decided from them>
+- asked: <YYYY-MM-DD> (<chat | annotation on <id> | ask-user, answer to Q<n>>): “<the user's words, verbatim>”
+- decided: <first person: "I decided to …"; "We decided to …" when the pair settled it>
 - done: <actual plan changes; or not done yet>
-- where: <affected items>
+- where: <the plan ids or file:symbol it affects, and the D/t entries with the detail>
 
 #### D1 — <topic> (<YYYY-MM-DD>, PLAN, <by>)
 
-- decided: <the model's choice, first person>
+- decided: <first person: "I decided to …">
 - done: <actual plan changes; or not done yet>
-- why: <reason with evidence>
+- why: <the reason, with ids or `path:line`>
 - rejected: <alternative, when one exists>
 - where: <affected items>
 
@@ -366,3 +366,30 @@ security, compatibility with old data, clients or mixed versions, or a missed re
   heading depth only (`SKILL.md` → *The logs*). Keep `none yet` for an empty log.
 - Ids are stable. Define each id once; reference it with `[ID]`. After each write, run
   `plan-links.py <plan> fix`, then `check`.
+
+## Common mistakes (check before every write)
+
+| Mistake | Fix |
+|---|---|
+| A long problem section | Keep the symptom, impact, expected result and strongest evidence; move supporting detail to the appendix |
+| An explanation full of function names, paths and jargon | Plain words; technical detail only in closed blocks and appendix tables |
+| A step body that explains the code change | A business-level heading and two sentences; the rest in the step's closed block |
+| Included / excluded lists next to the acceptance list | `## Done when` is the scope; a critical omission goes to `## Risks and gaps` |
+| An unrequested addition approved by plan approval | It is an `Add …?` open question with `assumed: not added` until the user says yes |
+| Every model decision listed in the solution | At most five key decisions; the rest only in the log |
+| "The bug is X" with no evidence | Mark the problem `PROVED`, `NOT REPRODUCED` or `NOT A PROBLEM`, with the evidence |
+| A new table, column, field or endpoint only described in words | Show it in `### Examples`: real rows or a real payload, before and after |
+| A plan step without a file or a check | Every `S<n>` names `where` and `check` |
+| Subtasks hidden in a closed block or only in step text | A visible `## Subtasks` table: id, title, what it delivers, steps, needs |
+| Story tickets without assignee or estimate | Take both from the workspace tracker skill's rules; unknown → ask |
+| A user question turned into a plan step | It is a Q&A history entry until the user asks for the change |
+| Planning stopped to ask the user | Finish the plan; the gap is an `## Open questions` entry with `assumed:` |
+| A question with no `assumed:` answer, or plan items that hide the assumption | Write the plan on one answer and tag each item `(assumes Q<n>)` |
+| A noncritical choice left as a question | Decide it, log a `D<n>` |
+| Full logs interrupt the reading path | Keep appendix log headings visible and put their `####` entries in closed detail blocks |
+| A log entry in `.task-qa.md`, `.task-decisions.md` or `.pair/decisions.md` missing from the plan | Copy every entry into the appendix on every write; change only heading depth |
+| A test table with files, commands and acceptance columns | `New coverage`: id, what it proves, type; locations and commands in the closed test details |
+| An existing test rewritten or removed without a word | Name it under `Regression risk` with what it protected |
+| A decision entry without `decided:` or `done:` | Add what was decided and what was done according to it (`not done yet: …` when nothing is) |
+| Renumbered items after a rework | Ids are stable; drop with strike-through |
+| A bare `(U14)` or a hand-written `(#u14-…)` anchor | Write `[U14]`, run `plan-links.py fix`, then `check` |

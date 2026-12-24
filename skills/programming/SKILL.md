@@ -1,6 +1,6 @@
 ---
 name: sadensmol-programming
-description: "Language-agnostic programming principles that every language skill builds on: naming, comments, code shape, domain types and value objects, layer and domain boundaries, error handling and logging, absence and nil handling, backward-compatible data. Test rules live in `sadensmol-tests`. Use when (1) writing, reviewing or refactoring code in any language, (2) any language skill loads (`sadensmol-programming-go`, `sadensmol-programming-typescript`, `sadensmol-programming-dart`, `sadensmol-programming-flutter`, `sadensmol-programming-swift`, `sadensmol-programming-python`) — load this one with it, (3) writing or reviewing tests — load `sadensmol-tests` with it, (4) deciding where logic, validation, conversion or error handling belongs, (5) naming a method, type or repository finder."
+description: "Base rules for every language skill: naming, repository finders, comments, code shape, domain types, value objects, layers, errors, logging, nil handling, backward-compatible data. Use when writing, reviewing or refactoring code in any language, with any sadensmol-programming-<lang> skill, or deciding where logic, validation or a conversion belongs."
 ---
 
 # Programming Principles
@@ -17,7 +17,6 @@ language skill > this skill.** Examples are in Go; the rule is the same in any l
    guidance only where project rules and existing patterns give no answer.
 3. Search before you write. Never add a function that already exists.
 4. Keep the layer boundaries clean (see *Layers*).
-5. **Rule of three** (below) decides every "keep it raw or extract it" question.
 
 ## Rule of Three (MUST FOLLOW)
 
@@ -44,11 +43,7 @@ interface follows its own rule (see *Code Shape*).
 - **Never repurpose a well-named method.** Add a new, correctly named one and share the
   body.
 
-Read `references/naming.md` when you name a repository finder or a state-dependent method.
-
 ## Comments
-
-**Full rules:** read `references/comments.md` before you write, keep or review a comment.
 
 Hand-written code only: never touch a comment in a generated file — fix the generator.
 
@@ -67,17 +62,11 @@ a competent reader would have without it.
 
 ## Code Shape
 
-**Full rules:** read `references/code-shape.md` before you wrap, extract, inline or add an interface.
-
 - **NEVER create one-line wrapper functions** that only forward, rename, re-order, or pad
   defaults onto another function. Call the underlying function directly.
-- **Do not extract 1–3 line helpers — inline them** (*Rule of three*: extract only at
-  **3+ consumers**). Type-to-type mapping is the exception: always a mapper (see *Layers*).
 - **Do not name a value that is used once.** A condition, expression or query fragment
   used in one place stays inline at that place; never park it in a local variable or
   helper a few lines above (*Rule of three*).
-- **Method signatures follow the *Rule of three*:** up to 3 parameters raw, 4+ in a
-  params struct.
 - **An interface must earn its place:** multiple implementations, or a unit test mocks it.
   Otherwise inject the concrete type.
 - **Composition over inheritance.** Prefer pure functions.
@@ -89,8 +78,6 @@ a competent reader would have without it.
 - **Do not expose an internal service for one method call** — add a delegating method.
 
 ## Types and Domain Modelling
-
-**Full rules:** read `references/domain-model.md` before you add a value object, domain predicate or domain type.
 
 - **Domain types for identifiers and values** (`UserID`, `Email`), not raw `string` /
   `uuid`. Call the type's accessor, never a raw cast.
@@ -105,12 +92,9 @@ a competent reader would have without it.
 - **Check an optional before you dereference it (MUST FOLLOW)** — the function that
   dereferences owns the guard.
 - **Validate at the boundary**; inner code trusts the types.
-- **A shared or generic type appears only at the 3rd concrete case** (*Rule of three*).
 - **Narrowest visibility first.**
 
 ## Layers
-
-**Full rules:** read `references/domain-model.md` before you decide where a conversion or repository call belongs.
 
 - Calls go one way: transport → usecase (optional) → service → repository. Never skip a
   layer, never call upward.
@@ -118,7 +102,6 @@ a competent reader would have without it.
   converts API → domain on read; services and repositories take only domain objects.
 - **Every type-to-type conversion goes through a named mapper** (`toDomain()`, `toAPI()`,
   `asModel()`), even a one-line one.
-- **Move code into a shared package only at its 3rd consumer** (*Rule of three*).
 - **Repository access respects domain boundaries (MUST FOLLOW):** another domain's data
   goes through that domain's service, never its repository.
 - **A service knows nothing about its caller (MUST FOLLOW):** it exposes plain actions on
@@ -127,8 +110,6 @@ a competent reader would have without it.
 - **Keep pure logic free of the host framework**; the app layer is a thin adapter.
 
 ## Errors
-
-**Full rules:** read `references/errors.md` before you handle, wrap, swallow or catch an error.
 
 - **Every error is returned XOR logged — never both, never neither (MUST FOLLOW).**
 - **Never log and return.** The boundary logs once.
@@ -148,8 +129,6 @@ a competent reader would have without it.
 - Never log a secret or an API key.
 
 ## Backward-Compatible Data
-
-**Full rules:** read `references/backward-compatible-data.md` before you change a persisted model or a released contract.
 
 Persisted models and released contracts change only in backward-compatible ways: a new
 field is optional and emitted only when not at its default, decoding is lenient, and an

@@ -336,3 +336,25 @@ func (r *Router) CloseBoardRow(ctx context.Context, row slackpost.BoardRow, stat
 	}
 	return unsupported("a board button", row.ChannelID)
 }
+
+// CardSummary reads a posted Slack card back; WhatsApp texts are not cards.
+func (r *Router) CardSummary(ctx context.Context, location slackpost.CardLocation) (string, error) {
+	switch domain.ChannelID(location.ChannelID).Kind() {
+	case domain.ChannelWhatsApp:
+		return "", unsupported("a card", location.ChannelID)
+	case domain.ChannelSlack:
+		return r.d.Slack.CardSummary(ctx, location)
+	}
+	return "", unsupported("a card", location.ChannelID)
+}
+
+// CloseCard replaces the buttons of a Slack card with a state line; WhatsApp texts have no buttons.
+func (r *Router) CloseCard(ctx context.Context, location slackpost.CardLocation, state string) error {
+	switch domain.ChannelID(location.ChannelID).Kind() {
+	case domain.ChannelWhatsApp:
+		return unsupported("a card", location.ChannelID)
+	case domain.ChannelSlack:
+		return r.d.Slack.CloseCard(ctx, location, state)
+	}
+	return unsupported("a card", location.ChannelID)
+}

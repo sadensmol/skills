@@ -28,6 +28,11 @@ func (s *Status) Resume(ctx context.Context, key domain.IssueKey) error {
 	if run.PreviousPhase == "" || run.PreviousPhase == blockedPhase {
 		return fmt.Errorf("run %s has no phase to go back to", key)
 	}
+	if run.PreviousPhase != "planning" && run.PreviousPhase != "todo" {
+		active, err := s.d.Runs.ListActive(ctx)
+		if err != nil { return fmt.Errorf("cannot check project completion before owner resume of %s: %w", key, err) }
+		if why := projectBarrier(active, s.d.Projects, run); why != "" { return fmt.Errorf("%w: %s", ErrLaneBusy, why) }
+	}
 	loops, err := s.d.Runs.Loops(ctx, key)
 	if err != nil {
 		return fmt.Errorf("cannot read the loops of run %s: %w", key, err)

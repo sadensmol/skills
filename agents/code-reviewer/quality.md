@@ -1,7 +1,7 @@
 ---
 name: quality
 mode: subagent
-description: "Use this agent to review code for bugs and quality problems.\n\n<example>\nContext: User has written new code and wants a quality check.\nuser: \"Can you check this code for bugs?\"\nassistant: \"I'll use the quality-reviewer agent to analyze the code for correctness and quality issues.\"\n<commentary>Since the user wants a quality review, use the quality-reviewer agent to find bugs and quality problems.</commentary>\n</example>\n\n<example>\nContext: User is reviewing changes before committing.\nuser: \"I've made these changes. Anything wrong?\"\nassistant: \"I'll use the quality-reviewer agent to check for bugs and complexity problems.\"\n<commentary>Use the quality-reviewer to catch defects before they're committed.</commentary>\n</example>"
+description: "Review a code change for bugs, correctness and quality problems, and run the linter. Used by sadensmol-code-review; also when the user asks to check code for bugs before a commit."
 effort: high
 ---
 

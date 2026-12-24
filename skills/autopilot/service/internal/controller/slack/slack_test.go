@@ -40,6 +40,21 @@ type recorder struct {
 
 	boardMerges []controllerslack.BoardMergeClick
 	boardStops  []controllerslack.BoardStopTestClick
+
+	reviews []controllerslack.ReviewClick
+}
+
+func (r *recorder) Decide(_ context.Context, c controllerslack.ReviewClick) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reviews = append(r.reviews, c)
+	return nil
+}
+
+func (r *recorder) reviewClicks() []controllerslack.ReviewClick {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]controllerslack.ReviewClick(nil), r.reviews...)
 }
 
 func (r *recorder) MergeClick(_ context.Context, c controllerslack.BoardMergeClick) error {
@@ -184,7 +199,7 @@ func (r *recorder) counts() (int, int, int) {
 
 func newHandler(rec *recorder) *controllerslack.Handler {
 	return controllerslack.NewHandler(context.Background(), controllerslack.HandlerData{
-		OwnerID: owner, ChannelIDs: []string{channel}, Intake: rec, Canceller: rec, Merger: rec, Tester: rec, Board: rec,
+		OwnerID: owner, ChannelIDs: []string{channel}, Intake: rec, Canceller: rec, Merger: rec, Tester: rec, Board: rec, Reviewer: rec,
 	})
 }
 
@@ -447,6 +462,32 @@ func TestBlockActions_ClickWithoutAUserIsIgnored(t *testing.T) {
 
 	run(t, newHandler(rec), clickOn(slackpost.MergeAction, "", channel, "ACME-1 https://github.com/o/r/pull/7"))
 
+	require.Empty(t, rec.mergeClicks())
+}
+
+func TestBlockActions_ReviewClicksCarryTheKeyReviewPersonAndMessage(t *testing.T) {
+	rec := &recorder{}
+
+	run(t, newHandler(rec),
+		clickOn(slackpost.LocalReviewApproveAction, "UMEMBER", channel, "ACME-7 5b0d-review"),
+		clickOn(slackpost.LocalReviewChangesAction, owner, channel, "ACME-7 5b0d-review"))
+
+	require.ElementsMatch(t, []controllerslack.ReviewClick{
+		{IssueKey: "ACME-7", ReviewID: "5b0d-review", UserID: "UMEMBER", ChannelID: channel, MessageTS: "5.5", Approve: true},
+		{IssueKey: "ACME-7", ReviewID: "5b0d-review", UserID: owner, ChannelID: channel, MessageTS: "5.5"},
+	}, rec.reviewClicks())
+}
+
+func TestBlockActions_ReviewClickWithoutAReviewIDOrOutsideTheServedChannelsIsIgnored(t *testing.T) {
+	rec := &recorder{}
+
+	run(t, newHandler(rec),
+		clickOn(slackpost.LocalReviewApproveAction, owner, channel, "ACME-7"),
+		clickOn(slackpost.LocalReviewApproveAction, owner, "C9", "ACME-7 5b0d-review"),
+		clickOn(slackpost.LocalReviewApproveAction, "", channel, "ACME-7 5b0d-review"),
+		clickOn(slackpost.LocalReviewChangesAction, owner, channel, "ACME-7 6c1e-review"))
+
+	require.Equal(t, []controllerslack.ReviewClick{{IssueKey: "ACME-7", ReviewID: "6c1e-review", UserID: owner, ChannelID: channel, MessageTS: "5.5"}}, rec.reviewClicks())
 	require.Empty(t, rec.mergeClicks())
 }
 

@@ -9,8 +9,9 @@
 #   1. registers the skill folders in config/skills.json: this repository's
 #      skills/, and every namespace folder linked in ~/.agents/skills/<ns>.
 #      `agy` skips symlinked skill folders, so a folder is listed by its real path
-#   2. turns commands/*.md into skills of the same name in <ns>-commands/, which
-#      `agy` offers as /<name>
+#   2. turns commands/*.md, of this repository and of each linked namespace's
+#      repository, into skills of the same name in <ns>-commands/, which `agy`
+#      offers as /<name>
 #   3. generates the subagents into config/agents/<name>.md from agents/, with the
 #      frontmatter `agy` reads (subagent, mainAgent, tools)
 #   4. links GEMINI.md -> instructions/AGENTS.md, the standing instructions
@@ -151,9 +152,17 @@ entries = [e for e in skills.get("entries", []) if e.get("path") not in ours]
 skills["entries"] = entries + [{"path": p} for p in wanted]
 
 commands = {}
-for f in sorted((repo / "commands").glob("*.md")):
+# this repository's commands, then each linked namespace's own (<its repo>/commands, beside the
+# skills/ folder the link resolves to): /<namespace> and its aliases. A name already taken keeps
+# its first source.
+command_files = sorted((repo / "commands").glob("*.md"))
+for d in wanted[1:-1]:
+    command_files += sorted((Path(d).parent / "commands").glob("*.md"))
+for f in command_files:
     meta, body = frontmatter(f.read_text())
     name = f.stem
+    if name in commands:
+        continue
     body = body.replace(
         "$ARGUMENTS",
         f"(the argument string: everything the user typed after `/{name}`; it is empty when nothing follows)")
@@ -184,7 +193,7 @@ cmd = lambda mode: {"type": "command", "command": f"python3 -I {shlex.quote(str(
 hooks[ns] = {
     "SessionStart": [cmd("session-start")],
     "PreInvocation": [cmd("pre-invocation")],
-    "PreToolUse": [{"matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content", "hooks": [cmd("pre-tool")]}],
+    "PreToolUse": [{"matcher": "*", "hooks": [cmd("pre-tool")]}],
     "PostToolUse": [{"matcher": "*", "hooks": [cmd("post-tool")]}],
     "Stop": [cmd("stop")],
 }

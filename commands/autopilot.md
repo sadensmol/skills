@@ -1,5 +1,6 @@
 ---
 description: Autopilot — start or control the unattended agent factory, or run one issue
+disable-model-invocation: true
 ---
 
 Ensure the `sadensmol-autopilot` skill is loaded. If its full instructions are already present

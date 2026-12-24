@@ -1,6 +1,6 @@
 ---
 name: sadensmol-programming-patterns
-description: "Language-agnostic catalog of design, concurrency, resilience and architectural patterns, plus the anti-patterns and refactorings that undo them. Use ONLY for (1) designing NEW functionality — a new feature, service, subsystem, module, or public interface, or (2) a LARGE refactoring that restructures existing code: extracting a layer, breaking up a god object, changing how components fit together, untangling a module. NEVER use it while debugging, investigating a failure, writing or running tests, fixing a bug, making a small local edit, or reviewing code."
+description: "Catalog of design, concurrency, resilience and architecture patterns, anti-patterns and refactorings. Use ONLY to design NEW functionality (feature, service, subsystem, module, public interface) or for a LARGE refactoring (extract a layer, split a god object, untangle a module). NEVER for debugging, tests, bug fixes, small edits or code review."
 ---
 
 # Programming Patterns
@@ -14,7 +14,7 @@ justify picking none.
 Stop and do not apply pattern guidance when the task is:
 
 - Debugging, reproducing a failure, or root-causing anything → `superpowers:systematic-debugging`
-- Writing, fixing, or running tests → the language skill's testing section / `sadensmol-programming-go` → `references/integration-tests.md`
+- Writing, fixing, or running tests → `sadensmol-tests`
 - Fixing a bug or patching a defect — even a structural-looking one. Fix it in place.
 - A small local edit: a new field, a new branch, a new endpoint that copies the one next to it
 - Reviewing code → `sadensmol-code-review`
@@ -135,15 +135,8 @@ specific refactoring that fixes it, and to the ones that make it worse.
 
 ## Relationship to other skills
 
-- **Language-agnostic principles** — `sadensmol-programming` owns naming, comments,
-  code shape, domain types, layers, errors and test principles. This skill never
-  overrides it.
-- **Language idioms** — `sadensmol-programming-go`, `sadensmol-programming-typescript`,
-  `sadensmol-programming-dart`, `sadensmol-programming-flutter`, `sadensmol-programming-swift`, `sadensmol-programming-python`. They own
-  syntax, naming, error handling, project layout, and testing. This skill never
-  overrides them.
-- **System-level topology** — `sadensmol-programming-system-design` owns service
-  decomposition, deployment, scaling, and ADRs. This skill stops at the process
-  boundary.
-- **Design conversation** — `superpowers:brainstorming` owns getting to a design
-  and its approval. Use this skill to inform the options, not to skip the gate.
+This skill never overrides `sadensmol-programming` (principles) or a language skill
+(`sadensmol-programming-<lang>`: syntax, naming, errors, layout, tests). It stops at the
+process boundary: topology, deployment, scaling and ADRs belong to
+`sadensmol-programming-system-design`. `superpowers:brainstorming` owns the design
+conversation and its approval; this skill informs the options and never skips that gate.

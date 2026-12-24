@@ -471,6 +471,32 @@ func (s *StartRunTestSuite) TestStart_WritesIssueMdVerbatim() {
 	s.Len(entries, 1, "no temp file stays")
 }
 
+func (s *StartRunTestSuite) TestStart_WritesTheLinkedLinearProjectAndItsIssues() {
+	s.issueWithDescription("This issue has been converted to a project [Admin](<https://linear.app/acme/project/admin-tokens-7dcf800c7037>)")
+	s.linear.On("LinkedProject", func(vars map[string]any) LinearReply {
+		s.Equal("7dcf800c7037", vars["slug"])
+		return LinearReply{Data: map[string]any{"projects": map[string]any{"nodes": []any{map[string]any{
+			"name": "Admin", "url": "https://linear.app/acme/project/admin-tokens-7dcf800c7037",
+			"description": "Short summary", "content": "Admins grant 100 free tokens.",
+			"issues": map[string]any{"nodes": []any{map[string]any{
+				"identifier": "ACM-8", "title": "Grant tokens", "url": "https://linear.example/ACM-8",
+				"description": "Admin grants tokens.", "state": map[string]any{"name": "Todo", "type": "unstarted"},
+			}}},
+		}}}}}
+	})
+
+	s.Require().NoError(s.start())
+
+	data, err := os.ReadFile(filepath.Join(s.base(), "run", "issue.md"))
+	s.Require().NoError(err)
+	text := string(data)
+	s.Contains(text, "## Linked project: Admin\n")
+	s.Contains(text, "Short summary")
+	s.Contains(text, "Admins grant 100 free tokens.")
+	s.Contains(text, "### ACM-8: Grant tokens (Todo)\n")
+	s.Contains(text, "Admin grants tokens.")
+}
+
 func (s *StartRunTestSuite) issueWithDescription(description string) {
 	s.linear.On("IssueByKey", func(map[string]any) LinearReply {
 		return LinearReply{Data: map[string]any{"issue": map[string]any{
@@ -927,6 +953,41 @@ func (s *StartRunTestSuite) TestRevive_DeadSession_StartsANewSessionAndKeepsTheW
 	s.Equal(domain.Phase("todo"), s.stored().Phase)
 	s.FileExists(kept)
 	s.Empty(s.slack.Posts())
+}
+
+func (s *StartRunTestSuite) TestProjectCompletionBarrierDefersRestartWithoutChangingTheRun() {
+	// restart recovery must not launch lower execution while a higher project waits at PR.
+	s.Require().NoError(s.start())
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, s.run.IssueKey, "implementing", s.Clock.Now()))
+	_, err := s.runs.Create(s.Ctx, domain.Run{
+		IssueKey: "ACM-8", Product: "gadgets", ChannelID: "C2", RequestTS: "higher", Phase: "pr",
+	}, s.Clock.Now())
+	s.Require().NoError(err)
+	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) {
+		registry := d.Registry
+		registry.Projects = append(registry.Projects, config.Project{SlackChannel: "gadgets", Priority: domain.ProjectHighest})
+		d.Projects = config.NewProjectStore(registry)
+	})
+	before := s.stored()
+	s.writeTranscript(before.AgentSession)
+	s.writeFake("tree.json", treeControlOnly)
+	calls := len(s.callsOf("session", "new"))
+	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+	s.starter.Wait()
+	revived, err := s.revive()
+	s.Require().NoError(err)
+	s.False(revived)
+	s.ErrorIs(s.starter.Start(s.Ctx, before, s.product), usecase.ErrLaneBusy)
+	s.Equal(calls, len(s.callsOf("session", "new")))
+	s.Equal(before, s.stored())
+	s.Empty(s.callsOf("session", "close"))
+	s.Require().NoError(s.runs.End(s.Ctx, "ACM-8", s.Clock.Now()))
+	s.writeFake("tree.json", treeRevived)
+	revived, err = s.revive()
+	s.Require().NoError(err)
+	s.True(revived)
+	s.Equal(calls+1, len(s.callsOf("session", "new")))
+	s.Equal(before.AgentSession, s.stored().AgentSession)
 }
 
 // writeTranscript writes the Claude Code transcript of a session the way Claude Code stores it: under the folder of
@@ -1421,6 +1482,46 @@ func (s *StartRunTestSuite) TestReviveStuck_LiveSessionAtItsPrompt_GetsTheContin
 	s.Empty(s.slack.Posts())
 }
 
+func (s *StartRunTestSuite) reviveWithDependency(blockers []linear.IssueRef, waits []domain.Wait) []string {
+	s.writeFake("text.txt", readyScreen)
+	s.Require().NoError(s.start())
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, "ACM-7", "planning", s.Clock.Now()))
+	starter := s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.Blockers = func(_ context.Context, keys []string) (map[string][]linear.IssueRef, error) {
+			s.Equal([]string{"ACM-7"}, keys)
+			return map[string][]linear.IssueRef{"ACM-7": blockers}, nil
+		}
+		d.Waits = fakeOpenWaits(waits)
+	})
+
+	starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+	starter.Wait()
+
+	return inboxLines(s.T(), s.base())
+}
+
+type fakeOpenWaits []domain.Wait
+
+func (w fakeOpenWaits) ListOpen(context.Context) ([]domain.Wait, error) { return w, nil }
+
+func (s *StartRunTestSuite) TestReviveStuck_LiveRunWithAnOpenLinearBlocker_GetsNoContinueLine() {
+	lines := s.reviveWithDependency([]linear.IssueRef{{Key: "ACM-9", StateType: "started"}}, nil)
+
+	s.Empty(lines, "a run in a dependency wait gets its line when the blocker is done, not at each restart")
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_LiveRunWithAnOpenIssueWait_GetsNoContinueLine() {
+	lines := s.reviveWithDependency(nil, []domain.Wait{{IssueKey: "ACM-7", After: []domain.IssueKey{"ACM-9"}}})
+
+	s.Empty(lines)
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_LiveRunWhoseBlockersAreDone_GetsTheContinueLine() {
+	lines := s.reviveWithDependency([]linear.IssueRef{{Key: "ACM-9", StateType: linear.StateCompleted}, {Key: "ACM-8", StateType: linear.StateCanceled}}, nil)
+
+	s.Equal([]string{restartLine}, lines)
+}
+
 type schedulingInbox struct {
 	keys []domain.IssueKey
 }
@@ -1435,7 +1536,7 @@ func (s *StartRunTestSuite) TestSchedulingRecoveryUsesProjectPriorityThenTracker
 	s.writeFake("text.txt", readyScreen)
 	s.writeFake("tree.json", `{"ok":true,"result":{"windows":[{"workspaces":[{"name":"acme","sessions":[{"id":"ctl-1","name":"auto main","realized":true},{"id":"sess-100","realized":true},{"id":"sess-99","realized":true},{"id":"sess-101","realized":true}]}]}]}}`)
 	for i, run := range []domain.Run{
-		{IssueKey: "ACM-100", Product: "widgets", ChannelID: "C1", Phase: "qa", IssueCreatedAt: StartTime.AddDate(0, -2, 0)},
+		{IssueKey: "ACM-100", Product: "widgets", ChannelID: "C1", Phase: "planning", IssueCreatedAt: StartTime.AddDate(0, -2, 0)},
 		{IssueKey: "ACM-99", Product: "widgets", ChannelID: "C1", Phase: "planning", IssueCreatedAt: StartTime.AddDate(0, -1, 0)},
 		{IssueKey: "ACM-101", Product: "gadgets", ChannelID: "C2", Phase: "review", IssueCreatedAt: StartTime},
 	} {

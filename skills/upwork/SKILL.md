@@ -1,6 +1,6 @@
 ---
 name: sadensmol-upwork
-description: "Use when working on a freelancer's Upwork account in the browser: finding out why invites, offers or views dropped, checking which jobs clients posted recently and what is in demand, rewriting the profile title, overview, skills or hours, adding portfolio items, creating Project Catalog projects or consultations, setting catalog prices, earning free Connects, or checking an Upwork rule (contact info, links, gallery images, paid features). Triggers: upwork, upwork profile, no invites, job proposals, connects, project catalog, consultation, portfolio item, freelancer profile, job market scan."
+description: "Freelancer Upwork account work in the browser: why invites, offers or views dropped, recent jobs and demand (job market scan), profile title, overview, skills, hours, portfolio items, Project Catalog projects, consultations, prices, free Connects, Upwork rules. Triggers: upwork, no invites, job proposals, connects, project catalog."
 ---
 
 # Upwork freelancer account

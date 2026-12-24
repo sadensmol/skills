@@ -97,6 +97,7 @@ func New(d Data) *Gate {
 
 // RunData is what one gate run needs.
 type RunData struct {
+	Migration *domain.ProofMigrationProposal
 	// Checkout is the run's worktree of the repo; its HEAD must be SHA and its tree clean.
 	Checkout string
 	SHA      string
@@ -127,6 +128,9 @@ type Result struct {
 // and then mutation run after the gate time box, each in its own time box; a test-count time box hit is
 // could-not-run.
 func (g *Gate) Run(ctx context.Context, d RunData) (Result, error) {
+	if d.Migration != nil {
+		if err := g.RequireMigrationHead(ctx, d); err != nil { return Result{}, err }
+	}
 	sha, err := refuseUnlessAt(ctx, d.Checkout, d.SHA)
 	if err != nil {
 		return Result{}, err
@@ -195,7 +199,7 @@ type gateRun struct {
 // qaFiles are QA's test files of the run that this repo holds at the head, with their real spelling. Without the
 // run's test lists it has none: the tests run in the default folder, and the criteria checks report the lists.
 func (r *gateRun) qaFiles(ctx context.Context) ([]string, error) {
-	criteria, qaFiles, err := loadRunTests(r.d.RunBase)
+	criteria, qaFiles, err := r.runTests()
 	if err != nil {
 		return nil, nil
 	}
@@ -248,6 +252,12 @@ func (r *gateRun) run(ctx context.Context) {
 	if err != nil {
 		r.abort(ctx, err)
 		return
+	}
+	if r.d.Migration != nil {
+		if err := det.Profile.Validate(ctx, headDirs); err != nil {
+			r.abort(ctx, fmt.Errorf("unfiltered migration gate typecheck failed: %w", err))
+			return
+		}
 	}
 	if _, set := r.d.Overrides["diff_coverage_min"]; r.d.ManualQA && !set {
 		det.Floors.DiffCoverageMin = ManualQADiffCoverageMin

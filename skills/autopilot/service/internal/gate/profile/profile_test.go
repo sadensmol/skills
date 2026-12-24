@@ -381,6 +381,39 @@ func TestCountTests_VitestRunsWithoutCoverage(t *testing.T) {
 	assert.Empty(t, run.Coverage)
 }
 
+// fails when the observer changes an unauthorized native count command or its failing result.
+func TestCountTests_ObserverDefaultPreservesNativeCommand(t *testing.T) {
+	for _, output := range []string{"ordinary output", "native output without authorization"} {
+		t.Run(output, func(t *testing.T) {
+			repo := repoWith(t, "package.json")
+			writeFile(t, filepath.Join(repo, "package.json"), `{"devDependencies":{"vitest":"5.1.2"}}`)
+			fakePath(t, map[string]string{
+				"npm": `printf '%s\n' "$@"`,
+				"npx": `printf '%s\n' "$@"; for arg in "$@"; do case "$arg" in --outputFile.junit=*) printf '<testsuites tests="1" failures="1"><testsuite><testcase name="deliberate"><failure type="AssertionError"/></testcase></testsuite></testsuites>' > "${arg#*=}";; esac; done; exit 1`,
+			})
+			d := dirs(t, repo)
+			if output == "native output without authorization" {
+				d.Out = filepath.Join(t.TempDir(), ".autopilot-runs", "RUN-1", "run", "gate", "widget", "head-again")
+			}
+			require.NoError(t, os.MkdirAll(d.Out, 0o700))
+			p, err := profile.Detect(repo, nil)
+			require.NoError(t, err)
+
+			run, err := p.CountTests(t.Context(), d)
+
+			require.NoError(t, err)
+			require.Equal(t, 1, run.ExitCode)
+			require.Empty(t, run.Coverage)
+			body, err := os.ReadFile(filepath.Join(d.Out, "test.log"))
+			require.NoError(t, err)
+			require.Equal(t, fmt.Sprintf("--no-install\nvitest\nrun\n--reporter=default\n--reporter=junit\n--outputFile.junit=%s\n", run.JUnit), string(body))
+			setup, err := os.ReadFile(filepath.Join(d.Out, "setup.log"))
+			require.NoError(t, err)
+			require.Equal(t, "install\n--no-package-lock\n--no-audit\n--no-fund\n", string(setup))
+		})
+	}
+}
+
 func TestPythonTestsUseParallelWorkersAndCountWithoutCoverage(t *testing.T) {
 	for _, count := range []bool{false, true} {
 		t.Run(fmt.Sprintf("count=%t", count), func(t *testing.T) {

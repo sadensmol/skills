@@ -1,6 +1,6 @@
 ---
 name: sadensmol-review
-description: "Use when the user reviews work in Plannotator: the PLAN.md plan gate, a code diff review or the pre-PR diff gate, `task review`, `task reviewd` (review decisions), `task reviewq` (review questions), `task reviews` (walk the plan steps), a review document (code-review findings, finish report, review summary) opened with `annotate`, \"open plannotator\", \"open annotate\", a plannotator launch, update or version check, a stale annotate after a .md edit, a Guided Review of changes since the last review, or a generated page that follows the plannotator theme."
+description: "Plannotator reviews: the PLAN.md plan gate, a code diff review or the pre-PR diff gate, task review, reviewc (whole codebase, not a diff), reviewd, reviewq, reviews, review documents opened with annotate, 'open plannotator', 'open annotate', plannotator launch, update or version check, stale annotate, Guided Review since the last review, plannotator theme for a page."
 ---
 
 # Review — plan gate, diff review, review documents, plannotator
@@ -24,6 +24,7 @@ stage, the decision logs, the Q&A log and `pair.py` belong to it.
 | launch plannotator (`review`, `annotate`, a gate), including service-owned Slack delivery | `references/plannotator.md` — before every launch; select the correct delivery section |
 | open `PLAN.md` for approval (the plan gate), with the plan baseline and its delta | `references/plan-gate.md` |
 | show a code diff or a docs change (`task review`, the pre-PR diff gate), the delta since the last review, its Guided Review | `references/diff.md` |
+| open the whole codebase for line comments, then rework (`task reviewc`) | `references/reviewc.md` |
 | review the logged decisions (`task reviewd`) | `references/decisions.md` |
 | review the questions and answers (`task reviewq`) | `references/questions.md` |
 | walk the plan steps with the user (`task reviews`) | `references/plan-steps.md` |
@@ -57,6 +58,7 @@ stage, the decision logs, the Q&A log and `pair.py` belong to it.
 | `scripts/guide-open.sh` | opener wrapper: loads the guide, promotes the baseline |
 | `scripts/plannotator-theme.sh` | prints the plannotator theme mode for a generated page |
 | `scripts/plannotator-palette.css` | the plannotator palettes to inline in a generated page |
+| `scripts/reviewc-patch.py` | build the whole-codebase patch that `reviewc` opens: every file unchanged, no added or removed line |
 | `scripts/qa-export.py` | `normalize` a transcript and `render` the `reviewq` page |
 
 The scripts call `sadensmol-task`'s `pair.py` and `child-session.sh`, so both skills are

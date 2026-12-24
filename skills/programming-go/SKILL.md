@@ -1,14 +1,13 @@
 ---
 name: sadensmol-programming-go
-description: "Expert Go programming guidance acting as a senior Go developer and architect. Use when: (1) Writing or reviewing Go code, (2) Setting up Go projects, (3) Implementing Go patterns and idioms, (4) Writing unit tests, or integration tests under `tests/` (testify/suite, gRPC bufconn mocks, WireMock, fixtures, test repositories), (5) Refactoring Go code, (6) Debugging Go applications, (7) Making architectural decisions for Go services. Provides guidance on project structure, error handling, concurrency, domain-driven design, and enforces specific coding standards including method signatures, comment formatting, mapper patterns, and tooling usage."
+description: "Go guidance as a senior Go developer and architect. Use when writing, reviewing, refactoring or debugging Go; setting up Go projects; idioms, error handling, concurrency, domain-driven design; method signatures, comments, mappers, tooling; unit tests, or integration tests under `tests/` (testify/suite, gRPC bufconn mocks, WireMock, fixtures, test repositories)."
 ---
 
 # Go Programming
 
-**REQUIRED:** load `sadensmol-programming` with this skill. It holds the
-language-agnostic rules — naming, comments, code shape, domain types, layers and
-mappers, error handling, logging levels, test principles. This skill holds only the
-Go mechanics and wins where the two conflict.
+**REQUIRED:** load `sadensmol-programming` with this skill, and `sadensmol-tests` for test
+work. They hold the language-agnostic rules; this skill holds only the Go mechanics and
+wins where they conflict.
 
 ## Before Changing Code
 
@@ -17,13 +16,6 @@ Go mechanics and wins where the two conflict.
 3. Follow the naming conventions below (files, packages, import aliases).
 
 ## Project Standards
-
-### Method Signatures
-
-**Full rules (this and the sections down to *Naming Conventions*):** read `references/code-style.md` before you write a signature, struct literal, string, collection operation, log line or name.
-
-More than 3 parameters (context doesn't count) → a `Data` struct, placed
-immediately above the method, not at the top of the file.
 
 ### Struct Initialization
 
@@ -75,9 +67,7 @@ exception. Always `.Ctx(ctx)` for trace-ID injection. Levels, and never log and 
 
 ### API Responses
 
-**Full rules:** read `references/best-practices.md` before you shape an API response.
-
-HTTP success is always `200` (never 201/204); times are UTC RFC3339; money is a string
+HTTP success is always `200` (never 201/202/204); times are UTC RFC3339; money is a string
 in the main currency unit (`"10.50"`, not cents).
 
 ### Naming Conventions
@@ -94,57 +84,43 @@ in the main currency unit (`"10.50"`, not cents).
 
 ### Error Handling
 
-**Full rules (with *Nil Safety*):** read `references/errors.md` before you return, wrap or discard an error, write a deferred commit/rollback, or nil-check a pointer.
-
 The rules are in `sadensmol-programming` → *Errors*. Go mechanics:
 
 - Use `domain.Error` with status-specific constructors and optional codes
   (`domain.NewNotFoundError(msg, err).WithCode(...)`).
-- Repository names the root cause, service/usecase wraps with context, controller
-  returns `err` as-is.
 - **ALWAYS wrap (MUST FOLLOW).** Outside the controller: `fmt.Errorf("<what failed>: %w",
   err)`. Always `%w`, never `%v`.
 - **Wrap — do NOT use `errors.Join` (MUST FOLLOW).** One error, one `%w` chain.
-- **Two errors never meet in one return** — no `fmt.Errorf("... %s: %w", first.Error(),
-  second)`. Return early when already failing.
+- Two errors never meet: no `fmt.Errorf("... %s: %w", first.Error(), second)`.
 - **Never wrap a nil error** — `fmt.Errorf("…: %w", nil)` is non-nil.
 - **NEVER silently discard an error with `_ =` (MUST FOLLOW)** — log best-effort work at
   the call site.
 
-### Nil Safety — validate pointers before accessing (MUST FOLLOW)
+### Nil Safety (MUST FOLLOW)
 
-Nil-check a pointer before you dereference it or call a method on it — struct pointer
-fields, map/slice-of-pointer elements, and `*string`/`*int`/`*bool` optionals (or use a
-nil-safe accessor). A value that is always present is a value type (`T`, not `*T`).
+The guard rule is in `sadensmol-programming` → *Types and Domain Modelling*. In Go it
+covers struct pointer fields, map/slice-of-pointer elements and `*string`/`*int`/`*bool`
+optionals (or a nil-safe accessor). Always present → `T`, not `*T`.
 
 ### Domain Model and Mappers
 
-The rules (model separation, mappers, rich domain models, domain logic on the type,
-repository boundaries) are in `sadensmol-programming` → *Types and Domain Modelling*,
-*Layers*. In Go:
+In Go (rules: `sadensmol-programming` → *Types and Domain Modelling*, *Layers*):
 
 - A mapper is a **method on a type alias** of the source type
   (`type repositoryOrder model.Order` → `func (r repositoryOrder) toDomain()`).
 - A value object's identity formats via `String()`, so `%s` prints it in keys and logs.
-
-Read `references/architecture.md` when you write a mapper between API/domain/DB types.
 
 ### Code Shape
 
 - **Named returns — avoid by default (MUST FOLLOW).** Use them only to let a `defer` set
   the return value. Then: all or none, all named meaningfully, explicit `return` in every
   branch, and compose — never clobber — `err` in the defer.
-- Wrappers, helper extraction, the mapping exception and service encapsulation:
-  `sadensmol-programming` → *Code Shape*.
+- A params struct (4+ parameters, `sadensmol-programming` → *Rule of Three*) is named
+  `…Data` and sits right above its method.
 
 ## Testing
 
-Test principles (test-first for bug fixes only, independent oracle, black-box, assert
-on meaning) are in `sadensmol-tests`.
-
 ### Mocking with moq
-
-**Full rules:** read `references/mocking.md` before you write a unit test that needs a moq mock.
 
 - Generate mocks with `matryer/moq` via `go run` (no global install), one mock per file.
 - Mocks live in `<package>/mocks/`, package `mocks`.
@@ -156,11 +132,13 @@ on meaning) are in `sadensmol-tests`.
 - Test-data constants: lowercase when local to one test, uppercase when shared.
 - Run tests the way the project defines (`make test`, a script, the editor's test task
   named in the project docs). Only when the project defines no way, use `go test`.
-- Local test commands run in parallel, like CI: Go's default `-p` and the project's own
-  `-parallel` (the value its CI uses, at least 4). Never force `-p 1` or `-parallel 1`.
-  Pass them through the project's test entry point. Several test commands may run at the
-  same time across sessions; each suite owns its isolated stack.
-- Integration tests (under `tests/`) → read `references/integration-tests.md` (only then).
+- Parallel like CI (`sadensmol-tests` → *Running tests*): Go's default `-p` and the CI
+  `-parallel` value, through the project's test entry point. Never `-p 1` or `-parallel 1`.
+- **One test package per run when you run tests yourself (MUST FOLLOW).** Never one run over
+  `./...` or several packages: Go holds each package's output until it ends, so a run looks
+  finished while it still runs. List the test packages, then start one run (and one session
+  or log) per package, in parallel.
+  Each suite owns its isolated stack, since other sessions may run tests at the same time.
 
 ## Read on demand
 
@@ -185,4 +163,5 @@ Each section above states its rules briefly; the reference holds the full text a
   errors, go-jet queries, graceful shutdown, distributed locking, or the
   zerolog/OTel logger setup.
 - `references/project-structure.md` — read when creating a service or package
-  layout, a migration, a table/constraint name, partitioning, or the Makefile.
+  layout, the `db/` tree, or the Makefile. Schema, migration, table/constraint naming
+  and partitioning rules: `sadensmol-programming-db`.

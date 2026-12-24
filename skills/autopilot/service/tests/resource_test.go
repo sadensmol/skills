@@ -21,8 +21,10 @@ import (
 	"github.com/sadensmol/autopilot/internal/controller/cli"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/linear"
 	"github.com/sadensmol/autopilot/internal/proc"
 	"github.com/sadensmol/autopilot/internal/repository"
+	"github.com/sadensmol/autopilot/internal/slackpost"
 	"github.com/sadensmol/autopilot/internal/testslot"
 	"github.com/sadensmol/autopilot/internal/usecase"
 )
@@ -64,6 +66,7 @@ type fakeDevice struct {
 	samples   []domain.Resources
 	pids      map[string][]int
 	tools     map[string][]int
+	execution map[string][]int
 	stopped   []int
 	continued []int
 	killed    []int
@@ -124,6 +127,12 @@ func (d *fakeDevice) Tools(_ context.Context, dir string) ([]int, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return append([]int(nil), d.tools[dir]...), nil
+}
+
+func (d *fakeDevice) Execution(_ context.Context, dir string) ([]int, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append(append([]int(nil), d.tools[dir]...), d.execution[dir]...), nil
 }
 
 // Memory gives each process memory MB, or 1 MB when memory is not set.
@@ -512,7 +521,11 @@ func (s *ResourceTestSuite) TestSchedulingConfiguredPriorityPrecedesAgeAndPhase(
 			child.tick(busyDevice)
 
 			child.Equal(domain.PauseNone, child.pauses()[newRunKey])
-			child.Equal(domain.PauseStep, child.pauses()[oldRunKey])
+			if kind == "project" {
+				child.Equal(domain.PauseParked, child.pauses()[oldRunKey], "project completion now parks idle lower execution")
+			} else {
+				child.Equal(domain.PauseStep, child.pauses()[oldRunKey])
+			}
 		})
 	}
 }
@@ -1041,10 +1054,10 @@ func (s *ResourceTestSuite) TestARunWithNoFigureRunsBesideAnotherWhenTheMemoryCo
 }
 
 func (s *ResourceTestSuite) TestAMeasuredRunIsNeverHeldBackByAnUnmeasuredOne() {
-	s.setProduct(newRunKey, "gadgets")
 	s.projects.set(gadgetsRepo, domain.MemoryQA, lightQA)
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 	gate := s.runningGate(oldRunKey)
+	s.setProduct(newRunKey, "gadgets")
 
 	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
 	select {
@@ -2272,24 +2285,157 @@ func (s *ResourceTestSuite) TestTheMemoryGoesToTheOldestWaitingRunAndTheNextKeep
 func (s *ResourceTestSuite) TestAHigherProjectGoesFirstWhenTheMemoryIsShort() {
 	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
 	s.projects.set(gadgetsRepo, domain.MemoryQA, heavyQA)
-	s.setProduct(newRunKey, "gadgets")
 	s.Equal(socket.CodeOK, s.enterQA(midRunKey).Code)
 	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
+	s.setProduct(newRunKey, "gadgets")
 	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code, "configured priority must not bypass memory admission")
 	s.Require().NoError(s.runs.SetPhase(s.Ctx, midRunKey, "review", s.Clock.Now()))
 
 	s.tick(calmDevice)
 
-	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: domain.PauseLane, midRunKey: "", newRunKey: ""}, s.pauses())
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: domain.PauseLane, midRunKey: domain.PauseParked, newRunKey: ""}, s.pauses())
 }
 
-func (s *ResourceTestSuite) TestALowerProjectThatFitsBesideAHigherOneStillRuns() {
+func (s *ResourceTestSuite) TestProjectCompletionBarrierOverridesSpareMemory() {
+	// project completion replaces cross-project memory filling, even on a calm device.
 	s.projects.set(widgetsRepo, domain.MemoryQA, lightQA)
 	s.projects.set(gadgetsRepo, domain.MemoryQA, heavyQA)
 	s.setProduct(newRunKey, "gadgets")
 
 	s.Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
-	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
+	s.Equal(domain.PauseLane, s.pauses()[oldRunKey])
+}
+
+func (s *ResourceTestSuite) TestProjectCompletionBarrierKeepsUnfinishedWaitsAndReleasesOnlyAfterCompletion() {
+	// a PR, dependency or technical wait cannot release a higher unfinished project.
+	for _, phase := range []domain.Phase{"planning", "pr", "blocked", "implementing"} {
+		s.Run(string(phase), func() {
+			child := new(ResourceTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			child.schedulingRuns([]domain.Run{
+				{IssueKey: "ACM-90", Product: "gadgets", Phase: phase},
+				{IssueKey: "ACM-91", Product: "gadgets", Phase: "pr"},
+				{IssueKey: "ACM-92"},
+			})
+			child.projects.set(widgetsRepo, domain.MemoryQA, lightQA)
+			child.Equal(socket.CodePaused, child.enterQA("ACM-92").Code)
+			child.Require().NoError(child.watch.MovePlanning(child.Ctx, "ACM-92"))
+			run, err := child.runs.FindByKey(child.Ctx, "ACM-92")
+			child.Require().NoError(err)
+			child.Equal(domain.Phase("planning"), run.Phase)
+			child.Equal(domain.PauseNone, run.Pause)
+			child.Equal(socket.CodePaused, child.enterQA("ACM-92").Code)
+			child.Require().NoError(child.runs.End(child.Ctx, "ACM-90", child.Clock.Now()))
+			child.tick(calmDevice)
+			child.Equal(socket.CodePaused, child.enterQA("ACM-92").Code)
+			child.Require().NoError(child.runs.End(child.Ctx, "ACM-91", child.Clock.Now()))
+			child.tick(calmDevice)
+			child.Equal(socket.CodeOK, child.enterQA("ACM-92").Code, "configured empty highest projects do not hold execution")
+		})
+	}
+}
+
+func (s *ResourceTestSuite) TestProjectCompletionBarrierParksOnlyAtASafeCheckpointWithoutAHigherQAWaiter() {
+	// spare capacity cannot keep lower execution after its current local tool finishes.
+	for _, higher := range []string{"pr", "qa"} {
+		s.Run(higher, func() {
+			child := new(ResourceTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			child.Require().Equal(socket.CodeOK, child.enterQA(oldRunKey).Code)
+			child.device.execution = map[string][]int{"/runs/ACM-1": {199}}
+			child.setProduct(newRunKey, "gadgets")
+			child.setPhase(midRunKey, "planning")
+			sample := calmDevice
+			if higher == "qa" {
+				sample = midDevice
+				child.device.sample = sample
+				child.Require().Equal(socket.CodePaused, child.enterQA(newRunKey).Code)
+			} else {
+				child.setPhase(newRunKey, "pr")
+			}
+			child.tick(sample)
+			child.Equal(domain.PauseStep, child.pauses()[oldRunKey])
+			child.Empty(child.device.killed)
+			child.Empty(child.closer.closed)
+			child.device.execution["/runs/ACM-1"] = nil
+			child.tick(sample)
+			child.Equal(domain.PauseParked, child.pauses()[oldRunKey])
+			child.Equal([]string{"sess-ACM-1"}, child.closer.closed)
+			child.Equal(domain.PauseNone, child.pauses()[midRunKey], "model-only planning stays active")
+			if higher == "qa" { child.Equal(socket.CodeOK, child.enterQA(newRunKey).Code) }
+		})
+	}
+}
+
+func (s *ResourceTestSuite) TestProjectCompletionBarrierRevokesUnusedGrantAndSurvivesWatchRestart() {
+	// an unused grant is not permission to bypass a newly higher unfinished project.
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, oldRunKey, "qa", s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPause(s.Ctx, oldRunKey, domain.PauseLane, nil, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPauseHit(s.Ctx, oldRunKey, s.Clock.Now()))
+	s.tick(calmDevice)
+	s.Require().Equal(domain.PauseNone, s.pauses()[oldRunKey])
+	s.setProduct(newRunKey, "gadgets")
+	s.setPhase(newRunKey, "blocked")
+	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code)
+	restarted := usecase.NewResourceWatch(usecase.ResourceWatchData{
+		Limits: testLimits, Projects: s.projects, Sampler: s.device, Processes: s.device, Runs: s.runs,
+		Waker: s.waker, Tests: s.tests, Steps: s.steps, Sessions: s.closer, Guard: s.guard, Now: s.Clock.Now,
+	})
+	release, err := restarted.Enter(s.Ctx, oldRunKey)
+	if release != nil { release() }
+	s.ErrorIs(err, usecase.ErrLaneBusy)
+	s.Equal(domain.PauseLane, s.pauses()[oldRunKey])
+}
+
+func (s *ResourceTestSuite) TestProjectCompletionBarrierGuardsStatusAndOwnerResumeAcrossHarnesses() {
+	// transitions and owner resumes must not bypass the barrier or consume a resume attempt.
+	for _, harness := range []string{"claude", "opencode", "antigravity"} {
+		s.Run(harness, func() {
+			child := new(ResourceTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			child.setProduct(newRunKey, "gadgets")
+			child.setPhase(newRunKey, "pr")
+			status := usecase.NewStatus(usecase.StatusData{
+				Registry: testRegistry(), Projects: child.projects, Runs: child.runs, Asks: child.asks, Guard: child.guard,
+				Linear: linear.NewClient(child.linear.URL(), "k", nil), Slack: slackpost.NewPoster(child.slack.API()),
+				LoopCap: 3, Waker: child.waker, Now: child.Clock.Now,
+			})
+			control := new(CLISuite)
+			control.SetT(child.T())
+			control.SetupTest()
+			defer control.TearDownTest()
+			mux := socket.NewMux()
+			mux.Register(socket.VerbStatus, socket.PlanningStatus(child.watch, socket.QALane(child.watch, child.steps, child.runs, child.guard, child.Clock.Now, socket.NewStatusHandler(status))))
+			mux.Register(socket.VerbResume, socket.NewResumeHandler(status))
+			control.start(mux)
+			env := map[string]string{"AUTOPILOT_SOCKET": control.sockPath, "AUTOPILOT_HARNESS": harness}
+			for _, phase := range []string{"implementing", "qa", "review"} {
+				child.Require().NoError(child.runs.SetPause(child.Ctx, oldRunKey, domain.PauseNone, nil, child.Clock.Now()))
+				code, _, errOut := control.cliRun(env, control.workspace, "status", string(oldRunKey), phase)
+				child.Equal(cli.ExitPaused, code, errOut)
+			}
+			child.Require().NoError(child.runs.SetPhase(child.Ctx, midRunKey, "qa", child.Clock.Now()))
+			child.Require().NoError(child.runs.SetPhase(child.Ctx, midRunKey, "blocked", child.Clock.Now()))
+			before, err := child.runs.Loops(child.Ctx, midRunKey)
+			child.Require().NoError(err)
+			code, _, errOut := control.cliRun(env, control.workspace, "resume", string(midRunKey))
+			child.Equal(cli.ExitPaused, code, errOut)
+			after, err := child.runs.Loops(child.Ctx, midRunKey)
+			child.Require().NoError(err)
+			child.Equal(before, after)
+			run, err := child.runs.FindByKey(child.Ctx, midRunKey)
+			child.Require().NoError(err)
+			child.Equal(domain.Phase("blocked"), run.Phase)
+			child.Empty(child.waker.lines)
+		})
+	}
 }
 
 func (s *ResourceTestSuite) TestAWaitingRunWithAHigherPriorityParksTheRunInQA() {
@@ -2307,7 +2453,7 @@ func (s *ResourceTestSuite) TestAWaitingRunWithAHigherPriorityParksTheRunInQA() 
 }
 
 func (s *ResourceTestSuite) TestNativeConfiguredPriorityPreservesRunningProofUntilSafeCompletion() {
-	for _, harness := range []string{"claude", "opencode"} {
+	for _, harness := range []string{"claude", "opencode", "antigravity"} {
 		for _, priority := range []string{"project", "issue"} {
 			for _, measured := range []bool{true, false} {
 				for _, verb := range []string{socket.VerbRed, socket.VerbGate} {
@@ -2316,13 +2462,12 @@ func (s *ResourceTestSuite) TestNativeConfiguredPriorityPreservesRunningProofUnt
 						child.SetT(s.T())
 						child.SetupTest()
 						defer child.TearDownTest()
+						child.setPhase(midRunKey, "planning")
 						if measured {
 							child.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
 							child.projects.set(gadgetsRepo, domain.MemoryQA, heavyQA)
 						}
-						if priority == "project" {
-							child.setProduct(newRunKey, "gadgets")
-						} else {
+						if priority == "issue" {
 							child.Require().NoError(child.runs.SetPriority(child.Ctx, newRunKey, domain.PriorityUrgent, child.Clock.Now()))
 						}
 						started := make(chan context.Context, 1)
@@ -2360,6 +2505,7 @@ func (s *ResourceTestSuite) TestNativeConfiguredPriorityPreservesRunningProofUnt
 						case <-time.After(10 * time.Second):
 							child.FailNow("proof did not reach its execution barrier")
 						}
+						if priority == "project" { child.setProduct(newRunKey, "gadgets") }
 						child.device.sample = midDevice
 						args := []string{verb, string(newRunKey), "--repo", widgetsRepo, "--sha", "waiting-proof"}
 						code, _, errOut := control.cliRun(env, control.workspace, args...)
@@ -2821,12 +2967,12 @@ func (s *ResourceTestSuite) TestABusyDevicePausesTheLowerProjectFirst() {
 
 	s.tick(busyDevice)
 
-	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: domain.PauseStep}, s.pauses())
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: domain.PauseParked, newRunKey: domain.PauseParked}, s.pauses(), "project completion now parks every idle lower-project execution")
 	s.setProduct(newRunKey, "gadgets")
 	s.tick(busyDevice)
-	s.Equal(domain.PauseStep, s.pauses()[newRunKey], "the oldest peer of the highest project goes first")
+	s.Equal(domain.PauseNone, s.pauses()[newRunKey], "a peer in the selected project tier may share capacity")
 	s.tick(busyDevice)
-	s.Equal(domain.PauseStep, s.pauses()[midRunKey])
+	s.Equal(domain.PauseParked, s.pauses()[midRunKey])
 }
 
 // startTool makes pid a detached tool in the worktree of key.
@@ -2989,7 +3135,7 @@ func (s *ResourceTestSuite) TestNativeOwnerReleaseUsesTheGlobalQueueBeforeAwardi
 							child.tick(sample)
 
 							want := []string{fmt.Sprintf("%s: autopilot resumed %s: continue the run", higher, higher)}
-							if roomy {
+							if roomy && order != "project" {
 								for _, key := range []domain.IssueKey{lower, last} { want = append(want, fmt.Sprintf("%s: autopilot resumed %s: continue the run", key, key)) }
 							}
 							child.Equal(want, child.waker.lines, "owner release must share the existing global queue")
@@ -3002,9 +3148,9 @@ func (s *ResourceTestSuite) TestNativeOwnerReleaseUsesTheGlobalQueueBeforeAwardi
 							child.Equal(want, child.waker.lines, "no serial lower-run restoration churn")
 							for _, key := range []domain.IssueKey{lower, last} {
 								code, errOut = call(key)
-								if roomy { child.Equal(cli.ExitOK, code, errOut) } else { child.Equal(cli.ExitPaused, code, errOut) }
+								if roomy && order != "project" { child.Equal(cli.ExitOK, code, errOut) } else { child.Equal(cli.ExitPaused, code, errOut) }
 							}
-							if roomy { child.Equal(int32(2), lowJobs.Load()) } else { child.Zero(lowJobs.Load()) }
+							if roomy && order != "project" { child.Equal(int32(2), lowJobs.Load()) } else { child.Zero(lowJobs.Load()) }
 							child.Equal(closed, child.closer.closed)
 							child.Equal(killed, child.device.killed)
 							child.Empty(child.device.stopped)
@@ -3121,7 +3267,7 @@ func (s *ResourceTestSuite) TestABusyDeviceNeverPausesARunOfAHighestPriorityProj
 	}
 
 	s.Equal(domain.PauseNone, s.pauses()[newRunKey], "a highest project goes on under load")
-	s.Equal(domain.PauseStep, s.pauses()[midRunKey])
+	s.Equal(domain.PauseParked, s.pauses()[midRunKey], "idle lower projects now wait for completion, not spare memory")
 }
 
 func (s *ResourceTestSuite) TestAPausedRunOfAHighestPriorityProjectGoesOnAtOnce() {
@@ -4578,4 +4724,32 @@ func (s *PRTestTestSuite) TestDurableOwnerRetry_ExpiryPersistsBeforeSlotReleaseA
 	s.Equal(f.original.At, a.Slot.At)
 	s.NoFileExists(filepath.Join(s.workspace, "app-up"))
 	s.Require().Error(f.intake.RetryFailedTest(s.Ctx, mainThreadTS, prRepo))
+}
+
+// fails when a run parked for an owner's test keeps the pause "test" after that test ended while a higher unfinished
+// project holds it: its pause must name the project barrier, and the run resumes once that project completes.
+func (s *ResourceTestSuite) TestAnEndedTestHandsItsParkedRunsToTheProjectBarrier() {
+	for _, phase := range []domain.Phase{"qa", "implementing"} {
+		s.Run(string(phase), func() {
+			child := new(ResourceTestSuite)
+			child.SetT(s.T())
+			child.SetupTest()
+			defer child.TearDownTest()
+			child.setProduct(newRunKey, "gadgets")
+			child.setPhase(newRunKey, "pr")
+			child.setPhase(oldRunKey, string(phase))
+			child.Require().NoError(child.runs.SetPause(child.Ctx, oldRunKey, domain.PauseTest, nil, child.Clock.Now()))
+			child.Require().NoError(child.runs.SetPauseHit(child.Ctx, oldRunKey, child.Clock.Now()))
+			child.tests.set(false)
+
+			child.tick(calmDevice)
+			child.Equal(domain.PauseParked, child.pauses()[oldRunKey], "no owner's test runs: the barrier holds the run")
+			child.NotContains(child.waker.lines, "ACM-1: autopilot resumed ACM-1: continue the run")
+
+			child.Require().NoError(child.runs.End(child.Ctx, newRunKey, child.Clock.Now()))
+			child.tick(calmDevice)
+			child.Equal(domain.PauseNone, child.pauses()[oldRunKey])
+			child.Contains(child.waker.lines, "ACM-1: autopilot resumed ACM-1: continue the run")
+		})
+	}
 }

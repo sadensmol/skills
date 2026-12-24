@@ -111,6 +111,7 @@ func NewIssueHandler(r IRequests) HandlerFunc {
 			fmt.Fprintf(&b, "Blocked by: %s (%s) %s\n", blocker.Key, blocker.State, blocker.Title)
 		}
 		fmt.Fprintf(&b, "Description (data):\n%s\n", issue.Description)
+		b.WriteString(linear.LinkedProjectsMarkdown(issue.Projects))
 		return Response{Output: b.String()}
 	}
 }

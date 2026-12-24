@@ -11,7 +11,7 @@ Before declaring Dart work complete:
 3. No `!` bangs without a proven non-null check
 4. No broad `catch` without `rethrow`; no catching `Error` subclasses
 5. All `Future`s awaited or `unawaited()`
-6. Public APIs have `///` docs and explicit return/parameter types
+6. Public APIs have explicit return/parameter types; `///` only where the name and signature do not explain them
 7. Fields are `final` / constructors are `const` where possible
 8. Sealed classes used for exhaustive state, not enum-plus-if chains
 9. Imports ordered: `dart:` → `package:` → relative, each alphabetized

@@ -84,7 +84,7 @@ answer*). For each annotated entry:
 
 - **A question** → answer from the code (`file:line`), or from `PLAN.md` when the
   decision is not built yet. Change nothing.
-- **Change or revert** → a user decision (`sadensmol-task` → `SKILL.md` → *User decisions log*). In pair mode
+- **Change or revert** → a user decision (`sadensmol-task` → `references/task-session.md` → *User decisions log*). In pair mode
   the user's request goes through the decision loop first (`sadensmol-task` → `pair.md`). The user's
   replacement is not logged as a model decision.
   - **On PLAN:** one planner run (`sadensmol-task` → `references/plan.md`, step 5) appends a `U<n>` entry
@@ -94,8 +94,9 @@ answer*). For each annotated entry:
     on IMPL.
   - **On IMPL:** no planner runs. Log the user's words with `pair.py user-decided`. The
     main session updates the `PLAN.md` items along the way (`sadensmol-task` →
-    `SKILL.md` → *Stages*). A fixer gets the entry and the words in its brief, followed
-    by the review checkpoint (`sadensmol-task` → `SKILL.md` → *Review checkpoint*).
+    `references/task-session.md` → *Stages*). A fixer gets the entry and the words in its brief, followed
+    by the pre-PR diff gate with the code delta (`sadensmol-task` → `references/finish.md` →
+    *Pre-PR diff gate — the rule*).
 - **Unclear** → ask one short question. Do not guess.
 
 When every annotation has its outcome, and before the change starts, the main session

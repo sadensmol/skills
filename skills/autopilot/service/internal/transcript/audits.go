@@ -40,6 +40,10 @@ func (a Activity) VerifyAudits(ctx context.Context, d AuditData) ([]domain.Nativ
 		if err != nil {
 			return nil, err
 		}
+		var context struct { Kind string `json:"kind"` }
+		if json.Unmarshal(body, &context) == nil && (context.Kind == "failure" || context.Kind == "carryover") {
+			return nil, errors.New("ordinary-proof migration reports require VerifyProofMigrationAudits, never fixture equivalence")
+		}
 		audit, err := a.nativeAudit(ctx, nativeAuditData{run: d.Run, role: role, report: d.Reports[i], body: body, after: d.After})
 		if err != nil {
 			return nil, fmt.Errorf("cannot verify native %s audit: %w", role, err)
@@ -92,6 +96,8 @@ func auditBytes(path string) ([]byte, error) {
 }
 
 type nativeAuditData struct {
+	marker string
+	originalRole bool
 	after int64
 	outcome string
 	repo string
@@ -117,7 +123,16 @@ func (a Activity) openCodeAudit(ctx context.Context, d nativeAuditData) (audit d
 	calls, err := store.missionCalls(ctx, coordinator.ID, "subagent", invocationLimit)
 	if err != nil { return domain.NativeAudit{}, fmt.Errorf("cannot read native invocations: %w", err) }
 	hash := fmt.Sprintf("%x", sha256.Sum256(d.body))
-	marker := fmt.Sprintf("fixture-audit equivalent %s", hash)
+	marker := nativeAuditMarker(d, hash)
+	if d.originalRole {
+		originals := map[string]bool{}
+		for _, call := range calls {
+			role, valid := call.inputText("agent")
+			target, readable := call.inputText("sessionID")
+			if valid && readable && role == d.role && target == "" && call.Child != "" { originals[call.Child] = true }
+		}
+		if len(originals) != 1 { return domain.NativeAudit{}, errors.New("original migration role is missing or ambiguous") }
+	}
 	var verified []domain.NativeAudit
 	for i, call := range calls {
 		if role, ok := call.inputText("agent"); !ok || role != d.role { continue }
@@ -459,7 +474,12 @@ func (a Activity) claudeAudit(ctx context.Context, d nativeAuditData) (domain.Na
 		latest[child]=inv
 	}
 	hash := fmt.Sprintf("%x", sha256.Sum256(d.body))
-	marker := fmt.Sprintf("fixture-audit equivalent %s", hash)
+	marker := nativeAuditMarker(d, hash)
+	if d.originalRole {
+		count := 0
+		for _, original := range originals { if original.role == d.role { count++ } }
+		if count != 1 { return domain.NativeAudit{}, errors.New("original migration role is missing or ambiguous") }
+	}
 	type candidate struct { invocation claudeAuditInvocation; completion claudeAuditRecord }
 	var candidates []candidate
 	for child,inv:=range latest {

@@ -1,15 +1,15 @@
 ---
 name: sadensmol-programming-swift
-description: "Expert Swift guidance for idiomatic, safe, modern Swift on Apple platforms (iOS, macOS, watchOS, tvOS, visionOS) and server/CLI. Use when writing, reviewing, refactoring or debugging Swift; setting up Swift packages or Xcode projects; designing types, protocols, generics; optionals and error handling; async/await, actors, Sendable; SwiftUI or UIKit/AppKit interop; ARC and capture lists; Swift Testing / XCTest."
+description: "Swift guidance for safe, modern Swift on Apple platforms (iOS, macOS, watchOS, tvOS, visionOS) and server/CLI. Use when writing, reviewing, refactoring or debugging Swift; Swift packages or Xcode projects; types, protocols, generics; optionals, errors; async/await, actors, Sendable; SwiftUI, UIKit/AppKit; ARC, capture lists; Swift Testing, XCTest."
 ---
 
 # Swift Programming
 
 Act as a senior Swift developer. Keep solutions idiomatic, value-oriented, data-race-safe, and concise. Prefer the standard library and language features over custom abstractions. Target the latest Swift language mode (Swift 6, strict concurrency) unless the project pins an older toolchain. Always format and lint before declaring work complete.
 
-**REQUIRED:** load `sadensmol-programming` with this skill — it holds the
-language-agnostic rules (naming, comments, domain types, layers, errors, backward-compatible
-data, tests); this skill holds the Swift mechanics and wins where they conflict.
+**REQUIRED:** load `sadensmol-programming` with this skill, and `sadensmol-tests` for test
+work. They hold the language-agnostic rules; this skill holds the Swift mechanics and wins
+where they conflict.
 
 ## Tooling (non-negotiable)
 
@@ -18,28 +18,6 @@ data, tests); this skill holds the Swift mechanics and wins where they conflict.
 - `swift build` / `swift test` for SwiftPM; `xcodebuild`/Xcode for app targets. Build must be warning-clean.
 - Enable the strictest settings the project can bear: Swift 6 language mode (`swiftLanguageMode: .v6`) or, when migrating, `.enableUpcomingFeature("StrictConcurrency")` and treat warnings as errors in CI.
 - Prefer SwiftPM (`Package.swift`) for libraries and modular code; reserve `.xcodeproj` for app/UI targets.
-
-## Naming & API Design (Swift API Design Guidelines)
-
-**Clarity at the point of use is the goal.** Read call sites aloud — they should form grammatical English phrases.
-
-- Types, protocols: `UpperCamelCase`. Everything else (functions, methods, properties, cases, vars): `lowerCamelCase`. No `snake_case`, no Hungarian/`m_` prefixes.
-- Include all words needed to avoid ambiguity; omit needless words that repeat type information.
-  ```swift
-  // ✗ redundant — the parameter type already says it's a String
-  func remove(element: String)
-  // ✓ reads at the call site: employees.remove(at: index)
-  func remove(at index: Int) -> Element
-  ```
-- Name by role, not type (`greeting`, not `string`). Booleans read as assertions: `isEmpty`, `hasChanges`, `canEdit`.
-- Methods with side effects read as imperative verbs (`list.sort()`, `queue.append(x)`); their non-mutating counterparts use the `-ed`/`-ing` rule (`sorted()`, `appending(x)`).
-- Protocols describing *what something is* are nouns (`Collection`); protocols describing a *capability* end in `-able`/`-ible`/`-ing` (`Equatable`, `ProgressReporting`).
-- First argument label reads into the method name; use `_` only when the first arg is truly the subject.
-  ```swift
-  func move(from start: Point, to end: Point)   // move(from: a, to: b)
-  func contains(_ member: Element) -> Bool       // set.contains(x)
-  ```
-- Don't abbreviate (`viewController`, not `vc`) except for universally-known acronyms, which are all-caps or all-lower: `urlString`, `parseHTML`, `id`.
 
 ## Value Types First
 
@@ -67,9 +45,8 @@ data, tests); this skill holds the Swift mechanics and wins where they conflict.
 
 ## Immutability
 
-- `let` by default; switch to `var` only when mutation is required. `swiftlint` will flag a `var` that's never mutated.
-- Prefer immutable stored properties; expose `let` publicly and mutate through explicit `mutating` methods on value types.
-- For arrays/dictionaries built up then never changed, build with `map`/`reduce` and bind to `let` rather than mutating a `var`.
+- `let` by default; `var` only when mutation is required (`swiftlint` flags a never-mutated `var`). Expose `let` publicly; mutate through `mutating` methods on value types.
+- Build a collection that never changes with `map`/`reduce` and bind it to `let`.
 
 ## Error Handling
 
@@ -97,25 +74,6 @@ data, tests); this skill holds the Swift mechanics and wins where they conflict.
 - `if case`/`guard case` for single-case matches. Use tuple patterns, `for case let ... where`, and `is`/`as?` patterns to flatten nested conditionals.
 - Give enums raw values only when you need the mapping (serialization); otherwise leave them raw-value-less.
 
-## Protocols & Generics (Protocol-Oriented)
-
-- Program to protocols; put shared default behaviour in protocol extensions rather than base classes.
-- Constrain generics with `where` clauses; prefer generics (`some`/`<T>`) over type-erased existentials for performance.
-- **`some` vs `any`:** use `some P` (opaque type — one concrete type, static dispatch, no boxing) for parameters and returns whenever the concrete type is fixed at the call site. Use `any P` (existential — dynamic, boxed) only when you genuinely need heterogeneous storage (`[any Shape]`). Swift now requires the explicit `any` keyword — that syntactic weight is a hint to reconsider.
-  ```swift
-  func total(of shapes: some Sequence<Shape>) -> Double   // generic, fast
-  var layers: [any Renderable]                            // heterogeneous, needs existential
-  ```
-- Keep protocols small and focused (one capability). Compose with `&` (`Codable & Sendable`).
-- Prefer conditional conformances (`extension Array: Drawable where Element: Drawable`) over wrapper types.
-
-## Closures
-
-- Use trailing-closure syntax; for multiple trailing closures use labeled syntax.
-- Always specify capture semantics for closures that outlive the current scope — `[weak self]` (then `guard let self`) to break retain cycles, `[unowned self]` only when self is guaranteed alive.
-- Mark long-lived stored closures `@escaping`; non-escaping is the default and cheaper.
-- Prefer `map`/`filter`/`reduce`/`compactMap`/`flatMap` over manual loops for transformations; use a `for` loop when side effects or early exit dominate.
-
 ## Concurrency (async/await, actors, structured)
 
 **Use Swift structured concurrency. Do NOT reach for GCD (`DispatchQueue`) or completion handlers in new code.**
@@ -134,31 +92,14 @@ data, tests); this skill holds the Swift mechanics and wins where they conflict.
 - Bridge callbacks with `withCheckedThrowingContinuation` (resume **exactly once**). Consume async streams with `for await` over `AsyncSequence`/`AsyncStream`.
 - Fix strict-concurrency warnings — do not silence them with unaudited `@unchecked Sendable` or `nonisolated(unsafe)`.
 
-## Memory Management (ARC)
-
-- ARC is automatic; retain cycles are the failure mode. Break them with `weak` (optional, becomes `nil`) or `unowned` (non-optional, must outlive) references.
-- Classic cycles: parent↔child (child holds parent `weak`), delegates (`weak var delegate`), and closures capturing `self` (`[weak self]`).
-- Value types don't participate in ARC — another reason to prefer them.
-- `deinit` is for resource cleanup only; don't rely on ordering across objects.
-
-## Collections & Functional Style
-
-- Reach for standard-library algorithms: `map`, `compactMap`, `filter`, `reduce`, `first(where:)`, `contains(where:)`, `sorted(by:)`, `prefix`, `zip`, `enumerated`.
-- Use `lazy` when chaining transforms over large sequences to avoid intermediate allocations.
-- Prefer `for element in collection` over index-based loops; use `enumerated()` only when you truly need the index.
-- Use `Set`/`Dictionary` for membership/lookup instead of linear `contains` over arrays.
-- Prefer `isEmpty` over `count == 0`.
-
 ## Access Control
 
-- Default to the most restrictive level that works: `private` → `fileprivate` → `internal` (default) → `package` (Swift 5.9, same package) → `public`/`open`.
-- Libraries: expose the minimal `public` surface; mark classes `final` and only make them `open` when subclassing is an intended extension point.
-- Use `private(set)` to expose read-only state while keeping mutation internal.
+- Levels, narrowest first: `private` → `fileprivate` → `internal` (default) → `package` (Swift 5.9) → `public`/`open`.
+- Libraries: minimal `public` surface; classes `final`, `open` only for an intended extension point. `private(set)` for read-only state.
 
 ## Documentation
 
-- Document public API with DocC comments (`///`), using `- Parameters:`, `- Returns:`, `- Throws:`. Explain *why* and non-obvious contracts, not *what* the signature already says.
-- Every other comment follows `sadensmol-programming` → *Comments*.
+- No comment by default (`sadensmol-programming` → *Comments*). Add a DocC comment (`///`, with `- Parameters:`, `- Returns:`, `- Throws:`) only where the name and signature do not explain the API: the *why* and non-obvious contracts.
 
 ## Read on demand
 
@@ -168,6 +109,7 @@ you write, review or answer. The summary in this skill is not the full rule.
 | When | Read |
 |---|---|
 | You add or change a persisted `Codable` type | `references/codable.md` |
+| You design a public API or name a type, protocol or method; write protocols, generics or closures; break a retain cycle; or write a collection pipeline | `references/idioms.md` |
 | You write SwiftUI views or view models, or maintain or wrap UIKit/AppKit views | `references/ui.md` |
 | You split code into SwiftPM modules, set up `Package.swift` targets, or decide where pure logic lives | `references/modules.md` |
 | You write or change tests | `references/testing.md` |

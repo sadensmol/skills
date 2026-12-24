@@ -62,6 +62,53 @@ func readLocalReviewSource(ctx context.Context, checkout, sha, file string) (loc
 	return localReviewSource{path: file, body: body, digest: fmt.Sprintf("%x", sha256.Sum256(body))}, nil
 }
 
+type localReviewDraft struct {
+	source     localReviewSource
+	assets     []localReviewSource
+	references map[string]string
+}
+
+func readLocalReviewDraft(ctx context.Context, repo config.Repo, checkout, sha, file string) (localReviewDraft, error) {
+	source, err := readLocalReviewSource(ctx, checkout, sha, file)
+	if err != nil {
+		return localReviewDraft{}, err
+	}
+	if len(source.body) > 2<<20 {
+		return localReviewDraft{}, errors.New("local review document exceeds 2 MiB")
+	}
+	draft := localReviewDraft{source: source, references: map[string]string{}}
+	for _, match := range localReviewImage.FindAllStringSubmatch(string(source.body), -1) {
+		ref := match[1]
+		if strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "data:") {
+			continue
+		}
+		asset := path.Join(path.Dir(file), ref)
+		if strings.HasPrefix(ref, "/") {
+			if repo.Review.AssetRoot == "" {
+				return localReviewDraft{}, errors.New("root-relative images require review.asset_root")
+			}
+			asset = path.Join(repo.Review.AssetRoot, strings.TrimPrefix(ref, "/"))
+		}
+		if !slices.ContainsFunc(draft.assets, func(s localReviewSource) bool { return s.path == asset }) {
+			image, err := readLocalReviewSource(ctx, checkout, sha, asset)
+			if err != nil {
+				return localReviewDraft{}, err
+			}
+			draft.assets = append(draft.assets, image)
+		}
+		draft.references[ref] = asset
+	}
+	return draft, nil
+}
+
+func (d localReviewDraft) matches(record domain.DocumentReview) bool {
+	same := record.Local && len(record.Documents) == 1 && record.Documents[0].Path == d.source.path && record.Documents[0].SHA256 == d.source.digest && len(record.Assets) == len(d.assets)
+	for _, asset := range d.assets {
+		same = same && slices.ContainsFunc(record.Assets, func(old domain.ReviewedDocument) bool { return old.Path == asset.path && old.SHA256 == asset.digest })
+	}
+	return same
+}
+
 func (r *DocumentReviews) StartLocal(ctx context.Context, key domain.IssueKey, d LocalReviewData) (domain.DocumentReview, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -69,31 +116,15 @@ func (r *DocumentReviews) StartLocal(ctx context.Context, key domain.IssueKey, d
 	run, repo, checkout, sha, err := r.localTarget(ctx, key, d.Repo, d.SHA)
 	if err != nil { return domain.DocumentReview{}, err }
 	if !repo.Review.Includes(d.File) { return domain.DocumentReview{}, errors.New("the local document is outside the configured review paths") }
-	source, err := readLocalReviewSource(ctx, checkout, sha, d.File)
-	if err != nil { return domain.DocumentReview{}, err }
-	if len(source.body) > 2<<20 { return domain.DocumentReview{}, errors.New("local review document exceeds 2 MiB") }
-	var assets []localReviewSource
-	references := map[string]string{}
-	for _, match := range localReviewImage.FindAllStringSubmatch(string(source.body), -1) {
-		ref := match[1]
-		if strings.HasPrefix(ref, "https://") || strings.HasPrefix(ref, "http://") || strings.HasPrefix(ref, "data:") { continue }
-		asset := path.Join(path.Dir(d.File), ref)
-		if strings.HasPrefix(ref, "/") {
-			if repo.Review.AssetRoot == "" { return domain.DocumentReview{}, errors.New("root-relative images require review.asset_root") }
-			asset = path.Join(repo.Review.AssetRoot, strings.TrimPrefix(ref, "/"))
-		}
-		if !slices.ContainsFunc(assets, func(s localReviewSource) bool { return s.path == asset }) {
-			image, err := readLocalReviewSource(ctx, checkout, sha, asset)
-			if err != nil { return domain.DocumentReview{}, err }
-			assets = append(assets, image)
-		}
-		references[ref] = asset
+	draft, err := readLocalReviewDraft(ctx, repo, checkout, sha, d.File)
+	if err != nil {
+		return domain.DocumentReview{}, err
 	}
+	source, assets, references := draft.source, draft.assets, draft.references
 	current, err := r.store.Current(key, d.Repo)
 	if err != nil && !errors.Is(err, domain.ErrNotFound) { return domain.DocumentReview{}, err }
-	unchanged := err == nil && current.Local && len(current.Documents) == 1 && current.Documents[0].Path == source.path && current.Documents[0].SHA256 == source.digest && len(current.Assets) == len(assets)
-	for _, asset := range assets { unchanged = unchanged && slices.ContainsFunc(current.Assets, func(old domain.ReviewedDocument) bool { return old.Path == asset.path && old.SHA256 == asset.digest }) }
-	if unchanged {
+	unchanged := err == nil && draft.matches(current)
+	if unchanged && !r.relaunchable(current) {
 		if current.SHA != sha && !slices.Contains(current.EquivalentHeads, sha) {
 			current.EquivalentHeads = append(current.EquivalentHeads, sha)
 			if err := r.store.Save(current, false); err != nil { return domain.DocumentReview{}, err }

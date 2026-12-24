@@ -42,6 +42,26 @@ All work runs in three subagents of this session (`spawn-subagent`, as a `backgr
 - A mission names files by path. Never copy the issue, the plan, a report or code into it.
 - Send one mission for all known failures and requests, never one mission for each.
 
+## Checkpoints: close the session at any time (MUST FOLLOW)
+
+The owner may close a run session, or the box may stop it, at any moment. A restart loses at most
+one small step of work, never a whole phase:
+
+- **The phase and the finished missions** are in the service and in `run/run-log.md`.
+- **A mission in progress** has its checkpoint file `<base>/run/checkpoints/<role>-<n>.md` (`<n>` as
+  in its report file). The worker appends one line per finished sub-step and keeps its work on disk
+  as it goes (the agent file → *Checkpoints*). The service counts a checkpoint line as progress.
+- **Log the start.** Right after you start or continue a mission, append to the run log:
+  `mission started: <mission> <repo> <role> <worker id> report <path> checkpoint <path>`. After a
+  restart this line names the mission that ran, even when its worker cannot be continued.
+- **A lost worker.** Continue the same worker first. When it is gone, start a new one with the same
+  mission, report file and checkpoint file, and the line `Resume from: <checkpoint file>`. It
+  skips the steps that are on disk. Never start such a mission from zero, and never clean the
+  worktree before it: the uncommitted files are the mission's work.
+- **`red` and `gate`** run in the service. When the session dies, they go on. After the restart,
+  run the same command with the same SHA: it joins the running step, or prints its stored answer.
+  Never change the SHA to start a new one.
+
 ## Recover a stalled mission (MUST FOLLOW)
 
 A service health nudge is a recovery event, not permission to start a second worker.
@@ -60,7 +80,8 @@ Unanswered nudges escalate to the control room; do not reset recovery by merely 
 - A complete report exists: validate it with `work check`, then take the next step.
 - The worker ended without its report or completion: continue that same worker id with
   the unfinished mission and required report. Replace it only if continuation proves the
-  worker is gone. Preserve role separation and every completed artifact.
+  worker is gone, with `Resume from: <checkpoint file>` (*Checkpoints*). Preserve role
+  separation and every completed artifact.
 - The worker still makes meaningful progress: keep its mission running and record that
   evidence. Do not poll it or send a concurrent continuation. Wait for its notification.
 - A real wait still applies: record the exact wait and next event. Never bypass an owner
@@ -83,7 +104,7 @@ When `autopilot quota reset <KEY>: continue the run …` arrives after provider 
 3. **Preserve active work and valid waits.** Do not interrupt a running red proof, gate, test, owner approval, dependency wait, or active resource pause (`Pause` set or exit `76` waiting for `autopilot resumed`).
 4. **Handle completed or interrupted worker state.**
    - If the coordinator stopped right after a worker's `Status: done` notice (or a valid completed report already exists on disk), validate it with `autopilot work check` and advance immediately to the next step.
-   - If an `autopilot-builder`, `autopilot-qa`, or `autopilot-reviewer` subagent stopped on a quota error before finishing its mission or report, continue that same subagent by its existing worker ID using the harness's native same-worker continuation (`send_message` in Antigravity, `subagent` with `sessionID` in OpenCode, `SendMessage` / resume in Claude Code) with its unfinished mission and report path. Start a replacement only if continuation fails because the worker is gone.
+   - If an `autopilot-builder`, `autopilot-qa`, or `autopilot-reviewer` subagent stopped on a quota error before finishing its mission or report, continue that same subagent by its existing worker ID using the harness's native same-worker continuation (`send_message` in Antigravity, `subagent` with `sessionID` in OpenCode, `SendMessage` / resume in Claude Code) with its unfinished mission and report path. Start a replacement only if continuation fails because the worker is gone, with `Resume from: <checkpoint file>` (*Checkpoints*).
 5. **Confirm and continue.** Record the resumed worker ID and step in `<base>/run/run-log.md`, then end the turn to wait for the worker's completion notice.
 
 ## Rows
@@ -173,7 +194,9 @@ autopilot item close <base>                                  # close every row t
     - **Next step.** Validate the report's status and required sections before accepting completion.
       A partial file or old `running` record proves neither completion nor live work.
       Confirm actual activity through *Recover a stalled mission*, then continue the unfinished
-      mission with its saved worker id. Otherwise take the step after the last completed mission.
+      mission with its saved worker id, or with a new worker and `Resume from:` its checkpoint
+      (*Checkpoints*). An unfinished `red` or `gate`: run it again at the same SHA. Otherwise
+      take the step after the last completed mission.
    - Phase `pr` with nothing open → end the turn.
 
 ## Inbox (MUST FOLLOW)
@@ -232,6 +255,8 @@ Repo: <repo> (<base>/<repo>), default branch <default_branch>, HEAD <SHA>
 Manual QA: <yes | no>                     (qa only)
 Write zone: <the repo's qa_zone>          (qa only)
 Report file: <base>/run/<name>-<n>.md     (<n> counts the missions of this subagent)
+Checkpoint file: <base>/run/checkpoints/<name>-<n>.md
+Resume from: <the checkpoint file>        (only for a new worker after a lost one, *Checkpoints*)
 Skills to load: <list>                    (first mission of a subagent only)
 Read first: <paths: <repo>/AGENTS.md, run/issue.md, PLAN.md, earlier reports, gate output>
 Task: <one or two lines>
@@ -337,11 +362,29 @@ Only this parent session runs the handoff command and keeps its token, never a s
    It must print `work ok`. It requires final ownership for every incoming path, including
    unchanged imports. It rejects changed pinned parents and deleted/non-descendant remote refs.
    It also rejects index edits, dropped/moved ownership, invalid receipts and out-of-zone QA edits.
+   An automatic upstream deletion does not retire an existing owned input.
+   QA must preserve that input at its original path with the exact bytes and mode from the pinned pre-merge HEAD.
+   This applies to all four ownership lists and helpers, even with empty incoming ownership.
+   The original parent receipt remains valid; never recapture it after restoration.
+   Folded tests and deletion ledgers cannot replace the input.
+   If exact preservation cannot satisfy the current code, stop with the failed invariant and send a tooling fault.
+   Keep original proof and archives unchanged; require fresh native QA, gate evidence, and reviewer approval before publication.
    Earlier product merge differences
    belong to the builder baseline. Never recapture a baseline after QA starts editing.
 5. Only after both checks pass and QA finishes resolving and verifying the merge, stage
    and commit it in this parent session. Keep phase `qa` for any required red re-proof of
    corrected proof files (`testing.md`). Then run the gate and review at the merged HEAD.
+
+### Owner-released ordinary-proof migration
+
+When exact preservation conflicts with accepted pruning, keep its failure and original receipt unchanged.
+Only explicit owner approval may replace the executable exact-path constraint.
+Use `testing.md` → *Audited ordinary-proof test migration*, with the original coordinator, QA and reviewer.
+The native state/reservation operations preserve evidence; they do not authorize product edits or consume a blocked run's resume.
+Wait for the control room's concrete migration release and normal QA admission before execution.
+Keep original metadata/proof immutable. Use the generation's separate, audited view with named deletions and existing feature owners.
+Never relabel an old `work` refusal as success, recapture its baseline, or infer equivalence from fewer files or green folded tests.
+Require the service's fresh assertion/retained proof, unfiltered typecheck/suites, exact-head gate and normal native full review.
 
 ## Commits
 
@@ -380,7 +423,8 @@ Only the run session commits. Subagents never commit.
    (`linear-protocol.md` → *Child issues*), post the result in the thread, then run
    `autopilot finish <KEY>`. The service sets the issue and the run to done and closes the
    sessions. Never wait for the owner to close such a run: no PR merge ever ends it. The
-   service refuses `finish` once the run left `planning` or has a PR.
+   service refuses `finish` for a run with a PR. A run past planning may finish only when QA
+   proved the issue needs no change and every repo has no commit ahead of its default branch.
 
 ### 2. Each changed repo, one after another
 
@@ -474,6 +518,16 @@ For each changed repo (commits ahead of `origin/<default_branch>`):
    send the control room the local file and SHA so it can start headless `local-review` and post its Slack link.
    Keep writing, revisions, images, and local commits off GitHub until the owner finishes review and approves the current draft.
    Apply returned feedback locally and repeat; never open pages automatically or treat dismissal as approval.
+   The service posts the link with **Approve** and **Request changes** buttons. Only a person records a decision: a
+   click, the page's own Approve, or the owner's explicit approval reply that the control room records with its owner
+   verb `local-review-approve`. This session never records an approval, and a thread text such as "looks good" never
+   approves by itself: the service answers it with the same buttons. A closed tab never dismisses the review: the page opens
+   again behind the same link, and a broken link is reposted once.
+   The decision comes back as `Local review feedback on <KEY>: Document review <decision> …`. On `approved`, run
+   `local-review-check` again for the same HEAD and go on with this step (push), then the PR; the merge follows the
+   owner's auto-merge policy or a **Merge** click. On `annotated`, read the saved page comments and the owner's next
+   thread message, rework the draft, commit, and request a new review. On `dismissed` (the page was closed with its
+   Close button), wait: the buttons stay usable for that version.
    Metadata-only changes need the current check again; unchanged content can reuse its matching approval without another owner prompt.
    With the required approval and gate/reviewer checks satisfied, `git -C <base>/<repo> push -u origin HEAD`. Never force-push.
 3. Write `<base>/run/pr-<repo>.md` with these sections:
@@ -560,6 +614,10 @@ Record the emergency evidence and resume planning when the critical condition cl
 
 The service watches device memory and load. Follow `SKILL.md` → *Scheduling order* for every resource decision.
 Apply project priority, then issue priority, then the oldest eligible issue by its tracker creation timestamp.
+First select the highest project-priority tier with actual unfinished runs.
+Lower-project local execution waits until every unfinished run in that tier ends.
+PR, dependency, owner and technical waits retain this barrier, regardless of spare memory.
+An empty configured project holds nothing. Tied project tiers retain issue priority and tracker-age ordering.
 Phase never gives QA or another stage preference over an older task at the same priority.
 Defer newer eligible local execution first; start or resume older eligible work first.
 Runs in phase `pr` or `blocked` never pause. A paused run goes on when the device has room again, the first
@@ -575,19 +633,21 @@ in that order first. Nothing of this is the run's choice: never check the device
   at once (SIGSTOP) and continues them later (SIGCONT). The session does nothing: it goes
   on where it stopped. A test or a gate that ran over its timeout meanwhile fails; run it
   again once.
-- **QA lane: memory decides (MUST FOLLOW for the service).** Each repo has a measured peak
+- **QA lane: project completion before memory (MUST FOLLOW for the service).** Each repo has a measured peak
   memory of its QA steps (`qa_memory_mb`: a run in phase `qa`, `autopilot red`, `autopilot
   gate`) and of the owner's test (`test_memory_mb`), in its project file. A QA step starts
   when the available memory, less what the other QA steps and the owner's test hold and the
-  share the watch keeps free, covers its figure. So light projects run their QA steps side
-  by side. A QA step alone on the device always starts. A repo with no figure yet counts as
+   share the watch keeps free, covers its figure, and the project completion barrier permits it.
+   Light runs in the selected project tier may share memory.
+   An otherwise eligible QA step alone on the device starts. A repo with no figure yet counts as
   1024 MB and never holds the lane alone: the service measures each QA step by the memory of
    its own processes, beside other steps too, writes the figure and raises it when a later
    step needs more. QA figures include the agents within their measured run scope.
    An owner's test with no startup figure yet counts as 1024 MB. Measure its owned build
    processes and steady runtime separately; unrelated host-memory changes are not test
    consumption. A ready app uses its runtime reservation, not a historical build peak.
-   Planning, implementing and PR work go on beside every QA step.
+    Model-only planning stays active across all projects and reserves no QA memory.
+    Implementing and review execution must pass the same project barrier as QA.
    A request to enter QA records phase `qa` before memory admission; exit 76 means QA waits,
    not planning. Initial red execution from planning also uses QA while waiting or running.
    After successful initial red execution, the service restores planning without charging a gate retry.
@@ -595,15 +655,18 @@ in that order first. Nothing of this is the run's choice: never check the device
    Those waits keep their place and resume only when memory admission permits execution.
   A step that does not fit (`autopilot status <KEY> qa`, `autopilot red`, `autopilot gate`)
   exits `76`: end the turn, and run the same command again after the resume line. A run
-  that waits keeps its session open. When memory is short, use project
+   that waits keeps its session open. Within the selected project tier, use
   priority (`highest`, `high`, `normal`, `low`), then issue priority, then the tracker issue creation timestamp.
   Issue numbers, run-start time, restart time and phase never replace that timestamp. Apply oldest-first within the highest tier too.
-  A waiting run never loses its memory to a later one, and a later run that
-   fits beside it still starts. **Priority orders admission and safe checkpoints, not cancellation of active proofs.**
+   A waiting run never loses its memory to a later one.
+    Spare memory never authorizes lower-project execution.
+    **Priority controls admission and safe checkpoints, not cancellation of active proofs.**
    In Claude Code, OpenCode and Antigravity, a tracked red proof or gate keeps running through verification,
    cleanup and result storage. A higher-priority waiter waits for that step to finish.
-   Two cases park a QA execution session: an earlier eligible waiter needs its memory at
-   a safe checkpoint without a tracked proof, or the owner starts a test that does not fit beside the QA steps.
+    Lower-project execution parks at a safe checkpoint without a busy proof or tool, even without a higher QA waiter.
+    Busy tools finish before handoff; their next step waits.
+    Other parking causes remain: an earlier eligible waiter needs memory, or an owner's test needs room.
+    Phase admission, unused grants, resource resumes, owner resumes and restart recovery recheck the project barrier.
    Owner-test preemption and verified critical-memory freezes keep their separate rules above.
    A parked run starts again from its transcript with the resume line. A background
   tool that a QA step started in the run base, such as a model server, keeps running while
@@ -623,8 +686,18 @@ The owner writes in the run's thread, and no ask is open. The service sends
 runs, the line waits until the turn ends. A subagent that works goes on; never stop it for a message.
 A line that says `It is a voice message` holds the transcript of the owner's voice message, and the service
 also speaks your next `autopilot post` into the thread: keep it plain, with no links or code.
+A line that says `A local review waits` means the service already answered the message with the review buttons:
+the text never approves the draft by itself. Never record an approval; answer that the buttons decide, and wait for
+the `Local review feedback` line.
 A line that says `The owner writes in <language>: answer in <language>` names the language of the
 message; without that note the message is English.
+
+Reports from an accepted test-thread Fix belong to this same task, even when the test thread differs from this run's thread.
+Read every supplied report and source link; record which reports the current plan and criteria already cover.
+For new scope, follow the addition steps below before the next affected mission.
+Treat prior affected planning and downstream approvals as stale until the same workers revise and verify them.
+Preserve immutable proof history and valid unaffected evidence; do not restart an already revised plan for a repeated Fix.
+The control room owns removal and verification of all accepted report controls in the original test thread.
 
 0. **Read every attached file first (MUST FOLLOW).** The line names their paths in `<base>/run/attachments/`. A
    screenshot is often the whole message: open it, say in the answer what it shows, and hand its path to the
@@ -752,6 +825,15 @@ Never ask about anything technical: a command, a permission, a file removal, a t
 test, a design. Two limits stay, and they are not questions: never weaken a guard (a gate floor, a check, who
 writes the tests), and never delete data of users or production. When the work seems to need one of them, take the
 way that does not, or send `autopilot fault`.
+
+**Never ask in the session, and never wait for the owner to push (MUST FOLLOW).** A run session and its subagents
+never use the harness's own question tool (`ask-user`), an agterm dialog or a question in chat text; a hook refuses
+it. A message the owner types into the run session ("go ahead", "fix it") is an owner message: act on it, never answer
+it with a choice. A missing, canceled or unmerged prerequisite, a scope split, a dependency order, a new child issue
+or an extended scope is a planning decision, not an ask: take the option that keeps every guard and the issue's
+goal (by default a separate prerequisite issue, requested through `autopilot fault` so the control room relates it and
+starts it), write the decision and the reason in the run log, and go on. A wait that only the control room can release
+goes to `autopilot fault` at once; never end a turn with a report that leaves the next step to the owner.
 
 Everything else is yours, also when it is a choice between options. Pick the option that
 keeps every guard, write the decision and the reason in the run log, and go on. Examples

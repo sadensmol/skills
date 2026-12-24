@@ -15,7 +15,8 @@ HTTP Basic auth (`email:API-token`). That's the whole mechanism.
 1. Create an API token (Jira Cloud):
    https://id.atlassian.com/manage-profile/security/api-tokens
    (Jira Server/DC: create a Personal Access Token instead.)
-2. Add these to `~/.profile` yourself — Claude never sees or writes the token:
+2. The agent does steps 1–4 for you (`references/setup.md`) and moves the token unseen;
+   you only sign in. By hand, add these to `~/.profile`:
    ```bash
    export JIRA_BASE_URL="https://<yourorg>.atlassian.net"   # no trailing slash
    export JIRA_EMAIL="you@example.com"

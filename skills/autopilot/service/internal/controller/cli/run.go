@@ -62,6 +62,21 @@ func Run(args []string, env Env, stdout, stderr io.Writer) int {
 		req.Session = nativeSession(env)
 		return waitInbox(path, req, stdout, stderr)
 	}
+	if req.Verb == socket.VerbProjectPriority && req.Key != "" {
+		switch env.Getenv("AUTOPILOT_HARNESS") {
+		case "opencode":
+			req.Session = env.Getenv("OPENCODE_SESSION_ID")
+		case "claude":
+			req.Session = claudeSession(env)
+		case "antigravity":
+			req.Session = nativeSession(env)
+		default:
+			req.Session = nativeSession(env)
+			if env.Getenv("ANTIGRAVITY_CONVERSATION_ID") == "" && env.Getenv("OPENCODE_SESSION_ID") != "" {
+				req.Session = env.Getenv("OPENCODE_SESSION_ID")
+			}
+		}
+	}
 	resp, err := socket.Call(context.Background(), path, req)
 	if errors.Is(err, socket.ErrServiceDown) {
 		fmt.Fprintf(stderr, "autopilot %s: %v\n", args[0], err)

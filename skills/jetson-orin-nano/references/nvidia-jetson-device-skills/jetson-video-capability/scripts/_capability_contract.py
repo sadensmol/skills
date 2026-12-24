@@ -68,7 +68,7 @@ class CapabilityAuthorityUnavailable(ValueError):
 
 def _setup_skill_path() -> Path:
     """Return the setup marker in the lexical installed-skill catalog."""
-    return Path(__file__).absolute().parents[2] / "jetson-video-setup" / "SKILL.md"
+    return Path(__file__).absolute().parents[2] / "jetson-video-setup" / "GUIDE.md"
 
 
 def setup_dependency(*, surface: str, needed_for: str) -> dict[str, Any]:
@@ -87,7 +87,7 @@ def setup_dependency(*, surface: str, needed_for: str) -> dict[str, Any]:
             stat.S_ISREG(details.st_mode)
             and not stat.S_ISLNK(details.st_mode)
             and resolved_root.is_dir()
-            and resolved == resolved_root / "SKILL.md"
+            and resolved == resolved_root / "GUIDE.md"
         )
     action = (
         f"use jetson-video-setup to configure or repair the {surface} surface, "

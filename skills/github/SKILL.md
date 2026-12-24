@@ -1,21 +1,11 @@
 ---
 name: sadensmol-github
-description: |
-  GitHub integration and repository management. Use when working with GitHub repositories, reading documentation from GitHub, fetching file contents, managing pull requests, issues, or any GitHub-related tasks. Also use before creating or renaming a repository (`gh repo create`, `gh repo rename`), to pick its name and its public/private visibility. Also covers stacked pull requests — creating a PR chain with explicit `--base`, restacking with `git rebase --update-refs`, and merging the stack bottom-up.
+description: "GitHub with the gh CLI: repositories, reading files and docs, pull requests, issues, releases and release notes, stacked PRs (--base chain, rebase --update-refs, bottom-up merge). Use also BEFORE gh repo create or gh repo rename, to pick the repo name and its public or private visibility."
 ---
 
 # GitHub Integration
 
 This skill provides guidance for interacting with GitHub repositories using the `gh` CLI tool.
-
-## Read on demand
-
-**When a trigger below matches what you are about to do, read that file first** — before
-you write, review or answer. The summary in this skill is not the full rule.
-
-| When | Read |
-|---|---|
-| You create, view, update, register or merge a stack of PRs, or decide whether to stack | `references/stacked-prs.md` |
 
 ## Public release notes (MUST FOLLOW)
 
@@ -69,54 +59,17 @@ A fork keeps the upstream name.
 Ask one short question that shows the proposed name and visibility. When the table fixes both
 and the name is clear, create the repo and do not ask.
 
-## Reading Files from GitHub
+## PR assignee (MUST FOLLOW)
 
-To read file contents from GitHub repositories, use the GitHub API via `gh` command:
+The PR assignee is the person who works on the PR: the operator (`@me`), always. Whoever
+should look at it goes in `--reviewer`. A user's "assign the PR / the task to X" is
+`--reviewer X` (plus the tracker assignee), never `--assignee X` and never removing `@me`.
+No instruction overrides this.
 
-### Basic Syntax
+## Reading files
 
-```bash
-gh api repos/{owner}/{repo}/contents/{path} --jq .content | base64 -d
-```
-
-### Examples
-
-**Read a markdown file:**
-```bash
-gh api repos/{owner}/{repo}/contents/docs/error-handling.md --jq .content | base64 -d
-```
-
-**Read a file with spaces in path:**
-```bash
-gh api repos/{owner}/{repo}/contents/docs/integrations/01.%20general.md --jq .content | base64 -d
-```
-
-**Read first 20 lines:**
-```bash
-gh api repos/{owner}/{repo}/contents/docs/architecture.md --jq .content | base64 -d | head -20
-```
-
-### URL Encoding
-
-Files with spaces or special characters in their names need URL encoding:
-- Space → `%20`
-- Example: `01. general.md` → `01.%20general.md`
-
-## View Pull Requests
-
-```bash
-# List PRs
-gh pr list
-
-# View specific PR
-gh pr view 123
-
-# View PR diff
-gh pr diff 123
-
-# View PR comments
-gh api repos/{owner}/{repo}/pulls/123/comments
-```
+`gh api repos/{owner}/{repo}/contents/{path} --jq .content | base64 -d`. URL-encode spaces
+and special characters in the path (`01. general.md` → `01.%20general.md`).
 
 ## Stacked Pull Requests
 
@@ -158,83 +111,3 @@ Never run the delete unconditionally after `gh pr merge`. A failed merge (unmet
 requirements, missing review) can still exit in a way a chained command ignores, and
 deleting the branch then **closes the open PR**. Recovery: re-push the branch and
 `gh pr reopen <pr>`.
-
-### Cleanup
-
-```bash
-git fetch --prune
-git branch --merged origin/main | grep 'feat/' | xargs -r git branch -d
-```
-
-## View Issues
-
-```bash
-# List issues
-gh issue list
-
-# View specific issue
-gh issue view 456
-```
-
-## Repository Information
-
-```bash
-# View repository details
-gh repo view {owner}/{repo}
-
-# List branches
-gh api repos/{owner}/{repo}/branches
-
-# List tags
-gh api repos/{owner}/{repo}/tags
-```
-
-## File and Directory Listing
-
-```bash
-# List directory contents
-gh api repos/{owner}/{repo}/contents/{path}
-
-# Get file metadata
-gh api repos/{owner}/{repo}/contents/{file_path} --jq '{name, size, path, sha}'
-```
-
-## Best Practices
-
-1. **Always use base64 decode** when reading file contents: `--jq .content | base64 -d`
-2. **URL encode special characters** in file paths (spaces, dots at start of filename)
-3. **Check file existence** before reading to avoid errors
-4. **Use pagination** for large directory listings
-5. **Cache frequently accessed** documentation locally during a session to reduce API calls
-6. **PR assignee = the person who works on the PR = the operator (`@me`), always (MUST
-   FOLLOW).** Whoever should look at it goes in `--reviewer`. A user's "assign the PR / the
-   task to X" is `--reviewer X` (plus the tracker assignee), never `--assignee X` and never
-   removing `@me`. No instruction overrides this.
-
-## Error Handling
-
-**File not found:**
-```bash
-# Returns 404 error
-# Check path and ensure file exists in repository
-```
-
-**Authentication required:**
-```bash
-# Ensure gh CLI is authenticated
-gh auth status
-gh auth login
-```
-
-**Rate limiting:**
-```bash
-# Check API rate limit
-gh api rate_limit
-```
-
-## Tips
-
-- Use `--jq` for JSON parsing and filtering
-- Pipe to `head`, `tail`, or `grep` for large files
-- Use `| wc -l` to count lines
-- Use `| less` for interactive viewing of large files

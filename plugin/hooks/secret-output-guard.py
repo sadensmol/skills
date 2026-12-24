@@ -280,20 +280,20 @@ def print_keys(source: str) -> int:
     return 0
 
 
+def pretooluse_reason(payload: dict) -> str | None:
+    """The refusal for a Claude Code PreToolUse payload, or None (pretool-guards.py calls it too)."""
+    if payload.get("tool_name") != "Bash":
+        return None
+    return finding(str((payload.get("tool_input") or {}).get("command", "")))
+
+
 def main() -> int:
     mode = sys.argv[1] if len(sys.argv) > 1 else "--pretooluse"
     if mode == "--keys":
         return print_keys(sys.argv[2] if len(sys.argv) > 2 else "-")
     try:
         raw = sys.stdin.read()
-        if mode == "--check":
-            command = raw
-        else:
-            payload = json.loads(raw)
-            if payload.get("tool_name") != "Bash":
-                return 0
-            command = str((payload.get("tool_input") or {}).get("command", ""))
-        reason = finding(command)
+        reason = finding(raw) if mode == "--check" else pretooluse_reason(json.loads(raw))
     except Exception:  # noqa: BLE001 — the guard never breaks normal work
         return 0
     if reason:

@@ -72,11 +72,11 @@ type Project struct {
 	AutoFix bool
 	// AutoTest starts the owner's test of the default branch as soon as a run's merge is live, with no Test click.
 	AutoTest bool
-	// AutoMerge merges a ready PR of the project at once, with no merge or review buttons; the project file's
-	// auto_merge key overrides the workspace one.
+	// AutoMerge merges a ready PR of the project at once, with no merge or review buttons.
 	AutoMerge bool
 	// File is the project file the project comes from; the service writes the measured memory figures there.
 	File string
+	policy *projectPriorityPolicy
 }
 
 // Repo is one repository of a project.

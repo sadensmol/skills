@@ -132,9 +132,13 @@ func (s *PRTestTestSuite) newTester(registry config.Registry) *usecase.PRTest {
 	return s.newTesterIn("acme", registry)
 }
 
-// newTesterIn is the tester of the service of a workspace; every tester of a suite shares the device slot.
+// newTesterIn is the tester of the service of a workspace; every tester of a suite shares the device slot. The test
+// ends only after its started tests finish, so a failed start that still stops its checkout cannot race the removal of
+// the temp folders.
 func (s *PRTestTestSuite) newTesterIn(workspace string, registry config.Registry) *usecase.PRTest {
-	return usecase.NewPRTest(s.testerData(workspace, registry))
+	tester := usecase.NewPRTest(s.testerData(workspace, registry))
+	s.T().Cleanup(tester.Wait)
+	return tester
 }
 
 func (s *PRTestTestSuite) testerData(workspace string, registry config.Registry) usecase.PRTestData {

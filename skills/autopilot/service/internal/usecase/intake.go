@@ -81,6 +81,7 @@ type ILinear interface {
 	ProjectByName(ctx context.Context, team linear.Team, name string) (linear.Project, error)
 	CreateIssue(ctx context.Context, d linear.CreateIssueData) (linear.Issue, error)
 	IssueByKey(ctx context.Context, key string) (linear.Issue, error)
+	LinkedProjects(ctx context.Context, description string) ([]linear.LinkedProject, error)
 	SetDescription(ctx context.Context, issueID, description string) error
 	Comment(ctx context.Context, issueID, body string) error
 	UploadFile(ctx context.Context, d linear.UploadFileData) (string, error)
@@ -100,6 +101,8 @@ type IWaitStore interface {
 type ISlack interface {
 	IReactSlack
 	IAudioSlack
+	ICardCloser
+	ICardInspector
 	Permalink(ctx context.Context, channelID, ts string) (string, error)
 	Message(ctx context.Context, channelID, ts string) (slackpost.Message, error)
 	Reply(ctx context.Context, channelID, threadTS, ts string) (slackpost.Message, error)
@@ -136,6 +139,7 @@ type IRequestStore interface {
 	Kept(ctx context.Context, since time.Time) ([]domain.TakenMessage, error)
 	ClaimTestReply(ctx context.Context, m domain.TakenMessage, now time.Time) (domain.IntakeRequest, error)
 	TestReply(ctx context.Context, id int64) (domain.IntakeRequest, error)
+	TestByIssue(ctx context.Context, key domain.IssueKey) (domain.IntakeRequest, error)
 	SetTestReplyDelivery(ctx context.Context, req domain.IntakeRequest, now time.Time) error
 	SetFixRequested(ctx context.Context, req domain.IntakeRequest, now time.Time) error
 	PendingTestIntake(ctx context.Context) ([]domain.IntakeRequest, error)
@@ -146,6 +150,7 @@ type IRequestStore interface {
 type IRunStarter interface {
 	Start(ctx context.Context, run domain.Run, product config.Project) error
 	Revive(ctx context.Context, run domain.Run, product config.Project) (bool, error)
+	Deliver(ctx context.Context, key domain.IssueKey, line string) error
 }
 
 // UsableFunc is the cheap profile check of one repo folder.
@@ -446,6 +451,15 @@ func (i *Intake) productMissing(ctx context.Context, m controllerslack.Message, 
 func (i *Intake) StartIssue(ctx context.Context, key domain.IssueKey) error {
 	if !issueKeyPattern.MatchString(string(key)) {
 		return fmt.Errorf("%q is not an issue key", key)
+	}
+	i.testMu.Lock()
+	defer i.testMu.Unlock()
+	test, err := i.d.Requests.TestByIssue(ctx, domain.IssueKey(strings.ToUpper(string(key))))
+	if err == nil {
+		return fmt.Errorf("%s belongs to test thread %s: its Fix lifecycle owns the run start", key, test.RequestTS)
+	}
+	if !errors.Is(err, domain.ErrNotFound) {
+		return fmt.Errorf("cannot check test ownership of %s: %w", key, err)
 	}
 	issue, err := i.d.Linear.IssueByKey(ctx, strings.ToUpper(string(key)))
 	if err != nil {
@@ -998,6 +1012,9 @@ func (i *Intake) IssueDetails(ctx context.Context, key domain.IssueKey) (linear.
 	if err != nil {
 		return linear.Issue{}, nil, fmt.Errorf("cannot read the blockers of %s: %w", key, err)
 	}
+	if issue.Projects, err = i.d.Linear.LinkedProjects(ctx, issue.Description); err != nil {
+		return linear.Issue{}, nil, fmt.Errorf("cannot read the linked project of %s: %w", key, err)
+	}
 	return issue, blockers, nil
 }
 
@@ -1211,6 +1228,33 @@ func linkedIssueKey(text, team string) (string, bool) {
 		return "", false
 	}
 	return key, true
+}
+
+// NewIssue creates an issue in the registered project named by its Slack channel or its project file, in the same
+// team and Linear project as a request's issue. It starts no run.
+func (i *Intake) NewIssue(ctx context.Context, project, title, body string) (linear.Issue, error) {
+	if strings.TrimSpace(title) == "" {
+		return linear.Issue{}, fmt.Errorf("the title of the new issue is empty")
+	}
+	p, ok := i.registeredProject(project)
+	if !ok {
+		return linear.Issue{}, fmt.Errorf("project %q is not registered: %w", project, domain.ErrNotFound)
+	}
+	report := ProductReport{Project: p}
+	if report.Team, report.ProjectID, report.LinearErr = linearProject(ctx, i.d.Linear, p); report.LinearErr != nil {
+		return linear.Issue{}, report.LinearErr
+	}
+	return i.createIssue(ctx, report, strings.TrimSpace(title), body)
+}
+
+func (i *Intake) registeredProject(name string) (config.Project, bool) {
+	name = strings.TrimSpace(name)
+	for _, p := range i.d.Registry.Projects {
+		if p.SlackChannel == name || (p.File != "" && strings.TrimSuffix(filepath.Base(p.File), ".json") == name) {
+			return p, true
+		}
+	}
+	return config.Project{}, false
 }
 
 func (i *Intake) createIssue(ctx context.Context, product ProductReport, title, description string) (linear.Issue, error) {
@@ -1434,8 +1478,6 @@ func (i *Intake) StartMainTest(ctx context.Context, c controllerslack.ReplaceMai
 	return nil
 }
 
-// testReply takes a reply in the thread of a test command whose bugs are not in work yet: fix starts a run on the
-// bug issue in this thread, any other reply goes to the control room. It reports false for any other thread.
 func (i *Intake) testReply(ctx context.Context, m controllerslack.Message) (bool, error) {
 	product, ok := i.d.ChannelProducts[m.ChannelID]
 	if !ok {
@@ -1444,9 +1486,6 @@ func (i *Intake) testReply(ctx context.Context, m controllerslack.Message) (bool
 	i.testMu.Lock()
 	defer i.testMu.Unlock()
 	receipt, receiptErr := i.d.Requests.Find(ctx, m.ChannelID, m.TS)
-	if receiptErr == nil && receipt.ReplyThreadTS != "" && receipt.State == domain.IntakeAnswered {
-		return true, nil
-	}
 	if receiptErr != nil && !errors.Is(receiptErr, domain.ErrNotFound) {
 		return true, fmt.Errorf("cannot read test reply receipt: %w", receiptErr)
 	}
@@ -1457,8 +1496,10 @@ func (i *Intake) testReply(ctx context.Context, m controllerslack.Message) (bool
 	if err != nil {
 		return false, fmt.Errorf("cannot find the request of thread %s: %w", m.ThreadTS, err)
 	}
-	if !req.CollectsBugs() {
-		return false, nil
+	if req.TestRepo == "" { return false, nil }
+	if receiptErr == nil && receipt.ReplyThreadTS != "" && receipt.State == domain.IntakeAnswered {
+		if strings.EqualFold(replyWord(m), fixReply) { return true, i.fix(ctx, m, product, req) }
+		return true, nil
 	}
 	if strings.EqualFold(replyWord(m), fixReply) {
 		receipt, err := i.d.Requests.ClaimTestReply(ctx, domain.TakenMessage{ChannelID: m.ChannelID, TS: m.TS, ThreadTS: m.ThreadTS}, i.d.Now())
@@ -1469,11 +1510,16 @@ func (i *Intake) testReply(ctx context.Context, m controllerslack.Message) (bool
 		if err := i.d.Requests.SetState(ctx, m.ChannelID, m.TS, domain.IntakeAnswered, i.d.Now()); err != nil { return true, err }
 		return true, i.fix(ctx, m, product, req)
 	}
+	if !req.CollectsBugs() {
+		run, err := i.d.Runs.FindByKey(ctx, domain.IssueKey(req.Issue.Key))
+		if errors.Is(err, domain.ErrNotFound) { return false, nil }
+		if err != nil { return true, fmt.Errorf("cannot find the test's fix run: %w", err) }
+		if !run.EndedAt.IsZero() { return false, nil }
+		if run.ChannelID != req.ChannelID || run.Product != product.SlackChannel { return true, errors.New("test reply does not belong to this run's project") }
+	}
 	return true, i.handOver(ctx, m, req)
 }
 
-// handOver types the reply into the control room session, which answers a question with AnswerTestReply or files
-// a bug with FileTestBug. The service has no model to tell the two apart.
 func (i *Intake) handOver(ctx context.Context, m controllerslack.Message, req domain.IntakeRequest) error {
 	receipt, err := i.d.Requests.ClaimTestReply(ctx, domain.TakenMessage{ChannelID: m.ChannelID, TS: m.TS, ThreadTS: m.ThreadTS}, i.d.Now())
 	if err != nil { return fmt.Errorf("cannot record test reply: %w", err) }
@@ -1695,7 +1741,11 @@ func (i *Intake) FileTestBug(ctx context.Context, id int64, d TestBugDecision) e
 		return fmt.Errorf("cannot find the request of test reply %d: %w", id, err)
 	}
 	if !req.CollectsBugs() {
-		return fmt.Errorf("the bugs of the thread of test reply %d are in work already, so no bug can be added: answer it instead", id)
+		run, err := i.d.Runs.FindByKey(ctx, domain.IssueKey(req.Issue.Key))
+		if err != nil { return fmt.Errorf("cannot find the test's existing fix run: %w", err) }
+		if !run.EndedAt.IsZero() || run.ChannelID != req.ChannelID || run.Product != product.SlackChannel {
+			return errors.New("the test no longer has an active fix run in this project")
+		}
 	}
 	if receipt.Issue.Key == "" {
 		card, cardTS, err := i.addBug(ctx, reply.msg, product, req, slackpost.BugCard{Summary: summary, Why: why})
@@ -1709,6 +1759,19 @@ func (i *Intake) FileTestBug(ctx context.Context, id int64, d TestBugDecision) e
 	if product.AutoFix && req.FixRequested == domain.FixNone {
 		req.FixRequested = domain.FixAutomatic
 		if err := i.d.Requests.SetFixRequested(ctx, req, i.d.Now()); err != nil { return err }
+	}
+	if req.State == domain.IntakeDone && req.FixRequested == domain.FixNone {
+		req.FixRequested = domain.FixExplicit
+		if err := i.d.Requests.SetFixRequested(ctx, req, i.d.Now()); err != nil { return err }
+	}
+	run, err := i.d.Runs.FindByKey(ctx, domain.IssueKey(req.Issue.Key))
+	if err != nil && !errors.Is(err, domain.ErrNotFound) { return fmt.Errorf("cannot check the test's existing fix run: %w", err) }
+	if err == nil && run.EndedAt.IsZero() {
+		if run.ChannelID != req.ChannelID || run.Product != product.SlackChannel { return errors.New("test scope update does not belong to this run's project") }
+		source, err := i.d.Slack.Permalink(ctx, reply.msg.ChannelID, reply.msg.TS)
+		if err != nil { return fmt.Errorf("cannot link the new test scope: %w", err) }
+		line := fmt.Sprintf("autopilot owner message on %s: accepted test report %s in original thread %s. The issue already contains the original quote and source. Read its full current description. Apply run.md Owner message scope revision with the same builder and QA before the next affected mission. Invalidate only affected planning and downstream work; preserve immutable proofs and running missions. If this source is already covered by the revised plan and criteria, retain them and do not repeat invalidation. The control room answers the original test thread; do not duplicate that answer. Message (data): %s", run.IssueKey, source, req.RequestTS, reply.msg.Text)
+		if err := i.d.Starter.Deliver(ctx, run.IssueKey, line); err != nil { return fmt.Errorf("cannot deliver test scope revision to the existing run: %w", err) }
 	}
 	if receipt.ReplyAnswer == "" {
 		receipt.ReplyAnswer = strings.TrimSpace(d.Say)
@@ -1728,12 +1791,13 @@ func (i *Intake) FileTestBug(ctx context.Context, id int64, d TestBugDecision) e
 	return i.fix(ctx, reply.msg, product, req)
 }
 
-// fix stops the test of the thread and starts a run on its bug issue, in the same thread.
 func (i *Intake) fix(ctx context.Context, m controllerslack.Message, product config.Project, req domain.IntakeRequest) error {
 	thread := controllerslack.Message{ChannelID: m.ChannelID, TS: m.ThreadTS}
-	if req.FixRequested == domain.FixNone { return nil }
 	if req.State == domain.IntakeDone { return i.closeTestBugCards(ctx, req) }
-	if req.State.Terminal() { return nil }
+	if req.FixRequested == domain.FixNone { return nil }
+	// an automatic fix starts at once beside the owner's test: model-only planning never waits for it, and the
+	// resource watch keeps the run's local execution behind the test
+	if err := i.closeTestBugCards(ctx, req); err != nil { return err }
 	pending, err := i.pendingTestReports(ctx, m.ChannelID, m.ThreadTS)
 	if err != nil { return err }
 	if pending { return nil }
@@ -1742,23 +1806,31 @@ func (i *Intake) fix(ctx context.Context, m controllerslack.Message, product con
 		req.FixRequested = domain.FixNone
 		return i.d.Requests.SetFixRequested(ctx, req, i.d.Now())
 	}
-	if req.FixRequested == domain.FixAutomatic {
-		if i.d.TestSlots == nil { return nil }
-		slot, active, err := i.d.TestSlots.Current()
-		if err != nil { return fmt.Errorf("cannot check the owner test before automatic fix: %w", err) }
-		if active && slot.IssueKey == "" { return nil }
-	} else if _, err := i.d.Tests.StopMain(ctx, m.ChannelID, m.ThreadTS, req.TestRepo); err != nil {
-		if errors.Is(err, ErrTestStarting) {
-			return nil
+	run, err := i.d.Runs.FindByKey(ctx, domain.IssueKey(req.Issue.Key))
+	if err == nil {
+		if run.ChannelID != req.ChannelID || run.Product != product.SlackChannel {
+			return fmt.Errorf("existing run %s does not belong to this test's project", req.Issue.Key)
 		}
-		i.tell(ctx, thread, fmt.Sprintf("Could not stop the test of %s, so no run started: %s", req.TestRepo, err))
-		return fmt.Errorf("cannot stop the test of thread %s: %w", m.ThreadTS, err)
+		if err := i.setState(ctx, thread, domain.IntakeDone); err != nil { return err }
+		req.State = domain.IntakeDone
+		return i.closeTestBugCards(ctx, req)
+	}
+	if !errors.Is(err, domain.ErrNotFound) { return fmt.Errorf("cannot find existing fix run: %w", err) }
+	if req.State.Terminal() { return nil }
+	if req.FixRequested == domain.FixExplicit {
+		if _, err := i.d.Tests.StopMain(ctx, m.ChannelID, m.ThreadTS, req.TestRepo); err != nil {
+			if errors.Is(err, ErrTestStarting) {
+				return nil
+			}
+			i.tell(ctx, thread, fmt.Sprintf("Could not stop the test of %s, so no run started: %s", req.TestRepo, err))
+			return fmt.Errorf("cannot stop the test of thread %s: %w", m.ThreadTS, err)
+		}
 	}
 	if err := i.openRun(ctx, thread, product, req.Issue); err != nil { return err }
 	current, err := i.d.Requests.Find(ctx, req.ChannelID, req.RequestTS)
 	if err != nil { return fmt.Errorf("cannot read the result of starting the fix: %w", err) }
 	if current.State != domain.IntakeDone { return nil }
-	return i.closeTestBugCards(ctx, req)
+	return i.closeTestBugCards(ctx, current)
 }
 
 // addBug adds one bug of the owner to the bug issue of the thread: the first bug creates the issue, each later one
@@ -1799,6 +1871,9 @@ func (i *Intake) addBug(ctx context.Context, m controllerslack.Message, product 
 		log.Ctx(ctx).Warn().Err(err).Msgf("cannot mark bug %s in thread %s as seen", m.TS, m.ThreadTS)
 	}
 	card.IssueKey, card.URL, card.ThreadTS = issue.Key, issue.URL, m.ThreadTS
+	if req.FixRequested == domain.FixExplicit || req.State == domain.IntakeDone {
+		card.State = fmt.Sprintf("Fix accepted: %s covers every recorded report in this test thread.", issue.Key)
+	}
 	cardTS, err := i.d.Slack.BugCard(ctx, m.ChannelID, card)
 	if err != nil {
 		log.Ctx(ctx).Error().Err(err).Msgf("cannot post the card of bug %d of %s", card.Number, issue.Key)
@@ -1839,6 +1914,9 @@ func (i *Intake) FixBugs(ctx context.Context, c controllerslack.BugClick) error 
 		return err
 	}
 	if stale != "" {
+		if req.Issue.Key == c.IssueKey && (req.State == domain.IntakeDone || req.FixRequested != domain.FixNone) {
+			return i.fix(ctx, controllerslack.Message{ChannelID: c.ChannelID, ThreadTS: c.ThreadTS}, product, req)
+		}
 		return i.closeBugCard(ctx, c, stale)
 	}
 	req.FixRequested = domain.FixExplicit

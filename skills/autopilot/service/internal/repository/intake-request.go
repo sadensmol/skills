@@ -114,6 +114,15 @@ func (r *IntakeRequest) SetTestReplyDelivery(ctx context.Context, req domain.Int
 	return nil
 }
 
+func (r *IntakeRequest) TestByIssue(ctx context.Context, key domain.IssueKey) (domain.IntakeRequest, error) {
+	var channelID, ts string
+	err := r.db.QueryRowContext(ctx, `SELECT channel_id, request_ts FROM intake_request
+WHERE issue_key = ? AND test_repo <> '' AND reply_thread_ts = '' ORDER BY created_at, channel_id, request_ts LIMIT 1`, key).Scan(&channelID, &ts)
+	if errors.Is(err, sql.ErrNoRows) { return domain.IntakeRequest{}, fmt.Errorf("test of issue %s: %w", key, domain.ErrNotFound) }
+	if err != nil { return domain.IntakeRequest{}, fmt.Errorf("cannot find test of issue %s: %w", key, err) }
+	return r.Find(ctx, channelID, ts)
+}
+
 func (r *IntakeRequest) SetFixRequested(ctx context.Context, req domain.IntakeRequest, now time.Time) error {
 	_, err := r.db.ExecContext(ctx, `UPDATE intake_request SET fix_requested = ?, updated_at = ? WHERE channel_id = ? AND request_ts = ?`,
 		req.FixRequested, formatTime(now), req.ChannelID, req.RequestTS)
@@ -123,7 +132,7 @@ func (r *IntakeRequest) SetFixRequested(ctx context.Context, req domain.IntakeRe
 
 func (r *IntakeRequest) PendingTestIntake(ctx context.Context) ([]domain.IntakeRequest, error) {
 	rows, err := r.db.QueryContext(ctx, `SELECT channel_id, request_ts FROM intake_request
-WHERE (reply_thread_ts <> '' AND state <> 'answered') OR (fix_requested <> 0 AND state NOT IN ('failed', 'refused'))
+WHERE (reply_thread_ts <> '' AND state <> 'answered') OR (fix_requested <> 0 AND test_repo <> '')
 ORDER BY created_at, request_ts, channel_id`)
 	if err != nil { return nil, fmt.Errorf("cannot list pending test intake: %w", err) }
 	var keys []domain.TakenMessage

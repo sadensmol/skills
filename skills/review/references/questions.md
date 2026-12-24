@@ -4,7 +4,7 @@
 
 `reviewq` opens plannotator `annotate` on an HTML page with every question of this task
 and its answers, so the user can comment, discuss and send updates back. The Q&A log
-(`sadensmol-task` → `SKILL.md` → *Q&A log*) holds every logged question of every session and stage, with
+(`sadensmol-task` → `references/task-session.md` → *Q&A log*) holds every logged question of every session and stage, with
 the writer, reviewer and merged answers in pair mode. The current session adds what is
 not logged yet: a user prompt (typed, or sent while a turn ran), an `AskUserQuestion`
 item, or a question the agent asked in its reply text.
@@ -118,7 +118,7 @@ answer*). For each annotated entry:
 
 - **A question** → answer from the code (`file:line`), `PLAN.md` or the docs. Change
   nothing.
-- **A change** → a user decision (`sadensmol-task` → `SKILL.md` → *User decisions log*), handled as in
+- **A change** → a user decision (`sadensmol-task` → `references/task-session.md` → *User decisions log*), handled as in
   `references/decisions.md` → *4. Act on the annotations*: the decision loop first in
   pair mode, then one planner run on PLAN, or `pair.py user-decided` and a fixer on IMPL.
 - **Unclear** → ask one short question. Do not guess.

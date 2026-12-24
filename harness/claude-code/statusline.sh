@@ -53,6 +53,12 @@ ctx=$(jq -r '.context_window.used_percentage // empty | round' <<<"$input" 2>/de
 # remaining percent and reset epoch per plan limit window; absent for API-key sessions
 session=$(jq -r '.rate_limits.five_hour // empty | "\(100 - .used_percentage | round) \(.resets_at)"' <<<"$input" 2>/dev/null)
 weekly=$(jq -r '.rate_limits.seven_day // empty | "\(100 - .used_percentage | round) \(.resets_at)"' <<<"$input" 2>/dev/null)
+# keep the last plan limits for sadensmol-status scripts/status.py
+if [[ -n "$session$weekly" ]]; then
+  limits="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/rate-limits.json"
+  jq -c --argjson now "$(date +%s)" '.rate_limits + {updated: $now}' <<<"$input" > "$limits.$$" 2>/dev/null \
+    && mv -f "$limits.$$" "$limits" || rm -f "$limits.$$"
+fi
 
 mode=Main
 case "$cwd" in

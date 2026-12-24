@@ -83,7 +83,7 @@ when registered Python authority is required, and
 `jetson-video-capability` only for a requested support verdict or fresh
 acceptance capability artifact. Use the agent runtime's installed-skill catalog
 before each stage; do not scan arbitrary directories. If the sibling is
-present, read its `SKILL.md` and invoke its
+present, read its `GUIDE.md` and invoke its
 documented public entry point; pass artifacts as data and never import sibling
 code. If it is absent, preserve completed stages and artifacts and say, using
 the actual names: `I can run <stage>, but it requires <skill>, which is not

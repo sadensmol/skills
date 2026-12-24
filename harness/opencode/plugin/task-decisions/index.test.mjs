@@ -59,3 +59,22 @@ test("OpenCode 2: setup registers a compaction hook that adds a system text", as
   assert.equal(event.system[1].type, "text")
   assert.ok(event.system[1].text.includes("PRIMARY_DECISION"))
 })
+
+for (const harness of ["Claude Code", "OpenCode"]) {
+  test(`${harness}: a long log keeps its newest entries within Claude Code's 10,000-character context cap`, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "task-decisions-"))
+    t.after(() => rmSync(root, { recursive: true, force: true }))
+    writeFileSync(join(root, ".task-user-decisions.md"), `OLDEST_DECISION\n${"- a decision line\n".repeat(1200)}NEWEST_DECISION\n`)
+    let context
+    if (harness === "Claude Code") {
+      const result = spawnSync("python3", ["-I", hook], { input: JSON.stringify({ cwd: root }), encoding: "utf8", timeout: 5000 })
+      assert.equal(result.status, 0, result.stderr)
+      context = JSON.parse(result.stdout).hookSpecificOutput.additionalContext
+    } else {
+      context = decisionsText(root)
+    }
+    assert.ok(context.length < 10000, `${context.length} characters`)
+    assert.ok(context.includes("NEWEST_DECISION"))
+    assert.ok(!context.includes("OLDEST_DECISION"))
+  })
+}

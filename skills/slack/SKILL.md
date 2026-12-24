@@ -1,24 +1,11 @@
 ---
 name: sadensmol-slack
-description: |
-  Direct Slack Web API recipes (Lists + chat) for use from other skills. Use when
-  another skill needs to read items from a Slack List, update a List item field,
-  read last-modified timestamps on a List, or post a message to a Slack channel
-  via curl. Caller supplies the bot token via a caller-named env var (the skill
-  uses a local $SLACK_TOKEN placeholder); if no token is found, stop and ask the
-  user to create one — never fall back. Trigger when a calling skill mentions
-  Slack Lists, Slack channel posting, or references this skill by name. Also use
-  to set up or change the Slack app of a bot: create it from a manifest, add a
-  slash command, install or reinstall it, move its tokens to the host that runs
-  the bot, invite it to a channel, or when Slack says "/<command> is not a valid
-  command" or a bot logs that it has no Slack keys. Its defaults say which
-  channels a workspace has (one per project, none per feature); a workspace's
-  own `<workspace>-slack` skill replaces them.
+description: "Slack Web API recipes for other skills: read or update Slack List items, List timestamps, post to a channel with curl and a caller-named token. Also set up a bot's Slack app (manifest, slash command, install, tokens, invite), '/[command] is not a valid command', 'no Slack keys'. Defaults: one channel per project; [workspace]-slack replaces them."
 ---
 
 # Slack — direct Web API recipes
 
-This skill is a recipe book for **other skills**. It does not run anything on its own. Consuming skills (e.g. a `release-prep` skill) copy these recipes into their own bodies, fill in IDs, and run them in a shell.
+This skill is a recipe book for **other skills**. It does not run anything on its own. A consuming skill reads the recipe it needs (*Read on demand*), fills in the IDs and runs it in a shell. It points here and does not copy the recipe.
 
 All requests go directly to `https://slack.com/api/<method>` with `curl`. No SDK, no MCP, no helper script.
 
@@ -63,48 +50,10 @@ fi
 
 ## Set up a Slack app for a bot (MUST FOLLOW)
 
-**You do every step yourself, start to end. Never hand a step to the user** (MUST FOLLOW):
-not "paste the token", not "run this command", not "reinstall the app". The user's only
-steps are a sign-in that the page asks for and their own password on a third-party login
-page. A Slack app, its install and its tokens for the user's own bot are setup work you own.
-
-1. **Find the app first.** List the apps (`https://api.slack.com/apps`), and read which app
-   the running bot's token belongs to (`auth.test`, then `bots.info`; print ids only). Check
-   the bot's own state on its host too: an empty env file or a log line such as "no Slack
-   keys" means the bot never ran, and no app may exist.
-2. **No app → create it** from the repo's manifest on the default branch of the remote,
-   never from a local checkout that may be behind: **Create New App → From a manifest**,
-   the workspace from the registry. Type the manifest as one line of JSON: the editor
-   auto-indents typed YAML. Read the editor text back before **Next**.
-3. **Install** (or reinstall after a manifest change). Before **Allow**, check that the
-   consent URL's `scope=` lists exactly the manifest's bot scopes; more scopes → stop and ask.
-4. **Socket Mode:** **Basic Information → App-Level Tokens → Generate Token and Scopes**,
-   scope `connections:write`.
-5. **Move each token to the bot's host without seeing it** (MUST FOLLOW). Put a placeholder
-   on the clipboard, click the page's **Copy** button (OAuth & Permissions → Bot User OAuth
-   Token; the app-level token's dialog → **Copy token**), check the clipboard by its prefix
-   only, then pipe it straight into the host's env file, then clear the clipboard:
-
-   ```bash
-   printf empty | pbcopy                    # before the Copy click
-   pbpaste | python3 -I -c 'import sys,re;t=sys.stdin.read().strip();print(bool(re.fullmatch(r"xoxb-[A-Za-z0-9-]+",t)))'
-   pbpaste | python3 -I -c 'import sys;sys.stdout.write("SLACK_BOT_TOKEN="+sys.stdin.read().strip()+"\n")' \
-     | ssh <host> 'cat >> <env file> && chmod 600 <env file>'
-   printf empty | pbcopy
-   ```
-
-   The value never reaches your output, a screenshot read or a command line. Print the
-   env file's key names only (`awk -F= '{print $1}'`).
-6. **Channel and owner ids** (not secrets): read them with an existing bot token of the
-   workspace (`conversations.list`, print id and name only) and from the registry. Write
-   them to the same env file.
-7. **Invite the bot** to its channel: type `/invite @<bot>` in the channel and pick the
-   app in the mention list.
-8. **Restart the bot** so it reads the env file (for compose: `docker compose up -d`), and
-   read its log until it says it is connected.
-9. **Verify in Slack**: run the command the user asked for and read the bot's answer. When
-   the answer holds a link or starts a flow, open the link and drive the flow to the result
-   it promises. A posted link is not proof. A step that is not verified is not done.
+Read `references/app-setup.md` first, and do every step of it yourself; never hand a step to
+the user. Its steps: 1 find the app, 2 create it from the manifest, 3 install, 4 Socket Mode,
+5 move each token to the bot's host unseen, 6 channel and owner ids, 7 invite the bot,
+8 restart the bot, 9 verify in Slack.
 
 ## Read on demand
 
@@ -134,7 +83,7 @@ echo "$resp" | jq -e '.ok' >/dev/null || { echo "slack call failed: $resp" >&2; 
 
 This section applies only when no `<workspace>-slack` skill is loaded. A loaded workspace Slack
 skill replaces this whole section. The facts come from the workspace registry
-(`sadensmol-project` → *Registry*): the Slack workspace (`slack.workspace` in
+(`sadensmol-project` → `references/registry.md`): the Slack workspace (`slack.workspace` in
 `.workspace/settings.json`) and each project's channel (`slack_channel` in
 `.workspace/projects/<project>.json`). Folder or file missing: create it. Key missing: ask the user
 for it once, write it, and go on.
@@ -149,4 +98,4 @@ for it once, write it, and go on.
   `test <repo>`) starts a test of the default branch instead; its thread collects bugs
   (`sadensmol-autopilot` → `references/feed.md` → *Test the default branch*).
 - Linear's Slack side (notifications, routing, the `@Linear` bot) is in `sadensmol-linear` →
-  *Linear and Slack*.
+  `references/defaults.md` → *Linear and Slack*.

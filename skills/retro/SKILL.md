@@ -1,6 +1,6 @@
 ---
 name: sadensmol-retro
-description: "Run a weekly Scrum retrospective of the current workspace over the current calendar week. Use when the user asks for a retro, retrospective, weekly review, or analysis of agent mistakes, rework, repeated corrections, or user frustration in Claude Code, OpenCode and Antigravity sessions."
+description: "Weekly Scrum retro of the current workspace over the current calendar week; improves the skills it finds wasteful. Use for a retro, retrospective, weekly review, or analysis of agent mistakes, rework, repeated corrections, user frustration, token use or skill efficiency in Claude Code, OpenCode and Antigravity sessions."
 ---
 
 # Retro
@@ -77,6 +77,10 @@ Before delegation, create a sanitized review set:
 - Keep timestamps and turn boundaries so reviewers can cite evidence.
 - Pass the same bounded, sanitized review set from every runtime to exactly eleven reviewers.
 
+**Measure skill cost (MUST FOLLOW).** Read `references/skill-efficiency.md` → *Measure* and
+run `scripts/skill-cost.py` over the window. Its tables (skill loads and sizes, per-prompt
+hook size, failed tool calls) go into the review set for the Productivity reviewer.
+
 ### 2. Fan out eleven reviewers
 
 Fan out exactly one reviewer for each role below. Ask each reviewer to return evidence, not edits.
@@ -92,8 +96,11 @@ Each reviewer must identify the session and turn that supports every finding.
 8. **User experience**: detect evidence of frustration, urgency, confusion, or repeated explanation.
 9. **Safety and privacy**: detect secret exposure, destructive actions, or unsafe data handling.
 10. **Prevention**: independently propose the smallest evidence-backed skill, hook, config, or process fix.
-11. **Productivity**: detect skill steps, gates, reviewers and rules that cost much effort for
-    little output: work done twice (a doc updated after each code change instead of once at
+11. **Productivity and skill efficiency**: detect skills, hooks, steps, gates, reviewers and
+    rules that cost many tokens or tool calls for little output. Start from the skill-cost
+    tables and `references/skill-efficiency.md` → *Judge*: large skills loaded often for a
+    rare section, large or truncated per-prompt hook output, duplicate sections, long
+    descriptions, and failed or repeated tool calls that follow one skill's step. Also: work done twice (a doc updated after each code change instead of once at
     the end), a gate or reviewer whose result nobody used, a check that duplicates another
     one or an automation, waits and polling with no result, context loaded and never used.
     For each, propose the change that gives the same or more output with less effort:
@@ -118,6 +125,13 @@ For each incident, record:
 
 Do not treat reviewer agreement as proof. A finding still needs direct evidence.
 
+### 3a. Pair reviewer check (MUST FOLLOW)
+
+Check how the pair reviewers of the window performed: real defects caught, noise, changes
+never reviewed, pre-mortems, and forced OpenCode server restarts. Read
+`references/pair-review.md` and run its `scripts/pair-scores.py` over the window. Each
+confirmed flag joins the incidents of step 3. Its table goes into the report.
+
 ### 4. Workspace retro steps (hook)
 
 When a `<workspace>-retro` skill exists for the workspace of *Scope*, load it and run its
@@ -137,6 +151,12 @@ compares workspaces.
   and change nothing outside this workspace.
 
 For `clear` findings, update only the smallest relevant target and preserve unrelated user changes.
+
+**Make wasteful skills cheaper (MUST FOLLOW).** For each `clear` skill-efficiency incident in a
+skill this retro may change, apply the fix from `references/skill-efficiency.md` → *Fix*
+(move a rare section to a reference with a trigger, a pointer instead of a pasted document,
+a shorter description, one owner for a duplicate, a fixed step for a failed-call pattern).
+Keep every rule reachable: no rule is deleted to save tokens. Record the chars saved per load.
 Load `sadensmol-learn` for a lesson in a shared `sadensmol-*` skill that this retro may fix. Use this
 workspace's own skill for its lessons. Update hooks or configuration only when the transcript
 shows that they caused or could directly prevent the incident.
@@ -165,7 +185,15 @@ runtime's local timezone for the date.
 | Problem | Why it happened | What changed | Improve next time or operator suggestion |
 |---|---|---|---|
 
-Below it, add every table that a workspace retro skill asks for in step 4.
+Below it, add the skill-efficiency table: one row per skill or hook that the retro changed or
+proposes to change, from the skill-cost measurement.
+
+| Skill or hook | Loads (window) | Chars per load: before → after | Saved per week (~tokens) | Change or decision |
+|---|---|---|---|---|
+
+Then add the pair reviewer table of step 3a (`pair-scores.py` output, with a `Verdict` column
+per pair: healthy, or the incident it became), and every table that a workspace retro skill
+asks for in step 4.
 
 Link each changed file or configuration path. Mark unresolved incidents as `needs user decision`.
 Include the workspace, the reviewed time window and separate Claude Code, OpenCode and Antigravity

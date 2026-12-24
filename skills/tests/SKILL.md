@@ -1,6 +1,6 @@
 ---
 name: sadensmol-tests
-description: "Test rules for every language, stack and layer: what deserves a test, which layer owns a behaviour, where a test lives, and when to delete one. Use when (1) writing, adding or planning tests (unit, integration, e2e, UI, browser), (2) reviewing tests or a test plan, (3) a request says 'cover with tests', 'full coverage', 'add integration and e2e tests', (4) a suite is slow, flaky, red, or larger than the code it tests, (5) pruning, deleting or merging tests, (6) setting a coverage, mutation or test-count gate, (7) choosing between a unit, integration and e2e test, (8) any language skill or QA agent writes tests. Language and project skills override it."
+description: "Test rules for every language and layer: what deserves a test, owner layer, where it lives, when to delete it. Use when writing, planning or reviewing tests (unit, integration, e2e, UI); 'cover with tests', 'full coverage'; a slow, flaky or red suite; pruning or merging tests; coverage, mutation or count gates; any language skill or QA agent writing tests."
 ---
 
 # Tests
@@ -9,7 +9,7 @@ A test exists to catch one named defect. A test that catches no defect costs run
 review time and refactor time, and it hides the tests that matter.
 
 **Precedence: project or workspace skill > language skill > this skill.** A language skill
-adds its framework mechanics (`references/testing.md` of `sadensmol-programming-<lang>`). A
+adds its framework mechanics in its *Testing* section and the testing files it points to. A
 project's `AGENTS.md` or workspace skill can change any rule here on its own subject.
 
 ## The failure this skill prevents

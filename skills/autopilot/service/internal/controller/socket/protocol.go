@@ -12,6 +12,10 @@ const (
 	VerbAsk     = "ask"
 	VerbAskWait = "ask-wait"
 	VerbRed     = "red"
+	VerbProofMigrationState = "proof-migration-state"
+	VerbProofMigrationReserve = "proof-migration-reserve"
+	VerbProofMigrationAccept = "proof-migration-accept"
+	VerbProofMigrationReview = "proof-migration-review"
 	VerbFixtureAccept = "fixture-accept"
 	VerbFixtureReplace = "fixture-replace"
 	VerbFixturePrepare = "fixture-prepare"
@@ -34,6 +38,7 @@ const (
 	VerbLocalReviewCheck = "local-review-check"
 	VerbLocalReviewStop = "local-review-stop"
 	VerbLocalReviewAdopt = "local-review-adopt"
+	VerbLocalReviewApprove = "local-review-approve"
 	VerbMerge = "merge"
 	VerbPostDeploy = "post-deploy"
 	VerbPostDeployDone = "post-deploy-done"
@@ -65,6 +70,8 @@ const (
 	VerbPriority = "priority"
 	// VerbRelate marks an issue as blocked by, or related to, another one.
 	VerbRelate = "relate"
+	// VerbIssueNew creates an issue in a registered project with no Slack request, and starts no run.
+	VerbIssueNew = "issue-new"
 	// VerbProjectPriority lists the project priorities, or sets one; they order the QA steps when memory is short.
 	VerbProjectPriority = "project-priority"
 	// VerbRestart waits until no red proof or gate runs, then makes serve exit, so the supervisor starts it again.
@@ -81,17 +88,18 @@ const (
 
 // Verbs lists every verb the service knows; a verb without a handler answers "not implemented yet".
 var Verbs = []string{
+	VerbProofMigrationState, VerbProofMigrationReserve, VerbProofMigrationAccept, VerbProofMigrationReview,
 	VerbFixtureReplace, VerbFixturePrepare, VerbFixtureReview,
 	VerbFixtureAccept,
 	VerbRequestTestRetry,
 	VerbCardsReconcile,
 	VerbBugCorrect,
-	VerbLocalReviewAdopt, VerbMerge,
+	VerbLocalReviewAdopt, VerbLocalReviewApprove, VerbMerge,
 	VerbLocalReview, VerbLocalReviewStatus, VerbLocalReviewCheck, VerbLocalReviewStop,
 	VerbManualPolicyRefresh,
 	VerbPing, VerbPost, VerbStatus, VerbAsk, VerbAskWait, VerbRed, VerbGate,
 	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFinish, VerbFix,
-	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbRequestIssues, VerbRequestReopen, VerbIssue, VerbStart, VerbPriority, VerbRelate, VerbProjectPriority, VerbRestart,
+	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbRequestIssues, VerbRequestReopen, VerbIssue, VerbStart, VerbPriority, VerbRelate, VerbIssueNew, VerbProjectPriority, VerbRestart,
 	VerbInbox, VerbFault, VerbTell, VerbChannelHistory, VerbPRTest, VerbTestStop, VerbPRReview, VerbPRReviewStatus, VerbPostDeploy, VerbPostDeployDone,
 	VerbWhatsAppGroup,
 }
@@ -112,6 +120,9 @@ type Option struct {
 
 // Request carries the arguments of every verb; each verb reads only its own fields.
 type Request struct {
+	Authorization string `json:"authorization,omitempty"`
+	AllowDowngrade bool `json:"allow_downgrade,omitempty"`
+	Reason string `json:"reason,omitempty"`
 	Generation string `json:"generation,omitempty"`
 	Receipt string `json:"receipt,omitempty"`
 	Review string `json:"review,omitempty"`
@@ -134,6 +145,9 @@ type Request struct {
 	// After are the issue keys that block a new issue, or the other issue of relate; More keeps its request open for another issue.
 	After []string `json:"after,omitempty"`
 	More  bool     `json:"more,omitempty"`
+	// Project is the registered project of issue-new; Related are the issues the new issue relates to.
+	Project string   `json:"project,omitempty"`
+	Related []string `json:"related,omitempty"`
 	// Say is the short answer that request-issue and test-bug post, and speak for a voice message.
 	Say string `json:"say,omitempty"`
 	// Session is the Claude Code session that waits for the inbox lines.

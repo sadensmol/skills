@@ -89,6 +89,8 @@ type Issue struct {
 	Description string
 	// Project is the name of the issue's Linear project; it is empty when the issue has none.
 	Project string
+	// Projects are the Linear projects that the description links, when a caller reads them (LinkedProjects).
+	Projects []LinkedProject
 }
 
 type CreateIssueData struct {

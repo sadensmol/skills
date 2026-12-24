@@ -720,6 +720,8 @@ func (s *CLISuite) TestEveryVerbRoundTripsItsArguments() {
 		{"gate", []string{"gate", "ACM-7", "--sha", "abc123", "--repo=api"}, socket.Request{Verb: socket.VerbGate, Key: "ACM-7", Repo: "api", SHA: "abc123"}},
 		{"comment", []string{"comment", "ACM-7", "--file", file}, socket.Request{Verb: socket.VerbComment, Key: "ACM-7", Body: "# body\n"}},
 		{"subtask", []string{"subtask", "ACM-7", "Split the parser", "--file", file}, socket.Request{Verb: socket.VerbSubtask, Key: "ACM-7", Text: "Split the parser", Body: "# body\n"}},
+		{"issue-new", []string{"issue-new", "widgets", "Rename show", "--file", file, "--related", "ACM-3", "--after", "ACM-4"},
+			socket.Request{Verb: socket.VerbIssueNew, Project: "widgets", Text: "Rename show", Body: "# body\n", Related: []string{"ACM-3"}, After: []string{"ACM-4"}}},
 		{"pr", []string{"pr", "ACM-7", "https://example.test/pr/1"}, socket.Request{Verb: socket.VerbPR, Key: "ACM-7", URL: "https://example.test/pr/1"}},
 		{"rework", []string{"rework", "ACM-7", "https://github.com/acme/acme-api/pull/7", "blue button"}, socket.Request{Verb: socket.VerbRework, Key: "ACM-7", URL: "https://github.com/acme/acme-api/pull/7", Text: "blue button"}},
 		{"manual", []string{"manual", "ACM-7", "--file", file}, socket.Request{Verb: socket.VerbManual, Key: "ACM-7", Body: "# body\n"}},

@@ -62,7 +62,7 @@ say "no CI checks" in the report.
 
 ## Step 7 — Linear (hook)
 
-Per the sadensmol defaults of `sadensmol-linear` → *Status at task finish*: one comment with the PR URL; the
+Per the sadensmol defaults of `sadensmol-linear` → `references/defaults.md` → *Status at task finish*: one comment with the PR URL; the
 status stays the `implementing` status of the registry.
 
 ## Step 8 — report (hook)

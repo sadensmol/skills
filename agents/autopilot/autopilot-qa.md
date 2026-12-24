@@ -43,6 +43,22 @@ report file. Read also:
 - the builder's reports that the mission names, for *Risks* and disputed tests.
 - `<base>/run/gate/<repo>/` — the reports of an earlier gate run, when one ran.
 
+## Checkpoints (MUST FOLLOW)
+
+Your session can die at any moment. Your checkpoint lets the next worker go on where you stopped.
+
+- The mission names a `Checkpoint file:`. After each finished sub-step, before the next one, append
+  one line to it: `- <sub-step>: <result, with the paths it wrote>`. Never rewrite or delete a line.
+- A sub-step is small. `tests`: each criterion mapped to its tests, each test file written,
+  `criteria.json` and `qa-tests.json` updated. `verify`: each check run with its result, each
+  criterion verdict, each fixed test.
+- Keep the work on disk as you go: write each test file and each JSON update when it is final.
+- **A mission with `Resume from: <checkpoint>`** is the same mission after a lost worker. Read the
+  checkpoint and the files it names first. Check that the result of each line is on disk. Skip each
+  step that is there; do again only the steps that are not. Never revert, reset or delete work that
+  you find on disk: it is this mission's work. Go on appending to the same checkpoint.
+- The checkpoint is not the report: still write the full report at the end.
+
 ## Mission `tests` (before the code exists)
 
 1. **Read** the issue, `PLAN.md`, the stubs and the code around them. Confirm that every

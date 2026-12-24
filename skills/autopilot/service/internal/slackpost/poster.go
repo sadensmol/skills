@@ -34,6 +34,10 @@ const (
 	BoardMergeAction        = "board-merge-pr"
 	BoardStopTestAction     = "board-stop-test"
 	BoardStopMainTestAction = "board-stop-main-test"
+	// LocalReviewApproveAction and LocalReviewChangesAction decide a local document review; their value is
+	// "<issue key> <review id>".
+	LocalReviewApproveAction = "local-review-approve"
+	LocalReviewChangesAction = "local-review-changes"
 	// maxBlocks is the count of blocks Slack takes in one message.
 	maxBlocks = 50
 
@@ -54,6 +58,8 @@ const (
 	openAppAction    = "open-test-app"
 	openAppText      = "Open app"
 	fixButtonText    = "Fix"
+	approveButtonText  = "Approve"
+	requestChangesText = "Request changes"
 	channelPageSize  = 200
 )
 
@@ -95,6 +101,44 @@ func (p *Poster) Thread(ctx context.Context, channelID, threadTS, text string) e
 		return fmt.Errorf("cannot post text to slack channel %s: %w", channelID, err)
 	}
 	return nil
+}
+
+// ReviewCard is a local review message with Approve and Request changes buttons. State, when set, replaces the
+// buttons.
+type ReviewCard struct {
+	IssueKey string
+	ReviewID string
+	Text     string
+	State    string
+}
+
+// ReviewCard posts a local review message to a run thread and returns its ts.
+func (p *Poster) ReviewCard(ctx context.Context, channelID, threadTS string, c ReviewCard) (string, error) {
+	_, ts, err := p.api.PostMessageContext(ctx, channelID,
+		slack.MsgOptionText(Escape(c.Text), false),
+		slack.MsgOptionBlocks(reviewCardBlocks(c)...),
+		slack.MsgOptionTS(threadTS),
+		slack.MsgOptionDisableLinkUnfurl(),
+		slack.MsgOptionDisableMediaUnfurl(),
+	)
+	if err != nil {
+		return "", fmt.Errorf("cannot post the review of %s to slack: %w", c.IssueKey, err)
+	}
+	return ts, nil
+}
+
+func reviewCardBlocks(c ReviewCard) []slack.Block {
+	section := slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, Escape(c.Text), false, false), nil, nil)
+	if c.State != "" {
+		return []slack.Block{section, slack.NewContextBlock("card-closed", slack.NewTextBlockObject(slack.PlainTextType, c.State, false, false))}
+	}
+	value := fmt.Sprintf("%s %s", c.IssueKey, c.ReviewID)
+	return []slack.Block{section, slack.NewActionBlock("local-review",
+		slack.NewButtonBlockElement(LocalReviewApproveAction, value,
+			slack.NewTextBlockObject(slack.PlainTextType, approveButtonText, false, false)).WithStyle(slack.StylePrimary),
+		slack.NewButtonBlockElement(LocalReviewChangesAction, value,
+			slack.NewTextBlockObject(slack.PlainTextType, requestChangesText, false, false)),
+	)}
 }
 
 // LiveCard is the live line of a run, with one Test button for each repo of the run that has a test.
@@ -426,7 +470,7 @@ func findMessage(messages []slack.Message, channelID, ts string) (Message, error
 }
 
 func sent(m slack.Message) Message {
-	out := Message{Text: m.Text, UserID: m.User}
+	out := Message{Text: m.Text, UserID: m.User, BotID: m.BotID, ThreadTS: m.ThreadTimestamp}
 	for _, f := range m.Files {
 		out.Files = append(out.Files, File{Name: f.Name, Mimetype: f.Mimetype, URL: f.URLPrivateDownload})
 	}
@@ -435,9 +479,11 @@ func sent(m slack.Message) Message {
 
 // Message is a channel message that Poster.Message read back.
 type Message struct {
-	Text   string
-	UserID string
-	Files  []File
+	Text     string
+	UserID   string
+	BotID    string
+	ThreadTS string
+	Files    []File
 }
 
 // File is a file attached to a Message.
@@ -581,6 +627,7 @@ type BugCard struct {
 	Summary  string
 	Why      string
 	ThreadTS string
+	State string
 }
 
 // BugCard posts the card of a bug in its test thread and returns its ts.
@@ -625,6 +672,9 @@ func bugCardBlocks(c BugCard) []slack.Block {
 	}
 	text := fmt.Sprintf("🐞 *Bug %d* added to *%s*: %s\n_Why it is a bug:_ %s.", c.Number, head, Escape(c.Summary), Escape(c.Why))
 	section := slack.NewSectionBlock(slack.NewTextBlockObject(slack.MarkdownType, text, false, false), nil, nil)
+	if c.State != "" {
+		return []slack.Block{section, slack.NewContextBlock("card-closed", slack.NewTextBlockObject(slack.PlainTextType, c.State, false, false))}
+	}
 	value := fmt.Sprintf("%s %s", c.ThreadTS, c.IssueKey)
 	return []slack.Block{section, slack.NewActionBlock("bug-actions",
 		slack.NewButtonBlockElement(FixBugsAction, value,

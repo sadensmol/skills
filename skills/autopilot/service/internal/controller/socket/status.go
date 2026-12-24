@@ -2,9 +2,11 @@ package socket
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/usecase"
 )
 
 // IStatus moves the phase of a run and posts the notes of its workers.
@@ -17,6 +19,7 @@ type IStatus interface {
 func NewStatusHandler(status IStatus) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {
 		if err := status.Move(ctx, domain.IssueKey(req.Key), req.Phase); err != nil {
+			if errors.Is(err, usecase.ErrLaneBusy) { return Response{Code: CodePaused, Error: err.Error()} }
 			return Response{Code: CodeError, Error: fmt.Sprintf("cannot set phase: %v", err)}
 		}
 		return Response{}

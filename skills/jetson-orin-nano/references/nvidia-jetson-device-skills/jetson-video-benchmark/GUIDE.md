@@ -81,7 +81,7 @@ sibling skill. Live encode, compare, and encode-capacity routes require
 `jetson-video-recipe`; SDK installation, repair, a new full-samples Python
 environment, or one read-only handoff when registered Python authority is
 required belongs to `jetson-video-setup`. Check the agent's installed skill catalog
-before either stage. If the sibling is present, read its `SKILL.md` and invoke
+before either stage. If the sibling is present, read its `GUIDE.md` and invoke
 its documented public entry point; pass artifacts as data and never import
 sibling code. If it is absent, preserve completed input and measurement
 evidence and say, using the actual names: `I can run <stage>, but it requires

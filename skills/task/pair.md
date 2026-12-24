@@ -37,24 +37,35 @@ Always send with `pair.py`:
 - Keep a message short: at most 4000 bytes. Put anything longer (a design, review
   findings, a proposed patch) in `<base>/.pair/files/` and send its path. File names:
   `view-<topic>-<role>.md`, `design-<topic>-<n>.md`, `plan-review-<n>.md`,
-  `patch-<k>-<n>.diff`.
+  `patch-<k>-<n>.diff`. A `send` body over 4000 bytes is written to
+  `.pair/files/send-<ns>.md` by `pair.py`, which sends its first line and the path; never
+  trim and resend it. (`thread send` still refuses it.)
 - Send only paths under `<base>`. Copy a file from anywhere else (a scratchpad, `/tmp`)
   into `<base>/.pair/files/` first: the peer may be denied reads outside `<base>`.
 - Do not write a sender label. `pair.py` adds the header `[pair#<id> <from>]`.
 - Start the body with its kind: `DECISION:`, `VIEW:`, `MERGE:`, `AGREE:`, `COUNTER:`,
-  `QUESTION:`, `ANSWER:`, `STOP:` or `FYI:` (see *The decision loop*). A writer message
+  `QUESTION:`, `ANSWER:`, `STOP:`, `PREMORTEM:` or `FYI:` (see *The decision loop*). A writer message
   of any kind except `FYI:`, `ANSWER:` and `AGREE:` waits for a reviewer reply:
   `pair.py` tracks it (*Reviewer health*).
+- `BUDGET:` comes only from the budget hook: the peer hit its task budget and is stopped, or
+  the user raised it and it goes on. Never send one, and never reply to one. While the peer is
+  stopped, do not wait for its reply and do not restart it. Send it nothing: `pair.py` refuses
+  every message and thread prompt to a stopped role (exit 11). The writer goes on only with work
+  the user already approved, and logs each decision it would have sent (`SKILL.md` → *Model
+  decisions log*).
 - **Landed code is announced for you.** With a Claude Code or Antigravity writer, the `guard` hook holds
-  `LANDED: <file>` for the reviewer after every edit of the writer or its subagents. Do
+  `LANDED: <files>` for the reviewer after every tool call of the writer or its subagents
+  that changed a worktree file: an Edit, and also a shell edit, a generator or a `git rm`
+  (it compares `git status` of each repo with its last scan). Do
   not send an `FYI:` that only says what you changed. Send an `FYI:` only for what the
   diff does not show (the intent of a change, a test result, a surprise you are typing
-  around). An OpenCode writer has no hook: it sends `LANDED: <file>, <file>` itself.
+  around). An OpenCode writer has no hook: it sends `LANDED: <file>, <file>` itself, and
+  ends each turn with `pair.py flush --to reviewer`.
 - `"queued": true` means the peer (a Claude Code or Antigravity agent) is handling its previous batch;
   the message arrives with its next wait. Nothing to do.
 - `"held": true` means an `FYI:` (or `LANDED:`) waits in the bus state. It goes out with
   your next other message to that peer, with a forwarded user message, with `idle` or
-  `flush`, or when 5 items pile up (each landed file counts once), as ONE message whose
+  `flush`, when your turn ends (the `Stop` hook of a Claude Code or Antigravity agent), or when 5 items pile up (each landed file counts once), as ONE message whose
   last line merges the landed files. Each delivery costs the peer a turn, so FYIs need
   no reply. Anything the peer must see now is not an `FYI:`: a surprise that changes a
   decision is a `DECISION:`, a reviewer's objection to landed code is a `STOP:`.
@@ -145,7 +156,7 @@ answer is to you:
 
 When in doubt, it is hard. A `STOP:` from the reviewer makes a decision hard: stop typing
 that part and frame a `DECISION:`. A hard decision that is also critical goes to the
-user (`SKILL.md` → *Autonomy*).
+user (`references/task-session.md` → *Autonomy*).
 
 For a hard decision, neither agent sees the other's answer before it has its own: two
 independent views, then one merged decision that takes the best of both.
@@ -193,9 +204,9 @@ For every hard decision, in this order:
 6. **Settle it.** On a `COUNTER:`, the writer either takes the amended merge with
    `AGREE: taking your amended merge` (the decision is settled; the reviewer does not
    answer again), or answers with evidence as a new `MERGE:`. Two `COUNTER:`s at most.
-   Still no agreement: a critical decision (`SKILL.md` → *Autonomy*) goes to the user
+   Still no agreement: a critical decision (`references/task-session.md` → *Autonomy*) goes to the user
    through `ask-user`, with both positions in one line each; record the answer in the
-   user decisions log (`SKILL.md` → *User decisions log*). Any other one: the writer
+   user decisions log (`references/task-session.md` → *User decisions log*). Any other one: the writer
    decides. The stronger evidence from the code wins; a tie goes to the option that
    matches the existing code and is easier to undo. Log both positions with the decision
    (`disputed: writer …; reviewer …`), so `reviewd` shows them.
@@ -213,15 +224,22 @@ The reviewer takes the time the research needs, and ends its turn with the reply
 (*Reviewer health*). A quick view that repeats the obvious approach is worth less than a
 slow one that checked the code.
 
-The reviewer always reviews the code (MUST FOLLOW):
+The reviewer always reviews the code, as a critic (MUST FOLLOW). **How it reviews is
+`pair-reviewer.md`:** the skills it loads first, the rubric, the evidence line, the severity
+gate, the review ledger and the pre-mortem. The reviewer reads that file at its start.
 
 - It reads the ticket and the code as soon as it starts, so its views are ready when a
   `DECISION:` arrives.
-- It reads each change as it lands (`git diff`) and checks it against the agreed
-  decisions, `PLAN.md`, the project conventions and the existing code. A change that is
-  wrong, or a hard decision the writer took alone, gets `STOP: <what and where>`. The
-  writer stops editing that part at once and frames it as a `DECISION:`. A correct
-  change gets no reply.
+- It reads each change as it lands (`git diff`) and checks it against the rubric. A P0 or
+  P1 finding, or a hard decision the writer took alone, gets one `STOP:` with at most 5
+  findings, each with its proof. A P2 goes only to the ledger. Every batch, a clean one
+  too, gets a ledger entry (`pair.py reviewed`), which costs the writer no turn.
+- **The writer on a `STOP:`.** A finding whose fix is clear: fix it at once (a clear
+  case), or answer it with evidence. A finding about a hard decision: stop editing that
+  part and frame it as a `DECISION:`. Never ignore a `STOP:`.
+- **The writer on `PREMORTEM: <path>`** (the reviewer sends it at the start of IMPL): read
+  it before you type each plan step. Cover each failure mode with a test or a check, or
+  give a one-line reason in the final-check request.
 
 **Running a command is not a decision — just run it (MUST FOLLOW).** A user message
 that only runs a command, a subcommand or a skill (`/task finish`, `task plan`,
@@ -233,108 +251,12 @@ content, the code, the review findings) still go through the loop.
 
 ## Liaison — one decision, out of the writer's context (OpenCode reviewer)
 
-With an OpenCode reviewer, a Claude Code or Antigravity writer never runs the message exchange of a
-decision itself. A **liaison** subagent runs it in a pair **thread**: a reviewer subagent
-(an archived session beside the pair reviewer, on its agent and model) discusses that
-one decision. One liaison per
-session runs the decisions one after another. The writer's context gets only the result.
-The main reviewer session still gets `FYI:`, `STOP:` and the code review. With a Claude Code
-or Antigravity reviewer, use `send` and the decision loop.
-
-**Writer, for each hard decision (see *Decision weight*), and each hard opinion
-question or request of the user:**
-
-0. **Route it first.** A message that continues a topic goes to that topic's thread,
-   so the subagent that already knows it answers it, and other threads run on. In
-   your pane the `user-prompt` hook lists the threads (`PAIR THREADS, newest first:`:
-   id, status, topic, files, decision); `python3 <pair.py> threads --base <base>`
-   lists them at any time. The message names a thread (`t3`) or goes on with its
-   topic, its files or its decision:
-   - the thread is `open`: the liaison still runs it. Send the liaison (`pair: liaison`,
-     see `ListAgents`) the message with `SendMessage`, as `user added: <verbatim>`;
-   - the thread is `agreed`, `disputed` or `closed`: start a liaison (step 2) with
-     `thread: resume <id>`;
-   - about none of them: `thread: new`.
-1. Write your view file (see *The decision loop*). It is your whole position for the
-   liaison: add every constraint from the conversation that the code does not show
-   (what the user decided, earlier decisions). Load the subject skills that the routers
-   name for the files of the decision (a migration → the database skill) and quote each
-   rule that binds it, with its file and line, in `problem:` as a constraint (step 2). A
-   rule is a constraint, not a view: the reviewer subagent gets it. For a user question, the view is
-   `user asked: <verbatim>. My answer: <answer>`.
-2. Start the liaison in the background: in PLAN a `planner-subagent`, in IMPL a
-   `main-subagent` (`SKILL.md` → *Stages*), with `description: "pair: liaison"` and this
-   prompt:
-
-       You are the pair liaison. Read <dir of pair.md>/pair-liaison.md and follow it.
-       base: <base>
-       pair_py: <pair.py>
-       topic: <short topic>
-       files: <paths from <base>, comma-separated; a directory ends with />
-       writer_view: <your view file>
-       thread: new | resume <id>
-       problem: <the DECISION: what must be decided, the constraints, no solution>
-
-   For a user request, `problem:` holds the user's words verbatim.
-   `files:` lists what the decision will change; a new directory ends with `/`. A
-   question that changes no file never gets a liaison (*User requests*).
-
-   **One liaison per session.** Start it for the first decision. Send each next decision
-   to that same liaison (`pair: liaison`, see `ListAgents`) with `SendMessage`, holding
-   the same fields; it runs them one after another. Start a new liaison only when it is
-   gone.
-3. Go on with other work: read-only work and typing agreed decisions.
-   Do NOT edit a file of a decision that is not agreed: the writer's `edit-guard` hook
-   refuses an edit (yours or a subagent's) to a file of an `open` thread. For a user
-   question, give the user your view-file answer now, headed `Writer's answer (reviewer
-   check pending):` (see *User requests go through the pair*, step 2). For a user
-   request, tell the user in one line that the pair discusses it.
-4. When the liaison returns, act on its `status:`:
-   - `agreed`: type the decision (or, for a user question, close the loop: only
-     `Reviewer agreed.` when the joint answer equals your first answer, else
-     `Changed after review:` and the new answer — quoted question first, `SKILL.md` →
-     *Quote the question in every answer* — and log it with `pair.py qa`: your first
-     answer, the liaison's `reviewer:` and its `decision:` as the merged answer,
-     `SKILL.md` → *Q&A log*), then run
-     `python3 <pair.py> thread close --base <base> --id <id> --status closed`. Only a
-     `closed` thread frees its files for the next thread. When the typing is a
-     self-contained unit and other decisions wait, hand it to a builder branch instead
-     (`SKILL.md` → *Session branches*): its brief holds the decision, and its owned files
-     are the thread's `files:`. Frame the next decision while it types; close the thread
-     when the builder reports. A critical decision goes to the user first (`SKILL.md` →
-     *Autonomy*);
-   - `disputed`: critical → ask the user, with both positions in one line each, and
-     record the answer in the user decisions log (`SKILL.md` → *User decisions log*).
-     Otherwise decide it as in *The decision loop*, step 6, and log both positions. Type
-     it, then close the thread. For a user question, log it with `result: disputed`, both answers and
-     the user's choice (`SKILL.md` → *Q&A log*);
-   - `needs_writer`: answer its `question:` (ask the user only when the answer is a critical
-     decision, `SKILL.md` → *Autonomy*: the question already comes from the pair;
-     otherwise answer it from the code, the ticket and the logs), and start a new liaison with
-     `thread: <id>` and the answer as `problem:`;
-   - `busy`: the thread it names covers the same files; start this liaison again when
-     that thread is closed. When it names the very thread you resumed, that thread is
-     still open: `SendMessage` its liaison instead (step 0);
-   - `blocked`: run `status`. Reviewer not reachable → restart it (*Reviewer
-     health* → step 3). Otherwise follow *Peer not reachable*. Never settle
-     the decision on the main channel instead: one main reviewer then answers every
-     decision in turn, and the user waits behind the queue (`send` refuses it with
-     exit 7). When the reviewer is back, decisions run in threads again;
-   - `unresponsive`: the reviewer subagent stopped twice without a reply, or failed,
-     and the liaison closed the thread. Follow *Reviewer health* → step 3 (restart).
-5. `python3 <pair.py> threads --base <base>` lists every thread with its status and age.
-   Close a stale `open` thread (its liaison died) with `--status closed`, and start a
-   new liaison for its decision.
-
-A `DECISION:` the main reviewer frames itself runs the same way: start a liaison
-with its framing as `problem:`.
-
-Liaisons carry decisions only. The final check and the code review (see *Before
-finish*, *Code review*) stay on `send` and the waiter. A fix that needs a decision goes
-through a liaison.
-
-**Main reviewer.** A thread is not yours: never read `.pair/threads/` and never run
-`thread send`. Its subagent answers it.
+With an OpenCode reviewer, a Claude Code or Antigravity writer never runs the message
+exchange of a decision itself: a **liaison** subagent runs it in a pair **thread**, and the
+writer's context gets only the result. With a Claude Code or Antigravity reviewer, use `send`
+and the decision loop. **Read `pair-liaison-writer.md` first (MUST FOLLOW)** when the pair
+reviewer runs on OpenCode: before the first hard decision, before you route a message to a
+thread (step 0), and before you spawn, continue or close a liaison.
 
 ## User requests — clear alone, hard through the pair (MUST FOLLOW)
 
@@ -349,7 +271,7 @@ through a liaison.
   reaches the reviewer as a `DECISION:` or a liaison thread.
 - **A question that changes no file** — whatever its weight: answer it alone, at once, in
   chat. No thread, no liaison, no `DECISION:`, nothing to the peer. Log it with
-  `result: answered alone` (`SKILL.md` → *Q&A log*). The pair runs only for decisions
+  `result: answered alone` (`references/task-session.md` → *Q&A log*). The pair runs only for decisions
   that change code or `PLAN.md`.
 - **You get `The user said to the <peer> (…): …`**: it is context only. Send nothing for
   it: no `VIEW:`, no ack. The agent the user talked to decides whether it is hard. When
@@ -359,7 +281,7 @@ through a liaison.
   skill or a convention, done before, and you are 100% sure) — a plain fact you cite, a
   request you know how to do, a why the code or a rule answers: the agent the user
   talked to answers it or does it at once, alone. Send the peer nothing. Log a question
-  (`SKILL.md` → *Q&A log*) with `answer:` and `result: answered alone`.
+  (`references/task-session.md` → *Q&A log*) with `answer:` and `result: answered alone`.
 - **A hard request** (not clear what or how, or you are not 100% sure): tell the user in
   one line that the pair discusses it, and frame it as a `DECISION:` of HOW, in the
   user's own words (with a liaison: run it as a liaison). What the user decided is
@@ -391,16 +313,16 @@ through a liaison.
      - no merge after 2 minutes → `Reviewer did not answer; the first answer stands.`,
        and send the peer `FYI: answered alone: <question> → <answer>`. The peer
        corrects it with `STOP:`; then give the user the correction.
-  6. **Log it**, once, from the agent that closed the loop (`SKILL.md` → *Q&A log*): the
+  6. **Log it**, once, from the agent that closed the loop (`references/task-session.md` → *Q&A log*): the
      question verbatim, `writer:` and `reviewer:` (each agent's own first answer),
      `merged:` (the joint answer, or both when still disagreeing) and `result:`. The
      peer never logs the same question.
 - **With a liaison** (see *Liaison*), the writer settles each hard question and request
   in a thread, and the steps above are what the liaison and the thread reviewer do.
-- **The writer needs a decision from the user** (only a critical one, `SKILL.md` →
+- **The writer needs a decision from the user** (only a critical one, `references/task-session.md` →
   *Autonomy*): when the recommendation is clear, ask alone. When it is hard, first agree
   with the reviewer on the question and a joint recommendation. Then ask the user, and
-  send the answer to the reviewer. Log it (`SKILL.md` → *Q&A log*): `asked by: writer →
+  send the answer to the reviewer. Log it (`references/task-session.md` → *Q&A log*): `asked by: writer →
   user`, the views under `writer:` / `reviewer:`, the recommendation under `merged:`,
   and the user's words under `answer:`.
 - **The user talks to the reviewer**: a question follows the rules above. When the
@@ -439,10 +361,10 @@ through a liaison.
 A plan change before the approval follows the same steps: decision loop when hard, `PLAN.md` edit
 by the planner (`references/plan.md`, step 5), then the plan gate again. After the approval
 an objection or a new request is implementation work. The writer puts a plan change that
-the user asks for straight into `PLAN.md`: that edit needs no decision loop (`SKILL.md` →
+the user asks for straight into `PLAN.md`: that edit needs no decision loop (`references/task-session.md` →
 *Stages*).
 
-User decisions go to the user decisions log (`SKILL.md` → *User decisions log*). In pair
+User decisions go to the user decisions log (`references/task-session.md` → *User decisions log*). In pair
 mode both agents check a plan or diff against it, and against
 `<base>/.pair/decisions.md` for the pair's own decisions. Each log file exists only after
 its first entry: a missing file means no decisions yet, so do not read it.
@@ -450,8 +372,11 @@ its first entry: a missing file means no decisions yet, so do not read it.
 ## Before finish
 
 When the pre-PR preparation starts (`references/finish.md`), or the user asks for a
-review: the writer says "ready for the final check". The reviewer reads the full diff
-once for completeness: missing tests or docs, leftovers, scope creep. Then the
+review: the writer runs `python3 <pair.py> scorecard --base <base>` and says "ready for the
+final check", with the `unreviewed` files of the scorecard and its answer to each
+pre-mortem item. The reviewer first reviews the unreviewed files, then reads the full diff
+once for completeness: missing tests or docs, leftovers, scope creep, an uncovered
+pre-mortem item. It logs the final check in the ledger. Then the
 code-review gate runs, with the reviewer in it (see *Code review*). Peer messages never
 start them.
 
@@ -542,7 +467,10 @@ the request → step 3.
 | "The reviewer is dead, so I decide alone" | Run `restart-reviewer` first and redo the topic in a new thread. Decide alone only when the restart fails. |
 | "The user asks about the retry again, I start a new liaison" | Route it: the retry thread is open → `SendMessage` its liaison; settled → `thread: resume <id>`. |
 | "I will skip the reviewer in the code review, the change is small" | Never. The reviewer is in every code review: the landed diff, the final check and every code-review run. |
-| (reviewer) "Clear cases are the writer's, so I skip its diff" | Review every change as it lands. A wrong one gets `STOP:`. |
+| (reviewer) "Clear cases are the writer's, so I skip its diff" | Review every change as it lands. A P0 or P1 gets `STOP:`. |
+| (reviewer) "The change looks fine, I send nothing" | Log the batch with `pair.py reviewed`: the files and what you checked. Silence tells nobody what was reviewed. |
+| (reviewer) "I will flag this naming nit right away" | A P2 goes to the ledger only. A `STOP:` is for P0 and P1. |
+| (reviewer) "This might be a problem" | A guess is a `QUESTION:`. A finding has proof: a code line, a command output or a skill line. |
 
 ## Code review
 
@@ -556,7 +484,8 @@ before it reaches the user.
    Ask for implementation, quality, simplicity, test, docs and security-screen coverage;
    at finish, docs stay with the caller's later docs step.
 2. **Reviewer:** check the whole final change, using landed-code reviews as context.
-   Return one numbered report with evidence and coverage. If a specialist is needed,
+   Return one numbered report with evidence and coverage, by the rubric of
+   `pair-reviewer.md`; it holds the P2 findings of the ledger too. If a specialist is needed,
    name the precise unresolved question and paths. The writer starts only that specialist.
 3. **Specialist or explicit full fan-out:** the writer collects all reports into
    `<base>/.pair/files/cr-batch-<n>.md`, then sends its path ONCE. Include empty and

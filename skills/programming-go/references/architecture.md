@@ -59,7 +59,7 @@ func (r repositoryOrder) toDomain() *domain.Order {
         ID:         domain.OrderID(r.ID),
         CustomerID: domain.CustomerID(r.CustomerID),
         ExternalID: domain.ExternalID(r.ExternalID),
-        Amount:     decimal.NewFromInt(r.AmountCents).Div(decimal.NewFromInt(100)),
+        Amount:     r.Amount,
         Currency:   domain.Currency(r.Currency),
         ProductID:  domain.ProductID(r.ProductID),
         CartID:     domain.CartID(r.CartID),
@@ -73,7 +73,7 @@ func (d domainOrder) asModel() model.Order {
         ID:          uuid.UUID(d.ID),
         CustomerID:  d.CustomerID.UUID(),
         ExternalID:  d.ExternalID.String(),
-        AmountCents: d.Amount.Mul(decimal.NewFromInt(100)).IntPart(),
+        Amount:      d.Amount,
         Currency:    d.Currency.String(),
         ProductID:   d.ProductID.String(),
         CartID:      d.CartID.String(),
@@ -144,7 +144,7 @@ func (r repositoryRefund) toDomain() *domain.Refund {
     return &domain.Refund{
         ID:        domain.RefundID(r.ID),
         OrderID:   domain.OrderID(r.OrderID),
-        Amount:    decimal.NewFromInt(r.AmountCents).Div(decimal.NewFromInt(100)),
+        Amount:    r.Amount,
         PromoID:   (*domain.PromoID)(r.PrID),   // pointer type cast
         ExtTxID:   (*domain.ExtTxID)(r.ExtTxID),
         ErrorInfo: r.ErrorCode.toErrorInfo(),   // optional nested struct
@@ -155,7 +155,7 @@ func (d domainRefund) asModel() model.Refund {
     return model.Refund{
         ID:          uuid.UUID(d.ID),
         OrderID:     uuid.UUID(d.OrderID),
-        AmountCents: d.Amount.Mul(decimal.NewFromInt(100)).IntPart(),
+        Amount:      d.Amount,
         PrID:        d.PromoID.StringPtr(), // nil-safe helper on the domain type
         ExtTxID:     d.ExtTxID.StringPtr(),
         ErrorCode:   d.ErrorInfo.toErrorCode(),

@@ -66,7 +66,8 @@ Only a clear change or fix request enters the normal work decision. Completion a
 | `no test started: <reason>` | the service | a `test` message that names no repo with a `test` key, or several |
 | The answer to the owner's question in a `test` thread | the control room | `autopilot test-answer <reply id> "<answer>"` (`control-room.md` → *Test replies*) |
 | A bug card: `🐞 Bug <n> added to <KEY>: <summary>` and `Why it is a bug: <reason>`, with the buttons **Fix** and **Cancel**; an 👀 reaction on the bug reply | the service | `autopilot test-bug <reply id> "<summary>" "<reason>" --say "<answer>"` (`control-room.md` → *Test replies*); the `--say` answer follows the card |
-| A clicked bug card, redrawn without its buttons: `Fix started: …`, `Canceled <KEY>. The next bug starts a new issue.`, or why the click did nothing | the service | the owner's **Fix** or **Cancel** click |
+| Every report card in the test thread loses Fix/Cancel after accepted Fix; each shows accepted, queued, or started state | the service | the owner's typed `fix` or any report's **Fix** click |
+| A canceled bug card, redrawn without its buttons: `Canceled <KEY>. The next bug starts a new issue.`, or why the click did nothing | the service | the owner's **Cancel** click |
 | `Could not pass this reply to the control room, so nothing was filed: <error>. …` | the service | a `test` thread reply while `auto main` is not there |
 | `🔧 <KEY>: merged a fix for the default branch: <url>`, when the checks of the control room's fix PR passed and the service merged it | the service | `autopilot merge-fix <KEY> <url>` (`control-room.md` → *Faults*) |
 | A stop note | the run session | `autopilot post <KEY> "<reason>"` (*Notes*) |
@@ -112,11 +113,16 @@ cannot tell a question from a bug, so it hands each thread reply other than `fix
 (`control-room.md` → *Test replies*). The control room answers a question in the thread, or files a bug and says
 why it is one. The first bug creates one Linear issue, `Bugs found testing <repo> on <default branch>`, in the
 project's Todo status. Each later bug is appended to its description as the next `## Bug <n>` section, so the run
-reads every bug. Each bug gets a card with its summary, the reason it is a bug, and two buttons. **Fix** (or the
-thread reply `fix`) stops the test and starts a normal run on that issue, in the same thread. With `auto_fix` on for the project, the
-service does that as soon as the bug is filed: its card says `Auto fix` and has no buttons. **Cancel** cancels the
-issue in Linear and keeps the test running; the next bug starts a new issue. A click on the card of an issue that is
-canceled, or whose fix runs already, does nothing and says so on the card. From then on the thread is the run's feed. A `test` message that finds the device busy ends there.
+reads every bug. Before accepted Fix, each bug card has its summary, reason, and Fix/Cancel buttons.
+**Fix** (or the thread reply `fix`) approves all reports in that thread and removes every report's controls.
+Pending reports keep their classification queue; their cards show accepted or queued state without buttons.
+The service stops the test through its normal lifecycle and starts or reuses the associated issue's run.
+An existing run in another thread must not cause duplicate creation or block cleanup.
+Later findings join the same task and trigger affected planning refresh before affected work continues.
+With `auto_fix` on, the card says `Auto fix` without buttons, and the run starts at once in model-only planning beside an active owner test; its local execution waits for the test through resource admission.
+**Cancel** cancels the issue in Linear and keeps the test running; the next bug starts a new issue.
+Repeated Fix reconciles all controls without duplicate work. The accepted test thread continues to route replies to its associated run.
+A `test` message that finds the device busy ends there.
 
 ## Status board
 

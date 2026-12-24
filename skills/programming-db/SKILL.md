@@ -1,6 +1,6 @@
 ---
 name: sadensmol-programming-db
-description: "PostgreSQL and SQL programming guidance: schema design, naming of tables, columns, indexes and constraints, data types, foreign keys, indexes, queries, transactions and locking, safe migrations, partitioning and pg_partman. Use when (1) designing or changing a schema, table, column, constraint, foreign key or index, (2) writing or reviewing a migration or any `*.sql` file, or planning a data migration (rename, type or unit change, column split, backfill, expand/contract, dual-write), (3) writing, reviewing or optimizing a SQL query or query-builder / repository code that generates SQL, (4) investigating a slow query, an EXPLAIN plan, a sequential scan, lock waits, deadlocks or idle-in-transaction connections, (5) partitioning a table, querying a partitioned one, or adding a foreign key to or from one, (6) configuring pg_partman retention, detach or maintenance, (7) choosing transaction scope, row locks, pagination, upserts or a read replica for a query."
+description: "PostgreSQL and SQL guidance. Use when designing or changing a schema, table, column, constraint, FK or index and its naming; writing or reviewing a migration, any `*.sql` file or a data migration (backfill, expand/contract, dual-write); SQL or query-builder code; slow queries, EXPLAIN, locks, deadlocks, idle-in-transaction; transactions, upserts, pagination, read replicas; partitioning, pg_partman."
 ---
 
 # Database Programming (PostgreSQL)

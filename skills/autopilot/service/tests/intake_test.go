@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/sadensmol/autopilot/internal/config"
+	"github.com/sadensmol/autopilot/internal/controller/cli"
 	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
@@ -45,9 +47,17 @@ type runStarter struct {
 	mu      sync.Mutex
 	started []startedRun
 	revived []startedRun
+	wakes []string
 	err     error
 	// live makes Revive find a live session and do nothing.
 	live bool
+}
+
+func (r *runStarter) Deliver(_ context.Context, key domain.IssueKey, line string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.wakes = append(r.wakes, fmt.Sprintf("%s: %s", key, line))
+	return nil
 }
 
 func (r *runStarter) Revive(_ context.Context, run domain.Run, product config.Project) (bool, error) {
@@ -1397,12 +1407,117 @@ func (s *IntakeTestSuite) TestIntake_FixReply_StopsTheTestAndStartsARunOnTheBugI
 
 	s.send(threadReply("1700003000.000400", testThreadTS, "also check the logout"))
 
-	s.Equal(1, s.replies.Count())
+	s.Zero(s.replies.Count())
 	s.Len(s.created, 1)
-	s.Len(s.handedReplies(), 1)
+	s.Len(s.handedReplies(), 2, "late test reports must enter durable classification for the same task")
 }
 
-func (s *IntakeTestSuite) TestIntake_BugOfAnAutoFixProject_StartsAfterTheOwnerTestEndsWithNoFixClick() {
+// prevents board polling from stealing a bug issue before its test thread approves Fix.
+func (s *IntakeTestSuite) TestIntake_BoardStartKeepsBugIssueInItsOwnerTest() {
+	s.fileOneBug()
+	s.linear.On("IssueByKey", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"issue": map[string]any{
+			"id": "iss-1", "identifier": "ACM-7", "title": "Test bugs", "url": "https://linear.example/acme/issue/ACM-7",
+			"project": map[string]any{"name": "widgets"}, "state": map[string]any{"name": "Todo"},
+		}}}
+	})
+
+	err := s.intake.StartIssue(s.Ctx, "ACM-7")
+
+	s.Require().Error(err)
+	s.Empty(s.starter.Started())
+	s.Empty(s.tests.Stopped())
+	s.Equal(domain.IntakeIssued, s.requestRow(testThreadTS).State)
+	s.send(threadReply("1700003000.000300", testThreadTS, "fix"))
+	s.Require().Len(s.starter.Started(), 1)
+	s.Equal(testThreadTS, s.starter.Started()[0].Run.ThreadTS)
+}
+
+// prevents a split-thread run from swallowing Fix and leaving every report card actionable.
+func (s *IntakeTestSuite) TestIntake_FixRecoversSplitThreadRunAndClosesEveryCard() {
+	s.testable("web")
+	s.onBugIssue()
+	s.send(ownerMessage(testThreadTS, "test"))
+	for n, text := range []string{"Walking fails", "Hands move to the wrong place", "Kitchen exit blocks the player", "Menu hides the player"} {
+		ts := fmt.Sprintf("1700003000.00020%d", n)
+		s.send(threadReply(ts, testThreadTS, text))
+		ids := s.handedReplies()
+		s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[len(ids)-1], usecase.TestBugDecision{Summary: text, Why: "The player must remain usable"}))
+	}
+	const otherThread = "1700003000.000250"
+	run, err := s.runs.Create(s.Ctx, domain.Run{IssueKey: "ACM-7", Product: "widgets", ChannelID: channelID, RequestTS: otherThread, ThreadTS: otherThread, Phase: "implementing"}, s.Clock.Now())
+	s.Require().NoError(err)
+	s.Require().NoError(s.runs.SetCardTS(s.Ctx, run.IssueKey, "run-card", s.Clock.Now()))
+	before, err := s.runs.FindByKey(s.Ctx, run.IssueKey)
+	s.Require().NoError(err)
+	reqs := repository.NewIntakeRequest(s.DB)
+	req := s.requestRow(testThreadTS)
+	req.FixRequested = domain.FixExplicit
+	s.Require().NoError(reqs.SetFixRequested(s.Ctx, req, s.Clock.Now()))
+	s.Require().NoError(reqs.SetState(s.Ctx, channelID, testThreadTS, domain.IntakeFailed, s.Clock.Now()))
+
+	s.restart()
+	cards := usecase.NewCardReconciliation(usecase.CardReconciliationData{Runs: s.runs, TestFix: s.intake.ReconcileTestFix, Now: s.Clock.Now})
+	handler := socket.NewCardReconciliationHandler(cards)
+	diagnostic := handler(s.Ctx, socket.Request{Key: "ACM-7", Text: "diagnose"})
+	s.Require().Equal(socket.CodeOK, diagnostic.Code, diagnostic.Error)
+	s.Contains(diagnostic.Output, "4 stored report cards")
+	result := handler(s.Ctx, socket.Request{Key: "ACM-7"})
+	s.Require().Equal(socket.CodeOK, result.Code, result.Error)
+
+	s.Equal(domain.IntakeDone, s.requestRow(testThreadTS).State)
+	s.Equal(domain.FixNone, s.requestRow(testThreadTS).FixRequested)
+	s.Empty(s.starter.Started())
+	after, err := s.runs.FindByKey(s.Ctx, run.IssueKey)
+	s.Require().NoError(err)
+	s.Equal(before, after, "recovery must preserve the active run and its workers")
+	s.Require().Len(s.slack.Updates(), 4)
+	for _, update := range s.slack.Updates() {
+		s.NotContains(update.Blocks, slackpost.FixBugsAction)
+		s.NotContains(update.Blocks, slackpost.CancelBugsAction)
+	}
+	s.intake.Remind(s.Ctx)
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+	s.send(threadReply("1700003000.000400", testThreadTS, "Fix"))
+	s.Len(s.slack.Updates(), 4)
+	s.Equal(1, s.CountRows("run"))
+	diagnostic = handler(s.Ctx, socket.Request{Key: "ACM-7", Text: "diagnose"})
+	s.Require().Equal(socket.CodeOK, diagnostic.Code, diagnostic.Error)
+	s.Equal(4, strings.Count(diagnostic.Output, "pending=false"))
+	s.NotContains(diagnostic.Output, `"type":"actions"`)
+	dir, err := os.MkdirTemp(os.Getenv("TMPDIR"), "tf")
+	s.Require().NoError(err)
+	defer func() { s.Require().NoError(os.RemoveAll(dir)) }()
+	sockPath := filepath.Join(dir, "s")
+	mux := socket.NewMux()
+	mux.Register(socket.VerbCardsReconcile, handler)
+	server, err := socket.NewServer(sockPath, mux)
+	s.Require().NoError(err)
+	ctx, cancel := context.WithCancel(s.Ctx)
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(ctx) }()
+	defer func() { cancel(); s.Require().NoError(<-done) }()
+	for _, harness := range []string{"claude", "opencode", "antigravity"} {
+		env := cli.Env{Getenv: func(key string) string {
+			if key == "AUTOPILOT_SOCKET" { return sockPath }
+			if key == "AUTOPILOT_HARNESS" { return harness }
+			return ""
+		}, Getwd: func() (string, error) { return s.repoRoot, nil }}
+		for _, args := range [][]string{{"cards-reconcile", "ACM-7"}, {"cards-reconcile", "ACM-7", "--diagnose"}} {
+			var out, errOut bytes.Buffer
+			code := cli.Run(args, env, &out, &errOut)
+			s.Require().Equal(cli.ExitOK, code, errOut.String())
+			if len(args) == 3 {
+				s.Equal(4, strings.Count(out.String(), "pending=false"))
+				s.NotContains(out.String(), `"type":"actions"`)
+			}
+			s.T().Logf("%s native %s: %s", harness, strings.Join(args, " "), strings.TrimSpace(out.String()))
+		}
+	}
+}
+
+// prevents an auto-fix bug from queueing model-only planning behind the owner's still running test.
+func (s *IntakeTestSuite) TestIntake_BugOfAnAutoFixProject_StartsPlanningAtOnceWhileTheOwnerTestRuns() {
 	s.product.AutoFix = true
 	s.testable("web")
 	s.onBugIssue()
@@ -1410,15 +1525,10 @@ func (s *IntakeTestSuite) TestIntake_BugOfAnAutoFixProject_StartsAfterTheOwnerTe
 	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
 
 	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], usecase.TestBugDecision{Summary: "Login button does nothing", Why: "the button has no click handler"}))
-	s.Empty(s.starter.Started())
-	s.Empty(s.tests.Stopped())
-	_, err := s.tests.StopMain(s.Ctx, channelID, testThreadTS, "web")
-	s.Require().NoError(err)
-	s.intake.Remind(s.Ctx)
 
-	s.Equal([]string{testThreadTS + " web"}, s.tests.Stopped())
+	s.Empty(s.tests.Stopped(), "auto fix must keep the owner's test running")
 	started := s.starter.Started()
-	s.Require().Len(started, 1)
+	s.Require().Len(started, 1, "the fix run must start at once, in planning, while the owner's test runs")
 	s.Equal(domain.IssueKey("ACM-7"), started[0].Run.IssueKey)
 	s.Equal(testThreadTS, started[0].Run.ThreadTS)
 	s.Equal(domain.IntakeDone, s.requestRow(testThreadTS).State)
@@ -1429,6 +1539,101 @@ func (s *IntakeTestSuite) TestIntake_BugOfAnAutoFixProject_StartsAfterTheOwnerTe
 	s.Equal(cards[0].TS, updates[0].TS)
 	s.Contains(updates[0].Blocks, "Auto fix")
 	s.NotContains(updates[0].Blocks, slackpost.FixBugsAction)
+
+	s.send(threadReply("1700003000.000300", testThreadTS, "The menu hides the player"))
+	ids := s.handedReplies()
+	s.Require().Len(ids, 2, "a later report of the running test must reach the control room")
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[1], usecase.TestBugDecision{Summary: "Menu hides the player", Why: "the player must remain visible"}))
+
+	s.Len(s.created, 1, "the later report joins the same task")
+	s.Len(s.starter.Started(), 1, "the later report must not start a second run")
+	s.Require().Len(s.starter.wakes, 1)
+	s.Contains(s.starter.wakes[0], "p1700003000000300")
+	s.Empty(s.tests.Stopped())
+}
+
+// prevents late test reports from disappearing after Fix or bypassing same-run scope revision.
+func (s *IntakeTestSuite) TestIntake_LateTestBugUpdatesExistingTaskAndRevisesSameRun() {
+	s.fileOneBug()
+	s.send(threadReply("1700003000.000300", testThreadTS, "fix"))
+	before, err := s.runs.FindByKey(s.Ctx, "ACM-7")
+	s.Require().NoError(err)
+	s.send(threadReply("1700003000.000400", testThreadTS, "The menu hides the player"))
+	ids := s.handedReplies()
+	s.Require().Len(ids, 2)
+
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[1], usecase.TestBugDecision{Summary: "Menu hides the player", Why: "The player must remain visible"}))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[1], usecase.TestBugDecision{Summary: "Menu hides the player", Why: "The player must remain visible"}))
+
+	s.Len(s.created, 1)
+	s.Len(s.starter.Started(), 1)
+	s.Require().Len(s.starter.wakes, 1)
+	s.Contains(s.starter.wakes[0], "p1700003000000400")
+	s.Contains(s.starter.wakes[0], "scope")
+	s.Contains(s.starter.wakes[0], "same")
+	after, err := s.runs.FindByKey(s.Ctx, "ACM-7")
+	s.Require().NoError(err)
+	s.Equal(before, after)
+	s.Len(s.slack.Updates(), 2)
+}
+
+// prevents queued Fix from leaving accepted cards clickable while another report awaits classification.
+func (s *IntakeTestSuite) TestIntake_QueuedFixClosesAcceptedCardsBeforeRunCreation() {
+	s.fileOneBug()
+	s.send(threadReply("1700003000.000250", testThreadTS, "The footer covers Submit"))
+
+	s.send(threadReply("1700003000.000300", testThreadTS, "fix"))
+
+	s.Empty(s.starter.Started())
+	s.Empty(s.tests.Stopped())
+	s.Require().Len(s.slack.Updates(), 1)
+	s.Contains(s.slack.Updates()[0].Blocks, "Fix accepted")
+	s.Equal(domain.FixExplicit, s.requestRow(testThreadTS).FixRequested)
+}
+
+// prevents simultaneous Fix messages from creating duplicate runs or leaving report controls active.
+func (s *IntakeTestSuite) TestIntake_ConcurrentFixKeepsOneRunAndOneTestStop() {
+	s.fileOneBug()
+	var wg sync.WaitGroup
+	failures := make(chan error, 8)
+	for n := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			failures <- s.intake.ThreadReply(s.Ctx, controllerslack.Message{ChannelID: channelID, TS: fmt.Sprintf("1700003000.00030%d", n), ThreadTS: testThreadTS, Text: "Fix", UserID: ownerID})
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for err := range failures { s.Require().NoError(err) }
+	s.Len(s.starter.Started(), 1)
+	s.Len(s.tests.Stopped(), 1)
+	s.Len(s.slack.Updates(), 1)
+	s.Equal(1, s.CountRows("run"))
+}
+
+// prevents one failed Slack update from blocking other closures or losing its durable retry after restart.
+func (s *IntakeTestSuite) TestIntake_FailedCardCloseRetriesOnlyPendingCardsAfterRestart() {
+	s.fileOneBug()
+	s.send(threadReply("1700003000.000250", testThreadTS, "The footer covers Submit"))
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[1], usecase.TestBugDecision{Summary: "Footer covers Submit", Why: "Submit must remain usable"}))
+	first := s.bugCards()[0]
+	s.recoverySlack = &recoverySlack{closeFailureTS: first.TS, failure: errors.New("synthetic card update failure")}
+	s.restart()
+
+	s.send(threadReply("1700003000.000300", testThreadTS, "Fix"))
+
+	s.Require().Len(s.slack.Updates(), 1, "the second card must close despite the first card failure")
+	s.NotEqual(first.TS, s.slack.Updates()[0].TS)
+	s.Equal(domain.FixExplicit, s.requestRow(testThreadTS).FixRequested)
+	s.Empty(s.starter.Started())
+	s.recoverySlack.closeFailureTS = ""
+	s.restart()
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+	s.Require().Len(s.slack.Updates(), 2)
+	s.Equal(first.TS, s.slack.Updates()[1].TS)
+	s.Equal(domain.FixNone, s.requestRow(testThreadTS).FixRequested)
+	s.Len(s.starter.Started(), 1)
 }
 
 func (s *IntakeTestSuite) TestIntake_BugOfAProjectWithoutAutoFix_WaitsForTheFixClick() {
@@ -1483,6 +1688,15 @@ func (s *IntakeTestSuite) pendingBatch(harness string) {
 	s.Require().Equal(socket.CodeOK, result.Code, result.Error)
 	s.Empty(s.starter.Started(), "the whole pending batch must resolve first")
 	s.Empty(s.tests.Stopped())
+	foundAcceptedCard := false
+	for _, post := range s.slack.Posts() {
+		if !strings.Contains(post.Text, "Login is inert") || post.Blocks == "" { continue }
+		var blocks []struct { Type string `json:"type"` }
+		s.Require().NoError(json.Unmarshal([]byte(post.Blocks), &blocks))
+		for _, block := range blocks { s.NotEqual("actions", block.Type) }
+		foundAcceptedCard = true
+	}
+	s.True(foundAcceptedCard, "cards added after queued Fix must start without controls")
 	result = socket.NewTestAnswerHandler(s.intake)(s.Ctx, socket.Request{ID: ids[1], Text: "Preview shows unpublished changes."})
 	s.Require().Equal(socket.CodeOK, result.Code, result.Error)
 	s.Empty(s.starter.Started())
@@ -1500,6 +1714,8 @@ func (s *IntakeTestSuite) pendingBatch(harness string) {
 func (s *IntakeTestSuite) TestIntake_PendingBatchClaude() { s.pendingBatch("claude") }
 
 func (s *IntakeTestSuite) TestIntake_PendingBatchOpenCode() { s.pendingBatch("opencode") }
+
+func (s *IntakeTestSuite) TestIntake_PendingBatchAntigravity() { s.pendingBatch("antigravity") }
 
 func (s *IntakeTestSuite) TestIntake_PendingBatchRestartAndDuplicateDelivery() {
 	s.product.AutoFix = true
@@ -1628,6 +1844,15 @@ type recoverySlack struct {
 	failure error
 	readDeadlines []time.Time
 	deliveryCalls int
+	closeFailureTS string
+}
+
+func (r *recoverySlack) CloseCard(ctx context.Context, location slackpost.CardLocation, state string) error {
+	r.mu.Lock()
+	fail := location.TS == r.closeFailureTS
+	r.mu.Unlock()
+	if fail { return r.failure }
+	return r.ISlack.(usecase.ICardCloser).CloseCard(ctx, location, state)
 }
 
 func (r *recoverySlack) Reply(ctx context.Context, channel, thread, ts string) (slackpost.Message, error) {
@@ -1769,13 +1994,13 @@ func (s *IntakeTestSuite) TestIntake_FixButton_StopsTheTestStartsTheRunAndCloses
 	updates := s.slack.Updates()
 	s.Require().Len(updates, 1)
 	s.Equal(click.MessageTS, updates[0].TS)
-	s.Contains(updates[0].Blocks, "Fix started")
+	s.Contains(updates[0].Blocks, "Fix accepted")
 	s.NotContains(updates[0].Blocks, slackpost.FixBugsAction)
 
 	s.Require().NoError(s.intake.FixBugs(s.Ctx, click))
 
 	s.Len(s.starter.Started(), 1)
-	s.Contains(s.slack.Updates()[1].Blocks, "runs already")
+	s.Len(s.slack.Updates(), 1, "a repeated accepted Fix must not recreate or reopen controls")
 }
 
 func (s *IntakeTestSuite) TestIntake_CancelButton_CancelsTheIssueAndTheNextBugStartsANewOne() {
@@ -2822,4 +3047,27 @@ func (s *IntakeTestSuite) TestIntake_AMessageThatStaysUndecided_TellsTheOwnerOnc
 	s.Require().Len(posts, 1)
 	s.Equal(questionTS, posts[0].ThreadTS)
 	s.Contains(posts[0].Text, "I have your message")
+}
+
+func (s *IntakeTestSuite) TestIssueDetails_CarriesTheLinkedLinearProject() {
+	s.linear.On("IssueByKey", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"issue": map[string]any{"id": "iss-9", "identifier": "ACM-9", "title": "Admin",
+			"description": "Converted to a project [Admin](<https://linear.app/acme/project/admin-7dcf800c7037>)"}}}
+	})
+	s.linear.On("Blockers", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"issue": map[string]any{"inverseRelations": map[string]any{"nodes": []any{}}}}}
+	})
+	s.linear.On("LinkedProject", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"projects": map[string]any{"nodes": []any{map[string]any{
+			"name": "Admin", "content": "Admins grant free tokens.",
+			"issues": map[string]any{"nodes": []any{map[string]any{"identifier": "ACM-10", "title": "Grant tokens"}}},
+		}}}}}
+	})
+
+	issue, _, err := s.intake.IssueDetails(s.Ctx, "ACM-9")
+
+	s.Require().NoError(err)
+	s.Require().Len(issue.Projects, 1)
+	s.Equal("Admins grant free tokens.", issue.Projects[0].Content)
+	s.Equal("ACM-10", issue.Projects[0].Issues[0].Key)
 }

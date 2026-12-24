@@ -59,7 +59,7 @@ skill. When a complex request also asks for product capability, recipe,
 performance, or pipeline work, add only the corresponding
 `jetson-video-capability`, `jetson-video-recipe`, `jetson-video-benchmark`, or
 `jetson-video-pipeline` stage. Check the agent's installed skill catalog first.
-If the sibling is present, read its `SKILL.md` and invoke its documented public
+If the sibling is present, read its `GUIDE.md` and invoke its documented public
 entry point; pass artifacts as data and never import sibling code. If it is
 absent, preserve completed setup results and say, using the actual names: `I
 can run <stage>, but it requires <skill>, which is not installed. Install

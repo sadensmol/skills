@@ -72,7 +72,7 @@ services = audit.get("candidate_services", {})
 def is_active(svc):
     return services.get(svc, {}).get("active") == "active"
 
-REF = "SKILL.md"
+REF = "GUIDE.md"
 recs = []
 
 if target == "graphical.target":

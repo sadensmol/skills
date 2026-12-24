@@ -41,7 +41,10 @@ mechanics: `references/pair-mode.md`.
 **Pair provider.** A Claude Code writer gets a reviewer of another kind. When the user chose Pair (or
 `--pair`) for a worktree whose `.pair/config.json` does not exist yet, and has not named
 a provider, ask the user once through `ask-user`: **pair with OpenAI (OpenCode)**, **pair
-with Google (agy)** or **pair with Claude Code**. Pass the answer as `--provider openai`,
+with Google (agy)** or **pair with Claude Code**. Run
+`python3 -I <sadensmol-task-skill-dir>/../status/scripts/status.py` (`sadensmol-status`) first, and put each provider's line
+(percent left and reset time per limit window, or `unavailable (…)`) into the description of
+its option, so the user picks by the quota left. Pass the answer as `--provider openai`,
 `--provider google` or `--provider claude` to `new-task.sh` with `--pair`; without `--pair`
 the script refuses it. OpenAI runs the reviewer in OpenCode. Google runs it in Antigravity
 (`agy`), on the Antigravity quota of the Google plan. Claude Code runs it in a second Claude
@@ -71,6 +74,22 @@ to the task id (`agtermctl session context <ID> --target <id>`) and flags it
 (`agtermctl session tint <color> --target <id>`, agterm 0.39+, best-effort; the workspace
 skill's `new-task.sh` names the color), and `pair.py respawn` carries the tint over. `cleanup-task.sh` mirrors this naming to close it.
 
+## Budget line
+
+After the session opens, show the task budget (`references/task-session.md` → *Task budget*). Never ask the user
+for it:
+
+```bash
+python3 <sadensmol-task-skill-dir>/scripts/budget.py show --base <worktree-base> --create
+```
+
+The script creates each missing role budget on the harness its launcher recorded (the pair
+config, or `.task-stage` of a single session), and prints one `Budget <role> (<plan>): limit
+<p>% of the week ($<part of the plan price>) · used …` line per role, then its notes. Show the
+lines as they are: never restate them in API dollars or tokens. Add these lines to the start line. On `no harness recorded`, run it again with
+`--harness <claude|antigravity|opencode>`: the harness `new-task.sh` started, never a guess. Any
+other failure prints one error line: add that line instead and go on.
+
 ## Task autonomy
 
 Claude Code launches with `--dangerously-skip-permissions` and the appended task-flow
@@ -85,7 +104,7 @@ args` prompt through the command route, once the command is listed), and then st
 `opencode --auto --session <id>` in the physical folder, with no `--prompt`: the 2.5.1
 terminal sends its own `--prompt` on the agent it picks itself (the first of its list while
 the folder still loads, `build`) and switches the session to it. The launch line carries the
-stage (`SKILL.md` → *Stages*): Claude Code the
+stage (`references/task-session.md` → *Stages*): Claude Code the
 flags `pair.py claude-args` prints (`--session-id`/`--resume`, `--model`, `--effort`),
 Antigravity the `--model` and `--conversation <id>` in the `agy-command` line,
 OpenCode the `--session <id>` that `pair.py opencode-args` prints. OpenCode 2 has no start
@@ -100,7 +119,7 @@ init` writes the task's OpenCode config to `.opencode/opencode.json` at the base
 reviewer agent and the pair plugin), and `pair.py launch` creates the reviewer session
 before its pane starts with `opencode --auto --session <id>`. The workspace `new-task.sh` also answers `--print-command`, the writer
 start line that `pair.py stage` uses. Both resolve routine questions alone and ask the
-user only at the three points of `SKILL.md` → *Autonomy*: the plan gate, the pre-PR diff
+user only at the three points of `references/task-session.md` → *Autonomy*: the plan gate, the pre-PR diff
 gate, and a critical decision.
 
 These permission flags do not select the Autopilot flow. Keep `Workflow: task` in launch

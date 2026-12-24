@@ -1,13 +1,6 @@
 ---
 name: sadensmol-article-write
-description: >
-  Write new blog articles for sadensmol.com (Hugo blog). Use when the user wants to:
-  (1) write a new blog post from a URL/link source,
-  (2) write a new blog post from scratch on a topic,
-  (3) create an article for sadensmol.com,
-  (4) says "write an article", "new post", "blog post", or "article about".
-  Supports two modes: rewriting content from a source link in the author's voice,
-  or writing original articles from a topic description.
+description: "Write a new blog article for sadensmol.com (Hugo): rewrite a source link in the author's voice, or write an original post on a topic. Use when the user says 'write an article', 'new post', 'blog post', 'article about', or gives a URL to turn into a post."
 ---
 
 # Article Writer for sadensmol.com

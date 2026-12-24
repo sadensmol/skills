@@ -605,6 +605,84 @@ func (s *WorkTestSuite) TestMergeHandoffKeepsImportedQAHelpersProtectedAfterComm
 	s.Contains(errOut, "QA test file edited: src/a/incoming-helper.json")
 }
 
+// fails when a merge handoff accepts absent owned tests or helpers as preserved evidence.
+func (s *WorkTestSuite) TestMergeHandoffRequiresExistingOwnedInputsAfterAutomaticDeletion() {
+	const helper = "src/a/helper.json"
+	const redTest = "src/a/red_test.go"
+	const retainedTest = "src/a/retained_test.go"
+	const originalTest = "package a\n"
+	const originalHelper = "{\"value\":1}\n"
+	const originalRed = "package a\n\nimport \"testing\"\n\nfunc TestRed(t *testing.T) {}\n"
+	const originalRetained = "package a\n\nimport \"testing\"\n\nfunc TestRetained(t *testing.T) {}\n"
+	s.write(filepath.Join(s.repo, helper), originalHelper)
+	s.write(filepath.Join(s.repo, redTest), originalRed)
+	s.write(filepath.Join(s.repo, retainedTest), originalRetained)
+	s.git("add", ".")
+	s.git("commit", "-m", "original QA helper")
+	s.head = s.git("rev-parse", "HEAD")
+	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["src/a/qa_test.go"],"supplementary_files":["src/a/helper.json"],"tests":[{"file":"src/a/red_test.go","name":"TestRed"}],"supplementary_tests":[{"file":"src/a/retained_test.go","name":"TestRetained"}]}`)
+	s.git("checkout", "-b", "incoming")
+	s.git("rm", qaFile, helper, redTest, retainedTest)
+	s.git("commit", "-m", "upstream removes old QA paths")
+	s.incoming = s.git("rev-parse", "HEAD")
+	s.git("update-ref", "refs/remotes/origin/main", s.incoming)
+	s.git("checkout", "main")
+	s.git("merge", "--no-commit", "--no-ff", "origin/main")
+	s.write(filepath.Join(s.base, "incoming-qa-tests.json"), `{"files":[],"supplementary_files":[],"tests":[],"supplementary_tests":[]}`)
+	index := s.git("ls-files", "--stage")
+	code, out, errOut := s.mergeHandoff()
+	s.Require().Equal(0, code, errOut)
+	token := strings.TrimPrefix(strings.TrimSpace(out), "work baseline ")
+	receiptPath := filepath.Join(s.runDir(), "work-merge", fmt.Sprintf("%s.json", token))
+	receipt, err := os.ReadFile(receiptPath)
+	s.Require().NoError(err)
+
+	code, _, errOut = s.checkMergeQA(token, "src/a/**")
+
+	s.Equal(1, code)
+	s.Contains(errOut, qaFile)
+	s.Contains(errOut, helper)
+	s.Contains(errOut, redTest)
+	s.Contains(errOut, retainedTest)
+	s.write(filepath.Join(s.repo, qaFile), originalTest)
+	s.write(filepath.Join(s.repo, redTest), originalRed)
+	s.write(filepath.Join(s.repo, retainedTest), originalRetained)
+	s.write(filepath.Join(s.repo, helper), "{\"value\":2}\n")
+	code, _, errOut = s.checkMergeQA(token, "src/a/**")
+	s.Equal(1, code)
+	s.Contains(errOut, helper)
+	s.write(filepath.Join(s.repo, helper), originalHelper)
+	s.Require().NoError(os.Chmod(filepath.Join(s.repo, helper), 0o755))
+	code, _, errOut = s.checkMergeQA(token, "src/a/**")
+	s.Equal(1, code)
+	s.Contains(errOut, helper)
+	s.Require().NoError(os.Chmod(filepath.Join(s.repo, helper), 0o644))
+	code, out, errOut = s.checkMergeQA(token, "src/a/**")
+	s.Equal(0, code, errOut)
+	s.Contains(out, "work ok")
+	s.Equal(index, s.git("ls-files", "--stage"))
+	s.Equal(s.head, s.git("rev-parse", "HEAD"))
+	s.Equal(s.incoming, s.git("rev-parse", "MERGE_HEAD"))
+	after, err := os.ReadFile(receiptPath)
+	s.Require().NoError(err)
+	s.Equal(receipt, after)
+}
+
+// fails when case-normalized ownership mistakes an existing conflict for an automatic deletion.
+func (s *WorkTestSuite) TestMergeHandoffKeepsCaseNormalizedConflictResolution() {
+	s.mergeConflict()
+	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["SRC/A/QA_TEST.GO"],"supplementary_files":["src/a/incoming-helper.json"]}`)
+	code, out, errOut := s.mergeHandoff()
+	s.Require().Equal(0, code, errOut)
+	token := strings.TrimPrefix(strings.TrimSpace(out), "work baseline ")
+	s.write(filepath.Join(s.repo, qaFile), "package a\n// QA resolution\n")
+
+	code, out, errOut = s.checkMergeQA(token, "src/a/**")
+
+	s.Equal(0, code, errOut)
+	s.Contains(out, "work ok")
+}
+
 func (s *WorkTestSuite) TestMergeHandoffCannotCaptureAfterQAResolution() {
 	s.mergeConflict()
 	code, out, errOut := s.mergeHandoff()

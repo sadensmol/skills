@@ -1,6 +1,6 @@
 ---
 name: sadensmol-plan
-description: "Use when a plan document is written, revised or reviewed: a task's PLAN.md (`task plan`, the planner subagent, a plan-gate rework), any plan .md the user asks for outside a task, a story to split into tracker tickets with assignees and estimates, or plannotator annotations on a plan that must be reworked. Also use when the user says 'make a plan', 'plan this', 'rework the plan', comments on a plan item or answers a plan's question to clarify."
+description: "Plan documents: write, revise or review a task's PLAN.md (task plan, planner subagent, plan-gate rework) or any plan .md, split a story into tracker tickets with assignees and estimates, rework plannotator annotations. Use when the user says 'make a plan', 'plan this', 'rework the plan', comments on a plan item or answers a plan question."
 ---
 
 # Plan documents
@@ -12,11 +12,10 @@ structure** of that file. The task flow (`sadensmol-task` → `references/plan.m
 
 ## Workflow scope
 
-Use the document structure in the workflow that called this skill. It does not select
-or change that workflow. Task-flow plans use the task planner and user approval gates.
-Autopilot plans use `autopilot-builder` and its `plan` mission. In Autopilot,
-the run protocol owns questions, logs and review; never load the task flow, run `pair.py`
-or open its approval gates. Shared plan formatting does not require task-flow tools.
+The structure serves the workflow that called this skill and never selects one. Task-flow
+plans use the task planner and the user gates. In
+Autopilot (`autopilot-builder`, `plan` mission) the run protocol owns questions, logs and
+review: never load the task flow, run `pair.py` or open its gates.
 
 ## Where the plan lives
 
@@ -165,7 +164,7 @@ like (before and after if needed)". A description alone never replaces the examp
 The appendix's `### Q&A` and `### Decisions` are logs. They grow while the plan is discussed, and they
 are never edited by hand, except as below. In a task, `pair.py` writes the Q&A and the
 model and pair decisions to standalone log files, in every stage (`sadensmol-task` →
-*Q&A log*, *Model decisions log*). The logs are the source of truth. On every write of
+`references/task-session.md` → *Q&A log*, *Model decisions log*). The logs are the source of truth. On every write of
 the plan, the planner copies their entries into these two sections
 (`sadensmol-task` → `references/plan.md`, step 5). Only the heading depth changes:
 standalone `###` entries and pair `##` entries become `####`. Keep titles and bodies verbatim;
@@ -176,24 +175,8 @@ omit the pair log's `- messages:` metadata as before.
 | `### Q&A` | every answered question: user → agent, agent → user (with the user's answer), and in pair mode the writer, reviewer and merged answers | `pair.py qa` writes `.task-qa.md`; the planner copies it here and adds nothing of its own — its open questions go to `## Open questions` |
 | `### Decisions` | every decision, in the order made. `U<n>`: the user started it (an answer, a gate annotation, an approved suggestion, a settled dispute). `D<n>`: a normal or architectural choice no ticket or user settled (the planner's, the main session's). `t<n>` / `main:`: a pair decision | the planner for `U<n>` (on the rework that applies it) and its own `D<n>`; the planner copies the rest from `.task-decisions.md` (`pair.py model-decided`) or `.pair/decisions.md` (the pair log) |
 
-Every entry says what was decided and what was done according to it:
-
-```markdown
-#### U<n> — <topic> (<YYYY-MM-DD>)
-
-- asked: <YYYY-MM-DD> (<chat | annotation on <id> | ask-user, answer to Q<n>>): “<the user's words, verbatim>”
-- decided: <first person: "I decided to …"; "We decided to …" when the pair settled it>
-- done: <what was done according to it>
-- where: <the plan ids or file:symbol it affects, and the D/t entries with the detail>
-
-#### D<n> — <topic> (<YYYY-MM-DD>, <PLAN|IMPL>, <by>)
-
-- decided: <first person: "I decided to …">
-- done: <what was done according to it>
-- why: <the reason, with ids or `path:line`>
-- rejected: <the alternative not taken, when there was one>
-- where: <the plan ids or file:symbol it affects>
-```
+Every entry says what was decided and what was done according to it. The `U<n>` and `D<n>`
+formats are in `references/template.md` → `### Decisions`.
 
 `done:` names only work actually done, with its ids: on PLAN the plan items written or
 changed ("Updated S5 to require the O2 proof; no implementation recorded"), on IMPL the
@@ -214,7 +197,7 @@ file:symbol, ticket or command. A planned step is not done work. Nothing done ye
   byte-identical.
 - Outside a task (no `pair.py` base), the main session appends the entries itself in the
   same formats: `#### Q<n> — <topic> (<YYYY-MM-DD>)` with the `asked by` / `question` /
-  `answer` lines, and the `U<n>` / `D<n>` entries above (`D<n>` without the stage).
+  `answer` lines, and the template `U<n>` / `D<n>` entries (`D<n>` without the stage).
 - An empty log holds the single line `none yet`.
 
 ## Open questions — finish the plan, ask later (MUST FOLLOW)
@@ -229,29 +212,14 @@ Which gaps become a question:
 
 1. Look for the missing fact in every source first (the ticket, its comments and
    attachments, the code, the docs, the logs). Found → it is a fact, not a question.
-2. A choice that is not critical (`sadensmol-task` → *Autonomy*) → decide it yourself and
+2. A choice that is not critical (`sadensmol-task` → `references/task-session.md` → *Autonomy*) → decide it yourself and
    log a `D<n>`. It is not a question.
 3. Everything else is a question: a fact still unknown that changes what is built or how
    it is accepted, or a critical choice (scope beyond the ticket, a production, data,
    money, security or compliance trade-off, a reversal of a user decision).
 
-```markdown
-### Q<n> — <topic> (<YYYY-MM-DD>, PLAN)
-
-- question: <one concrete question the user can answer in one line>
-- recommendation: <the option you advise> — <the reason, with ids or `path:line`>
-- assumed: <the option this plan is written on — normally the recommendation>
-- affects: <the plan ids that change when the answer differs from `assumed`>
-
-<details>
-<summary>Question details</summary>
-
-- options: <O-ids or short options, each with its effect on the plan>
-- checked: <the sources read, and any access blocker>
-- answer: <empty — the user's answer goes here>
-
-</details>
-```
+The entry format is `references/template.md` → `## Open questions` (`question`,
+`recommendation`, `assumed`, `affects`, then closed `options`, `checked`, `answer`).
 
 - `Q<n>` takes the next free number in the whole file (`pair.py` counts these headings
   too). Never write a bare `answer: open` or a question without `recommendation:` and
@@ -296,14 +264,9 @@ handled on its own, by its id:
 After the rework: update the `Updated:` line, re-validate mermaid,
 and re-open plannotator through the task flow (`sadensmol-task` → `references/plan.md`,
 step 6: a change summary in chat, one line per comment, then the gate). Outside a task, open
-it with the same helper:
-
-```bash
-cd <session-base> && bash <sadensmol-review-skill-dir>/scripts/plannotator-session.sh annotate <plan.md> --gate
-```
-
-Run the version check first, then run it in the background (`sadensmol-review` →
-`references/plannotator.md`).
+it with the same helper, from the session base, in the background, after the version check
+(`sadensmol-review` → `references/plannotator.md`):
+`plannotator-session.sh annotate <plan.md> --gate`.
 
 ## Who writes the plan
 
@@ -311,32 +274,3 @@ For the task flow and standalone plans, the plan is written and reworked by the 
 `references/planning.md`). Its brief names this skill, the plan path, the sources, the
 user's decisions verbatim and the comments to apply. The main session never edits the
 plan. `pair.py` writes only the standalone logs, never the plan.
-
-Autopilot uses its own `autopilot-builder` instead.
-
-## Common mistakes
-
-| Mistake | Fix |
-|---|---|
-| A long problem section | Keep the symptom, impact, expected result and strongest evidence; move supporting detail to the appendix |
-| An explanation full of function names, paths and jargon | Plain words; technical detail only in closed blocks and appendix tables |
-| A step body that explains the code change | A business-level heading and two sentences; the rest in the step's closed block |
-| Included / excluded lists next to the acceptance list | `## Done when` is the scope; a critical omission goes to `## Risks and gaps` |
-| An unrequested addition approved by plan approval | It is an `Add …?` open question with `assumed: not added` until the user says yes |
-| Every model decision listed in the solution | At most five key decisions; the rest only in the log |
-| "The bug is X" with no evidence | Mark the problem `PROVED`, `NOT REPRODUCED` or `NOT A PROBLEM`, with the evidence |
-| A new table, column, field or endpoint only described in words | Show it in `### Examples`: real rows or a real payload, before and after |
-| A plan step without a file or a check | Every `S<n>` names `where` and `check` |
-| Subtasks hidden in a closed block or only in step text | A visible `## Subtasks` table: id, title, what it delivers, steps, needs |
-| Story tickets without assignee or estimate | Take both from the workspace tracker skill's rules; unknown → ask |
-| A user question turned into a plan step | It is a Q&A history entry until the user asks for the change |
-| Planning stopped to ask the user | Finish the plan; the gap is an `## Open questions` entry with `assumed:` |
-| A question with no `assumed:` answer, or plan items that hide the assumption | Write the plan on one answer and tag each item `(assumes Q<n>)` |
-| A noncritical choice left as a question | Decide it, log a `D<n>` |
-| Full logs interrupt the reading path | Keep appendix log headings visible and put their `####` entries in closed detail blocks |
-| A log entry in `.task-qa.md`, `.task-decisions.md` or `.pair/decisions.md` missing from the plan | Copy every entry into the appendix on every write; change only heading depth |
-| A test table with files, commands and acceptance columns | `New coverage`: id, what it proves, type; locations and commands in the closed test details |
-| An existing test rewritten or removed without a word | Name it under `Regression risk` with what it protected |
-| A decision entry without `decided:` or `done:` | Add what was decided and what was done according to it (`not done yet: …` when nothing is) |
-| Renumbered items after a rework | Ids are stable; drop with strike-through |
-| A bare `(U14)` or a hand-written `(#u14-…)` anchor | Write `[U14]`, run `plan-links.py fix`, then `check` |

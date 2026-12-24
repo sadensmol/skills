@@ -1,5 +1,6 @@
 ---
 description: Capture new knowledge into the sadensmol skills
+disable-model-invocation: true
 ---
 
 Ensure the `sadensmol-learn` skill is loaded. If its full instructions are already present

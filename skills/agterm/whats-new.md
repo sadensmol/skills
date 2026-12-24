@@ -31,9 +31,12 @@ copy, and every cookbook recipe counts as unseen.
    (check `git diff HEAD` for one first, and keep it). `scripts/agst.sh` is not in the bundle — it
    comes from the cookbook (step 2a): never delete it while copying `scripts/`.
 4. `SKILL.md` is NOT copied: this copy is a slimmed summary that points into `reference.md`. Diff the
-   bundle `SKILL.md` against `$state/upstream/SKILL.md` and port only the new parts: description and
-   `when_to_use` triggers, corrections, new commands into the command summary (one line each, with the
-   `## section` of `reference.md`), and short how-to sections. Keep this skill's `name`, its wording
+   bundle `SKILL.md` against `$state/upstream/SKILL.md` and port only the new parts: new triggers of the bundle's
+   description and `when_to_use`, merged into this copy's single short `description` (it has no
+   `when_to_use`: a long skill listing loses descriptions), corrections, new commands into the command summary (one line each, with the
+   `## section` of `reference.md`; a rare area goes to `references/commands-more.md`, and a long
+   how-to to a reference with a trigger line, so the body stays under 20 KB), and short how-to
+   sections. Keep this skill's `name`, its wording
    choices, and this file's pointer.
 5. Copy the whole bundle into `$state/upstream/`.
 

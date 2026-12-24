@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import concurrent.futures
 import contextlib
 import fcntl
 import functools
@@ -77,7 +78,7 @@ REVIEWER_AGENT = "review"
 REVIEWER_TITLE = "pair reviewer"
 # the rule that keeps an OpenCode reviewer read-only: every file edit tool asks for `edit`
 REVIEWER_EDIT_DENY = {"action": "edit", "resource": "*", "effect": "deny"}
-# the models of each task stage (SKILL.md, Stages). A running session cannot switch its
+# the models of each task stage (references/stages.md, Stage models and harnesses). A running session cannot switch its
 # model, so `stage` restarts the writer and the reviewer with these.
 STAGES = ("plan", "impl")
 MODELS = {
@@ -117,7 +118,8 @@ OPENAI_PROVIDER_ID = MODELS["impl"]["opencode"]["model"].partition("/")[0]
 PROVIDER_FOLLOW_PLUGIN = "provider-follow"
 # the locations and provider ids this run already found provider-follow loaded at
 FOLLOW_CHECKED: set = set()
-# the stage record of a single-agent session, at the worktree base
+# the stage record of a single-agent session, at the worktree base; its `harness` is the kind
+# its launcher started (claude-args, agy-command, opencode-args), read by budget.py show
 STAGE_FILE = ".task-stage"
 # the OpenCode config of a pair task, at the worktree base (OpenCode 2 reads a project's
 # .opencode folder from the session's folder upward)
@@ -148,7 +150,7 @@ REVIEWS_HEADING = "## Reviews"
 FRESH_MARK = "your context was cleared on purpose"
 FRESH_PROMPT_RE = re.compile(r"[A-Za-z ]+: " + FRESH_MARK)
 TASK_SKILL_ONLY = ("Load only the task skill (the sadensmol-task dispatcher and the workspace "
-                   "task skill)")
+                   "task skill), read its references/task-session.md")
 FRESH_PROMPTS = {
     "impl": (f"Implementation: {FRESH_MARK} after the user approved PLAN.md. "
              f"{TASK_SKILL_ONLY}, read PLAN.md, {{decisions}}, {USER_DECISIONS_READ} and the "
@@ -200,7 +202,7 @@ BUS_FILE = "bus.jsonl"
 BUS_STATE = "bus-state.json"
 KIND_RE = re.compile(r"([A-Z]+):")
 # kinds that ask nothing of the peer; any other writer message waits for a reviewer reply
-NO_REPLY_KINDS = ("FYI:", "LANDED:", "ANSWER:", "AGREE:")
+NO_REPLY_KINDS = ("FYI:", "LANDED:", "ANSWER:", "AGREE:", "BUDGET:")
 LEGACY_LABEL_RE = re.compile(r"^Chat from (writer|reviewer)( \[t\d+\])?( \(user request\))?: ")
 # a reviewer that ends its turn and stays idle this long has not replied
 IDLE_GRACE_SECONDS = float(os.environ.get("PAIR_IDLE_GRACE_SECONDS", "3"))
@@ -253,6 +255,42 @@ class PairError(RuntimeError):
     def __init__(self, message: str, code: int = 1):
         super().__init__(message)
         self.code = code
+
+
+# the task budget record budget.py keeps; a stopped role gets no prompt from pair.py
+BUDGET_RECORD = ".task-budget.json"
+BUDGET_STOPPED_CODE = 11
+
+
+def budget_stop_line(base: Path, role: str) -> str | None:
+    """The first line of the stop of a role its task budget stopped, or None. A pair's writer
+    may still be recorded as `single`, as budget.py reads it."""
+    try:
+        data = json.loads((base / BUDGET_RECORD).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    roles = data.get("roles") if isinstance(data, dict) else None
+    if not isinstance(roles, dict):
+        return None
+    rec = roles.get(role)
+    if rec is None and role == "writer":
+        rec = roles.get("single")
+    stopped = rec.get("stopped") if isinstance(rec, dict) else None
+    if not isinstance(stopped, dict):
+        return None
+    reason = stopped.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip().splitlines()[0]
+    return f"TASK BUDGET STOP ({role}): stopped until the user raises its budget."
+
+
+def refuse_stopped(base: Path, role: str) -> None:
+    """A prompt to a role its budget stopped would spend more of it: refuse it."""
+    line = budget_stop_line(base, role)
+    if line is not None:
+        raise PairError(f"{line}\nThe {role} is stopped by its task budget, so it gets no "
+                        "prompt until the user raises its budget. Go on without it.",
+                        code=BUDGET_STOPPED_CODE)
 
 
 def other(role: str) -> str:
@@ -838,15 +876,31 @@ def idle_text(base: Path, pending: dict) -> str:
             f"Run python3 {PAIR_PY} restart-reviewer --base {base} (pair.md, Reviewer health).")
 
 
-def read_body(args: argparse.Namespace) -> str:
+def read_body(args: argparse.Namespace, spill_base: Path | None = None) -> str:
     raw = sys.stdin.read() if args.stdin else Path(args.file).read_text(encoding="utf-8")
     body = raw.strip()
     if not body:
         raise PairError("empty message")
+    if spill_base is not None and len(body.encode("utf-8")) > MAX_BODY_BYTES:
+        return spill_body(spill_base, body)
     if len(body.encode("utf-8")) > MAX_BODY_BYTES:
         raise PairError(f"message over {MAX_BODY_BYTES} bytes: write the long part to "
                         ".pair/files/ and send its path")
     return body
+
+
+def spill_body(base: Path, body: str) -> str:
+    """Write an oversize `send` body to .pair/files/ and return a short message with its path.
+
+    The first line keeps the message kind (QUESTION:, DECISION:, ...), cut to fit."""
+    long_file = pair_dir(base) / "files" / f"send-{time.time_ns()}.md"
+    long_file.parent.mkdir(parents=True, exist_ok=True)
+    long_file.write_text(body + "\n", encoding="utf-8")
+    tail = f" (long message, read it in {long_file})"
+    head = body.splitlines()[0]
+    room = MAX_BODY_BYTES - len(tail.encode("utf-8"))
+    head = head.encode("utf-8")[:room].decode("utf-8", "ignore").rstrip()
+    return head + tail
 
 
 def cmd_send(args: argparse.Namespace) -> int:
@@ -854,9 +908,10 @@ def cmd_send(args: argparse.Namespace) -> int:
     cfg = load_config(base)
     to = args.to
     sender = other(to)
+    refuse_stopped(base, to)
     if args.user_request and sender != "reviewer":
         raise PairError("--user-request is only for a message from the reviewer to the writer")
-    body = read_body(args)
+    body = read_body(args, spill_base=base)
     if sender == "writer" and uses_threads(cfg, sender) and body.startswith(THREAD_ONLY_KINDS):
         # one main channel serialises every decision behind the main reviewer's turn
         raise PairError("with an OpenCode reviewer a decision runs in a liaison thread, never "
@@ -974,24 +1029,114 @@ def deliver(base: Path, cfg: dict, to: str, rec: dict, heal: bool = True) -> int
     return 0
 
 
-def note_landed(base: Path, cfg: dict, payload: dict) -> None:
-    """Hold `LANDED: <file>` for the reviewer after each edit of the writer or its subagents.
+LANDED_SNAPSHOT = "landed-snapshot.json"
+NOT_LANDED_DIRS = (".pair", ".scratch")
 
-    The reviewer reviews each change as it lands; the writer no longer types an FYI for it.
-    """
+
+def lands(rel: str) -> bool:
+    """A worktree file whose change the reviewer reviews: not the pair's or the task's own files."""
+    parts = Path(rel).parts
+    return bool(parts) and parts[0] not in NOT_LANDED_DIRS and not parts[0].startswith(".task-")
+
+
+def worktree_repos(base: Path) -> list[Path]:
+    """The git checkouts of a worktree base: the base itself, or each repo directly under it."""
+    if (base / ".git").exists():
+        return [base]
+    with contextlib.suppress(OSError):
+        return [p for p in sorted(base.iterdir()) if (p / ".git").exists()]
+    return []
+
+
+def repo_changes(base: Path, repo: Path) -> dict[str, str]:
+    """Each changed or untracked file of repo, relative to base, with a stamp of its content."""
+    try:
+        out = subprocess.run(["git", "-C", str(repo), "status", "--porcelain=v1", "-z",
+                              "--untracked-files=all"], capture_output=True, text=True,
+                             timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if out.returncode != 0:
+        return {}
+    entries, changes = out.stdout.split("\0"), {}
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        if entry[0] in "RC":
+            i += 1  # the source path of a rename or copy follows
+        path = repo / entry[3:]
+        rel = os.path.relpath(path, base)
+        try:
+            st = path.stat()
+            changes[rel] = f"{st.st_size}:{st.st_mtime_ns}"
+        except OSError:
+            changes[rel] = "deleted"
+    return changes
+
+
+@contextlib.contextmanager
+def landed_lock(base: Path) -> Iterator[None]:
+    with open(pair_dir(base) / ".landed.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def scan_landed(base: Path) -> list[str]:
+    """The worktree files that changed since the last scan, by any tool: a shell edit, a
+    generator or a `git rm` lands like an Edit. The first scan only records the baseline."""
+    repos = worktree_repos(base)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        now: dict[str, str] = {}
+        for changes in pool.map(lambda r: repo_changes(base, r), repos):
+            now.update(changes)
+    now = {f: stamp for f, stamp in now.items() if lands(f)}
+    path = pair_dir(base) / LANDED_SNAPSHOT
+    with landed_lock(base):
+        try:
+            before = json.loads(path.read_text())
+        except (FileNotFoundError, ValueError):
+            before = None
+        tmp = path.with_name(f"{LANDED_SNAPSHOT}.tmp")
+        tmp.write_text(json.dumps(now, sort_keys=True))
+        tmp.replace(path)
+    if not isinstance(before, dict):
+        return []
+    # a change undone lands too: the reviewer saw the file changed before
+    return sorted({f for f, stamp in now.items() if before.get(f) != stamp} | (before.keys() - now.keys()))
+
+
+def edited_file(base: Path, payload: dict) -> str | None:
+    """The worktree file an Edit or Write call of payload changed, or None."""
     if payload.get("tool_name") not in (*EDIT_TOOLS.split("|"), *AGY_EDIT_TOOLS):
-        return
+        return None
     tool_input = payload.get("tool_input") or {}
     raw = tool_input.get("file_path") or tool_input.get("notebook_path")
     if not raw:
-        return
+        return None
     try:
-        rel = Path(str(raw)).resolve().relative_to(base.resolve())
+        rel = str(Path(str(raw)).resolve().relative_to(base.resolve()))
     except ValueError:
-        return  # outside the worktree: a scratch file, not the change
-    if not rel.parts or rel.parts[0] in (".pair", ".scratch"):
+        return None  # outside the worktree: a scratch file, not the change
+    return rel if lands(rel) else None
+
+
+def note_landed(base: Path, cfg: dict, payload: dict) -> None:
+    """Hold `LANDED: <files>` for the reviewer after each tool call of the writer or its
+    subagents that changed a worktree file.
+
+    The reviewer reviews each change as it lands; the writer no longer types an FYI for it.
+    Any tool counts: a file changed from the shell lands like one changed by Edit.
+    """
+    files = scan_landed(base)
+    edited = edited_file(base, payload)
+    if edited and edited not in files:
+        files.append(edited)  # a file outside every repo (PLAN.md in a multi-repo base)
+    if not files:
         return
-    if hold(base, "writer", "reviewer", f"LANDED: {rel}") < FYI_BATCH:
+    if hold(base, "writer", "reviewer", f"LANDED: {', '.join(files)}") < FYI_BATCH:
         return
     rec = release_held(base, "reviewer")
     if rec is None:
@@ -1382,6 +1527,11 @@ def cmd_guard(args: argparse.Namespace) -> int:
         return 0  # a subagent must never take the main agent's messages
     if event == "PostToolUse" and starts_wait(payload):
         return 0  # the call that starts the waiter, before its pid file exists
+    if event == "Stop":
+        # the turn ends: the FYIs and LANDED notes held for the peer must not wait for a
+        # next message that may never come
+        with contextlib.suppress(PairError, OSError, KeyError, ValueError):
+            release_to_peer(resolve_base(args.base), args.role)
     if event == "Stop" and payload.get("stop_hook_active"):
         return 0  # already blocked once: never loop
     errors = (PairError, OSError, KeyError, ValueError)
@@ -1528,6 +1678,21 @@ def retire_waiter(base: Path, role: str, pid: int | None = None) -> None:
             pass
 
 
+def release_to_peer(base: Path, role: str) -> None:
+    """Send the FYIs `role` held for its peer as one message. A Claude peer reads it with its
+    next wait; an OpenCode peer gets it now (a send would mark a Claude peer blocked)."""
+    peer = other(role)
+    if release_held(base, peer) is None:
+        return
+    try:
+        cfg = load_config(base)
+        if cfg["roles"][peer]["kind"] == "opencode":
+            with contextlib.redirect_stdout(io.StringIO()):
+                flush_opencode(base, cfg, peer)
+    except (PairError, OSError, KeyError):
+        pass  # the message stays unread in the journal for its next flush
+
+
 def cmd_idle(args: argparse.Namespace) -> int:
     """Enter idle mode: no work left, so stop the waiter and silence the re-arm nags."""
     base = resolve_base(args.base)
@@ -1536,14 +1701,7 @@ def cmd_idle(args: argparse.Namespace) -> int:
     retire_waiter(base, args.role)
     # the FYIs this agent held for the peer must not wait for work that may never come
     # (a Claude peer reads them with its next wait; a send now would mark it blocked)
-    peer = other(args.role)
-    if release_held(base, peer) is not None:
-        try:
-            cfg = load_config(base)
-            if cfg["roles"][peer]["kind"] == "opencode":
-                flush_opencode(base, cfg, peer)
-        except (PairError, OSError, KeyError):
-            pass  # the message stays unread in the journal for its next flush
+    release_to_peer(base, args.role)
     print(IDLE_NOTE.format(role=args.role))
     return 0
 
@@ -1996,6 +2154,8 @@ def cmd_agy_command(args: argparse.Namespace) -> int:
         raise PairError("--role reviewer needs a pair (.pair/config.json)")
     rec = load_record(base, args.single)
     record_launcher(rec, args)
+    if not pair:
+        rec["harness"] = "antigravity"
     if args.resume_id:
         # the agy that runs the launcher: its conversation is the one to resume
         write_agy_session(agy_session_file(base, args.role, pair), args.resume_id)
@@ -2149,7 +2309,7 @@ def record_provider(rec: dict, wanted: str | None) -> str:
 
 
 def profile(stage: str, role: str, provider: str = DEFAULT_PROVIDER) -> dict:
-    """What an OpenCode session of a task role starts on (SKILL.md, Stages).
+    """What an OpenCode session of a task role starts on (references/stages.md, Stage models and harnesses).
 
     `{agent, model: {providerID, id, variant}, overlay}`: `model` is the body of
     `session.create` and `session.switchModel`; `overlay` is the config the role needs
@@ -2230,6 +2390,22 @@ def opencode_model(provider: str, stage: str, role: str) -> dict:
     if not isinstance(spec, str):
         raise PairError(f"the {provider} provider models name no model for the {agent} agent")
     return split_model(spec)
+
+
+def role_model(base: Path, role: str, harness: str) -> str:
+    """The model id a task role runs now; `single` is the session of a task with no pair."""
+    if harness not in KINDS:
+        raise PairError(f"unknown harness {harness}: use {', '.join(KINDS)}")
+    pair = role in ROLES and (pair_dir(base) / "config.json").is_file()
+    rec = load_record(base, not pair)
+    stage = record_stage(rec)
+    if harness == "claude":
+        return (CLAUDE_REVIEWER_MODEL if pair and role == "reviewer"
+                else MODELS[stage]["claude"])["model"]
+    if harness == "antigravity":
+        return MODELS[stage]["antigravity"]["model"]
+    provider = rec.get("opencode_provider") or DEFAULT_PROVIDER
+    return opencode_model(provider, stage, "reviewer" if role == "reviewer" else "writer")["model"]
 
 
 @functools.cache
@@ -2499,6 +2675,8 @@ def cmd_claude_args(args: argparse.Namespace) -> int:
         raise PairError("--role reviewer needs a pair (.pair/config.json)")
     rec = load_record(base, args.single)
     record_launcher(rec, args)
+    if not pair:
+        rec["harness"] = "claude"
     if args.resume_id:
         if not UUID_RE.fullmatch(args.resume_id):
             raise PairError(f"--resume-id {args.resume_id} is not a claude session id")
@@ -2531,6 +2709,8 @@ def cmd_opencode_args(args: argparse.Namespace) -> int:
     base = Path(args.base).resolve()
     rec = load_record(base, args.single)
     record_launcher(rec, args)
+    if not is_pair(base, args.single):
+        rec["harness"] = "opencode"
     provider, moved = cli_provider(args.provider)
     if moved == "antigravity":
         raise PairError(GOOGLE_RUNS_ON_AGY.format(
@@ -3016,7 +3196,13 @@ def remove_overlay(base: Path) -> bool:
 def cmd_end(args: argparse.Namespace) -> int:
     """The end of a pair: its OpenCode config goes, so a later session at the base is a
     plain one."""
-    print(json.dumps({"overlay_removed": remove_overlay(Path(args.base).resolve())}))
+    base = Path(args.base).resolve()
+    try:
+        archived = archive_scorecard(base)
+    except (OSError, KeyError, ValueError) as exc:
+        archived = None
+        print(f"pair.py: the scorecard was not archived: {exc}", file=sys.stderr)
+    print(json.dumps({"scorecard_archived": archived, "overlay_removed": remove_overlay(base)}))
     return 0
 
 
@@ -3096,6 +3282,9 @@ CATCH_UP = ("This task was re-opened: read PLAN.md, .pair/decisions.md (every pa
             ".pair/bus.jsonl only for a topic they do not cover.")
 # a reviewer restarted by `fresh`, per purpose: never the old messages
 FRESH_ONLY_NEEDED = "Load any skill only when a step of your work needs it."
+# a review is a step that needs the code skills: the reviewer loads them before it reviews
+REVIEWER_SKILLS = ("Load the review skills that pair-reviewer.md names before your first "
+                   "review, and any other skill only when a step of your work needs it.")
 FRESH_CATCH_UPS = {
     "impl": ("The context of both agents was cleared on purpose after the user approved "
              "PLAN.md, and the writer implements it now: read PLAN.md, .pair/decisions.md, "
@@ -3175,10 +3364,15 @@ def brief(base: Path, cfg: dict, role: str, then: str | None = None,
                          "wait for its VIEW. Then send your VIEW and a MERGE that takes the "
                          "best of both, and edit only after the reviewer agrees.")
     else:
-        parts.append("You are the NAVIGATOR and you are READ-ONLY: never edit, create or "
-                     "delete files in the worktree. You review every change as it lands "
-                     "(git diff) and send STOP: for a wrong one or for a hard decision taken "
-                     "alone; a correct one gets no reply. You co-own every hard decision: "
+        parts.append(f"You are the NAVIGATOR and the CRITIC, and you are READ-ONLY: never "
+                     "edit, create or delete files in the worktree. Read "
+                     f"{SKILL_DIR / 'pair-reviewer.md'} now: it is how you review (the skills "
+                     "to load first, the rubric, the evidence, the severity gate, the ledger "
+                     "and the pre-mortem). You review every change as it lands (git diff), "
+                     "send STOP: only for a P0 or P1 finding or for a hard decision taken "
+                     "alone, and log every review batch with python3 "
+                     f"{py} reviewed --base {base} --stdin, a clean one too; a P2 finding "
+                     "goes only to that ledger. You co-own every hard decision: "
                      "answer each DECISION first with your own VIEW, formed from the code "
                      "and the project conventions before you read the view of the writer. "
                      "Answer a MERGE with AGREE only after you name the strongest objection "
@@ -3188,7 +3382,10 @@ def brief(base: Path, cfg: dict, role: str, then: str | None = None,
             parts.append("Threads in .pair/threads/ belong to their own reviewer subagents: "
                          "never read their files and never run thread send.")
     if reopen:
-        parts.append(FRESH_CATCH_UPS[cfg["fresh"]] if cfg.get("fresh") else CATCH_UP)
+        catch_up = FRESH_CATCH_UPS[cfg["fresh"]] if cfg.get("fresh") else CATCH_UP
+        if role == "reviewer":
+            catch_up = catch_up.replace(FRESH_ONLY_NEEDED, REVIEWER_SKILLS)
+        parts.append(catch_up)
     if then:
         parts.append(f"Then do this: {then}")
     text = " ".join(parts)
@@ -3729,6 +3926,7 @@ def cmd_thread_open(args: argparse.Namespace) -> int:
     if cfg["roles"]["reviewer"]["kind"] != "opencode":
         raise PairError("threads need an OpenCode reviewer; use send and the decision loop",
                         code=2)
+    refuse_stopped(base, "reviewer")
     parent = cfg["opencode"].get("session")
     if not parent:
         raise PairError("the opencode session is not bound yet (pair.py launch binds it)")
@@ -3773,6 +3971,7 @@ def cmd_thread_open(args: argparse.Namespace) -> int:
 def cmd_thread_send(args: argparse.Namespace) -> int:
     base = resolve_base(args.base)
     cfg = load_config(base)
+    refuse_stopped(base, args.to)
     path = thread_dir(base, args.id)
     meta = load_meta(path)
     if meta["status"] != "open" and args.to == "reviewer":
@@ -3803,6 +4002,7 @@ def cmd_thread_resume(args: argparse.Namespace) -> int:
     """Discuss a topic again with the reviewer subagent that already knows it."""
     base = resolve_base(args.base)
     cfg = load_config(base)
+    refuse_stopped(base, "reviewer")
     path = thread_dir(base, args.id)
     body = read_body(args)
     with threads_lock(base):
@@ -4073,6 +4273,142 @@ def cmd_user_decided(args: argparse.Namespace) -> int:
     return 0
 
 
+REVIEW_LEDGER = "review-ledger.md"
+PREMORTEM_FILE = "files/premortem.md"
+LEDGER_ENTRY_RE = re.compile(r"^## R(\d+) ", re.M)
+FINDING_RE = re.compile(r"^\s*-\s*(P[012])\b", re.M)
+KIND_RE = re.compile(r"^([A-Z]+):")
+# the writer takes the reviewer's amended merge (pair.md, The decision loop, step 6)
+TAKEN_MERGE = "AGREE: taking your amended merge"
+DECISION_HEADING_RE = re.compile(r"^## (\S+) (agreed|disputed|closed)\b", re.M)
+SCORECARD_ARCHIVE = "pair-scorecards.jsonl"
+
+
+def ledger_line(body: str, key: str) -> str:
+    """The value of the `key:` line of a ledger entry, or an empty string."""
+    match = re.search(rf"^{key}:\s*(.*)$", body, re.M)
+    return match.group(1).strip() if match else ""
+
+
+def cmd_reviewed(args: argparse.Namespace) -> int:
+    """Log one review batch of the reviewer: the files it read, what it checked, and its
+    findings. It sends nothing, so it costs the writer no turn (pair-reviewer.md)."""
+    base = resolve_base(args.base)
+    body = sys.stdin.read().strip()
+    if not ledger_line(body, "files") or not ledger_line(body, "checked"):
+        raise PairError("a ledger entry needs a 'files:' line and a 'checked:' line "
+                        "(pair-reviewer.md, Review ledger)")
+    path = pair_dir(base) / REVIEW_LEDGER
+    text = path.read_text(encoding="utf-8") if path.exists() else ""
+    n = max((int(m) for m in LEDGER_ENTRY_RE.findall(text)), default=0) + 1
+    stage = load_config(base).get("stage", "plan").upper()
+    with open(path, "a", encoding="utf-8") as ledger:
+        ledger.write(f"## R{n} {time.strftime('%Y-%m-%d %H:%M')} {stage}\n\n{body}\n\n")
+    findings = {p: 0 for p in ("P0", "P1", "P2")}
+    for p in FINDING_RE.findall(body):
+        findings[p] += 1
+    print(json.dumps({"logged": str(path), "id": f"R{n}", "findings": findings}))
+    return 0
+
+
+def reviewed_by(entries: list[str], landed: str) -> bool:
+    """Whether a ledger entry names the landed file: the same path, or a path that the
+    reviewer wrote relative to its repo or as a folder."""
+    for entry in entries:
+        entry = entry.strip().rstrip("/")
+        if entry and (landed == entry or landed.endswith(f"/{entry}")
+                      or landed.startswith(f"{entry}/")):
+            return True
+    return False
+
+
+def scorecard(base: Path) -> dict:
+    """How the reviewer of one task performed: the numbers a weekly retro reads."""
+    cfg = load_config(base)
+    records = bus_records(base)
+    messages: dict[str, dict[str, int]] = {role: {} for role in ROLES}
+    landed_lines: list[str] = []
+    taken = 0
+    for rec in records:
+        body = str(rec.get("b", ""))
+        match = KIND_RE.match(body)
+        if match and rec.get("from") in messages:
+            kinds = messages[rec["from"]]
+            kinds[match.group(1)] = kinds.get(match.group(1), 0) + 1
+        if rec.get("from") == "writer" and body.startswith(TAKEN_MERGE):
+            taken += 1
+        landed_lines += [line for line in body.splitlines() if line.startswith("LANDED:")]
+    with contextlib.suppress(FileNotFoundError, ValueError):
+        state = json.loads((pair_dir(base) / "bus-state.json").read_text())
+        for held in state.get("held", {}).get("reviewer", []):
+            landed_lines += [line for line in str(held.get("b", "")).splitlines()
+                             if line.startswith("LANDED:")]
+    # an OpenCode writer types its LANDED line by hand and can add words after the files
+    landed = {p for line in landed_lines for f in landed_files(line)
+              if "." in (p := f.split()[0]) or "/" in p or (base / p).exists()}
+    ledger_path = pair_dir(base) / REVIEW_LEDGER
+    ledger = ledger_path.read_text(encoding="utf-8") if ledger_path.exists() else ""
+    reviewed = [f for line in re.findall(r"^files:\s*(.*)$", ledger, re.M)
+                for f in line.split(",")]
+    findings = {p: 0 for p in ("P0", "P1", "P2")}
+    for p in FINDING_RE.findall(ledger):
+        findings[p] += 1
+    decisions = {"agreed": 0, "disputed": 0, "closed": 0}
+    with contextlib.suppress(FileNotFoundError):
+        for _, status in DECISION_HEADING_RE.findall(decisions_file(base).read_text(encoding="utf-8")):
+            decisions[status] += 1
+    stamps = [rec["ts"] for rec in records if isinstance(rec.get("ts"), (int, float))]
+    iso = lambda ms: time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ms / 1000))  # noqa: E731
+    return {
+        "task": base.name,
+        "stage": cfg.get("stage"),
+        "writer": cfg["roles"]["writer"]["kind"],
+        "reviewer": cfg["roles"]["reviewer"]["kind"],
+        "provider": cfg.get("opencode_provider"),
+        "first": iso(min(stamps)) if stamps else None,
+        "last": iso(max(stamps)) if stamps else None,
+        "messages": messages,
+        "stops": messages["reviewer"].get("STOP", 0),
+        "counters": messages["reviewer"].get("COUNTER", 0),
+        "reviewer_merges_taken": taken,
+        "decisions": decisions,
+        "premortem": (pair_dir(base) / PREMORTEM_FILE).is_file(),
+        "ledger": {"entries": len(LEDGER_ENTRY_RE.findall(ledger)), "findings": findings},
+        "landed_files": len(landed),
+        "unreviewed": sorted(f for f in landed if not reviewed_by(reviewed, f)),
+        "reviewer_restarts": cfg.get("reviewer_generation", 0),
+    }
+
+
+def cmd_scorecard(args: argparse.Namespace) -> int:
+    print(json.dumps(scorecard(resolve_base(args.base)), indent=2))
+    return 0
+
+
+def workspace_dir(base: Path) -> Path | None:
+    """The `.workspace/` folder of the workspace that holds the worktree base, or None."""
+    for folder in base.resolve().parents:
+        if (folder / ".workspace").is_dir():
+            return folder / ".workspace"
+    return None
+
+
+def archive_scorecard(base: Path) -> str | None:
+    """Keep the scorecard of a pair that ends: cleanup removes `.pair/` with the base, and
+    the weekly retro reads the archive. Returns the archive path, or None."""
+    if not (pair_dir(base) / "config.json").is_file():
+        return None
+    folder = workspace_dir(base)
+    if folder is None:
+        return None
+    card = {"ended": time.strftime("%Y-%m-%dT%H:%M:%S"), **scorecard(base)}
+    path = folder / SCORECARD_ARCHIVE
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as archive:
+        archive.write(json.dumps(card) + "\n")
+    return str(path)
+
+
 def age(ms: int) -> str:
     seconds = max(0, int(time.time() - ms / 1000))
     if seconds < 60:
@@ -4109,6 +4445,7 @@ COMMANDS = {"send": cmd_send, "wait": cmd_wait, "status": cmd_status, "log": cmd
             "restart-reviewer": cmd_restart_reviewer, "decided": cmd_decided,
             "user-decided": cmd_user_decided, "plan-open": cmd_plan_open,
             "qa": cmd_qa, "model-decided": cmd_model_decided,
+            "reviewed": cmd_reviewed, "scorecard": cmd_scorecard,
             "plan-log-flush": cmd_plan_log_flush,
             "thread": cmd_thread, "threads": cmd_threads, "stage": cmd_stage, "fresh": cmd_fresh,
             "stage-handoff": cmd_stage_handoff, "claude-args": cmd_claude_args,
@@ -4217,8 +4554,18 @@ def build_parser() -> argparse.ArgumentParser:
     log.add_argument("--ch", help="one channel: main or a thread id (t3)")
     log.add_argument("--last", type=int, default=0, help="only the last N messages")
 
-    end_cmd = sub.add_parser("end", help="end a pair: remove the OpenCode config it wrote")
+    end_cmd = sub.add_parser("end", help="end a pair: archive its scorecard to the workspace "
+                                         "and remove the OpenCode config it wrote")
     end_cmd.add_argument("--base", required=True)
+
+    reviewed = sub.add_parser("reviewed", help="reviewer: log one review batch in "
+                                               f".pair/{REVIEW_LEDGER} (no message, no turn)")
+    reviewed.add_argument("--base")
+    reviewed.add_argument("--stdin", action="store_true", required=True)
+
+    score = sub.add_parser("scorecard", help="how the reviewer performed: messages, STOPs, "
+                                             "ledger findings, landed files never reviewed")
+    score.add_argument("--base")
 
     init = sub.add_parser("init", help="create or refresh .pair/ for a task")
     init.add_argument("--base", required=True)

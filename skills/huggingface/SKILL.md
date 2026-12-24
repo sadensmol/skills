@@ -1,6 +1,6 @@
 ---
 name: sadensmol-huggingface
-description: Download and manage Hugging Face models and datasets with the `hf` CLI. Use when a task needs model weights fetched from the Hub, when a download 401s or reports "Access denied. This repository requires approval.", when checking whether weights are already cached before triggering a multi-GB pull, when wiring a local model path into code, or when the user mentions Hugging Face, `hf`, `huggingface-cli`, `HF_TOKEN`, `HF_HOME`, an `org/model` repo id, snapshot_download, or a gated/licence-gated model.
+description: "Hugging Face models and datasets with the hf CLI: fetch weights from the Hub, check the cache before a multi-GB pull, wire a local model path into code, fix a 401 or 'requires approval' on a gated model. Use when the user mentions Hugging Face, hf, huggingface-cli, HF_TOKEN, HF_HOME, snapshot_download or an org/model repo id."
 ---
 
 # Hugging Face

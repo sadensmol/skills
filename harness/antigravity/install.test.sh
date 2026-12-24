@@ -34,8 +34,8 @@ run; rc=$?
   && ok "hooks.json holds one named hook" || bad "hooks.json names" "$(cat "$CFG/hooks.json")"
 [ "$(jget "$CFG/hooks.json" "sorted(d['$NS'])")" = "['PostToolUse', 'PreInvocation', 'PreToolUse', 'SessionStart', 'Stop']" ] \
   && ok "the hook covers the five events" || bad "hook events"
-grep -q 'hook.py.* pre-invocation' "$CFG/hooks.json" && grep -q '"matcher": "run_command|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content"' "$CFG/hooks.json" \
-  && ok "PreInvocation runs hook.py; PreToolUse matches agy's hook tool names" || bad "hook commands"
+grep -q 'hook.py.* pre-invocation' "$CFG/hooks.json" && [ "$(jget "$CFG/hooks.json" "d['$NS']['PreToolUse'][0]['matcher']")" = "*" ] \
+  && ok "PreInvocation runs hook.py; PreToolUse matches every tool" || bad "hook commands"
 want="$(find "$REPO/agents" -name '*.md' | wc -l | tr -d ' ')"; got="$(ls "$CFG/agents" | wc -l | tr -d ' ')"
 [ "$want" = "$got" ] && ok "one subagent per agents/*.md ($got)" || bad "subagent count" "want $want got $got"
 grep -q '^subagent: true' "$CFG/agents/quality.md" && grep -q '^mainAgent: false' "$CFG/agents/quality.md" \
@@ -111,6 +111,14 @@ ln -s "$T/ws/skills" "$HOME/.agents/skills/acme"; ln -s "$T/clone/skills" "$HOME
 run
 paths="$(jget "$CFG/skills.json" "[e['path'] for e in d['entries']]")"
 echo "$paths" | grep -q "$(cd "$T/ws/skills" && pwd -P)" && ok "registers a linked workspace namespace by its real path" || bad "workspace namespace" "$paths"
+mkdir -p "$T/ws/commands"
+printf -- '---\ndescription: Acme commands\ndisable-model-invocation: true\n---\nRun acme: $ARGUMENTS\n' > "$T/ws/commands/acme.md"
+printf -- '---\ndescription: acme task\n---\nacme task body\n' > "$T/ws/commands/task.md"
+run
+A="$AGY_HOME/$NS-commands/acme/SKILL.md"
+[ -f "$A" ] && grep -q '^name: acme$' "$A" && grep -q "everything the user typed after \`/acme\`" "$A" && ! grep -q 'ARGUMENTS' "$A" \
+  && ok "generates a linked namespace's own commands (/acme)" || bad "namespace command" "$(cat "$A" 2>/dev/null)"
+grep -q "acme task body" "$AGY_HOME/$NS-commands/task/SKILL.md" && bad "a namespace command never replaces this repository's" || ok "a namespace command never replaces this repository's"
 echo "$paths" | grep -q "$(cd "$T/clone/skills" && pwd -P)" && bad "skips another clone of $NS" || ok "skips another clone of $NS"
 
 # 6. a hand-written GEMINI.md is kept as .bak
@@ -139,6 +147,44 @@ jget "$T/h" "d['injectSteps'][0]['systemMessage']['systemMessage']" > "$T/msg" \
 echo '{"invocationNum":0,"lastUserInput":"Task: your context was cleared on purpose"}' | H pre-invocation > "$T/h"
 jget "$T/h" "d['injectSteps'][0]['systemMessage']['systemMessage']" > "$T/msg"
 grep -q "TASK FRESH START" "$T/msg" && ! grep -q "name: $NS-router" "$T/msg" && ok "a task fresh start skips the router" || bad "fresh start"
+
+# 8b. workspace router: the agterm workspace, else the routes file; full once per segment, then a reminder
+mkdir -p "$T/ws/skills/router" "$T/stub"
+printf -- '---\nname: acme-router\ndescription: x\n---\nacme rules\n' > "$T/ws/skills/router/SKILL.md"
+printf '[{"cwd":"/acme","skill":"acme-acme"},{"cwd":"/acme/deep","skill":"%s-programming-go"}]' "$NS" > "$HOME/.agents/sadensmol-router-routes.json"
+printf '#!/bin/sh\nprintf %s "$STUB_WS"\n' "'{\"result\":{\"tree\":{\"workspaces\":[{\"id\":\"W1\",\"name\":\"%s\"}]}}}'" > "$T/stub/agtermctl"; chmod +x "$T/stub/agtermctl"
+turn() { printf '{"invocationNum":0,"lastUserInput":"hi","conversationId":"%s","rootConversationId":"%s","cwd":"%s","transcriptPath":"%s"}' "$1" "$1" "$2" "${3:-}"; }
+HN() { (unset AGTERM_WORKSPACE_ID; H "$@"); }
+msg() { jget "$T/h" "d.get('injectSteps',[{}])[0].get('systemMessage',{}).get('systemMessage','')" > "$T/msg"; }
+turn w1 "$T/x/acme/deep/y" | HN pre-invocation > "$T/h"; msg
+grep -q "name: acme-router" "$T/msg" && grep -q "acme-router rules are reproduced IN FULL" "$T/msg" && grep -q "name: $NS-router" "$T/msg" \
+  && ok "a routed cwd gets its workspace router in full, beside the base router" || bad "workspace router" "$(head -c 300 "$T/msg")"
+printf '%s\n' '{"type":"SYSTEM_MESSAGE","step_index":1,"content":"x acme-router rules are reproduced IN FULL x"}' > "$T/wtr.jsonl"
+turn w2 "$T/x/acme/y" "$T/wtr.jsonl" | HN pre-invocation > "$T/h"; msg
+grep -q "WORKSPACE: the acme-router rules are in context" "$T/msg" && ! grep -q "name: acme-router" "$T/msg" \
+  && ok "…and a reminder while the segment holds it" || bad "workspace reminder" "$(head -c 300 "$T/msg")"
+printf '%s\n' '{"type":"CHECKPOINT","step_index":2,"content":"summary"}' >> "$T/wtr.jsonl"
+turn w3 "$T/x/acme/y" "$T/wtr.jsonl" | HN pre-invocation > "$T/h"; msg
+grep -q "name: acme-router" "$T/msg" && ok "…and in full again after a compaction" || bad "workspace router after checkpoint"
+turn w4 "$T/x/other" | HN pre-invocation > "$T/h"; msg
+grep -q "acme" "$T/msg" && bad "an unrouted cwd gets no workspace router" || ok "an unrouted cwd gets no workspace router"
+turn w5 "$T/x/acme/y" | AGTERM_WORKSPACE_ID=W1 STUB_WS=other PATH="$T/stub:$PATH" H pre-invocation > "$T/h"; msg
+grep -q "acme" "$T/msg" && bad "another agterm workspace stays silent in a routed cwd" || ok "another agterm workspace stays silent in a routed cwd"
+turn w6 "$T/x/other" | AGTERM_WORKSPACE_ID=W1 STUB_WS=acme PATH="$T/stub:$PATH" H pre-invocation > "$T/h"; msg
+grep -q "detected: agterm workspace \`acme\`" "$T/msg" && grep -q "name: acme-router" "$T/msg" \
+  && ok "the agterm workspace decides, whatever the cwd" || bad "agterm workspace router" "$(head -c 300 "$T/msg")"
+rm -f "$HOME/.agents/sadensmol-router-routes.json"
+
+# 8c. decisions: the first model call after a CHECKPOINT gets the task's decisions log back
+DB="$T/dec/.worktrees/b1"; mkdir -p "$DB"; printf -- '- decided: keep the cache\n' > "$DB/.task-user-decisions.md"
+mid() { printf '{"invocationNum":2,"conversationId":"d1","rootConversationId":"d1","cwd":"%s","transcriptPath":"%s"}' "$DB" "$T/dtr.jsonl"; }
+printf '%s\n' '{"type":"USER_INPUT","step_index":1,"content":"go"}' > "$T/dtr.jsonl"
+[ "$(mid | H pre-invocation)" = "{}" ] && ok "no compaction: no decisions" || bad "decisions without compaction"
+printf '%s\n' '{"type":"CHECKPOINT","step_index":2,"content":"summary"}' >> "$T/dtr.jsonl"
+mid | H pre-invocation > "$T/h"; msg
+grep -q "keep the cache" "$T/msg" && grep -q "logged decisions" "$T/msg" && ok "after a compaction, mid-turn: the decisions log is back" || bad "decisions after compaction" "$(cat "$T/h")"
+printf '%s\n' '{"type":"SYSTEM_MESSAGE","step_index":3,"content":"These are the user'"'"'s logged decisions for this task (x)"}' >> "$T/dtr.jsonl"
+[ "$(mid | H pre-invocation)" = "{}" ] && ok "…once per compaction" || bad "decisions repeated"
 out="$(echo 'not json' | H pre-invocation)"; printf '%s' "$out" | python3 -c 'import json,sys;json.load(sys.stdin)' && ok "malformed input still prints valid JSON" || bad "malformed input"
 [ "$(echo '{}' | H nope)" = "{}" ] && ok "unknown mode prints {}" || bad "unknown mode"
 
@@ -153,6 +199,26 @@ payload 'git commit -m x' | H pre-tool > "$T/h"
 [ "$(payload 'git commit -m x' | H pre-tool)" = "{}" ] && ok "a clean commit is allowed" || bad "clean commit"
 payload 'opencode debug config' | H pre-tool > "$T/h"
 [ "$(jget "$T/h" "d.get('decision')")" = deny ] && ok "a secret-bearing config dump is denied" || bad "config dump deny" "$(cat "$T/h")"
+# autopilot-ask-guard: ask_question inside an autopilot run worktree is denied, elsewhere allowed
+AR="$T/repo/.autopilot-runs/abc-1"; mkdir -p "$AR"
+printf '{"toolCall":{"name":"ask_question","args":{}},"cwd":"%s"}' "$AR" | H pre-tool > "$T/h"
+[ "$(jget "$T/h" "d.get('decision')")" = deny ] && grep -q "never ask the owner here" "$T/h" \
+  && ok "ask_question in an autopilot run is denied" || bad "autopilot ask deny" "$(cat "$T/h")"
+[ "$(printf '{"toolCall":{"name":"ask_question","args":{}},"cwd":"%s"}' "$G" | H pre-tool)" = "{}" ] \
+  && ok "…and allowed outside a run" || bad "ask_question outside a run"
+# guard-approval: a write to the scan's allow file needs an answered ask_question this turn
+TR="$T/agy-turn.jsonl"
+allow_write() { printf '{"toolCall":{"name":"write_file","args":{"Path":"%s/.secret-scan-allow"}},"cwd":"%s","transcriptPath":"%s"}' "$G" "$G" "$TR"; }
+printf '%s\n' '{"type":"USER_INPUT","step_index":1,"content":"fix the scan"}' > "$TR"
+allow_write | H pre-tool > "$T/h"
+[ "$(jget "$T/h" "d.get('decision')")" = deny ] && grep -q "guard skip" "$T/h" \
+  && ok "an allow-file write with no answer this turn is denied" || bad "allow-file deny" "$(cat "$T/h")"
+printf '%s\n' '{"type":"PLANNER_RESPONSE","step_index":2,"tool_calls":[{"name":"ask_question","args":{}}]}' \
+  '{"type":"GENERIC","step_index":3,"status":"DONE","content":"yes"}' >> "$TR"
+[ "$(allow_write | H pre-tool)" = "{}" ] && ok "…and allowed after an answered ask_question" || bad "allow-file after answer"
+printf '%s\n' '{"type":"USER_INPUT","step_index":4,"content":"thanks"}' >> "$TR"
+allow_write | H pre-tool > "$T/h"
+[ "$(jget "$T/h" "d.get('decision')")" = deny ] && ok "…but an answer from an earlier turn does not count" || bad "stale answer" "$(cat "$T/h")"
 
 # 10. AGY_SESSION_FILE keeps the main conversation id, never a subagent's
 SF="$T/sess/agy.session"
@@ -211,10 +277,118 @@ printf '{"step_index":1,"type":"PLANNER_RESPONSE"}\n{"step_index":2,"type":"SYST
 [ "$(grep -c '"user-prompt"' "$PB/calls")" = "$((n0 + 1))" ] && ok "a background wake-up is no user prompt for pair.py" || bad "wake-up user-prompt" "$(grep -c '"user-prompt"' "$PB/calls")"
 printf '{"step_index":3,"type":"USER_INPUT"}\n' >> "$TR"
 turn | grep -q "name: $NS-router" && ok "the next user input is a user turn again" || bad "next user turn"
+# the router is injected once per conversation segment: a SYSTEM_MESSAGE carrying it means a reminder
+printf '{"step_index":4,"type":"SYSTEM_MESSAGE","content":"The %s-router rules are reproduced IN FULL below"}\n{"step_index":5,"type":"USER_INPUT"}\n' "$NS" >> "$TR"
+out="$(turn)"
+printf '%s' "$out" | grep -q "ROUTER: the $NS-router rules" && ! printf '%s' "$out" | grep -q "name: $NS-router" \
+  && printf '%s' "$out" | grep -q "QUOTE THE QUESTION" && ok "a router already in context gets a reminder" || bad "router reminder" "$out"
+printf '{"step_index":6,"type":"CHECKPOINT","content":"# Resuming from a compaction"}\n{"step_index":7,"type":"USER_INPUT"}\n' >> "$TR"
+turn | grep -q "name: $NS-router" && ok "after a compaction the router is injected again" || bad "router after compaction"
 
 calls_before="$(wc -l < "$PB/calls")"
 echo '{"invocationNum":0,"lastUserInput":"x","conversationId":"q"}' | AGY_HOOK_PAIR_PY="$FP" H pre-invocation >/dev/null
 [ "$(wc -l < "$PB/calls")" = "$calls_before" ] && ok "no pair call without PAIR_BASE and PAIR_ROLE" || bad "pair without env"
+
+# 12. task budget: budget.py check before every tool, budget.py prompt on a user turn
+FB="$T/budget.py"; BC="$T/budget.calls"
+cat > "$FB" <<'PYEOF'
+import json, os, sys, time
+req = json.load(sys.stdin)
+open(os.environ["BUDGET_CALLS"], "a").write(json.dumps([sys.argv[1:], req]) + "\n")
+open(os.environ["BUDGET_CALLS"] + ".isolated", "w").write(str(sys.flags.isolated))
+time.sleep(float(os.environ.get("BUDGET_SLEEP", "0")))
+print(os.environ.get("BUDGET_ANSWER", "{}"))
+PYEOF
+# TMPDIR: the hook keeps its handled user steps there
+B() { TMPDIR="$T" AGY_HOOK_BUDGET_PY="$FB" BUDGET_CALLS="$BC" H "$@"; }
+last() { tail -1 "$BC"; }
+STOP='{"decision": "deny", "reason": "TASK BUDGET STOP (single): spent $61"}'
+# a conversation that can belong to no task never starts budget.py (plugin/hooks/budget_gate.py)
+echo '{"toolCall":{"name":"read_file","args":{}},"conversationId":"free","cwd":"/w"}' | BUDGET_ANSWER="$STOP" B pre-tool > "$T/h"
+[ "$(cat "$T/h")" = "{}" ] && [ ! -e "$BC" ] && ok "no task: budget.py never starts" || bad "gate outside a task" "$(cat "$T/h")"
+echo '{"toolCall":{"name":"read_file","args":{}},"conversationId":"free","cwd":"/t/.worktrees/x"}' | BUDGET_ANSWER="$STOP" B pre-tool > "$T/h"
+[ "$(jget "$T/h" "d.get('decision')")" = deny ] && ok "a conversation in a task worktree is checked" || bad "gate in a worktree" "$(cat "$T/h")"
+# the tests below run in /w: the machine index makes their conversations task sessions
+mkdir -p "$HOME/.local/state/task-budget"
+echo '{"b1":"/t","b2":"/t","b3":"/t","b4":"/t","b5":"/t","b6":"/t","b7":"/t","b8":"/t","sub":"/t","send":"/t"}' \
+  > "$HOME/.local/state/task-budget/sessions.json"
+echo '{"toolCall":{"name":"search_web","args":{"query":"x"}},"conversationId":"b1","rootConversationId":"b1","cwd":"/w"}' \
+  | BUDGET_ANSWER="$STOP" B pre-tool > "$T/h"
+[ "$(jget "$T/h" "d.get('decision')")" = deny ] && [ "$(jget "$T/h" "d.get('reason')")" = 'TASK BUDGET STOP (single): spent $61' ] \
+  && ok "a budget deny stops a tool no other guard covers" || bad "budget deny" "$(cat "$T/h")"
+[ "$(last)" = '[["check", "--harness", "antigravity"], {"session": "b1", "cwd": "/w", "start_cwd": "/w", "parent": null, "tool": "search_web", "command": null, "path": null}]' ] \
+  && ok "check gets the conversation, cwd, start folder and tool name" || bad "check request" "$(last)"
+[ "$(cat "$BC.isolated")" = 1 ] && ok "budget.py runs isolated" || bad "budget.py not isolated"
+echo '{"toolCall":{"name":"run_command","args":{"CommandLine":"ls -la"}},"conversationId":"sub","rootConversationId":"b1"}' \
+  | BUDGET_ANSWER='{"decision": "allow"}' B pre-tool > "$T/h"
+[ "$(cat "$T/h")" = "{}" ] && [ "$(last | python3 -c 'import json,sys; r=json.load(sys.stdin)[1]; print(r["command"], r["parent"])')" = "ls -la b1" ] \
+  && ok "an allow prints no decision; a subagent's check names its root as parent" || bad "allow and parent" "$(cat "$T/h") $(last)"
+cwds=""
+for run_in in sub/dir /t/.worktrees/x ""; do
+  echo '{"toolCall":{"name":"run_command","args":{"CommandLine":"ls","Cwd":"'"$run_in"'"}},"conversationId":"b1","cwd":"/w"}' | B pre-tool >/dev/null
+  cwds="$cwds $(last | python3 -c 'import json,sys; r=json.load(sys.stdin)[1]; print(r["cwd"] + ":" + r["start_cwd"])')"
+done
+[ "$cwds" = " /w/sub/dir:/w /t/.worktrees/x:/w /w:/w" ] && ok "check gets the folder a command runs in; the start folder stays" || bad "check cwd" "$cwds"
+paths=""
+for tool in edit_file write_to_file replace_file_content mcp_fs_write read_file; do
+  echo '{"toolCall":{"name":"'"$tool"'","args":{"Path":"/w/.task-budget.json","TargetFile":"/w/.task-budget.json"}},"conversationId":"b1"}' | B pre-tool >/dev/null
+  paths="$paths $(last | python3 -c 'import json,sys; print(json.load(sys.stdin)[1]["path"])')"
+done
+[ "$paths" = " /w/.task-budget.json /w/.task-budget.json /w/.task-budget.json /w/.task-budget.json None" ] \
+  && ok "check gets the target of a file-writing tool only" || bad "check path" "$paths"
+broken=""
+for answer in 'not json' '{"decision": "deny"}' '[1]'; do
+  [ "$(echo '{"toolCall":{"name":"read_file","args":{}},"conversationId":"b1"}' | BUDGET_ANSWER="$answer" B pre-tool)" = "{}" ] \
+    || broken="$broken $answer"
+done
+[ -z "$broken" ] && ok "a broken budget answer allows" || bad "broken answer" "$broken"
+start=$(date +%s)
+out="$(echo '{"toolCall":{"name":"read_file","args":{}},"conversationId":"b1"}' | BUDGET_ANSWER="$STOP" BUDGET_SLEEP=8 B pre-tool)"
+[ "$out" = "{}" ] && [ $(( $(date +%s) - start )) -lt 6 ] && ok "a slow budget check allows within its bound" || bad "slow check" "$out"
+[ "$(echo '{"toolCall":{"name":"read_file","args":{}},"conversationId":"b1"}' | TMPDIR="$T" AGY_HOOK_BUDGET_PY="$T/none.py" H pre-tool)" = "{}" ] \
+  && ok "no budget.py allows" || bad "missing budget.py"
+# up <conversation> <prompt> [root]: the PreInvocation payload of a user turn, with its transcript
+up() {
+  printf '{"step_index":0,"type":"USER_INPUT"}\n' > "$T/tr-$1.jsonl"
+  python3 -c 'import json, sys; c, text, root, tr = sys.argv[1:]; print(json.dumps({"invocationNum": 0, "lastUserInput": text, "conversationId": c, "rootConversationId": root or c, "cwd": "/w", "transcriptPath": tr}))' \
+    "$1" "$2" "${3:-}" "$T/tr-$1.jsonl"
+}
+NOTE='{"context": "TASK BUDGET RAISED (single): new limit $80"}'
+up b2 "task budget raise 50%" | BUDGET_ANSWER="$NOTE" B pre-invocation > "$T/h"
+jget "$T/h" "d['injectSteps'][0]['systemMessage']['systemMessage']" | grep -q 'TASK BUDGET RAISED (single): new limit \$80' \
+  && ok "the prompt note joins the injected text" || bad "prompt note" "$(cat "$T/h")"
+[ "$(last)" = '[["prompt", "--harness", "antigravity"], {"session": "b2", "cwd": "/w", "start_cwd": "/w", "parent": null, "prompt": "task budget raise 50%", "interactive": true}]' ] \
+  && ok "prompt gets the typed text as interactive" || bad "prompt request" "$(last)"
+n="$(wc -l < "$BC")"
+echo '{"invocationNum":2,"lastUserInput":"task budget raise 50%","conversationId":"b2","rootConversationId":"b2"}' | B pre-invocation >/dev/null
+up sub "task budget raise 50%" b2 | B pre-invocation >/dev/null
+TB="$T/budget-transcript.jsonl"; printf '{"step_index":0,"type":"USER_INPUT"}\n' > "$TB"
+wake() { printf '{"invocationNum":0,"lastUserInput":"task budget raise 50%%","conversationId":"b3","rootConversationId":"b3","transcriptPath":"%s"}' "$TB" | B pre-invocation >/dev/null; }
+wake; printf '{"step_index":1,"type":"SYSTEM_MESSAGE"}\n' >> "$TB"; wake
+[ "$(wc -l < "$BC")" -eq "$((n + 1))" ] && ok "a later model call, a subagent and a background wake-up send no prompt" || bad "prompt only on a user turn" "$(tail -3 "$BC")"
+# a headless `agy -p --conversation` run wrote the same step index as the typed turn after it
+n="$(wc -l < "$BC")"
+printf '{"step_index":4,"type":"USER_INPUT","created_at":"2026-12-20T10:00:00Z"}\n' > "$TB"; wake
+printf '{"step_index":4,"type":"USER_INPUT","created_at":"2026-12-20T10:05:00Z"}\n' >> "$TB"; wake; wake
+[ "$(wc -l < "$BC")" -eq "$((n + 2))" ] && ok "a typed turn at an index a headless run used still sends its prompt" || bad "same index" "$(tail -3 "$BC")"
+n="$(wc -l < "$BC")"
+echo '{"invocationNum":0,"lastUserInput":"task budget raise 50%","conversationId":"b7","rootConversationId":"b7"}' | B pre-invocation >/dev/null
+printf '{"invocationNum":0,"lastUserInput":"task budget raise 50%%","conversationId":"b7","transcriptPath":"%s/gone.jsonl"}' "$T" | B pre-invocation >/dev/null
+[ "$(wc -l < "$BC")" -eq "$n" ] && ok "a turn with no readable transcript sends no prompt" || bad "unreadable transcript" "$(last)"
+interactive() { last | python3 -c 'import json,sys; print(json.load(sys.stdin)[1]["interactive"])'; }
+up b4 "task budget raise 50% --- STANDING INSTRUCTIONS FROM THE LAUNCHER, NOT TYPED BY THE USER --- be brief" | B pre-invocation >/dev/null
+[ "$(interactive)" = False ] && ok "a launcher's first prompt is not typed" || bad "launcher prompt" "$(last)"
+# a stand-in agy process: the hook reads the flags of the process that runs it
+printf '#!/bin/sh\nTMPDIR="%s" AGY_HOOK_BUDGET_PY="%s" BUDGET_CALLS="%s" python3 -I "%s" pre-invocation\nexit $?\n' "$T" "$FB" "$BC" "$HOOK" > "$T/agy"
+up b5 "task budget raise 50%" | sh "$T/agy" --model m -p "task budget raise 50%" >/dev/null
+[ "$(interactive)" = False ] && ok "a print-mode agy is not typed" || bad "print mode" "$(last)"
+up b6 "task budget raise 50%" | sh "$T/agy" --model m -i "go on -p x" >/dev/null
+[ "$(interactive)" = True ] && ok "a -p inside the first prompt of an interactive agy is typed" || bad "interactive -i" "$(last)"
+# `sh -s acp` reads its script from stdin, so `acp` is its first word that is no flag, as in `agy acp`
+up b8 "task budget raise 50%" > "$T/b8.json"
+printf 'TMPDIR="%s" AGY_HOOK_BUDGET_PY="%s" BUDGET_CALLS="%s" python3 -I "%s" pre-invocation < "%s"\nexit $?\n' \
+  "$T" "$FB" "$BC" "$HOOK" "$T/b8.json" | sh -s acp >/dev/null
+[ "$(interactive)" = False ] && ok "an agy acp server is not typed" || bad "acp" "$(last)"
 
 echo "statusline.py"
 plain() { python3 -c "import re, sys; sys.stdout.write(re.sub(r'\x1b\[[0-9;]*m', '', sys.stdin.read()))"; }
@@ -265,7 +439,9 @@ case "$dev" in
   "Main · Gemini 4 Neon · cpu 75% gpu 42% mem 92% disk "*%) ok "remote device stats show cpu, gpu, mem and disk" ;;
   *) bad "remote device stats" "$dev" ;;
 esac
-printf '%s' "$raw_dev" | grep -q $'\033\[33m75%\033\[0m' && printf '%s' "$raw_dev" | grep -q $'\033\[31m92%\033\[0m' \
+# POSIX sh has no $'…' quoting (the container suite runs this file with dash): build ESC with printf
+esc="$(printf '\033')"
+printf '%s' "$raw_dev" | grep -qF "${esc}[33m75%${esc}[0m" && printf '%s' "$raw_dev" | grep -qF "${esc}[31m92%${esc}[0m" \
   && ok "device stats color 70%+ yellow and 90%+ red" || bad "device stat colors" "$raw_dev"
 got="$(printf '{"cwd":"/nowhere","model":{"display_name":"Gemini 4 Neon"}}' | AGY_STATUSLINE_DEVICE=1 AGY_STATUSLINE_ROOT="$D/none" SL 2>&1 | plain)"
 [ "$got" = "Main · Gemini 4 Neon" ] && ok "unreadable device paths omit stats with no error" || bad "missing device paths" "$got"

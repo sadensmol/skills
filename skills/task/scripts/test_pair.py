@@ -220,10 +220,12 @@ class StubOpencode:
                     self._reply(200, {"data": stub.inbox.get(session, [])})
                     return
                 if self.path.startswith("/api/session?"):
-                    # session.list: the root sessions of one directory, newest first
+                    # session.list: the sessions of one directory (of all without one),
+                    # newest first
                     query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
                     found = [info for info in stub.sessions.values()
-                             if (info.get("location") or {}).get("directory") == query["directory"]
+                             if query.get("directory") in (
+                                 None, (info.get("location") or {}).get("directory"))
                              and not (query.get("parentID") == "null" and info.get("parentID"))
                              and not (query.get("archived") == "false"
                                       and (info.get("archived")
@@ -527,12 +529,25 @@ class MailboxTests(PairTestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("--user-request", r.stderr)
 
-    def test_oversized_or_empty_body_is_refused_and_nothing_written(self):
+    def test_empty_body_is_refused_and_nothing_written(self):
         base = make_base(self.base_dir, writer="claude")
-        for body in ("x" * 4001, "   \n"):
-            r = self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin=body)
-            self.assertEqual(r.returncode, 1)
+        r = self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin="   \n")
+        self.assertEqual(r.returncode, 1)
         self.assertEqual(journal(base), [])
+
+    def test_oversized_body_is_spilled_to_a_file_and_its_path_sent(self):
+        # retro 2026-12-20: 26 sends failed on the limit and were trimmed by hand
+        base = make_base(self.base_dir, writer="claude")
+        body = "QUESTION: " + "x" * 5000 + "\nsecond line"
+        r = self.run_pair("send", "--base", str(base), "--to", "writer", "--stdin", stdin=body)
+        self.assertIn(r.returncode, (0, 3), r.stderr)
+        files = sorted((base / ".pair/files").glob("send-*.md"))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].read_text(encoding="utf-8"), body + "\n")
+        sent = journal(base)[-1]["b"]
+        self.assertTrue(sent.startswith("QUESTION: x"))
+        self.assertIn(str(files[0]), sent)
+        self.assertLessEqual(len(sent.encode("utf-8")), 4000)
 
     def test_a_send_wakes_a_waiting_claude_at_once(self):
         base = make_base(self.base_dir, writer="claude", session=None)
@@ -1577,7 +1592,7 @@ class OverlayTests(PairTestCase):
         self.assertIn("pair mode did not write", r.stderr)
         self.assertEqual(config.read_text(), '{"agents": {"mine": {}}}\n')
         self.assertEqual(json.loads(self.run_pair("end", "--base", str(self.base_dir)).stdout),
-                         {"overlay_removed": False})
+                         {"scorecard_archived": None, "overlay_removed": False})
         self.assertTrue(config.exists())
 
     def test_end_removes_the_overlay_and_its_empty_folder(self):
@@ -1587,7 +1602,7 @@ class OverlayTests(PairTestCase):
         self.assertEqual(sorted(p.name for p in (self.base_dir / ".opencode").iterdir()),
                          ["opencode.json"])
         r = self.run_pair("end", "--base", str(self.base_dir))
-        self.assertEqual(json.loads(r.stdout), {"overlay_removed": True})
+        self.assertEqual(json.loads(r.stdout), {"scorecard_archived": None, "overlay_removed": True})
         self.assertFalse((self.base_dir / ".opencode").exists())
 
     def test_end_keeps_the_folder_when_it_holds_other_files(self):
@@ -1959,7 +1974,10 @@ class OpencodeRunTests(PairTestCase):
         self.assert_kept_on_the_pane(r, "not a visible primary agent")
 
     def test_a_missing_opencode_binary_starts_no_turn(self):
-        self.env["PATH"] = "/usr/bin:/bin"
+        bin_dir = self.root / "no-opencode-bin"
+        bin_dir.mkdir()
+        (bin_dir / "python3").symlink_to(sys.executable)
+        self.env["PATH"] = str(bin_dir)
         r = self.run_opencode("--prompt", "task plan")
         self.assert_kept_on_the_pane(r, "opencode is not on PATH")
 
@@ -2275,6 +2293,49 @@ class ThreadTests(PairTestCase):
         self.assertEqual(last["text"],
                          "[pair#2 writer t1] ANSWER: the caller retries already")
         self.assertEqual(self.stub.calls()[-1][1], "/api/session/ses_created1/prompt")
+
+    def test_a_reviewer_its_budget_stopped_gets_no_thread_prompt(self):
+        self.assertEqual(self.open_thread().returncode, 0)
+        stop = ("TASK BUDGET STOP (reviewer): spent $61.00 (out 3.0M) of $60. Every tool is "
+                "blocked.\nShow the user these choices and end the turn:")
+        record = json.dumps({"version": 1, "roles": {"reviewer": {"stopped": {"reason": stop}},
+                                                     "writer": {"stopped": None}}})
+        (self.base / ".task-budget.json").write_text(record)
+        prompts = len(self.stub.prompts())
+        calls = [("open", "--topic", "cache", "--files", "b.go"),
+                 ("send", "--id", "t1", "--to", "reviewer"), ("resume", "--id", "t1")]
+        for call in calls:
+            with self.subTest(call=call[0]):
+                r = self.run_pair("thread", call[0], "--base", str(self.base), *call[1:],
+                                  "--stdin", stdin="PROPOSAL: more")
+                self.assertEqual(r.returncode, 11)
+                self.assertEqual(r.stderr.splitlines()[0],
+                                 "pair.py: TASK BUDGET STOP (reviewer): spent $61.00 (out 3.0M) "
+                                 "of $60. Every tool is blocked.")
+                self.assertTrue(r.stderr.splitlines()[1].startswith(
+                    "The reviewer is stopped by its task budget"), r.stderr)
+        r = self.run_pair("send", "--base", str(self.base), "--to", "reviewer", "--stdin",
+                          stdin="step 2 ready")
+        self.assertEqual(r.returncode, 11)
+        self.assertEqual(len(self.stub.prompts()), prompts)
+        self.assertEqual(sorted(p.name for p in (self.base / ".pair/threads").glob("t*")), ["t1"])
+        # the writer's own budget and its messages go on
+        self.assertEqual((self.base / ".task-budget.json").read_text(), record)
+        r = self.run_pair("send", "--base", str(self.base), "--to", "writer", "--stdin",
+                          stdin="FYI: x")
+        self.assertNotEqual(r.returncode, 11)
+
+    def test_a_writer_its_budget_stopped_gets_no_message(self):
+        for roles in ({"single": {"stopped": {"at": "2026-12-19T10:00:00Z"}}},
+                      {"writer": {"stopped": {"reason": ""}}, "reviewer": {"stopped": None}}):
+            with self.subTest(roles=list(roles)):
+                (self.base / ".task-budget.json").write_text(json.dumps({"roles": roles}))
+                r = self.run_pair("send", "--base", str(self.base), "--to", "writer",
+                                  "--user-request", "--stdin", stdin="change the retry")
+                self.assertEqual(r.returncode, 11)
+                self.assertIn("TASK BUDGET STOP (writer): stopped until the user raises its "
+                              "budget.", r.stderr)
+                self.assertEqual(unread(self.base, "writer"), [])
 
     def test_send_is_refused_for_an_unknown_thread_an_oversized_body_or_a_settled_thread(self):
         self.open_thread()
@@ -3136,7 +3197,7 @@ class StageTests(PairTestCase):
         rec = self.single()
         sid = rec["claude_session"]
         self.assertEqual(r.stdout.strip(), f"--session-id {sid} --model claude-opus-5-5 --effort high")
-        self.assertEqual(rec["stage"], "plan")
+        self.assertEqual((rec["stage"], rec["harness"]), ("plan", "claude"))
         self.assertEqual(rec["launcher"], {"script": str(self.launcher.resolve()),
                                            "branch": "abc-1-thing"})
         # recorded but never started: the id is still free
@@ -3157,6 +3218,8 @@ class StageTests(PairTestCase):
         r = self.run_pair("claude-args", "--base", str(self.base_dir), "--single")
         self.assertIn("--model claude-opus-5-5 --effort medium", r.stdout)
         self.assertNotEqual(self.single()["claude_session"], sid)
+        self.assertEqual(self.single()["harness"], "claude")
+        self.assertNotIn("harness", self.cfg())
 
     def opencode_stub(self):
         """An OpenCode 2 server stand-in that opencode-args reaches by PAIR_OPENCODE_URL."""
@@ -3193,7 +3256,8 @@ class StageTests(PairTestCase):
             "agent": "planning",
             "model": {"providerID": "openai", "id": "gpt-6.3-astra", "variant": "medium"},
             "location": {"directory": os.path.realpath(self.base_dir)}})])
-        self.assertEqual(self.single()["opencode_session"], "ses_created1")
+        self.assertEqual((self.single()["opencode_session"], self.single()["harness"]),
+                         ("ses_created1", "opencode"))
         # the same stage resumes the recorded session as it is, once it is known to exist
         self.assertEqual(self.run_pair("opencode-args", "--base", base).stdout.strip(),
                          "--session ses_created1")
@@ -3594,7 +3658,8 @@ class StageTests(PairTestCase):
                     f"--session-id {sid} --model {flags} "
                     f"\"{prompt}\"'"])
                 brief = (base / ".pair/reviewer-brief.txt").read_text()
-                self.assertIn(pair.FRESH_CATCH_UPS[purpose], brief)
+                self.assertIn(pair.FRESH_CATCH_UPS[purpose].replace(
+                    pair.FRESH_ONLY_NEEDED, pair.REVIEWER_SKILLS), brief)
                 self.assertNotIn("This task was re-opened", brief)
                 # finish restarts the writer only: the reviewer resumes its conversation,
                 # and gets its brief as a prompt through the server
@@ -3633,6 +3698,7 @@ class StageTests(PairTestCase):
                     self.assertIn("Load no skill and read nothing about the task", prompt)
                 else:
                     self.assertIn(pair.TASK_SKILL_ONLY, prompt)
+                    self.assertIn("references/task-session.md", prompt)
         for purpose, text in pair.FRESH_CATCH_UPS.items():
             self.assertFalse(pair.SHELL_SPECIAL.intersection(text), purpose)
             self.assertIn("never the old messages", text)
@@ -3686,7 +3752,8 @@ class StageTests(PairTestCase):
         first = start.rstrip("\n").rsplit(" \"", 1)[1].rstrip("\"")
         # the router hooks skip it, and the reviewer pair hook never forwards it
         self.assertTrue(pair.FRESH_PROMPT_RE.match(first), first)
-        self.assertIn(pair.FRESH_CATCH_UPS["impl"], (base / ".pair/reviewer-brief.txt").read_text())
+        self.assertIn(pair.FRESH_CATCH_UPS["impl"].replace(pair.FRESH_ONLY_NEEDED, pair.REVIEWER_SKILLS),
+                      (base / ".pair/reviewer-brief.txt").read_text())
         # the pair binds the session the pane runs, the one opencode-args created
         self.assertEqual((cfg["stage"], cfg["opencode_session"], cfg["opencode"]["session"]),
                          ("impl", "ses_created1", "ses_created1"))
@@ -4333,6 +4400,85 @@ PLAN_TEXT = ("# Plan\n\n## Not requested\n\nnone\n\n## Q&A\n\n"
              "## Steps\n\n```\n## not a heading\n```\n")
 
 
+class ReviewLedgerTests(PairTestCase):
+    """The reviewer logs what it checked; the writer's final check and the retro read it."""
+
+    def setUp(self):
+        super().setUp()
+        self.base = make_base(self.base_dir, writer="claude")
+
+    def reviewed(self, body):
+        return self.run_pair("reviewed", "--base", str(self.base), "--stdin", stdin=body)
+
+    def scorecard(self):
+        r = self.run_pair("scorecard", "--base", str(self.base))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def test_an_entry_without_files_or_checked_is_refused(self):
+        for body in ("checked: correctness", "files: a.go"):
+            r = self.reviewed(body)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("'files:' line and a 'checked:' line", r.stderr)
+        self.assertFalse((self.base / ".pair/review-ledger.md").exists())
+
+    def test_entries_are_numbered_count_findings_and_send_nothing(self):
+        first = json.loads(self.reviewed("files: a.go\nchecked: correctness").stdout)
+        second = json.loads(self.reviewed(
+            "files: b.go\nchecked: tests\n- P1 b.go:3 — no test — grep — add one\n"
+            "- P2 b.go:9 — name — line 9 — rename").stdout)
+        self.assertEqual(first["id"], "R1")
+        self.assertEqual((second["id"], second["findings"]), ("R2", {"P0": 0, "P1": 1, "P2": 1}))
+        self.assertEqual(journal(self.base), [])
+
+    def test_the_scorecard_counts_the_review_and_lists_landed_files_never_reviewed(self):
+        queue_record(self.base, "writer", "reviewer", "LANDED: repo/svc/a.go, repo/svc/b.go")
+        queue_record(self.base, "reviewer", "writer", "STOP: P1 repo/svc/a.go:4 — nil")
+        queue_record(self.base, "reviewer", "writer", "COUNTER: keep the index")
+        queue_record(self.base, "writer", "reviewer", "AGREE: taking your amended merge")
+        r = self.run_pair("send", "--base", str(self.base), "--to", "reviewer", "--stdin",
+                          stdin="LANDED: repo/svc/c.go")
+        self.assertEqual(json.loads(r.stdout)["held"], True)
+        self.reviewed("files: svc/a.go\nchecked: correctness\n- P1 svc/a.go:4 — nil — x — y")
+        (self.base / ".pair/files").mkdir()
+        (self.base / ".pair/files/premortem.md").write_text("S1: a month boundary\n")
+        (self.base / ".pair/decisions.md").write_text("## t1 agreed: x\n\nx\n\n## t2 disputed: y\n\ny\n\n")
+        card = self.scorecard()
+        self.assertEqual((card["stops"], card["counters"], card["reviewer_merges_taken"]), (1, 1, 1))
+        self.assertEqual((card["landed_files"], card["unreviewed"]),
+                         (3, ["repo/svc/b.go", "repo/svc/c.go"]))
+        self.assertEqual(card["ledger"], {"entries": 1, "findings": {"P0": 0, "P1": 1, "P2": 0}})
+        self.assertEqual(card["decisions"], {"agreed": 1, "disputed": 1, "closed": 0})
+        self.assertTrue(card["premortem"])
+
+    def test_words_after_the_landed_files_are_no_files(self):
+        # fails when the words an OpenCode writer types after its LANDED files count as files
+        (self.base / "Makefile").write_text("")
+        queue_record(self.base, "writer", "reviewer",
+                     "LANDED: svc/a.go, Makefile (steps 1-3; withdraw, transfer and tests)")
+        card = self.scorecard()
+        self.assertEqual((card["landed_files"], card["unreviewed"]), (2, ["Makefile", "svc/a.go"]))
+
+    def test_end_archives_the_scorecard_in_the_workspace_folder(self):
+        (self.root / ".workspace").mkdir(mode=0o700)
+        self.reviewed("files: a.go\nchecked: correctness")
+        r = self.run_pair("end", "--base", str(self.base))
+        archive = self.root / ".workspace/pair-scorecards.jsonl"
+        self.assertEqual(json.loads(r.stdout)["scorecard_archived"], str(archive.resolve()))
+        self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
+        card = json.loads(archive.read_text())
+        self.assertEqual((card["task"], card["ledger"]["entries"]), ("wt", 1))
+        self.assertIn("ended", card)
+
+    def test_the_reviewer_brief_names_the_rubric_and_the_ledger_and_the_writer_brief_does_not(self):
+        import pair
+        cfg = json.loads((self.base / ".pair/config.json").read_text())
+        reviewer = pair.brief(self.base, cfg, "reviewer")
+        self.assertIn("pair-reviewer.md", reviewer)
+        self.assertIn("reviewed --base", reviewer)
+        self.assertNotIn("pair-reviewer.md", pair.brief(self.base, cfg, "writer"))
+
+
 class PlanLogTests(PairTestCase):
     """Q&A and model decisions: the task logs in every stage, never PLAN.md (SKILL.md, Q&A log)."""
 
@@ -4516,6 +4662,46 @@ class LandedTests(PairTestCase):
         self.edit(self.base / "svc/b.go")
         self.assertEqual([p["text"] for p in self.stub.prompts()],
                          ["[pair#1 writer] FYI: tests pass\nLANDED: svc/a.go, svc/b.go"])
+
+    def repo(self, name="svc"):
+        repo = self.base / name
+        repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        return repo
+
+    def shell(self):
+        payload = {"hook_event_name": "PostToolUse", "tool_name": "Bash",
+                   "tool_input": {"command": "sed -i '' s/a/b/ svc/a.go"}}
+        r = self.run_pair("guard", "--base", str(self.base), "--role", "writer",
+                          stdin=json.dumps(payload))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_a_file_changed_from_the_shell_lands_after_the_baseline(self):
+        repo = self.repo()
+        (repo / "old.go").write_text("before the task\n")
+        self.shell()  # the first scan records the baseline only
+        self.assertEqual(held(self.base, "reviewer"), [])
+        (repo / "a.go").write_text("package a\n")
+        (repo / "old.go").unlink()
+        self.shell()
+        self.assertEqual(held(self.base, "reviewer"), ["LANDED: svc/a.go, svc/old.go"])
+        self.shell()  # nothing new changed
+        self.assertEqual(held(self.base, "reviewer"), ["LANDED: svc/a.go, svc/old.go"])
+
+    def test_an_edit_in_a_repo_lands_once(self):
+        repo = self.repo()
+        self.shell()
+        (repo / "a.go").write_text("package a\n")
+        self.edit(repo / "a.go")
+        self.assertEqual(held(self.base, "reviewer"), ["LANDED: svc/a.go"])
+
+    def test_the_stop_of_the_turn_sends_what_was_held(self):
+        self.edit(self.base / "svc/a.go")
+        r = self.run_pair("guard", "--base", str(self.base), "--role", "writer",
+                          stdin=json.dumps({"hook_event_name": "Stop"}))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(held(self.base, "reviewer"), [])
+        self.assertEqual([p["text"] for p in self.stub.prompts()], ["[pair#1 writer] LANDED: svc/a.go"])
 
     def test_the_hook_that_delivers_a_full_batch_keeps_its_stdout_empty(self):
         self.env["PAIR_FYI_BATCH"] = "1"
@@ -5239,6 +5425,7 @@ class AntigravityPairTests(PairTestCase):
             f"--settings \"{base}/.pair/agy-writer.settings.json\" --model gemini-4-carbon-high --dangerously-skip-permissions "
             f"-i \"task plan {AGY_SEP} Standing rules.\""))
         self.assertEqual(self.cfg()["launcher"], {"script": "/x/new-task.sh", "branch": "abc-1"})
+        self.assertNotIn("harness", self.cfg())
         env, log = self.fake_agy()
         self.assertEqual(self.run_line(["sh", "-c", line], env).returncode, 0)
         self.assertEqual(json.loads(log.read_text())["env"]["PAIR_ROLE"], "writer")
@@ -5246,6 +5433,8 @@ class AntigravityPairTests(PairTestCase):
         single.mkdir()
         r = self.agy_command("--system", "Standing rules.", base=single)
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(json.loads((single / ".task-stage").read_text())["harness"],
+                         "antigravity")
         log.unlink()
         self.assertEqual(self.run_line(["sh", "-c", r.stdout.strip()], env).returncode, 0)
         started = json.loads(log.read_text())

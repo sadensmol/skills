@@ -191,6 +191,10 @@ func loadConfig(settingsDir string) (config.Settings, config.Registry, error) {
 	if err != nil {
 		return config.Settings{}, config.Registry{}, fmt.Errorf("registry: %w", err)
 	}
+	registry, err = registry.WithProjectPolicies(settings)
+	if err != nil {
+		return config.Settings{}, config.Registry{}, fmt.Errorf("project policy: %w", err)
+	}
 	if settings.TestPage.URL == "" && settings.TestPage.Tunnel == "" {
 		for _, p := range registry.Projects {
 			for _, r := range p.Repos {

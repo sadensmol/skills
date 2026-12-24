@@ -44,6 +44,14 @@ box (`references/remote.md`), rebuild, restart `serve` (`references/control-room
 and read the answer. The final report says `live (<commit>)`, or `not live: <blocker>`.
 Never end with deploy steps for the owner, and never ask whether to deploy. Commit and merge
 wait for the owner's word: the report says that the skills have uncommitted changes.
+For a host-only attachment repair, deploy by restarting the Mac follower and verifying restored
+rows and box clients. Do not restart the box service when its code and configuration did not change.
+
+**The Mac owns remote row restoration (MUST FOLLOW).** Every `remote` start restores all live box
+run rows and companions in the caller's existing window, verifies them before reporting success,
+and keeps the Mac follower active for new rows and agterm relaunches. The box reports a verified
+attachment fault to its Mac parent; it never opens a window or types into a session to repair one.
+Follow `references/remote.md` → *Mac-owned restoration* in every harness.
 
 **Keep the workflow explicit.** Autopilot starts from `/autopilot` or a service-issued
 run mission. It never starts merely because a task works autonomously or uses permission
@@ -58,10 +66,34 @@ running. Handle its health alerts through `references/control-room.md` → *Run 
 Run coordinators handle health nudges through `references/run.md` → *Recover a stalled mission*.
 A delivered ping, changing status line or waiting process does not prove recovery.
 
+**A run session is safe to close at any time (MUST FOLLOW).** Each mission keeps a checkpoint of its
+finished sub-steps, and a restart goes on from it, never from the start of a phase. `red` and `gate`
+go on in the service. Follow `references/run.md` → *Checkpoints* in every harness.
+
 **Owner tests expire after one hour (MUST FOLLOW).** Every PR or default-branch test has
 one hour from its original start. The service stops it and releases its resources through
 the normal lifecycle without another approval. Restarting the service or showing another
 test card never extends that deadline. See `references/control-room.md` → *Test lifetime*.
+
+**A test-thread Fix covers every report (MUST FOLLOW).** Reuse the task associated with
+the test, even when its run already exists in another thread. After accepting Fix, remove
+every report's Fix/Cancel controls; pending classification or a failed start must not leave
+accepted actions active. Add all findings to that task and revise affected planning before
+continuing affected work. Preserve worker continuity and immutable evidence. Verify the
+actual thread controls; a command receipt or promise does not prove cleanup.
+Follow `references/control-room.md` → *Test replies* in Claude Code, OpenCode and Antigravity.
+
+## Project delivery approval (MUST FOLLOW)
+
+Read the project's explicit hosting-service approval in `AGENTS.md` and its registered
+primary repository's `.autopilot/config.json`. Repository `auto_merge`, `auto_test` and
+`auto_fix` override local registry defaults, including explicit `false`; an absent key
+keeps its existing registry fallback. Preserve priority and unknown safe policy fields.
+Keep credentials, machine paths and runtime state local. Never change another project's policy.
+With explicit project approval to push and open pull requests on its named hosting service,
+`auto_merge: true` authorizes normal publication and automatic delivery without another
+publication question. Keep all QA, security, proof, manual-review and owner-decision guards.
+Apply the same policy in Claude Code, OpenCode and Antigravity.
 
 ## Planning stays active (MUST FOLLOW)
 
@@ -75,12 +107,20 @@ A local proof wait belongs to `qa`, never paused `planning`.
 ## Scheduling order (MUST FOLLOW)
 
 Apply configured project priority first, then issue priority.
+Finish every unfinished run in the highest active project-priority tier before admitting lower-project local execution.
+This completion barrier applies even with spare memory or no higher-project QA waiter.
+PR, dependency, owner and technical waits keep that project's unfinished tier selected.
+Configured projects with no unfinished runs hold no barrier.
 Within equal priority, process the oldest eligible issue first by its tracker creation timestamp.
 Never substitute issue number, phase, QA state, run start, restart, or resume time for issue creation date.
 Fetch missing creation timestamps through the normal tracker path; record unavailable dates rather than claiming a guessed order.
 Pause or stop newer eligible local execution first; start or resume older eligible work first.
-A verified dependency, owner, or technical wait makes work unavailable; it does not change its priority.
+A verified wait makes that issue unavailable; it does not release the project completion barrier.
 Preserve running proofs, owner-test protections, and the critical-only exception in *Planning stays active*.
+Recheck the barrier on phase admission, resume, grants and restart.
+Defer lower-project next steps at safe checkpoints; never cancel busy proofs or tests for project priority.
+Tracked proofs keep their admission through cleanup and result storage.
+Model-only planning stays active in every project and reserves no QA memory.
 Use this order for admission, resource pauses, recovery, and every control-room choice of the next task.
 
 ## Resolve dependencies and complete handoffs (MUST FOLLOW)
@@ -140,6 +180,7 @@ The same run-worktree restriction applies to `manual-policy-refresh`.
 | `autopilot quota reset <KEY>: continue the run …` (after provider quota resets) | run engine | `references/run.md` → *Recover after a quota reset* |
 | `autopilot restarted <KEY>: continue the run` | run engine | `references/run.md` → *Inputs and setup*, step 9 |
 | `autopilot owner message on <KEY>: …` | run engine | `references/run.md` → *Owner message* |
+| `Local review feedback on <KEY>: Document review <decision> …` | run engine | `references/run.md` → *PR*, step 2 |
 | `autopilot quota reset: …` (after provider quota resets, from the inbox of `auto main`) | control room: quota reset recovery | `references/control-room.md` → *Quota reset recovery* |
 | `autopilot fault <KEY>: <text>` (a run's fault, from the inbox of `auto main`) | control room: fault | `references/control-room.md` → *Faults* |
 | `autopilot test expiry fault <repo>: …` (a default-branch test whose stop failed) | control room: fault | `references/control-room.md` → *Test lifetime*, then *Faults* |
@@ -215,6 +256,9 @@ installed, go on with this skill alone.
 
 ## Rules for both modes
 
+- **Fully autonomous: never ask the owner (MUST FOLLOW).** No session asks the owner to choose, approve or push:
+  only a critical business-logic question goes through `autopilot ask` (`references/run.md` → *Ask the owner*).
+  Control-room releases, dependency moves and faults are the control room's own work.
 - **Intent before mutation.** Replies to completed work go to control-room intent triage first.
   A question, status request, or reminder never automatically files a bug, reopens an issue, or starts a run.
   Create or restart work only after a clear work/fix request receives the normal decision.

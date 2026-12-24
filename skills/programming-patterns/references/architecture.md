@@ -70,7 +70,7 @@ these are the most expensive patterns to reverse.
   mix-up.
 - **Watch:** validate in the constructor and make the raw field unexported, or the
   type is only a naming convention. Money as a float is a defect, not a style
-  choice — use minor units in an integer, or a decimal type.
+  choice — use a decimal type in the main currency unit (`numeric` in PostgreSQL).
 
 ### Entities and aggregates
 

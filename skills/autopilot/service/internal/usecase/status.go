@@ -31,7 +31,10 @@ type IStatusSlack interface {
 
 // IStatusRuns is the part of the run store that status moves use.
 type IStatusRuns interface {
+	ListActive(ctx context.Context) ([]domain.Run, error)
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
+	SetPause(ctx context.Context, key domain.IssueKey, pause domain.Pause, pids []int, now time.Time) error
+	SetPauseHit(ctx context.Context, key domain.IssueKey, now time.Time) error
 	SetPhase(ctx context.Context, key domain.IssueKey, phase domain.Phase, now time.Time) error
 	SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error
 	IncLoop(ctx context.Context, key domain.IssueKey, loop domain.Loop, now time.Time) (int, error)
@@ -54,6 +57,7 @@ type StatusData struct {
 	// Channels copies the general run events to the project's other channels; nil means Slack only.
 	Channels IBroadcast
 	Registry config.Registry
+	Projects IControlProjects
 	// LoopCap is the count of gate or review loops a run may pass; the next loop blocks the run.
 	LoopCap int
 	Linear  IMirrorLinear
@@ -80,6 +84,7 @@ type Status struct {
 }
 
 func NewStatus(d StatusData) *Status {
+	if d.Projects == nil { d.Projects = config.NewProjectStore(d.Registry) }
 	return &Status{d: d}
 }
 
@@ -113,7 +118,7 @@ func (s *Status) Move(ctx context.Context, key domain.IssueKey, phase string) er
 		return fmt.Errorf("run %s waits on an open ask: it cannot move to %s", key, blockedPhase)
 	}
 	if string(run.Phase) == phase {
-		return nil
+		return s.waitForProject(ctx, run)
 	}
 	if phase == blockedPhase {
 		// the thread line goes first: a failed post leaves the run unchanged, so a retry of the same move works
@@ -142,7 +147,25 @@ func (s *Status) Move(ctx context.Context, key domain.IssueKey, phase string) er
 	if !askOpen {
 		s.mirror().setOrLog(ctx, run, phase)
 	}
-	return nil
+	run.Phase = domain.Phase(phase)
+	return s.waitForProject(ctx, run)
+}
+
+func (s *Status) waitForProject(ctx context.Context, run domain.Run) error {
+	if !slices.Contains([]domain.Phase{"implementing", "qa", "review"}, run.Phase) { return nil }
+	active, err := s.d.Runs.ListActive(ctx)
+	if err != nil { return fmt.Errorf("cannot check project completion for %s: %w", run.IssueKey, err) }
+	why := projectBarrier(active, s.d.Projects, run)
+	if why == "" { return nil }
+	if run.Pause == domain.PauseNone || run.Pause == domain.PauseStep {
+		if err := s.d.Runs.SetPause(ctx, run.IssueKey, domain.PauseLane, nil, s.d.Now()); err != nil {
+			return fmt.Errorf("cannot retain the project wait of %s: %w", run.IssueKey, err)
+		}
+	}
+	if err := s.d.Runs.SetPauseHit(ctx, run.IssueKey, s.d.Now()); err != nil {
+		return fmt.Errorf("cannot record the project wait of %s: %w", run.IssueKey, err)
+	}
+	return fmt.Errorf("%w: %s", ErrLaneBusy, why)
 }
 
 type blockData struct {

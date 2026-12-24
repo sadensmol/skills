@@ -1,6 +1,6 @@
 ---
 name: sadensmol-learn
-description: "Captures and integrates new knowledge into existing **sadensmol** skills. Use when the user: (1) Points out information you didn't know or got wrong, (2) Asks to 'remember this' or 'update the skill', (3) Shares important context that should be preserved, (4) Identifies missing patterns or procedures, (5) Requests improvements to skill documentation, or (6) Says 'learn from this', 'add this to the docs', etc. Scope is limited to the sadensmol namespace only — it does not edit other plugins' skills, built-in skills, or project docs."
+description: "Capture new knowledge into existing sadensmol skills. Use when the user corrects you or shares missing context, says 'remember this', 'update the skill', 'learn from this' or 'add this to the docs', or a missing pattern or procedure shows up. sadensmol namespace only: never other plugins, built-in skills or project docs."
 ---
 
 # Learn
@@ -20,32 +20,11 @@ If the knowledge belongs outside the sadensmol namespace, **stop** and tell the 
 
 ## General vs workspace-specific (decide BEFORE editing)
 
-Load `sadensmol` first (MUST FOLLOW). It owns the layer rules, hooks and the
-where-does-it-go table; this section is its short form.
-
-The general sadensmol skills (`programming`, `programming-go`, `programming-typescript`,
-`programming-dart`, `github`, `linear`, …) hold ONLY knowledge that is reusable
-across every workspace. **Workspace/project-specific knowledge must NOT be inlined
-into a general skill.**
-
-Tell-tale signs a learning is workspace-specific (→ belongs in that workspace's own
-skill, which is out of scope here): it names a specific repo, service, deploy
-pipeline, environment, auth profile, business entity, or workflow — e.g. a
-particular e2e suite, `AWS_PROFILE=<workspace>`, a named game/currency, a
-`task finish` step, a specific CI workflow.
-
-Route by which parts are general vs specific:
-
-- **Purely general** → integrate into the matching general sadensmol skill.
-- **Purely workspace-specific** → STOP; tell the user it belongs in the workspace's
-  own skill (`<workspace>-<workspace>` / `<workspace>-task`), not here.
-- **Both** → split. Put the *general principle* in the general skill and have it
-  **point to the workspace-specific skill** for the concrete mechanics — never
-  embed the workspace's commands/env/entities in the general skill. Example: a
-  generic "to debug a test against a deployed env, run it locally" principle goes
-  in `programming-go` ONLY as "follow the workspace's own
-  skill for how to run it"; the actual `AWS_PROFILE=…`, env names, and CI steps
-  live in the workspace skill.
+Load `sadensmol` first (MUST FOLLOW) and decide the layer with its *Where does a rule or
+learning go?* table. Workspace-specific knowledge (a named repo, service, pipeline,
+environment, auth profile, business entity or workflow) never goes into a general skill:
+stop and name the workspace's own skill. A learning that is both: the general principle
+goes here and points to the workspace skill for the mechanics.
 
 ## Workflow
 

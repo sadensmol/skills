@@ -144,7 +144,7 @@ case "$out" in *"missing $fake/harness/opencode/opencode.md"*) ok "missing runti
 h="$(new_home)"
 mkdir -p "$h/.agents/skills/someone-else/router" && echo router > "$h/.agents/skills/someone-else/router/SKILL.md"
 cp "$RUNTIME" "$fake/harness/opencode/opencode.md"
-HOME="$h" "$fake/harness/opencode/install.sh" >/dev/null 2>&1
+HOME="$h" PATH="$FAKE_BIN:$PATH" OPENCODE_CONFIG_DIR="$h/.config/opencode" "$fake/harness/opencode/install.sh" >/dev/null 2>&1
 eq "$(jq -r '.instructions[0]' "$h/.config/opencode/opencode.json")" \
    "$h/.agents/skills/someone-else/router/SKILL.md" "namespace is read from marketplace.json"
 
@@ -199,7 +199,10 @@ PROVIDER_URL="file://$REPO/harness/opencode/plugin/provider-follow"
 GUARD_URL="file://$REPO/harness/opencode/plugin/secret-output-guard"
 CLEANUP_URL="file://$REPO/harness/opencode/plugin/cleanup-notify"
 WRAPPER_URL="file://$REPO/harness/opencode/plugin/test-wrapper-guard"
-OURS="$(jq -cn --arg d "$DECISIONS_URL" --arg q "$QUOTE_URL" --arg p "$PROVIDER_URL" --arg g "$GUARD_URL" --arg c "$CLEANUP_URL" --arg w "$WRAPPER_URL" '[$d, $q, $p, $g, $c, $w]')"
+BUDGET_URL="file://$REPO/harness/opencode/plugin/task-budget"
+APPROVAL_URL="file://$REPO/harness/opencode/plugin/guard-approval"
+ASK_URL="file://$REPO/harness/opencode/plugin/autopilot-ask-guard"
+OURS="$(jq -cn --arg d "$DECISIONS_URL" --arg q "$QUOTE_URL" --arg p "$PROVIDER_URL" --arg g "$GUARD_URL" --arg c "$CLEANUP_URL" --arg w "$WRAPPER_URL" --arg b "$BUDGET_URL" --arg a "$APPROVAL_URL" --arg k "$ASK_URL" '[$d, $q, $p, $g, $c, $w, $b, $a, $k]')"
 h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"
 jq -n --arg stale "file://$REPO/harness/opencode/old/index.js" --arg shell "file://$REPO/harness/opencode/plugin/background-shell/index.js" \
   '{plugin: ["some-npm-plugin", ["tuple-plugin", {"a": 1}], $stale, $shell]}' > "$cfg"
@@ -242,9 +245,14 @@ run "$h" >/dev/null 2>&1
 [ -f "$cli" ] && bad "rejected config: a new cli.json is removed" "cli.json left behind" || ok "rejected config: a new cli.json is removed"
 
 h="$(new_home)"; cfg="$h/.config/opencode/opencode.json"; echo '{"lsp": true}' > "$cfg"
-NOOC="$(mktemp -d)"; ln -s "$(command -v jq)" "$NOOC/jq"
-out="$(HOME="$h" PATH="$NOOC:/usr/bin:/bin" "$INSTALL" 2>&1)"; rc=$?
+NOOC="$(mktemp -d)"
+for tool in jq dirname mkdir cat cp mv rm basename mktemp; do
+  ln -s "$(command -v "$tool")" "$NOOC/$tool"
+done
+out="$(HOME="$h" PATH="$NOOC" "$INSTALL" 2>&1)"; rc=$?
 eq "$rc" "0" "no opencode binary: installs, skipping the checks"
+case "$out" in *"opencode is not installed"*) ok "no opencode binary: absence is real" ;;
+              *) bad "no opencode binary: absence is real" "$out" ;; esac
 
 # --- 10d. the real OpenCode 2 reads the written config (skipped when absent) ---
 REAL_OC="$(PATH="$(printf %s "$PATH" | tr ':' '\n' | grep -vxF "$FAKE_BIN" | paste -sd: -)" command -v opencode || true)"
@@ -260,7 +268,7 @@ JSON
   after="$(OPENCODE_CONFIG_DIR="$h/.config/opencode" HOME="$h" "$REAL_OC" debug config --standalone 2>/dev/null | jq -cS '[.[] | select(.type=="document") | .info.agents] | add')"
   eq "$after" "$before" "real OpenCode: agent models and variants resolve as before"
   eq "$(printf '%s' "$after" | jq -r '.planning.model | "\(.providerID)/\(.model)#\(.variant)"')" "openai/gpt-6.3-astra#medium" "real OpenCode: OpenAI model and variant of the planning agent"
-  eq "$(OPENCODE_CONFIG_DIR="$h/.config/opencode" HOME="$h" "$REAL_OC" debug config --standalone 2>/dev/null | jq -r '[.[] | select(.type=="document") | .info.plugins // [] | .[]] | length')" "6" "real OpenCode: every server plugin entry is read"
+  eq "$(OPENCODE_CONFIG_DIR="$h/.config/opencode" HOME="$h" "$REAL_OC" debug config --standalone 2>/dev/null | jq -r '[.[] | select(.type=="document") | .info.plugins // [] | .[]] | length')" "9" "real OpenCode: every server plugin entry is read"
   case "$out" in *'no "planning" agent'*|*'no "main" agent'*) bad "real OpenCode: agent check finds the v1 agent key" "$out" ;;
                  *) ok "real OpenCode: agent check finds the v1 agent key" ;; esac
 fi

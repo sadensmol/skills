@@ -125,7 +125,8 @@ cd <worktree-base> && pwd && bash "$H" annotate <chosen.md>   # STAGE=IMPL, mark
   worktree diff stays in the file browser, also on a re-review. `DELTA` launches plain
   `review` with the guide, and the guide leads the user to the changes since the last
   review. Never launch a code review with `--patch-file` or `--diff-type last-commit`: it
-  hides the files that did not change since the last review.
+  hides the files that did not change since the last review. `reviewc` is no diff review:
+  its `--patch-file` launch is `references/reviewc.md`.
 
 - `PLANNOTATOR_PROMOTE=code` on **every** code `review`: the helper stages a snapshot of
   every repo, and it becomes the baseline of the next `delta` only when the page opens. A

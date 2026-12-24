@@ -30,6 +30,7 @@ body. All three harnesses read that format, so the same folder serves all of the
 │   └── AGENTS.md                     standing instructions, every harness reads this one
 ├── harness/                          one runtime file per harness
 │   ├── README.md                     the capability contract skills refer to
+│   ├── model-prices.json             API price of each model, for the task budget
 │   ├── claude-code.md                injected by the plugin's hook
 │   ├── claude-code/
 │   │   ├── statusline.sh             status line: task mode, model, context %, effort, remote device use
@@ -44,7 +45,7 @@ body. All three harnesses read that format, so the same folder serves all of the
 │   │   └── install.test.sh           its checks; hermetic, no Codex needed
 │   ├── antigravity/
 │   │   ├── antigravity.md            injected by the PreInvocation hook
-│   │   ├── hook.py                   the hooks: router, commit secret scan, pair and autopilot
+│   │   ├── hook.py                   the hooks: router, commit secret scan, pair, autopilot, task budget
 │   │   ├── statusline.py             status line: task mode, model, context %, effort, limits/resets, remote device use
 │   │   ├── install.sh                installs/updates agy, writes skills.json, hooks.json, settings.json,
 │   │   │                             GEMINI.md, generates the commands and agents
@@ -54,7 +55,8 @@ body. All three harnesses read that format, so the same folder serves all of the
 │       ├── install.sh                writes that entry into the config, and the
 │       │                             status plugin into cli.json (OpenCode 2 only)
 │       ├── install.test.sh           its checks; hermetic, a fake OpenCode stands in
-│       ├── plugin/                   server plugins: task-decisions, quote-question, provider-follow
+│       ├── plugin/                   server plugins: task-decisions, quote-question, provider-follow,
+│       │                             task-budget
 │       └── tui/codex-resets/         TUI plugin: Codex limit reset countdown, context and remote device use
 │                                     on the prompt's model line, its bottom row hidden;
 │                                     index.js is built from the .tsx (npm run build)
@@ -63,7 +65,7 @@ body. All three harnesses read that format, so the same folder serves all of the
 │   └── run-tests.sh                  the assertions
 ├── plugin/                           Claude Code only — hooks, no skills, no agents
 │   ├── .claude-plugin/plugin.json
-│   └── hooks/                        skill activation, secret scan, guard approval, pre-commit
+│   └── hooks/                        skill activation, secret scan, guard approval, pre-commit, task budget
 └── CLAUDE.md                         rules for working in this repo
 ```
 
@@ -380,6 +382,19 @@ a command through unified exec rather than a job flag, and has no worktree tool.
 tells the model not to delegate unless the user, `AGENTS.md`, or a skill asks — which a
 skill saying "fan out" does.
 
+### Task budget
+
+Every task role (`single`, or the writer and the reviewer of a pair) gets a budget in USD at
+API prices (`harness/model-prices.json`). `skills/task/scripts/budget.py` holds every rule; each
+harness calls it before every tool and on every prompt: the Claude Code plugin's `PreToolUse`
+and `UserPromptSubmit` hooks, `harness/antigravity/hook.py`, and the OpenCode server plugin
+`harness/opencode/plugin/task-budget`. A role over its budget gets every tool refused with a `TASK BUDGET STOP`
+message, which lists the raise steps. Only the user raises it, by typing
+`task budget raise <n>%` in the task's own interactive session; a headless run, a subagent or a
+posted prompt never does. Only a session that started in the task worktree, or that a task
+launcher recorded, counts; every other session is never checked. `pair.py` sends a stopped role
+no prompt. `task new` and `task status` show the budget line of each role.
+
 ### Agents
 
 `agents/` works the same way for two of the three, and subfolders are free: Claude Code
@@ -453,11 +468,12 @@ To add `/<name>` for the skill `sadensmol-<skill>`:
 
 Five rules, each of them load-bearing:
 
-- **Keep `description` as the only frontmatter key.** Claude Code accepts more
-  (`argument-hint`, `allowed-tools`, `model`); Codex reads `description` and
-  `argument-hint`; OpenCode has its own set (`agent`, `subtask`). Anything outside the
-  intersection is a key some harness does not expect, so the portable file carries just the
-  one all three read.
+- **Frontmatter is `description` plus `disable-model-invocation: true`.** Claude Code accepts
+  more (`argument-hint`, `allowed-tools`, `model`); Codex reads `description` and
+  `argument-hint`; OpenCode has its own set (`agent`, `subtask`). `description` is the one key
+  all of them read. `disable-model-invocation: true` keeps the thin alias out of the model's
+  skill listing; the OpenCode command parser and the Antigravity command generator ignore it.
+  Add no other key.
 - **Name the skill, never a tool.** The body says "invoke the skill" and points at the
   runtime file for `load-skill`, exactly as a `SKILL.md` would — a command is not exempt
   from the no-harness-tool-names rule.

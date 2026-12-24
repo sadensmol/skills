@@ -1,6 +1,6 @@
 ---
 name: sadensmol
-description: "The /sadensmol command and the skill architecture rules. Typed by the user as /sadensmol or /sadensmol help, it lists the sadensmol- commands; as /sadensmol <command> [args], it runs the skill sadensmol-<command>. Loaded by Claude, it gives the rules for how the skill set is built: the terms namespace, workspace and project; the base sadensmol- skills are generic and read each workspace's data from its local .workspace/ registry; a workspace skill overrides them on its subject; secrets, settings and personal data stay in .workspace/ too. Use BEFORE creating, editing, moving, splitting or reviewing ANY skill, in any namespace (sadensmol-* or a workspace's own namespace), and before adding a hook, a shared skill name, a routing rule, a namespace command or a workspace skill. Also use when the user asks where a rule or a setting should live, or says a base skill knows too much about a workspace."
+description: "/sadensmol command (list or run sadensmol-[command]) and skill architecture rules: namespace, workspace, project; generic base skills; .workspace/ registry and secrets; workspace overrides. Use BEFORE creating, editing, moving, splitting or reviewing ANY skill, hook, shared name, routing rule or namespace command, or when asked where a rule or setting belongs."
 ---
 
 # Sadensmol skill architecture
@@ -93,41 +93,29 @@ started in a different folder. Read that file before you change a base skill.
 - A base skill never has an `if <workspace>` branch, and never explains a workspace's flow
   "for example". That text goes to the workspace skill or the registry, whole.
 
-## Harness parity (MUST FOLLOW)
-
-Maintain Claude Code, OpenCode and Antigravity support together in every skill change.
-Keep shared instructions in one file. Put runtime-specific wiring in each harness's own files.
-Update and verify every harness in the same task, including their installers and checks when affected.
-Never finish a change in one harness while its equivalent in another remains missing.
-Report a specific capability blocker when an equivalent cannot work.
-
 ## What a skill holds, and what `.workspace/` holds (MUST FOLLOW)
 
 A base skill holds only principles, mechanics and generic workflows. A workspace skill holds
 its workspace's workflows and business data. The local `.workspace/` folder of the workspace
 folder holds the rest:
 
-- `settings.json`: the workspace's own data (its name, Linear and Slack workspace, shared team,
-  statuses, default label).
-- `projects/<project>.json`: one file per project (`projects/<project1>.json`,
-  `projects/<project2>.json`, …). Each holds that project's data and settings: its channel,
-  Linear team and project, repos, and its own tokens and secrets. A skill reads a project's
-  secret keys only for the step that needs them and never prints them.
-- `settings.json` and `projects/` together are the workspace **registry**. Every workspace has
-  one, set up once when the workspace is created; the base defaults read it.
+- the workspace **registry**: `settings.json` (the workspace's own data) and one
+  `projects/<project>.json` per project (its data, settings, tokens and secrets). Files and
+  keys: `sadensmol-project` → `references/registry.md`. The base defaults read it.
 - `workspace.json`: settings and tool configs (MCP server names, auth stores, permission files).
-- secrets and tokens;
-- personal data: emails, full names, user ids;
-- machine facts: home paths and other local paths.
+- secrets and tokens; personal data (emails, full names, user ids); machine facts (home paths
+  and other local paths).
 
 Rules for `.workspace/`:
 
-1. It is local and never committed. Give it `chmod 700`.
+1. It is local and never committed. Give it `chmod 700`. Print key names only, never values.
 2. When the workspace folder is a git repository, add `.workspace/` to `.git/info/exclude`.
 3. A skill reads `.workspace/workspace.json` and the registry. To find them, walk
    up from the cwd to the first folder that holds `.workspace/`. From a cwd outside every
    workspace folder, `python3 -I <sadensmol-workspace dir>/scripts/workspace.py base` prints
    the base directory of this session's agterm workspace.
+4. A missing folder, file or key: *Defaults come from the workspace*. Never use a value from
+   a different workspace.
 
 **One base directory per workspace (MUST FOLLOW).** The workspace folder (the folder that holds
 `.workspace/`) is the workspace's base directory. `settings.json` `base_dir` records it, and the
@@ -140,10 +128,6 @@ local index `~/.agents/sadensmol-workspaces.json` maps each agterm workspace nam
   (the base directory itself when nothing more specific applies). The agterm hook of
   `sadensmol-workspace` moves a new plain shell there too.
 - A script that needs a working folder and has none of its own uses the base directory.
-4. When the folder or a file is missing, create it and go on. When a key you must read is
-   missing, ask the user for it once and write it. Do not guess a value, and do not use a
-   value from a different workspace.
-5. Print key names only, never the values.
 
 ## Hooks — how a base skill reaches workspace detail
 
@@ -214,6 +198,18 @@ to keep it off the list.
 - `/sadensmol` is this skill: its first section runs the lister, from its own `scripts/`.
 - A workspace namespace repository has one `commands/<namespace>.md`. Its body is the steps of
   *Invoked by the user as `/sadensmol [command]`* with its own namespace.
+
+## Authoring rules (MUST FOLLOW)
+
+- `description` = when to use: triggers, keywords, file types; key case first; 250–400 chars; no workflow steps; `[brackets]`, not `<angles>`. All triggers go in `description`: `when_to_use` is Claude Code only.
+- Body: hard rules and the dispatch table first; at most ~300 lines and 20 KB (Claude Code re-attaches 5,000 tokens after compaction; Antigravity cuts inline bodies at 24,000 bytes).
+- Detail goes to `references/`, one level deep, each linked with a "read when …" line; a table of contents on a file over 100 lines.
+- Deterministic steps are scripts with `--help`: the agent runs them, never reads them.
+- A rule that must hold every time is a hook or a script guard; the skill states it in one line.
+- One owner per rule: name the owning skill or `AGENTS.md`; never copy its text.
+- Thin forwarders (`commands/*.md`) and side-effect workflows set `disable-model-invocation: true`.
+- Only a skill's top folder holds a `SKILL.md`; a vendored nested one is renamed (`GUIDE.md`).
+- Check every change in Claude Code, OpenCode and Antigravity: the listing, the load, and after compaction.
 
 ## Before saving any skill edit
 

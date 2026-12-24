@@ -6,11 +6,16 @@
 - Limit every Autopilot owner-test session to one hour from its original start; stop expired tests automatically and release resources through the normal guarded lifecycle.
 - Owner test requests take priority over development and QA execution; defer local execution as needed, keep model-only planning active, start and verify the requested test first, and keep technical recovery with the control room.
 - Treat the owner's closure of an HTML report or companion page as deliberate; never reopen it, or replace it with the same report, unless the owner explicitly asks.
+- Never open or restore report/page sessions automatically; require an explicit current owner request and keep closed pages closed.
 - Record every reported test bug and answer it in the owner's chat promptly; queue Fix until pending reports are classified, and never tell the owner no bug exists while their reports await processing.
 - Run automated browser and visual QA headlessly in the remote run environment for both harnesses; never request a host session for those checks.
 - Remove actionable Slack controls when a run ends; failed card updates must remain repairable without reopening work or discarding review details.
 - Never pause model-only planning in Claude Code or OpenCode except during a verified critical device emergency; reserve resources only for actual local execution and record its real phase.
 - Within equal project and issue priority, schedule by the tracker issue creation timestamp, oldest eligible issue first; never substitute issue numbers, phase, run-start, restart, or resume time.
+- Finish unfinished higher-priority projects before admitting lower-priority project execution; enforce this project barrier independently of spare capacity while preserving active proofs, owner tests, and model-only planning.
+- Preserve explicit project priorities across restart, migration, and synchronization; defaults or older replicas must not silently overwrite owner-set values.
+- Keep non-secret project Autopilot policy in the project's version-controlled `.autopilot/` directory; keep credentials, machine paths, and runtime state local.
+- An issue-specific priority request must not change another project's durable policy; require explicit project-change intent and audit every project-priority mutation.
 - Check every active session and dependency at the ten-minute stuck check and after events; immediately release cleared handoffs through native admission and verify the same worker starts or resolve the exact refusal.
 - Keep one native ten-minute control-room reminder beside the inbox waiter, never a faster one; on each wake recover stuck runs or cleared handoffs, else end the turn with no chat text and no subagent.
 - Clean the control-room context after each finished request: end the turn so the idle session is compacted, and do long work in a subagent.
@@ -27,3 +32,9 @@
 - Send general run events to every channel of the project; send each answer only to the channel where the owner asked.
 - Reuse the shared voice transcription and speech service for chat voice input and output.
 - Keep channel behavior shared across Claude Code, OpenCode, and Antigravity.
+- Treat a test thread's Fix command as approval for every report in that thread; close all report controls, update its existing task, and invalidate affected planning and downstream work before continuation.
+- The Mac owns Autopilot remote row restoration; every `autopilot remote` start must restore and verify live run rows and companions before reporting success.
+- Keep every Autopilot run safe to close at any moment: each mission records a checkpoint per finished sub-step and a restart resumes from it, and red proofs and gates survive their session and answer the next request at the same SHA.
+- Autopilot is fully autonomous: no run or control-room session asks the owner to choose, approve or push; only a critical business-logic question goes through `autopilot ask`, and a hook refuses the harness question tool inside run worktrees in every harness.
+- Record a local review approval only from a person for the exact reviewed commit and digests: an Approve click (the Slack button or the review page), or the owner's explicit approval reply in the run thread that the control room records with the owner-only `local-review-approve` verb after the service verifies it; never infer approval from a reaction or a vague reply, and never let a run session record it.
+- Keep a local review page open until a decision, a draft change or the run end; a closed tab never dismisses it, and a broken link is reposted once with its buttons.

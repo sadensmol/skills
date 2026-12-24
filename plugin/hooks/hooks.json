@@ -17,6 +17,15 @@
             "command": "${CLAUDE_PLUGIN_ROOT}/hooks/skill-activation.sh"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-budget.py\" --prompt",
+            "timeout": 5
+          }
+        ]
       }
     ],
     "Stop": [
@@ -48,28 +57,21 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "Bash",
+        "matcher": "Bash|Write|Edit|MultiEdit|AskUserQuestion",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/secret-scan.py\" --pretooluse"
-          },
-          {
-            "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/secret-output-guard.py\" --pretooluse"
-          },
-          {
-            "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/test-wrapper-guard.py\" --pretooluse"
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/pretool-guards.py\""
           }
         ]
       },
       {
-        "matcher": "Bash|Write|Edit|MultiEdit",
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/guard-approval.py\""
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/task-budget.py\" --pretooluse",
+            "timeout": 5
           }
         ]
       }

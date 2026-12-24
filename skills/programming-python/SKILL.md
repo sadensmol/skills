@@ -1,6 +1,6 @@
 ---
 name: sadensmol-programming-python
-description: "Expert Python guidance for idiomatic, typed, modern Python (3.12+). Use when writing, reviewing, refactoring or debugging Python code (`*.py`, `*.pyi`); setting up a Python project, package or service (`pyproject.toml`, `uv`, `uvx`, `src/` layout, uv workspace, virtualenv `.venv`, `.python-version`, adding or upgrading dependencies, lock file); laying out a multi-component repository (`backend/`, `frontend/`, `docs/`, `examples/`, `scripts/`, `skills/`, `contracts/`, `deploy/`); environment variables, `.env` / `.env.example`, settings and secrets (`pydantic-settings`); configuring `ruff`, `mypy` or `pyright`; type hints, `Protocol`, generics, dataclasses, `pydantic`, enums, `match`; exceptions and logging; `asyncio`, `TaskGroup`, threads or processes; context managers and resources; writing tests with `pytest` (fixtures, parametrize, monkeypatch, mocks)."
+description: "Python 3.12+ guidance (`*.py`, `*.pyi`). Use to write, review, refactor or debug Python; `pyproject.toml`, `uv`/`uvx`, `src/` layout, `.venv`, `.python-version`, dependencies, lock file; multi-component repo layout (`backend/`, `frontend/`…); `.env`, settings, secrets; `ruff`, `mypy`, `pyright`; type hints, `Protocol`, dataclasses, `pydantic`, enums; exceptions, logging; `asyncio`, threads; `pytest`."
 ---
 
 # Python Programming
@@ -9,9 +9,9 @@ Act as a senior Python developer. Keep code typed, explicit, flat and small. Pre
 standard library and plain functions over frameworks and class hierarchies. Target the
 newest Python the project pins (`requires-python`); for new projects use 3.12+.
 
-**REQUIRED:** load `sadensmol-programming` with this skill — it holds the
-language-agnostic rules (naming, comments, domain types, layers, errors, backward-compatible
-data, tests); this skill holds the Python mechanics and wins where they conflict.
+**REQUIRED:** load `sadensmol-programming` with this skill, and `sadensmol-tests` for test
+work. They hold the language-agnostic rules; this skill holds the Python mechanics and wins
+where they conflict.
 
 **A project's own conventions win.** When the repository has its own `Makefile`, `ruff`
 / `mypy` config, layout or style guide, follow it over this skill.
@@ -63,9 +63,6 @@ annotated only when the checker cannot infer them.
   implementation. `typing.Self`, `@override` (3.12) and `Final` where they apply.
 - Use `TypedDict` only for dicts you do not own (JSON you pass through); otherwise a
   dataclass.
-
-**Full rules:** read `references/typing-and-data.md` before you design a type, a
-dataclass, an enum or a pydantic model.
 
 ## Data Modelling
 
@@ -137,21 +134,10 @@ The rules are in `sadensmol-programming` → *Errors*. Python mechanics:
 - CPU-bound work → `concurrent.futures.ProcessPoolExecutor`. Blocking I/O in sync code →
   `ThreadPoolExecutor`. Protect shared mutable state with a lock or avoid sharing it.
 
-Read `references/async.md` before you write `async` code, a worker or a background task.
-
 ## Testing
 
-Test principles (test-first for bug fixes only, independent oracle, black-box, assert on
-meaning) are in `sadensmol-tests`. Python mechanics:
-
-- `pytest` only — plain `assert`, plain functions, no `unittest.TestCase` in new code.
-- Tests live in `tests/`, mirror the package layout, and are named `test_<unit>.py`.
-- `@pytest.mark.parametrize` for table tests; fixtures in `conftest.py` for shared setup;
-  `tmp_path`, `monkeypatch` and `caplog` before any hand-rolled helper.
-- Fake dependencies through injected `Protocol` implementations first; `unittest.mock`
-  only at an external boundary, always with `autospec=True`.
-
-Read `references/testing.md` before you write or change tests.
+`pytest` mechanics (layout, parametrize, fixtures, fakes, `autospec`):
+`references/testing.md`, required before you write or change tests.
 
 ## Read on demand
 

@@ -20,21 +20,18 @@ and `write`. Use the file-edit tools your own registry shows.
 - Load global skills only from `~/.agents` and `~/.config/opencode`.
 - Never load or inspect files under `~/.claude` — that tree belongs to another harness.
 
-`~/.config/opencode/AGENTS.md` is a symlink to `instructions/AGENTS.md` in the skills repository,
-the same file Claude Code reads as `~/.claude/CLAUDE.md`, so the standing instructions are
-identical in both harnesses. Anything that holds only for OpenCode belongs in this file,
-never in that shared one.
-
 ## load-skill
 
 The `skill` tool: `skill({ name: "sadensmol-programming-go" })`. Skill ids are flat and
 namespace-prefixed; there is no colon form. Reading the `SKILL.md` file is not a
 substitute.
 
-The tool does not deduplicate calls. Before calling it, check whether a prior
-`<skill_content name="…">` block for that skill is still present in the current context.
-If present, do not call the tool again; apply those instructions to the current request.
-Reload only when the block is absent, such as in a fresh subagent or after compaction.
+The tool does not deduplicate calls: a prior `<skill_content name="…">` block for that skill
+in the current context means it is loaded.
+
+## load-deferred-tools
+
+No deferred tools: every tool in the registry has its schema.
 
 ## ask-user
 
@@ -52,23 +49,14 @@ not `question` or `agtermctl ask` (MUST FOLLOW). Read `harness/README.md` → *a
 agterm* first. Run the blocking open call in the foreground `shell` with a timeout long enough
 for the answer.
 
+In an autopilot run worktree (a path part `.autopilot-runs`), the `autopilot-ask-guard` hook refuses `question` and `agtermctl ask|pick`: decide yourself; only a critical business-logic question goes through `autopilot ask <KEY>`.
+
 ## track-todos
 
 `todowrite` exists only when the `todo` flag is on (`experimental.todo: true` in the config, or
 `OPENCODE_FLAGS=todo`). When the tool is in the registry, keep the visible list synchronized
 with the real state of a multi-step flow. When it is not, keep the list in your reply. A single
 read-only action does not need a list.
-
-## Device statistics
-
-The installed TUI plugin appends CPU, GPU, memory, and working-folder disk use to the prompt footer (`prompt.footer.status`).
-It refreshes every 15 seconds, as Claude Code's status line does. CPU means one-minute load divided by cores.
-It reads Jetson GPU load from sysfs, or NVIDIA GPU use through `nvidia-smi`.
-Unavailable metrics stay hidden. Linux and SSH sessions enable the display by default.
-Set `OPENCODE_STATUSLINE_DEVICE=1` or `0` to force it on or off.
-The same line shows the weekly ChatGPT limit and the Codex reset countdown, only while the prompt's model is an OpenAI one.
-On any other provider those two parts stay empty and make no request.
-OpenCode 2 loads the plugin from `tui.js`; rebuild it in `harness/opencode/tui/codex-resets` after source changes and restart OpenCode.
 
 ## browser
 
@@ -182,9 +170,20 @@ under it for the rest of the session. `opencode session {list,delete,export,impo
 first). The id of the current session is in the `OPENCODE_SESSION_ID` environment variable of
 `shell`. Read the file it prints; do not paste it into the reply.
 
+## Task budget
+
+The `task-budget` server plugin asks `budget.py check` before every tool of a task session and
+its subagents. A tool that fails with `TASK BUDGET STOP` means: show the user its choices and end
+the turn. The plugin also gives each prompt to `budget.py prompt`. Only `task budget raise <n>%`,
+typed as plain text in the full terminal of the task's own session, raises the budget. The same
+holds for `task fresh` and `task switch --single` while a role is stopped. The `/task` form goes
+through the command route, which sends the command's template instead, so it does neither.
+`opencode run`, `opencode mini`, ACP, a subagent or a prompt posted to the server never raises it.
+
 ## Not here at all
 
-Hooks, plan mode, typed finding reports, scheduled runs and published artifacts have no
-OpenCode counterpart. Standing instructions arrive through `AGENTS.md` and the
+Claude Code hook events, plan mode, typed finding reports, scheduled runs and published artifacts
+have no OpenCode counterpart; server plugins (`execute.before`, the prompt and context session
+hooks) do the work of hooks here. Standing instructions arrive through `AGENTS.md` and the
 `instructions` list in `opencode.json` instead of a per-prompt hook, which is why the router
 is loaded once per session here rather than re-injected every turn.

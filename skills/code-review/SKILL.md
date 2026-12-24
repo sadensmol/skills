@@ -1,12 +1,12 @@
 ---
 name: sadensmol-code-review
-description: "Review code changes for defects, missing docs, over-engineering, and weak tests. Use when: (1) user asks to review code, (2) user asks to review the current branch, (3) user asks for a code review before a PR or a commit, (4) user says 'review my code' or 'check my changes', (5) user gives a PR link or number and asks what is wrong with it, (6) `task finish` runs it as its gate, (7) an autopilot run's review phase starts it. Never start it on your own."
+description: "Review code changes for defects, missing docs, over-engineering and weak tests. Use when the user asks to review code, the branch or a PR (link or number), says 'review my code' or 'check my changes', before a PR or commit, in task finish, or in an autopilot review phase. Never start it on your own."
 ---
 
 # Review Code
 
 **Start only on an explicit user request, inside `task finish`, or in an autopilot run's review phase (MUST FOLLOW)**, also
-when the task flow starts `finish` itself (`sadensmol-task` → *Autonomy*). Finished code, green tests or a skill's checkpoint never start it.
+when the task flow starts `finish` itself (`sadensmol-task` → `references/task-session.md` → *Autonomy*). Finished code, green tests or a skill's checkpoint never start it.
 
 **Use a compact review by default.** One primary reviewer covers implementation, quality,
 simplicity and tests. In pair mode the existing read-only pair reviewer owns this pass;
@@ -33,21 +33,12 @@ the workflow, mapped from verdict and severity (`references/security.md`).
 
 ## How the reviewers are dispatched
 
-Compact dispatch follows `references/compact.md`. The rest of this section describes
-the explicit full fan-out only: one reviewer per area, each in its own context.
-**Fan out** — in parallel where the harness allows — and pass each one the **command** that
-produces the diff, never the diff text. Inlining it sends the whole diff once into your own
-context and once more per reviewer, and overflows on a large branch.
-
-How to fan out is harness-specific, and the mechanics are not restated here:
-
-- Claude Code → `references/dispatch-claude-code.md`
-- OpenCode → `references/dispatch-opencode.md`
-- Antigravity → `references/dispatch-antigravity.md`
-
-Read the one for the harness you are in, which the injected runtime file names. Everything
-else on this page — what each reviewer looks for, what counts as P0, how the report is
-rendered — is the same everywhere.
+Compact dispatch follows `references/compact.md`. An explicit full fan-out (one reviewer per
+area, each in its own context) follows `references/full-review.md`, then the harness's
+dispatch reference: `references/dispatch-claude-code.md`, `references/dispatch-opencode.md`
+or `references/dispatch-antigravity.md`. All give one set of findings per area, from the same
+briefs, formatted the same way.
+Either way, pass each reviewer the **command** that produces the diff, never the diff text.
 
 ## How the reviewers load skills
 
@@ -164,27 +155,8 @@ the **PR review** path — offer to switch.
 
 ### 2. Run the review workflow
 
-Default: follow `references/compact.md`, then go to step 3. Use the full workflow below
-only for an explicit full multi-agent review.
-
-Fan the reviewers out as your harness's dispatch reference describes, passing these
-inputs:
-
-```json
-{
-  "filesCmd": "git diff --name-only <BASE>...HEAD",
-  "diffCmd":  "git diff <BASE>...HEAD",
-  "branch":   "<current branch>",
-  "commits":  "<git log <BASE>..HEAD --oneline output>",
-  "skills":   ["sadensmol-router", "<workspace>-router", "sadensmol-programming-go"],
-  "testReads": ["sadensmol-programming-go → references/integration-tests.md"],
-  "goal":     "<the stated goal of the change, if you know it — issue title, plan step, or user's words>",
-  "security": "review"
-}
-```
-
-Pass `args` as a real JSON object, never as a JSON-encoded string. Then wait for the
-completion notification and collect the returned reports.
+Default: follow `references/compact.md`, then go to step 3. Only for an explicit full
+multi-agent review, read `references/full-review.md` for the inputs, then fan out.
 
 **Pair mode** — the worktree base has `.pair/config.json` and your start brief made you
 the WRITER. The pair reviewer owns the compact review. For a full review, collect the
@@ -195,25 +167,19 @@ brief). Your harness's dispatch reference says how to get the findings per subag
 
 ### 3. Present results
 
-**In the task flow (`task finish`), the report is chat only (MUST FOLLOW).** The user sees
-only the plan gate and the diff gate (`sadensmol-task` → *The user sees two things only*):
-print the tables below in the chat reply at the diff gate and open no page. Open a report
-document only when the user asks for one.
-
-**Show requested review documents in Plannotator (MUST FOLLOW).** Outside the task flow,
-or when the user asks, write the full report as Markdown
-under the task scratch dir and open it with Plannotator `annotate`, using the task
-helper and its result-delivery path (`sadensmol-review` → `references/plannotator.md`).
-Never generate or open a custom HTML review report. This overrides the general HTML-page
-rule for review documents. Keep all findings and disposition tables in the Markdown
-report. Keep the chat notice short. Code-diff approval still uses Plannotator `review`.
+**In the task flow (`task finish`), the report is chat only (MUST FOLLOW)**
+(`sadensmol-task` → *The user sees two things only*): print the tables in the chat reply at
+the diff gate. Outside the task flow, or when the user asks, a report document is Markdown
+under the task scratch dir, opened in Plannotator `annotate` (`sadensmol-review` →
+`references/plannotator.md` → *Review documents*). Never a custom HTML review report. Keep
+the chat notice short.
 
 Assemble one report from the workflow's return value plus your own **[Hygiene]**
 findings, grouped by priority.
 
 **PRINT THE FINDINGS. ALWAYS. AS TABLES. (MUST FOLLOW)**
 
-The findings ARE the deliverable (why: `references/reporting.md`).
+The findings ARE the deliverable. For a large report, the why and the common mistakes: `references/reporting.md`.
 
 So, before any commentary, any summary of what you fixed, and any question you
 ask the user:
@@ -302,30 +268,3 @@ is a valid reason, "not relevant" is not.
 **Do not replace the tables with the disposition table.** It is an addition.
 A reply that shows only what you fixed has hidden the review from the user
 again, which is the exact failure this section exists to prevent.
-
-## The review workflow
-
-The explicit full fan-out is harness-specific: use `references/dispatch-claude-code.md`,
-`references/dispatch-opencode.md` or `references/dispatch-antigravity.md`. All produce the same thing — one set of findings per
-area, built from the same briefs — and the sections below format the result identically.
-
-## PR review
-
-Mode-specific: read `references/pr-review.md` when the user chose **PR** in step 0.
-
-## Read on demand
-
-**When a trigger below matches what you are about to do, read that file first** — before
-you write, review or answer. The summary in this skill is not the full rule.
-
-| When | Read |
-|------|------|
-| A normal review starts | `references/compact.md` |
-| A full multi-agent review runs in Claude Code | `references/dispatch-claude-code.md` |
-| A full multi-agent review runs in OpenCode | `references/dispatch-opencode.md` |
-| A full multi-agent review runs in Antigravity | `references/dispatch-antigravity.md` |
-| You judge, decline or file a comment finding | `references/comments.md` |
-| A PR is attached (Local step 1b) or you are in PR mode | `references/pr-conventions.md` |
-| The user chose **PR** in step 0 | `references/pr-review.md` |
-| You assemble a large report, or check the common mistakes | `references/reporting.md` |
-| You render the Security sections, or the user asked for a full security audit | `references/security.md` |

@@ -1,6 +1,6 @@
 ---
 name: sadensmol-multica
-description: "Use when work goes to or comes from Multica, the shared board for coding agents: running the standard task flow on Multica (`/task new <branch> on multica`), delegating a task to a Multica agent (`/task delegate multica`), the state, runs, log or comments of a Multica issue (`/task multica …`), watching a delegated issue and relaying its changes, replying to or steering an agent, taking over or handing back its branch, cancelling a run, the `multica` CLI (install, login, auth status, daemon), or a Multica issue key or URL."
+description: "Multica, the shared board for coding agents, through the multica CLI: task flow on Multica ('task new [branch] on multica'), 'task delegate multica', 'task multica', issue state, runs, logs, comments, watch, reply, steer, take over or hand back a branch, cancel a run, CLI install, login, auth, daemon, a Multica issue key or URL."
 ---
 
 # Multica

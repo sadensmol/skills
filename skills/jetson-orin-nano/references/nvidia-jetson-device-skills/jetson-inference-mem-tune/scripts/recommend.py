@@ -18,7 +18,7 @@ Inputs:
                      is loaded. Used to back into gpu-memory-utilization etc.
     --human          Pretty-print JSON.
 
-Outputs: JSON to stdout. See SKILL.md "Output contract" for shape.
+Outputs: JSON to stdout. See GUIDE.md "Output contract" for shape.
 
 Exit codes:
     0  ok

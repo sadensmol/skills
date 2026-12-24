@@ -309,6 +309,15 @@ run. Then report what was wrong and what you changed. Never ask the owner whethe
 fault, and never answer a run's question for it: fix the rule that made it ask. Only the
 ask rule of `run.md` (*Ask the owner*) names what still needs the owner.
 
+A run that reports an owner decision that needs an issue in another project (a cross-project request) gets it from
+the control room at once: create it with `autopilot issue-new <project> … --related <KEY>`, start it with
+`autopilot start <new KEY>`, and `autopilot tell <KEY>` the new key.
+
+A run that waits on a release only the control room can give (a prerequisite merge, a dependency, a deploy or
+capture step) is the control room's job at once: send the release or start the prerequisite, never leave it for the
+owner to notice. The owner never has to type "fix it" or "go ahead" into a run or this session. When a run asked the
+owner anyway (a harness question, a choice in chat), treat it as a fault of the rule that allowed it and fix that rule.
+
 Keep a fault fix small, so product tasks keep moving. Fix inline only what blocks a run, with the smallest
 change that unblocks it. File any other hardening as a work issue (*Work requests*), and autopilot runs it like
 any task. When an inline fix takes longer than 1 hour, tell the owner once what it is and why it blocks.
@@ -523,6 +532,10 @@ of the project (`autopilot runs`, `request-issues`, `autopilot issue <KEY>` for 
   other work. `low`: the owner says that it can wait. The owner's own words win. An issue that waits has no run: set
   its priority after it starts.
 - Within equal project and issue priority, use `SKILL.md` → *Scheduling order*: oldest eligible task first, irrespective of phase.
+- Finish the highest unfinished project tier before lower-project local execution, even when memory is spare.
+  PR, dependency and technical waits retain the barrier; configured projects with no unfinished runs do not.
+  Preserve busy proofs through cleanup and result storage. Defer lower next steps at native safe checkpoints.
+  Keep model-only planning active across Claude Code, OpenCode and Antigravity without QA reservations.
   Pause newer eligible local execution first and start or resume older eligible work first.
 - `autopilot relate <KEY> blocked-by <KEY>` corrects an issue that waits already. A run that works goes on: never
   stop it to change the order.
@@ -552,6 +565,18 @@ Never say that no bug exists while the owner's reports await classification. Nev
 the owner to repeat a message that the service already holds. A failed delivery stays
 pending, and an unrelated thread must still make progress.
 
+**Fix approves the whole thread (MUST FOLLOW).** Treat a typed Fix and any report's Fix
+button as the same approval for every report in that test thread. Use its associated task,
+not a new issue or run. Resolve an existing run by task identity when its request thread differs.
+After durable acceptance, remove Fix/Cancel from every report card, including cards added
+while Fix waits for classification. Show accepted or queued state without actionable buttons.
+Retry failed card updates durably; repeated Fix must reconcile all cards without duplicate work.
+Keep original report quotes and links in the existing task. New findings invalidate affected
+planning and downstream approvals: revise scope with the same workers before affected work continues.
+Preserve immutable proof history and valid unaffected evidence; never reset proof to update the plan.
+Read back the actual thread controls before reporting cleanup. Never ask the owner to repeat an accepted Fix.
+An existing run, duplicate-start error, or failed thread state must not suppress this reconciliation.
+
 Automatic fixes wait while an owner test is active. Only an explicit Fix, stop or
 replacement request, or the one-hour expiry, authorizes ending that test. Retain each
 original source quote and link in its bug entry before changing the thread to a run.
@@ -576,17 +601,18 @@ message, as in *Requests*.
    it spoken too. The summary names the bug in a few
    words, so the owner need not open the issue. The reason is one short sentence: what the app does, and what it
    should do instead. The service adds the bug to the thread's issue and posts a card with both and the **Fix** and
-   **Cancel** buttons. With `auto_fix` on for the project it starts the fix run at once instead, in the same thread:
-   never ask the owner to press **Fix**. A later bug in that thread goes to the run as an owner message, which adds it
+   **Cancel** buttons. With `auto_fix` on for the project it starts the fix run at once instead, in the same thread, also while the
+   owner's test runs: planning starts now, and local execution waits for the test. Never ask the owner to press **Fix**. A later bug in that thread goes to the run as an owner message, which adds it
    to the task (`run.md` → *Owner message*).
    **Every finding gets an answer (MUST FOLLOW).** A reply with several findings is one `test-bug` call: the summary
    and the reason name each finding, and `--say` is a short numbered list, one line per finding in the owner's own
    order, that says what will be done with it: fixed now, already in work in `<KEY>`, or done. Then the estimate.
    `autopilot tell <KEY>` the run that already works on a finding. For a voice reply, say the list in one or two
    sentences. A 👀 with no answer after it is a fault.
-5. Exit 1 names what is wrong. A reply that is not open any more (a service restart forgets it) cannot be
-   answered: tell the owner in this session. A bug after the owner's `fix` is refused: answer the reply with
-   `autopilot test-answer`, and say that the run in that thread takes new findings.
+5. Exit 1 names what is wrong. If `test-bug` refuses a report after Fix, verify the associated task and run.
+    Deliver the original report and source link through `autopilot tell <KEY>` before answering with `autopilot test-answer`.
+    Verify the same run records the addition and refreshes affected planning; a delivery receipt alone does not close it.
+    Reconcile all accepted report controls. Never create a duplicate run or ask the owner to repeat Fix.
 
 Never decide by the punctuation alone. Never file a bug without a reason that the owner can check.
 
@@ -598,11 +624,12 @@ Run each verb from this session only. Never run a control-room verb from a run w
 |---|---|
 | `status` | Check the supervisor: `kill -0 "$(cat <settings>/supervise.pid)"`. Then `autopilot ping`, `autopilot runs` and `autopilot project-priority`. Report in at most 6 lines, with the project priorities on one line. |
 | `runs` | `autopilot runs`. Each line is `<KEY>  <phase>  <project>  <project priority>`, and `paused (<pause>)` for a run that the resource watch holds: `step`, `frozen`, `lane` (waits for memory, session open), `parked` or `test` (session closed) (`run.md` → *Resource pause*). Show them as they are. |
-| `project-priority [<project> <level>]` | `autopilot project-priority` lists each project with its priority; `autopilot project-priority <project> <highest\|high\|normal\|low>` sets one in its project file and lists them all. `<project>` is the project's Slack channel. Use it when the owner asks to see or change a project priority. Report its answer. |
+| `project-priority [<project> <level>]` | `autopilot project-priority` lists priorities and their policy sources. The setter edits `.autopilot/config.json` in the registered primary/default-branch repository. A lowering requires `--allow-downgrade --reason "<nonsecret owner intent>"`. Use that opt-in only when the owner explicitly lowers that project. An issue-only priority request never authorizes changing another project's policy. Missing repository policy uses a visible legacy fallback; adoption preserves its explicit value. Report pending publication honestly: transfer requires an owner-authorized commit and push. |
 | `logs` | Show the last 40 lines of `<settings>/supervise.log` (or the number the owner gives). |
 | `start <KEY>` | `autopilot start <KEY>` starts a run on an existing issue with no Slack message of the owner. The service finds the project by the issue's team and Linear project, posts `▶️ <KEY> <title>: started from the control room.` in the project's channel and runs the issue in that line's thread. Use it when the owner asks a session to hand an issue to autopilot. A key that runs or ran already is refused. A start ends the wait of a waiting issue (*Work requests*). Report its answer. |
 | `priority <KEY> <level>` | `autopilot priority <KEY> <urgent\|high\|medium\|low\|none>` sets the Linear priority of a run's issue and of the run at once. Waiting execution follows project priority, issue priority (urgent, high, medium, low, then none), then tracker issue creation timestamp, oldest first. Never substitute phase, issue number or run-start time. The service also copies the Linear priority of every run each minute, so a priority the owner sets in Linear counts too. Use it when the owner asks to prioritize an issue, or to start a waiting run now. Report its answer. Never kill the processes of a gate or red proof to free the device: a signal makes the tool end with no result, and the run loses the step. |
 | `relate <KEY> <blocked-by\|related> <KEY>` | `autopilot relate …` marks the relation of two issues in Linear (*Order the tasks*). It refuses two issues that would wait for each other. Report its answer. |
+| `issue-new <project> "<title>" --file <md> [--related <KEY> ...] [--after <KEY> ...]` | `autopilot issue-new …` creates an issue with no Slack request in the registered project (its Slack channel or project file name), in the same team, Linear project, label and status as a request's issue. `--related` relates it, `--after` makes that issue block it. It prints the new key and URL and starts no run: run `autopilot start <KEY>` next. |
 | `cancel <KEY>` | `autopilot cancel <KEY>`. The service cancels the issue, closes the run's sessions and keeps the worktree. Report its answer. |
 | `resume <KEY>` | See *Resume a blocked run*. |
 | `pr-test <KEY> --repo <repo>` | Start the registered, open PR head through the service. See *PR preview and test stop*. |
@@ -611,6 +638,10 @@ Run each verb from this session only. Never run a control-room verb from a run w
 | `manual-policy-refresh …` | Follow `testing.md` → *Source-bound obligation-text correction*. Use an existing answered owner source, exact QA proposal, preview/apply receipt and fresh gate; never rewrite stored proof directly. |
 | `stop` | See *Stop*. |
 | `restart` | Rebuild the binary when it is old (`make build`), then `autopilot restart`. It refuses while the owner tests an app of this workspace on the device, since `serve` would stop the test: report it and restart after the test ends. It waits until each owner message that is read now and each open test reply has its answer, because a restart loses them: answer them first. It also waits until no red proof or gate runs and starts none meanwhile, then `serve` exits and the supervisor starts the new binary at once. Wait for `autopilot ping`, then report. A `serve` that answers `unknown verb "restart"` predates the verb: use *Stop*, then *Start* from step 5. |
+
+Project-priority audit records the old/new level, source, and digests of the reason and caller session.
+It never logs those free-text values. A supplied session or opt-in flag does not authenticate owner approval.
+Use the flag only for the owner's explicit project downgrade; it does not authorize unrelated issue-priority side effects.
 
 ### PR preview and test stop
 
@@ -750,7 +781,16 @@ autopilot local-review-check <KEY> --repo <repo> --sha <HEAD>
 ```
 
 The service preserves snapshots, image assets, comments, and the explicit decision. Deliver one verified Slack link, headlessly.
+The link carries **Approve** and **Request changes** buttons. A channel member's click records the decision for the exact
+reviewed commit and digests; the page's own Approve counts too. A thread reply never approves by itself: the service
+answers it once with the same buttons. A closed tab never dismisses the review; the service reopens the page behind
+the same link, reposts a broken link once, and removes every review button when the run ends.
 Apply feedback locally and start the next ready revision. Reuse unchanged reviews; never repeatedly open or announce them.
+The one other approval path is the owner's explicit approval written as a reply in the run's thread: record it with
+`autopilot local-review-approve <KEY> --repo <repo> --sha <HEAD> --message-ts <ts>` (an owner verb, refused in a run
+session). The service verifies that the message is a person's own reply in the run thread, posted after the review
+opened, for the unchanged draft; it then ends the page, removes the buttons and sends the run its approval line.
+Never infer approval from a reaction or a vague reply, and never record one for the owner without such a reply.
 Only current-version approval allows GitHub sharing. After the normal gate, reviewer, and push, an explicit owner publish request uses:
 
 ```bash

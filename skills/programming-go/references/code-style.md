@@ -110,11 +110,11 @@ exception.
 
 ```go
 // Good
-log.Info().Ctx(ctx).Msgf("order placed for user %s, session %s, amount %d", userID, sessionID, amount)
+log.Info().Ctx(ctx).Msgf("order placed for user %s, session %s, amount %s", userID, sessionID, amount)
 log.Error().Ctx(ctx).Err(err).Msgf("failed to process: %s", id)
 
 // Bad
-log.Info().Ctx(ctx).Str("session_id", sessionID).Int64("order_cents", amount).Msgf("order placed for user %s", userID)
+log.Info().Ctx(ctx).Str("session_id", sessionID).Str("amount", amount.String()).Msgf("order placed for user %s", userID)
 ```
 
 - `.Ctx(ctx)` for trace-ID injection.

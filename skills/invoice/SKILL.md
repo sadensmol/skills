@@ -1,6 +1,6 @@
 ---
 name: sadensmol-invoice
-description: "Generate an invoice as a PDF — build the payload, compute the totals, render the document. Use when the user asks to create/make/generate/issue an invoice or a bill, to invoice a client for a month or a period, to re-issue or amend an invoice, or to produce a proforma/credit note. Resolves WHOSE data to use from the active workspace: a `<workspace>-invoice` skill owns that workspace's billing data and always wins; a plain personal session falls back to the local profile. Owns the mechanics (payload schema, numbering, money math, rendering, output location) and never holds anyone's real billing data."
+description: "Generate an invoice PDF: payload, totals, render. Use to create, issue, re-issue or amend an invoice or bill, invoice a client for a period, or make a proforma or credit note. A [workspace]-invoice skill owns that workspace's billing data and wins; a personal session uses the local profile. Holds no real billing data."
 ---
 
 # Invoice

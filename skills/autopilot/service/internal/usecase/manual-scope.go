@@ -25,6 +25,7 @@ func (g *Gate) RequireCurrentGate(ctx context.Context, key domain.IssueKey, repo
 	repos, err := g.d.Runs.Repos(ctx, key)
 	if err != nil { return fmt.Errorf("cannot bind publication proof: %w", err) }
 	for _, current := range repos {
+		if current.Repo == repo && current.Migration != nil { return g.requireMigrationPublication(ctx, t, *current.Migration, sha) }
 		if current.Repo != repo || current.Fixture != nil || current.RedTestsSHA == "" { continue }
 		verdict, err := g.d.Verdicts.Latest(ctx, key, repo)
 		if err != nil { return fmt.Errorf("cannot read the current publication gate: %w", err) }
@@ -122,7 +123,7 @@ func (g *Gate) scopeChange(ctx context.Context, t gateTarget, d ManualPolicyRefr
 	var previous domain.RedBase
 	for _, repo := range repos {
 		if repo.Repo == d.Repo {
-			if repo.Fixture != nil { return domain.ManualPolicyChange{}, fmt.Errorf("%w: fixture generations cannot use ordinary scope correction", gate.ErrRefused) }
+			if repo.Fixture != nil || repo.Migration != nil { return domain.ManualPolicyChange{}, fmt.Errorf("%w: selected evidence generations cannot use ordinary scope correction", gate.ErrRefused) }
 			previous = redProof(repo)
 		}
 	}

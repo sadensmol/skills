@@ -1,6 +1,6 @@
 ---
 name: sadensmol-metabase
-description: "Use when working with Metabase in any way: creating, changing, naming or reading a question, card, model, dashboard, dashboard filter, collection or alert, sending a Metabase alert to Slack or email, answering from a Metabase link (`/dashboard/<id>`, `/question/<id>`, `/collection/<id>`), or before any call to a Metabase MCP tool. Also when a Metabase filter shows no default, a dashboard filter has no effect, or a saved question fails with `missing FROM-clause entry`."
+description: "Metabase: create, change, name or read a question, card, model, dashboard, dashboard filter, collection or alert; alerts to Slack or email; a Metabase link (/dashboard/, /question/, /collection/). Use BEFORE any Metabase MCP tool call, and when a filter shows no default, has no effect, or a question fails with missing FROM-clause entry."
 ---
 
 # Metabase

@@ -375,6 +375,78 @@ Product findings use the ordinary fix path. An equivalence audit is not a normal
    `PASS` requires status `done` and no blocking findings. A new `FAIL` may reserve another explicit successor.
    Preserve the existing reviewed-SHA approval and authenticated upstream-import requirements.
 
+### Audited ordinary-proof test migration
+
+Use this separate native path only after the owner explicitly releases the exact-path constraint.
+It supports an existing ordinary mixed proof, never fixture acceptance or a red waiver.
+Keep original criteria, ownership, proof rows, merge receipts, failures and archives unchanged.
+The service stores each separate successor view and attempt in append-only history.
+Do not retain obsolete executable paths merely to preserve a test count.
+Use named duplicate/meta/obsolete deletions and existing feature owners for unique behavior.
+Keep auth, money, state integrity, published regressions and every actual acceptance obligation.
+
+1. Read the original source binding without recapturing a baseline:
+
+   ```bash
+   autopilot proof-migration-state <KEY> --repo <repo> --receipt <original merge receipt>
+   ```
+
+   Save its complete binding and `binding_hash`. This is no migration or publication approval.
+   The authorization file selects the existing genuine native control-room approval, not copied permission text.
+   Its schema is `{"version":1,"binding_hash":"<hash>","session":"<control-room id>","invocation":"<native form call id>","user_messages":["<native follow-up id>"]}`.
+   A genuine service-owned answered Ask may instead use `{"version":1,"binding_hash":"<hash>","owner_ask":<id>}` in any supported harness.
+   Never ask again when the owner already answered. Do not open a page, dialog or host request for background work.
+2. Continue the original QA and reviewer with report-only failure-attestation missions.
+   Each independently binds the measured failure, all original inputs, assertions, later assertions and helpers.
+   Use `ProofMigrationAudit` version 1, kind `failure`, the exact binding hash, failure report/hash and complete `files` accounting.
+   After the native whole-file report write, each final reply contains only `proof-migration failure <report SHA-256>`, after any required quoted prompt.
+   A compatibility-failure attestation is not a normal post-gate full review.
+3. Reserve the bounded generation:
+
+   ```bash
+   autopilot proof-migration-reserve <KEY> --repo <repo> --receipt <original receipt> --authorization <approval.json> --qa-audit <failure-qa.json> --reviewer-audit <failure-reviewer.json>
+   ```
+
+   Reservation appends evidence only. It grants no staging, deletion, resume or publication authority.
+   A genuine blocked QA checkpoint can reserve without consuming a resume or execution reservation.
+   The control room separately releases the concrete product migration after independent accounting.
+4. Use only the released feature-test zones. Do not change original metadata or restore a broad legacy tree.
+   The original coordinator alone stages/commits the bounded successor after the released role handoff.
+   Preserve the old receipt; its exact-path work check still refuses intentional migration changes.
+   A new `ProofMigrationProposal` carries separate criteria/ownership, original-to-successor mappings and every source-file disposition.
+   No filename match, callback hash, deletion ledger or green folded suite proves equivalence.
+5. Give both original roles fresh report paths and the exact proposal hash, generation and committed SHA.
+   They independently compare every assertion, expectation, helper dependency and execution envelope.
+   Carryover reports use kind `carryover`; their final native marker is `proof-migration carryover <report SHA-256>`.
+   The native verifier enforces original ancestry, same children, current invocation, report write and delivered completion in Claude Code, OpenCode and Antigravity.
+6. Obtain normal QA admission, then accept and gate:
+
+   ```bash
+   autopilot proof-migration-accept <KEY> --repo <repo> --generation <id> --sha <head> --proposal <proposal.json> --qa-audit <carryover-qa.json> --reviewer-audit <carryover-reviewer.json>
+   autopilot gate <KEY> --repo <repo> --sha <head>
+   ```
+
+   Honor exit 76. Never force admission or stop another proof.
+   Every new red identity must actually fail by assertion on an existing pinned pre-implementation commit and pass on head.
+   Compile/import failures, errors, missing/skipped cases and baseline-green cases prove no red behavior.
+   Retained evidence needs its independent untouched baseline and unchanged definitions/envelope.
+   Run unfiltered typecheck and native suites; custom commands and inherited test filters refuse this path.
+   Manual cases stay MANUAL. Pending integration obligations cannot disappear without genuine new integrated assertion-red evidence.
+7. Ordinary product work may advance HEAD while accepted tests/helpers remain unchanged.
+   Fresh proof uses another explicit `proof-migration-accept` append in the same generation, keeping every already accepted identity and obligation.
+   Fresh same-role audits must follow the previous accepted evidence/review. Never reset proof or native counters.
+   Each new accepted view invalidates only its derived gate and review; all older records remain immutable.
+8. After the actual current HEAD's gate PASS, enter `review` and continue the same reviewer with the normal full review.
+   Its Markdown verdict includes `Generation: \`<id>\`.` and the exact current repo/SHA.
+
+   ```bash
+   autopilot proof-migration-review <KEY> --repo <repo> --generation <id> --review <full-review.md> --verdict <PASS|FAIL>
+   ```
+
+   Publication still requires fresh exact-HEAD gate/review PASS and normal owner/project policy.
+   This protocol never makes the historical failed preservation check green.
+   Missing semantic/helper accounting, changed source/proof/metadata, wrong roles and stale/copied reports fail closed.
+
 ### Source-bound obligation-text correction
 
 Use this control-room-only protocol in Claude Code, OpenCode and Antigravity for a documented scope clarification.
@@ -520,6 +592,21 @@ it as the first parent of the commit you pass. An all-manual run uses the checkp
    that builds must still be red there, and the rework must keep every test of the proof and
    add no red test: then the tests that do not build keep the stored proof, and the PR body
    lists that. A new red test needs a base that builds.
+7. **Neutral contract adaptation.** The service refuses with `overlapping baseline replacements
+   …; a neutral contract adaptation is required` when the merged default branch and the contract
+   stubs replace the same lines (for example both add a schema field with the same number). The
+   refusal names the merged commit `<merged>` and the contract commit `<contract>`. The builder
+   then writes the adaptation, outside QA's zone:
+   - Resolve the conflicted files of `git merge <contract>` on `<merged>` neutrally: keep what the
+     default branch released as it is, and adapt only the stubs (renumber, rename, regenerate
+     generated code). Add no product behavior.
+   - Commit that tree with exactly the parents `<merged> <contract>`, and point
+     `refs/autopilot/contract-adaptation/<contract>` at it
+     (`git update-ref refs/autopilot/contract-adaptation/<contract> <adaptation>`).
+   - Make the head use the same adapted contract, then run `red` again on the tests commit.
+   The service takes only the conflicted files from the adaptation; every other file comes from
+   the automatic merge. The composed base must still build, and every red test must still fail by
+   assertion there. A ref whose parents do not match the current merge is not used: the refusal says so.
 
 ## QA verify verdicts
 

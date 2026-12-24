@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# follow.sh [--stop] <workspace folder> — on the Mac, while agterm runs: show every session of this workspace's box here.
-#   Every few seconds it reads the box tree over ssh. Each live session of the box workspace (named by
+# follow.sh [--stop] <workspace folder> — on the Mac, while agterm runs: show the terminal sessions of this workspace's box here.
+#   Every few seconds it reads the box tree over ssh. Each live non-page session of the box workspace (named by
 #   settings.json `agterm_workspace`) that no Mac row in the target window shows is attached: a top-level one in
 #   that workspace on this Mac, a companion under the row of its parent. A Mac row whose box session ended or is
 #   gone from the box is closed; the box session itself is never touched. The selected session of the target window
@@ -11,7 +11,7 @@
 #   row across every open window while agterm runs, the follower closes every other row of the box workspace here,
 #   writes `closed: true` to remote-session.json and stops; it never starts again until remote.sh writes the file
 #   anew. Focusing another window never closes it. An agterm quit writes no flag, so the next start of agterm shows
-#   everything again. When auto main ended in the box, the follower closes the rows and stops.
+#   terminal rows again. When auto main ended in the box, the follower closes the rows and stops.
 set -uo pipefail
 
 if [ "${1:-}" = --stop ]; then
@@ -182,9 +182,9 @@ while :; do
     [ "$max_ticks" -le 0 ] || [ "$ticks" -lt "$max_ticks" ] || exit 0
     pause_for "$retry_sec"; continue
   fi
-  # live box sessions of the workspace, top-level ones first: `<id> <parent id or ->`
+  # live terminal sessions of the workspace, top-level ones first: `<id> <parent id or ->`
   live="$(jq -r --arg ws "$ws" '[.result.tree.workspaces[]? | select(.name == $ws) | .sessions[]?
-    | select((.ended // false) | not)] | sort_by(.parent != null) | .[] | "\(.id) \(.parent // "-")"' <<<"$box")"
+    | select(.content != "page") | select((.ended // false) | not)] | sort_by(.parent != null) | .[] | "\(.id) \(.parent // "-")"' <<<"$box")"
   # every live box session, in any box workspace: a row of another workspace on the same box stays
   alive="$(jq -r '.result.tree.workspaces[]?.sessions[]? | select((.ended // false) | not) | .id' <<<"$box")"
   # Mac rows attached from this box in the target window: `<row id> <box session id>`
@@ -221,18 +221,34 @@ while :; do
     [ "$max_ticks" -le 0 ] || [ "$ticks" -lt "$max_ticks" ] || exit 0
     pause_for "$poll_sec"; continue
   fi
-  # every live box session is attached, also into a folded workspace or under a folded row: zmx attach selects
-  # the new row and the sidebar unfolds to show it, which the owner wants (all box sessions shown on the Mac)
+  # terminal rows still restore under folded parents; pages need the owner's explicit request.
   wid="$(jq -r --arg n "$ws" '[.result.tree.workspaces[]? | select(.name == $n) | .id] | first // empty' <<<"$mac")"
   changed=0
   while read -r rid parent; do
     [ -n "$rid" ] || continue
+    if [ "$parent" != - ]; then
+      mac="$(C tree --json --window "$win" 2>/dev/null)"
+      [ -n "$mac" ] || continue
+      shown="$(tree_shown "$mac")"
+    fi
     has_shown "$rid" "$shown" && continue
     [ "$parent" != - ] && ! has_shown "$parent" "$shown" && continue
     ws_args=()
     [ "$parent" = - ] && [ -n "$wid" ] && ws_args=(--workspace "$wid")
     attach_out="$(C zmx attach "$alias" "$rid" --window "$win" ${ws_args[@]+"${ws_args[@]}"} --json 2>"$err_file")"
     attach_rc=$?
+    err="$(jq -r '.error // empty' <<<"$attach_out" 2>/dev/null || true)"
+    if [ "$attach_rc" -ne 0 ] && [ "${#ws_args[@]}" -gt 0 ] \
+      && { [ "$err" = 'zmx.attach --workspace is not supported on this platform' ] \
+        || grep -qxF 'zmx.attach --workspace is not supported on this platform' "$err_file"; }; then
+      attach_out="$(C zmx attach "$alias" "$rid" --window "$win" --json 2>"$err_file")"
+      attach_rc=$?
+      lid="$(jq -r '.result.id // empty' <<<"$attach_out" 2>/dev/null || true)"
+      if [ "$attach_rc" = 0 ] && [ -n "$lid" ]; then
+        C session move "$wid" --target "$lid" --window "$win" > /dev/null 2>"$err_file"
+        attach_rc=$?
+      fi
+    fi
     lid="$(jq -r '.result.id // empty' <<<"$attach_out" 2>/dev/null || true)"
     if [ "$attach_rc" -ne 0 ] || [ -z "$lid" ] || [ "$lid" = null ]; then
       err="$(tr '\n' ' ' < "$err_file" | sed 's/ *$//')"

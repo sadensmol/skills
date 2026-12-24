@@ -12,7 +12,7 @@ until the user approves the plan.
 1. **Resolve the worktree base and branch.** The cwd is the base
    (`…/.worktrees/<branch>/`, a non-git dir holding the repos); the branch is its
    basename. Then run `python3 <sadensmol-task-skill-dir>/scripts/pair.py plan-open --base
-   <worktree-base>`. Exit 1 means the task is on IMPL and the plan is closed (`SKILL.md` →
+   <worktree-base>`. Exit 1 means the task is on IMPL and the plan is closed (`references/task-session.md` →
    *Stages*): stop here. No restart, no gate. Tell the user that the plan is closed and
    that the request is implementation work, then handle it as implementation work.
    **Code already exists → no plan (MUST FOLLOW).** Before `plan-open`, run `git status
@@ -23,7 +23,7 @@ until the user approves the plan.
    fetch the issue (title, description, acceptance criteria, comments — the source of
    truth), and mark it started. No id in the branch → skip the tracker and ask the user
    what the task is (or plan from the branch name).
-   **The PLAN stage is on from here** (`SKILL.md` → *Stages*): the sessions run on the
+   **The PLAN stage is on from here** (`references/task-session.md` → *Stages*): the sessions run on the
    planning model until the user approves `PLAN.md`. A session that `new` started for
    this task already does.
 3. **Clarity gate — never plan what you do not understand (MUST FOLLOW).** Before any
@@ -50,14 +50,14 @@ until the user approves the plan.
    hidden guess gets approved, built and reviewed against the wrong problem.
    The one stop: there is no task at all (no issue, no description, a branch name that
    says nothing) — ask the user what the task is.
-   Log every question and its answer (`SKILL.md` → *Q&A log*), here and in every later
+   Log every question and its answer (`references/task-session.md` → *Q&A log*), here and in every later
    step. `pair.py` writes them to `.task-qa.md`, with or without `PLAN.md`.
 4. **Brainstorm without the user.** Invoke `superpowers:brainstorming` for its method
    only. Answer its questions yourself from the ticket, the code and the conventions.
    Compare two or three approaches, pick the best fit, and log the choice as a model
-   decision (`SKILL.md` → *Model decisions log*). The plan gate is its design approval:
+   decision (`references/task-session.md` → *Model decisions log*). The plan gate is its design approval:
    write no design doc and commit nothing. Ask the user nothing here: a critical
-   question (`SKILL.md` → *Autonomy*) goes into the brief for the planner, which writes
+   question (`references/task-session.md` → *Autonomy*) goes into the brief for the planner, which writes
    it to `## Open questions`. The planner cannot ask the user.
 5. **Planner writes `<worktree-base>/PLAN.md`** — a `planner-subagent` (`references/session-branches.md`,
    tier **planner**). In Claude Code run it in the foreground. In OpenCode and Antigravity the spawn
@@ -74,7 +74,7 @@ until the user approves the plan.
    It also carries `## Open questions` (every question planning could not settle,
    each with its `assumed:` answer, `none` when empty) and the appendix's `### Q&A`, the answered
    questions logged so far (empty when none). On every write of `PLAN.md` the planner
-   copies the logs in, verbatim (`SKILL.md` → *Q&A log*): every entry of
+   copies the logs in, verbatim (`references/task-session.md` → *Q&A log*): every entry of
    `<worktree-base>/.task-qa.md` into `### Q&A`, and every entry of `.task-decisions.md`
    (single mode) or `.pair/decisions.md` (pair mode) into `### Decisions`. Entry headings
    become `####`; titles and bodies stay verbatim, except the pair `- messages:` line
@@ -107,7 +107,16 @@ until the user approves the plan.
    part. Continue the same planner when it is still available, else start a new one with
    the current `PLAN.md` and the change. Before the approval the main session never edits
    `PLAN.md` itself. After it, no planner runs: the main session edits `PLAN.md` for a plan
-   change that the user asks for (`SKILL.md` → *Stages*).
+   change that the user asks for (`references/task-session.md` → *Stages*).
+
+   **Estimate the budget of each role from the plan (MUST FOLLOW).** After the first
+   `PLAN.md`, the main session runs `budget.py estimate --base <worktree-base>`. It prints
+   each role's plan, its limit now and the week percent of past tasks on that plan. Size
+   the task from its plan steps, repos and checks against those past tasks, then set each
+   role once: `budget.py estimate --base <worktree-base> --role <role> --week-pct <n>
+   --reason "<steps, repos, why>"`. Never set the cap by habit: a small config task is far
+   below the median. Put the estimate lines in the gate message
+   (`references/task-session.md` → *Task budget*).
 6. **Open the gate — writing the plan does not complete the handoff (MUST FOLLOW).**
    After the planner writes the first `PLAN.md`, start the plan discussion in this same
    session, without another user command. The user's rule (2026-11-25): "we continue on
@@ -122,7 +131,7 @@ until the user approves the plan.
    1. **Before each gate opening, settle what needs no user.** For each open question:
       - Look for the answer in the sources. Found → log it with its evidence and
         `resolves: Q<n>` (`pair.py qa`).
-      - A noncritical choice (`SKILL.md` → *Autonomy*) → decide it alone; in pair mode,
+      - A noncritical choice (`references/task-session.md` → *Autonomy*) → decide it alone; in pair mode,
         with the reviewer only when it is hard (`pair.md` → *Decision weight*). Log a `D<n>`, then resolve `Q<n>` with the decision
         reference.
       - Send what you settled to the planner (step 5) before the gate opens.
@@ -145,7 +154,7 @@ until the user approves the plan.
    data migration → the gate message in chat names each one and says whether the task asks
    for it. An unrequested one is a critical open question (step 2): "The task does not ask
    for a migration. Approve <migration>?", with the option without it. Plan approval never
-   approves a migration (`SKILL.md` → *DB and data migrations*).
+   approves a migration (`references/migrations.md`).
 
    The user approves the plan while a question is still open → first repeat the
    source/noncritical check in step 1. A question's heading is not proof that it needs
@@ -163,7 +172,7 @@ until the user approves the plan.
    check and the explicit-approval rule. Keep ownership until the result arrives, then
    act on it without another user message.
 7. **Approved → switch to IMPL, then implement at once.** A story is the exception: it
-   is split, never implemented (`SKILL.md` → *A story is split into tasks, never
+   is split, never implemented (`references/task-session.md` → *A story is split into tasks, never
    implemented*). The approval event resumes
    the task automatically. Do not acknowledge it and stop, wait for "continue", or ask
    whether to implement. After resolving any remaining critical questions, run
@@ -174,7 +183,7 @@ until the user approves the plan.
    launch is not a completed handoff. The restarted writer starts
    with the `Implementation:` prompt and implements. Approval is the instruction to
    implement; do not ask "should I implement?" or wait for another command. This switch is
-   one-way (`SKILL.md` → *Stages*): `pair.py` and the gate scripts refuse the plan stage
+   one-way (`references/task-session.md` → *Stages*): `pair.py` and the gate scripts refuse the plan stage
    and the plan gate from now on. Only the user's `reviews` reopens the
    plan (`sadensmol-review` → `references/plan-steps.md`).
 

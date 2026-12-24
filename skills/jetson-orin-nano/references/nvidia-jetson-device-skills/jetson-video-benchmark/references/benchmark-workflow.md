@@ -6,7 +6,7 @@ concurrency, and P4/P5 comparisons. It also owns a separate
 documentation-derived planning answer when content is unavailable. It never
 substitutes an external codec, and it does not provide PSNR/SSIM quality
 measurement. For a quality-only request, apply the terminal scope rule in
-`SKILL.md` and stop.
+`GUIDE.md` and stop.
 
 ## Two answer paths
 

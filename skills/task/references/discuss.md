@@ -65,7 +65,7 @@ typed by the popup on the user's behalf.
    `asked by: user` and the words verbatim.
 3. `Action points: None.` → nothing to apply; the logging of step 2 is the whole job.
    Otherwise apply the action points in their order. They are decided: do not ask again about
-   them. A point that changes the plan follows `SKILL.md` → *Stages* (after the approval:
+   them. A point that changes the plan follows `references/task-session.md` → *Stages* (after the approval:
    update `PLAN.md` along the way). A point that meets *Autonomy* → *critical decision*
    and the file does not settle still goes through `ask-user`.
 4. Report in one line which discussion you applied, then go on with the task.

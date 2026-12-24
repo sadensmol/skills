@@ -13,7 +13,7 @@ Run Steps 1–2 of `SKILL.md`. No workspace resolves → show only the *Generic*
 and say that `new`, `plan`, `finish`, `cleanup` and `pull` need a known workspace.
 
 With a workspace, load `<workspace>-task` (do not reload it when its instructions are in
-context) and read its `## Subcommands` section: the delegated subcommands it supports,
+context) and read its `## Subcommands` section (the default flow: `references/defaults/subcommands.md`): the delegated subcommands it supports,
 their aliases (e.g. `cleanup` / `delete`), and any subcommand it adds.
 
 Then read the context, read-only:
@@ -53,6 +53,7 @@ rows below, unchanged. Add a workspace-only subcommand at the end.
 | `review` | Opens plannotator on the current diff (or on `PLAN.md` / docs) |
 | `changes` | Shows this task's diffs on one page, a screenful at a time |
 | `discuss [topic]` | Opens a clean chat popup to discuss aside while the agent works; it can read and ask the main session, and sends back action points |
+| `reviewc` | Opens the whole codebase in plannotator for line comments; the comments become rework, in a new task when outside one |
 | `reviewd` | Shows every logged decision, so you can keep, change or revert it |
 | `reviewq` | Shows every question of the task and its answer, so you can comment |
 | `status [--all]` | Where this task stands: phase, PRs, CI, what blocks `finish`; `--all` for every task |

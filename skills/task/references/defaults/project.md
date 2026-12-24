@@ -7,7 +7,7 @@ The default task flow, for a workspace with no `<workspace>-task` skill: what `#
 ## Projects
 
 The projects and their repos are in the workspace registry, one `.workspace/projects/<project>.json` per project
-(`sadensmol-project` → *Registry*). Read it with
+(`sadensmol-project` → `references/registry.md`). Read it with
 `python3 -I <sadensmol-project-skill-dir>/scripts/registry.py products`; never copy it into a
 skill. The scripts read it themselves.
 
@@ -45,7 +45,7 @@ of truth docs, its test and lint commands, and what must never run. Read it befo
 Never start, restart, poll or drive a project's live services from a task: no running
 stack, no deploy, no bot against a real chat, no model load. Verify with the repo's tests
 and offline checks. If something is provable only live, hand it to the user. So the default
-workspace starts **no infra**: `sadensmol-task` → *Running infra* does not apply.
+workspace starts **no infra**: `sadensmol-task` → `references/task-session.md` → *Running infra* does not apply.
 
 ## Definition of done (every task)
 
@@ -62,7 +62,7 @@ workspace starts **no infra**: `sadensmol-task` → *Running infra* does not app
 
 ## Session branches
 
-The rule is `sadensmol-task` → *Session branches*. Run commands and waits through
+The rule is `sadensmol-task` → `references/task-session.md` → *Session branches*. Run commands and waits through
 `references/checks.md`, with one completion path per independent batch. A failure that
 needs judgment gets a diagnostic branch, then a fixer when needed. Do not start a
 model agent for every test command or waiting PR.
