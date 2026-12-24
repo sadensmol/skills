@@ -1,8 +1,10 @@
 package tests
 
 import (
+	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/domain"
@@ -136,4 +138,48 @@ func (s *WhatsAppTestSuite) TestVoice_AnswerWithoutAConverter_IsRefusedBeforeAny
 
 	s.ErrorContains(err, "whatsapp.convert_audio is not set")
 	s.Empty(s.wa.Uploads())
+}
+
+// A store failure must be an error, never "stored already", "not found" or "no window": each of those drops a message.
+func (s *WhatsAppTestSuite) TestChannelMessageStore_FailedReadOrWrite_IsAnErrorNotAnAnswer() {
+	stopped, stop := context.WithCancel(s.Ctx)
+	stop()
+
+	fresh, saveErr := s.messages.Save(stopped, domain.ChannelMessage{ChannelID: waChannel, TS: "wamid.F1", UserID: waOwner, Text: "hello",
+		TakenAt: s.Clock.Now()})
+	_, findErr := s.messages.Find(stopped, waChannel, "wamid.F1")
+	_, lastErr := s.messages.LastTakenAt(stopped, waChannel)
+	_, missingErr := s.messages.Find(s.Ctx, waChannel, "wamid.never")
+
+	s.False(fresh)
+	for _, err := range []error{saveErr, findErr, lastErr} {
+		s.Require().Error(err)
+		s.NotErrorIs(err, domain.ErrNotFound)
+	}
+	s.ErrorIs(missingErr, domain.ErrNotFound)
+}
+
+// Without the service window the router cannot know whether free-form text is allowed, so it sends nothing.
+func (s *WhatsAppTestSuite) TestEvent_StoreFailsToReadTheWindow_SendsNothingToTheGroup() {
+	s.ownerSpoke(waGroup, time.Hour)
+	stopped, stop := context.WithCancel(s.Ctx)
+	stop()
+
+	s.router.Broadcast(stopped, "widgets", "▶️ ACM-7 Health endpoint: run started.")
+	_, readErr := s.router.Message(stopped, waChannel, "wamid.spoke.G1")
+
+	s.Empty(s.wa.Sends())
+	s.Error(readErr)
+}
+
+// A test without its Slack line has no thread for its bugs: it must not start, and the group learns why.
+func (s *WhatsAppTestSuite) TestTest_FromWhatsAppWhenSlackRefusesTheTestLine_StartsNoTestAndTellsTheGroup() {
+	s.widgets.Repos[1].Test = config.RepoTest{Start: "make up", Stop: "make down", URL: "http://127.0.0.1:1"}
+	s.build()
+	s.slack.RejectWith = "channel_not_found"
+
+	s.Require().Equal(http.StatusOK, s.deliver(waText("wamid.T4", "test")))
+
+	s.Empty(s.tests.Started())
+	s.True(containsText(s.wa.Texts(waGroup), "no test started"), "%q", s.wa.Texts(waGroup))
 }

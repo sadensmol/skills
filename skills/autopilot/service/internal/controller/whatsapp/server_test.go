@@ -2,9 +2,11 @@ package controllerwhatsapp_test
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -79,5 +81,36 @@ func TestServe_BusyAddress_IsAnErrorThatNamesIt(t *testing.T) {
 
 	if err == nil || !strings.Contains(err.Error(), ln.Addr().String()) {
 		t.Errorf("err = %v, want a listen error that names %s", err, ln.Addr())
+	}
+}
+
+type brokenBody struct{}
+
+func (brokenBody) Read([]byte) (int, error) { return 0, errors.New("connection reset") }
+
+// Meta takes any 2xx as delivered: a call the webhook cannot read must not get one.
+func TestHandler_UnreadableBodyOrAnotherMethod_GetsNo2xx(t *testing.T) {
+	w := newWebhook()
+	cases := map[string]struct {
+		req  *http.Request
+		want int
+	}{
+		"unreadable body": {req: httptest.NewRequest(http.MethodPost, controllerwhatsapp.Path, brokenBody{}), want: http.StatusBadRequest},
+		"PUT":             {req: httptest.NewRequest(http.MethodPut, controllerwhatsapp.Path, nil), want: http.StatusMethodNotAllowed},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+
+			w.handler.ServeHTTP(rec, tc.req)
+			w.handler.Wait()
+
+			if rec.Code != tc.want {
+				t.Errorf("status = %d, want %d", rec.Code, tc.want)
+			}
+		})
+	}
+	if saved := w.messages.Saved(); len(saved) != 0 {
+		t.Errorf("saved = %v, want nothing", saved)
 	}
 }

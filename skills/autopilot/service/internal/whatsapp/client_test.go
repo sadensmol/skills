@@ -180,3 +180,72 @@ func TestClient_MediaURL_MediaWithoutAURLIsAnError(t *testing.T) {
 		t.Errorf("MediaURL = %q, %v; want the error has no URL", got, err)
 	}
 }
+
+// Each refused read must be an error: a group made without its id or link would be put in no project file.
+func TestClient_RefusedCalls_AreErrorsThatNameTheCall(t *testing.T) {
+	_, c := newGraph(t, http.StatusForbidden, `{"error":{"code":10,"message":"permission denied"}}`)
+	ctx := context.Background()
+
+	_, groupsErr := c.Groups(ctx)
+	_, linkErr := c.InviteLink(ctx, "G1")
+	_, uploadErr := c.UploadAudio(ctx, "answer.ogg", []byte("OggS"))
+
+	for want, err := range map[string]error{
+		"cannot list the WhatsApp groups":                  groupsErr,
+		"cannot read the invite link of WhatsApp group G1": linkErr,
+		"cannot upload audio answer.ogg":                   uploadErr,
+	} {
+		var apiErr *whatsapp.APIError
+		if err == nil || !strings.Contains(err.Error(), want) || !errors.As(err, &apiErr) || apiErr.Status != http.StatusForbidden {
+			t.Errorf("err = %v, want %q with the HTTP 403 refusal", err, want)
+		}
+	}
+}
+
+func TestClient_AnswerThatIsNotJSON_IsAnError(t *testing.T) {
+	_, c := newGraph(t, http.StatusOK, `not json`)
+
+	groups, err := c.Groups(context.Background())
+
+	if err == nil || !strings.Contains(err.Error(), "cannot read the WhatsApp API answer") {
+		t.Errorf("Groups = %v, %v; want cannot read the WhatsApp API answer", groups, err)
+	}
+}
+
+func TestClient_SendAnsweredWithoutAMessageID_ReturnsNoID(t *testing.T) {
+	_, c := newGraph(t, http.StatusOK, `{"messages":[]}`)
+
+	id, err := c.SendText(context.Background(), "G1", "hello")
+
+	if err != nil || id != "" {
+		t.Errorf("SendText = %q, %v; want no id and no error", id, err)
+	}
+}
+
+func TestClient_Download_UnparsableOrUnreachableMediaURL_IsAnError(t *testing.T) {
+	_, c := newGraph(t, http.StatusOK, `{}`)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dialer := &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		}}}
+	unreachable := whatsapp.NewClient(whatsapp.ClientData{GraphURL: "http://" + addr, PhoneNumberID: "PHONE1", HTTP: dialer})
+
+	_, parseErr := c.Download(context.Background(), "https://lookaside.fbsbx.com/%zz")
+	_, reachErr := unreachable.Download(context.Background(), "https://lookaside.fbsbx.com/whatsapp_business/attachments/?mid=1")
+
+	if parseErr == nil || !strings.Contains(parseErr.Error(), "is not a Meta media host") {
+		t.Errorf("unparsable URL: err = %v, want is not a Meta media host", parseErr)
+	}
+	if reachErr == nil || !strings.Contains(reachErr.Error(), "cannot download media from lookaside.fbsbx.com") {
+		t.Errorf("unreachable host: err = %v, want cannot download media", reachErr)
+	}
+}
