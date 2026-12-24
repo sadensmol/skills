@@ -54,6 +54,8 @@ type IRunGuard interface {
 }
 
 type StatusData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	Registry config.Registry
 	Projects IControlProjects
 	// LoopCap is the count of gate or review loops a run may pass; the next loop blocks the run.
@@ -124,6 +126,7 @@ func (s *Status) Move(ctx context.Context, key domain.IssueKey, phase string) er
 		if err := s.postLine(ctx, run, line); err != nil {
 			return err
 		}
+		broadcast(ctx, s.d.Channels, run.Product, line)
 	}
 	if err := s.d.Runs.SetPhase(ctx, key, domain.Phase(phase), s.d.Now()); err != nil {
 		return fmt.Errorf("cannot set phase of run %s: %w", key, err)
@@ -194,7 +197,11 @@ func (s *Status) block(ctx context.Context, d blockData) error {
 	}
 	line := fmt.Sprintf("⛔ %s is stuck: the %s loop ran %d times, the cap is %d. Resume it from the control room when it is fixed.",
 		d.run.IssueKey, d.loop, d.count, s.d.LoopCap)
-	return s.postLine(ctx, d.run, line)
+	if err := s.postLine(ctx, d.run, line); err != nil {
+		return err
+	}
+	broadcast(ctx, s.d.Channels, d.run.Product, line)
+	return nil
 }
 
 func (s *Status) isVerifiedCatchUpMerge(ctx context.Context, run domain.Run) bool {

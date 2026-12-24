@@ -82,6 +82,8 @@ const (
 	VerbFault = "fault"
 	// VerbTell hands the control room's line to a run session.
 	VerbTell = "tell"
+	// VerbWhatsAppGroup creates the WhatsApp group of a project and prints its id and invite link.
+	VerbWhatsAppGroup = "whatsapp-group"
 )
 
 // Verbs lists every verb the service knows; a verb without a handler answers "not implemented yet".
@@ -99,6 +101,7 @@ var Verbs = []string{
 	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFinish, VerbFix,
 	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbRequestIssues, VerbRequestReopen, VerbIssue, VerbStart, VerbPriority, VerbRelate, VerbIssueNew, VerbProjectPriority, VerbRestart,
 	VerbInbox, VerbFault, VerbTell, VerbChannelHistory, VerbPRTest, VerbTestStop, VerbPRReview, VerbPRReviewStatus, VerbPostDeploy, VerbPostDeployDone,
+	VerbWhatsAppGroup,
 }
 
 // response codes; the CLI uses them as exit codes.

@@ -59,6 +59,8 @@ type Registry struct {
 // Project is one project autopilot serves: its Slack channel, its Linear team and its repos.
 type Project struct {
 	SlackChannel string
+	// WhatsAppGroup is the id of the project's WhatsApp group, from whatsapp.group_id; empty when it has none.
+	WhatsAppGroup string
 	LinearTeam   string
 	// LinearProject is the Linear project of LinearTeam that new issues go to; it is required only when
 	// several projects share LinearTeam. Empty: new issues get no Linear project.
@@ -210,6 +212,7 @@ func LoadRegistry(workspaceFolder string) (Registry, error) {
 		return Registry{}, fmt.Errorf("no project file in %s", dir)
 	}
 	fileOf := make(map[string]string, len(files))
+	groupFile := map[string]string{}
 	for _, file := range files {
 		obj, err := readObject(file)
 		if err != nil {
@@ -223,6 +226,12 @@ func LoadRegistry(workspaceFolder string) (Registry, error) {
 			return Registry{}, fmt.Errorf("slack_channel %s is in both %s and %s", p.SlackChannel, other, file)
 		}
 		fileOf[p.SlackChannel] = file
+		if p.WhatsAppGroup != "" {
+			if other, ok := groupFile[p.WhatsAppGroup]; ok {
+				return Registry{}, fmt.Errorf("whatsapp.group_id %s is in both %s and %s", p.WhatsAppGroup, other, file)
+			}
+			groupFile[p.WhatsAppGroup] = file
+		}
 		p.File = file
 		r.Projects = append(r.Projects, p)
 	}
@@ -352,6 +361,15 @@ func projectOf(o jsonObject, workspace Registry) (Project, error) {
 	}
 	if p.LinearProject, err = o.str("linear_project"); err != nil {
 		return Project{}, err
+	}
+	wa, err := o.object("whatsapp")
+	if err != nil {
+		return Project{}, err
+	}
+	if wa.keys != nil {
+		if p.WhatsAppGroup, err = wa.required("group_id"); err != nil {
+			return Project{}, err
+		}
 	}
 	level, err := o.str(ProjectPriorityKey)
 	if err != nil {

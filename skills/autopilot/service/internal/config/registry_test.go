@@ -642,3 +642,83 @@ func TestLoadRegistry_MissingDeployNamesTheRepoTheKeyAndTheFile(t *testing.T) {
 		t.Fatalf("error = %v", err)
 	}
 }
+
+func TestLoadRegistry_WhatsAppGroup_ReadsTheGroupID(t *testing.T) {
+	blog := validProject("blog")
+	blog["whatsapp"] = map[string]any{"group_id": "Y2FwaV9ncm91cDoxNzA1NTU1MDEzOToxMjAz"}
+	folder := writeRegistry(t, validRegistrySettings(), map[string]map[string]any{"blog": blog, "shop": validProject("shop")})
+
+	reg, err := config.LoadRegistry(folder)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := reg.Project("blog"); got.WhatsAppGroup != "Y2FwaV9ncm91cDoxNzA1NTU1MDEzOToxMjAz" {
+		t.Fatalf("blog whatsapp group = %q", got.WhatsAppGroup)
+	}
+	if got, _ := reg.Project("shop"); got.WhatsAppGroup != "" {
+		t.Fatalf("shop has no whatsapp key, group = %q", got.WhatsAppGroup)
+	}
+}
+
+// whatsAppRefusals are project files with a bad whatsapp key; the second file, when set, is shop.json.
+func whatsAppRefusals() map[string]struct {
+	blog, shop map[string]any
+	files      []string
+} {
+	withGroup := func(channel string, whatsapp any) map[string]any {
+		p := validProject(channel)
+		p["whatsapp"] = whatsapp
+		return p
+	}
+	return map[string]struct {
+		blog, shop map[string]any
+		files      []string
+	}{
+		"empty group id":   {blog: withGroup("blog", map[string]any{"group_id": ""}), files: []string{"blog.json"}},
+		"no group id":      {blog: withGroup("blog", map[string]any{}), files: []string{"blog.json"}},
+		"text whatsapp":    {blog: withGroup("blog", "Y2FwaV9ncm91cDox"), files: []string{"blog.json"}},
+		"same group twice": {blog: withGroup("blog", map[string]any{"group_id": "G1"}), shop: withGroup("shop", map[string]any{"group_id": "G1"}), files: []string{"blog.json", "shop.json"}},
+	}
+}
+
+func TestLoadRegistry_WhatsAppGroup_RefusesABadGroupAndNamesTheFiles(t *testing.T) {
+	for name, tc := range whatsAppRefusals() {
+		t.Run(name, func(t *testing.T) {
+			projects := map[string]map[string]any{"blog": tc.blog}
+			if tc.shop != nil {
+				projects["shop"] = tc.shop
+			}
+			folder := writeRegistry(t, validRegistrySettings(), projects)
+
+			_, err := config.LoadRegistry(folder)
+
+			if err == nil || !strings.Contains(err.Error(), "whatsapp") {
+				t.Fatalf("error = %v, want it to name the whatsapp key", err)
+			}
+			for _, f := range tc.files {
+				if !strings.Contains(err.Error(), f) {
+					t.Fatalf("error = %v, want it to name %s", err, f)
+				}
+			}
+		})
+	}
+}
+
+func TestRegistryPy_WhatsAppGroup_RefusesWhatTheServiceRefuses(t *testing.T) {
+	for name, tc := range whatsAppRefusals() {
+		t.Run(name, func(t *testing.T) {
+			projects := map[string]map[string]any{"blog": tc.blog}
+			if tc.shop != nil {
+				projects["shop"] = tc.shop
+			}
+			folder := writeRegistry(t, validRegistrySettings(), projects)
+
+			ok, out := runRegistryPy(t, folder, "check")
+
+			if ok || !strings.Contains(out, "whatsapp") {
+				t.Fatalf("registry.py check ok=%v (%s), want a refusal that names the whatsapp key", ok, out)
+			}
+		})
+	}
+}

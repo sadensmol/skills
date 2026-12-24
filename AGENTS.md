@@ -27,6 +27,11 @@
 - Run work on the Google provider through the Antigravity CLI (`agy`) by default; keep OpenCode's Google provider in place, but never as the default.
 - Follow `sadensmol-tests` in the Autopilot gate and agents: allow lower test counts with named deletions while blocking new skips, cap diff-coverage at 80% (50% for manual-QA), report mutation as a non-blocking diagnostic on configured critical modules, and track QA ownership per test inside feature test files.
 - Re-escalate blocked Autopilot runs with no open ask or Linear blocker while resumes remain below the cap, and auto-start unblocked Backlog and Todo Linear issues of served projects in scheduling order.
+- Use only the official WhatsApp Business Cloud API for WhatsApp channels; never automate a normal WhatsApp account.
+- Keep Slack the main Autopilot channel; store each project's other channels in its local workspace registry.
+- Send general run events to every channel of the project; send each answer only to the channel where the owner asked.
+- Reuse the shared voice transcription and speech service for chat voice input and output.
+- Keep channel behavior shared across Claude Code, OpenCode, and Antigravity.
 - Treat a test thread's Fix command as approval for every report in that thread; close all report controls, update its existing task, and invalidate affected planning and downstream work before continuation.
 - The Mac owns Autopilot remote row restoration; every `autopilot remote` start must restore and verify live run rows and companions before reporting success.
 - Keep every Autopilot run safe to close at any moment: each mission records a checkpoint per finished sub-step and a restart resumes from it, and red proofs and gates survive their session and answer the next request at the same SHA.

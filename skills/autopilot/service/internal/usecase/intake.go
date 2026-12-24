@@ -186,6 +186,8 @@ type IThreadReplies interface {
 }
 
 type IntakeData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	// Control queues the lines for the control room by project priority; nil types them at once.
 	Control IControlRoom
 	// BotUserID is the Slack user id of the app; a mention of it does not stop a request.
@@ -355,6 +357,9 @@ func (i *Intake) newRequest(ctx context.Context, m controllerslack.Message, prod
 		return err
 	}
 	if repo, ok := testCommand(m.Text, product); ok {
+		if !fromSlack(m) {
+			return i.testFromChannel(ctx, m, product, repo)
+		}
 		return i.startTest(ctx, m, product, repo)
 	}
 	key := m.ChannelID + "|" + m.TS
@@ -388,6 +393,9 @@ func (i *Intake) newRequest(ctx context.Context, m controllerslack.Message, prod
 		issue, handled, err := i.linkedIssue(ctx, m, key)
 		if handled || err != nil {
 			return err
+		}
+		if !fromSlack(m) {
+			return i.startFromChannel(ctx, m, product, issue)
 		}
 		req.Issue = domain.IntakeIssue{ID: issue.ID, Key: issue.Key, Title: issue.Title, URL: issue.URL}
 		if err := i.d.Requests.SetIssue(ctx, m.ChannelID, m.TS, req.Issue, i.d.Now()); err != nil {
@@ -492,6 +500,12 @@ func (i *Intake) startInChannel(ctx context.Context, issue linear.Issue, line st
 	if err != nil {
 		return err
 	}
+	return i.startInProduct(ctx, issue, line, asked, channelID, product)
+}
+
+// startInProduct runs the issue in a project whose Slack channel is known, as startInChannel does.
+func (i *Intake) startInProduct(ctx context.Context, issue linear.Issue, line string, asked controllerslack.Message, channelID string, product config.Project) error {
+	key := domain.IssueKey(issue.Key)
 	report := InspectProduct(ctx, i.d.Linear, i.d.RepoPath, product)
 	if err := report.Err(); err != nil {
 		return fmt.Errorf("cannot start %s: %w", key, err)
@@ -531,7 +545,7 @@ func (i *Intake) startInChannel(ctx context.Context, issue linear.Issue, line st
 func (i *Intake) issueProduct(key domain.IssueKey, linearProject string) (string, config.Project, error) {
 	team, _, _ := strings.Cut(string(key), "-")
 	for channelID, product := range i.d.ChannelProducts {
-		if !strings.EqualFold(product.LinearTeam, team) {
+		if !strings.EqualFold(product.LinearTeam, team) || domain.ChannelID(channelID).Kind() != domain.ChannelSlack {
 			continue
 		}
 		if product.LinearProject == "" || strings.EqualFold(product.LinearProject, linearProject) {
@@ -638,7 +652,7 @@ func (i *Intake) handOverRequest(ctx context.Context, request, reply controllers
 	if len(files) > 0 {
 		attached = fmt.Sprintf("; attached files: %s", strings.Join(files, ", "))
 	}
-	line := fmt.Sprintf(requestLine, id, product.SlackChannel, earlier+spokenNote(handed)+languageNote(handed), flatText(handed.Text), attached)
+	line := fmt.Sprintf(requestLine, id, channelLabel(product, handed.ChannelID), earlier+spokenNote(handed)+languageNote(handed), flatText(handed.Text), attached)
 	if err := i.toControl(ctx, product, line); err != nil {
 		i.closeRequest(ctx, id)
 		i.tell(ctx, request, fmt.Sprintf("Could not pass this message to the control room, so nothing was done: %s. Send it again when auto main runs.", err))
@@ -896,7 +910,7 @@ func (i *Intake) DecideIssue(ctx context.Context, id int64, d IssueDecision) (do
 		i.tell(ctx, m, issueFailedText)
 		return domain.IntakeIssue{}, fmt.Errorf("cannot read the permalink of request %d: %w", id, err)
 	}
-	description := descriptionOf(m.Text, permalink) + i.attachments(ctx, m)
+	description := descriptionOf(m.ChannelID, m.Text, permalink) + i.attachments(ctx, m)
 	if open.reply.TS != "" {
 		description = fmt.Sprintf("%s\n\nThe owner's reply in the thread:\n\n%s%s", description, quoteOf(open.reply.Text), i.attachments(ctx, open.reply))
 	}
@@ -929,6 +943,9 @@ func (i *Intake) DecideIssue(ctx context.Context, id int64, d IssueDecision) (do
 	}
 	if len(blockers) > 0 {
 		return intakeIssue, i.wait(ctx, m, issueWait{issue: intakeIssue, blockers: blockers, quiet: d.More || d.Say != ""})
+	}
+	if !fromSlack(m) {
+		return intakeIssue, i.startFromChannel(ctx, open.record, product, issue)
 	}
 	thread, err := i.threadIsFree(ctx, m)
 	if err != nil {
@@ -1056,7 +1073,11 @@ func (i *Intake) wait(ctx context.Context, m controllerslack.Message, w issueWai
 	if w.quiet {
 		return nil
 	}
-	i.tell(ctx, m, fmt.Sprintf("⏸ %s %s: waits for %s. It starts when they are done.", issue.Key, issue.Title, strings.Join(names, ", ")))
+	line := fmt.Sprintf("⏸ %s %s: waits for %s. It starts when they are done.", issue.Key, issue.Title, strings.Join(names, ", "))
+	i.tell(ctx, m, line)
+	if product, ok := i.d.ChannelProducts[m.ChannelID]; ok && fromSlack(m) {
+		broadcast(ctx, i.d.Channels, product.SlackChannel, line)
+	}
 	return nil
 }
 
@@ -1823,7 +1844,7 @@ func (i *Intake) addBug(ctx context.Context, m controllerslack.Message, product 
 		i.tell(ctx, thread, "could not add the bug")
 		return card, "", fmt.Errorf("cannot link bug %s: %w", m.TS, err)
 	}
-	bug := descriptionOf(m.Text, permalink) + i.attachments(ctx, m)
+	bug := descriptionOf(m.ChannelID, m.Text, permalink) + i.attachments(ctx, m)
 	issue := req.Issue
 	card.Number = 1
 	if issue.Key == "" {
@@ -2006,6 +2027,7 @@ func (i *Intake) openRun(ctx context.Context, m controllerslack.Message, product
 		return i.failAfterIssue(ctx, m, issue, "could not post the card", err)
 	}
 	run.CardTS = cardTS
+	broadcast(ctx, i.d.Channels, product.SlackChannel, fmt.Sprintf("▶️ %s %s: started. %s", issue.Key, issue.Title, issue.URL))
 	if err := i.d.Slack.React(ctx, m.ChannelID, m.TS, slackpost.ReactionWorking); err != nil {
 		log.Ctx(ctx).Warn().Err(err).Msgf("cannot add the working reaction to request %s of run %s", m.TS, run.IssueKey)
 	}
@@ -2152,8 +2174,16 @@ func (i *Intake) copyFile(ctx context.Context, f controllerslack.File) (string, 
 	return link, nil
 }
 
-func descriptionOf(text, permalink string) string {
-	return fmt.Sprintf("Slack: %s\n\n%s", permalink, quoteOf(text))
+// descriptionOf is the issue text of a message: where it came from, then its words. A WhatsApp message has no link,
+// so its permalink names it.
+func descriptionOf(channelID, text, permalink string) string {
+	source := fmt.Sprintf("Slack: %s", permalink)
+	switch domain.ChannelID(channelID).Kind() {
+	case domain.ChannelWhatsApp:
+		source = permalink
+	case domain.ChannelSlack:
+	}
+	return fmt.Sprintf("%s\n\n%s", source, quoteOf(text))
 }
 
 // quoteOf is the message as a markdown quote, with angle brackets escaped.
@@ -2164,4 +2194,111 @@ func quoteOf(text string) string {
 		lines[n] = strings.TrimRight("> "+line, " ")
 	}
 	return strings.Join(lines, "\n")
+}
+
+// fromSlack reports whether a message came from a Slack channel: runs, cards and test threads live only there.
+func fromSlack(m controllerslack.Message) bool {
+	return domain.ChannelID(m.ChannelID).Kind() == domain.ChannelSlack
+}
+
+// channelLabel names the channel of a message for the control room: the project's Slack channel, and the transport
+// when the message came from another channel.
+func channelLabel(product config.Project, channelID string) string {
+	switch domain.ChannelID(channelID).Kind() {
+	case domain.ChannelWhatsApp:
+		return fmt.Sprintf("%s (WhatsApp)", product.SlackChannel)
+	case domain.ChannelSlack:
+	}
+	return product.SlackChannel
+}
+
+// slackChannelOf is the Slack channel id of a served project.
+func (i *Intake) slackChannelOf(product config.Project) (string, error) {
+	for channelID, p := range i.d.ChannelProducts {
+		if p.SlackChannel == product.SlackChannel && domain.ChannelID(channelID).Kind() == domain.ChannelSlack {
+			return channelID, nil
+		}
+	}
+	return "", fmt.Errorf("project %s has no served Slack channel", product.SlackChannel)
+}
+
+// startFromChannel runs an issue that a start message of another channel names: in a new line of the project's Slack
+// channel, as the control room's start verb does.
+func (i *Intake) startFromChannel(ctx context.Context, m controllerslack.Message, product config.Project, issue linear.Issue) error {
+	key := domain.IssueKey(issue.Key)
+	_, err := i.d.Runs.FindByKey(ctx, key)
+	switch {
+	case err == nil:
+		err = fmt.Errorf("%s has a run already", key)
+	case errors.Is(err, domain.ErrNotFound):
+		var channelID string
+		if channelID, err = i.slackChannelOf(product); err == nil {
+			line := fmt.Sprintf("▶️ %s %s: started from %s.", issue.Key, issue.Title, transportName(m.ChannelID))
+			err = i.startInProduct(ctx, issue, line, m, channelID, product)
+		}
+	}
+	if err != nil {
+		i.tell(ctx, m, fmt.Sprintf("no run was started: %s", err))
+		if stateErr := i.setState(ctx, m, domain.IntakeRefused); stateErr != nil {
+			log.Ctx(ctx).Error().Err(stateErr).Msgf("cannot mark request %s in %s as refused", m.TS, m.ChannelID)
+		}
+		return fmt.Errorf("cannot start %s from %s: %w", issue.Key, m.ChannelID, err)
+	}
+	return i.setState(ctx, m, domain.IntakeDone)
+}
+
+// testFromChannel takes a test command of another channel: the test runs in a new line of the project's Slack channel,
+// whose thread collects the bugs, and the asking channel learns where it runs.
+func (i *Intake) testFromChannel(ctx context.Context, m controllerslack.Message, product config.Project, name string) error {
+	req, err := i.d.Requests.Claim(ctx, m.ChannelID, m.TS, i.d.Now())
+	if err != nil {
+		return err
+	}
+	if req.State != domain.IntakeClaimed {
+		return nil
+	}
+	repo, reason := testRepo(product, name)
+	if reason != "" {
+		if err := i.setState(ctx, m, domain.IntakeRefused); err != nil {
+			return err
+		}
+		i.tell(ctx, m, fmt.Sprintf("no test started: %s", reason))
+		return nil
+	}
+	channelID, err := i.slackChannelOf(product)
+	if err != nil {
+		i.tell(ctx, m, fmt.Sprintf("no test started: %s", err))
+		return err
+	}
+	ts, err := i.d.Slack.Post(ctx, channelID, fmt.Sprintf("🧪 Test of %s asked from %s.", repo.Name, transportName(m.ChannelID)))
+	if err != nil {
+		i.tell(ctx, m, fmt.Sprintf("no test started: %s", err))
+		return fmt.Errorf("cannot post the test line of request %s: %w", m.TS, err)
+	}
+	if err := i.setState(ctx, m, domain.IntakeDone); err != nil {
+		return err
+	}
+	link, err := i.d.Slack.Permalink(ctx, channelID, ts)
+	if err != nil {
+		log.Ctx(ctx).Warn().Err(err).Msgf("cannot read the link of the test line %s", ts)
+	}
+	i.tell(ctx, m, strings.TrimSpace(fmt.Sprintf("🧪 The test of %s starts in #%s: %s", repo.Name, product.SlackChannel, link)))
+	return i.startTest(ctx, controllerslack.Message{ChannelID: channelID, TS: ts}, product, repo.Name)
+}
+
+// transportName names the transport of a channel in a line.
+func transportName(channelID string) string {
+	switch domain.ChannelID(channelID).Kind() {
+	case domain.ChannelWhatsApp:
+		return "WhatsApp"
+	case domain.ChannelSlack:
+	}
+	return "Slack"
+}
+
+// broadcast copies a general run event to the project's other channels, when the intake has them.
+func broadcast(ctx context.Context, channels IBroadcast, product, text string) {
+	if channels != nil {
+		channels.Broadcast(ctx, product, text)
+	}
 }

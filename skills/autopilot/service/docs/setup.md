@@ -98,6 +98,12 @@ each answer, text and voice, comes in the language of the message.
 
 A spoken `fix` in a test thread and `retry` in a run thread work like the typed words.
 
+## 4b. WhatsApp group (optional)
+
+A project can have a WhatsApp group next to its Slack channel, through the official WhatsApp Business Cloud API only.
+`docs/whatsapp.md` says how to set up the Meta app, the webhook, the `whatsapp` block of `config.yaml`, the three
+`WHATSAPP_*` secrets and the group of each project. Without the `whatsapp` block the service is Slack only.
+
 ## 5. Linear
 
 1. Open Linear → Settings → Account → Security & access. Create a personal API key. It is `LINEAR_API_KEY`.
@@ -131,6 +137,7 @@ Copy `deploy/examples/settings.json` to `<workspace folder>/.workspace/settings.
 
   `manual` stands alone. Without it, `deploy` needs `job`, `check` or both. A missing or wrong `deploy` stops `check-config`; the error names the repo, the key and the file.
 - Two project files with the same `slack_channel` are an error. The error names both files.
+- `whatsapp.group_id` (optional) is the WhatsApp group of the project (`docs/whatsapp.md`). One group id in two project files is an error that names both files.
 - A project file can hold other keys, for example tokens of that project. The service never reads them and never prints them.
 - There must be at least one project file.
 

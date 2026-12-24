@@ -82,6 +82,8 @@ type IReviewPrompt interface {
 }
 
 type AskData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	OwnerID  string
 	Registry config.Registry
 	Linear   IAskLinear
@@ -188,7 +190,9 @@ func (a *Ask) present(ctx context.Context, run domain.Run, ask *domain.Ask) erro
 	}
 	if err := a.d.Slack.Mention(ctx, run.ChannelID, run.ThreadTS, a.d.OwnerID, questionText(run.IssueKey, *ask)); err != nil {
 		log.Error().Ctx(ctx).Err(err).Msgf("cannot post the question of run %s", run.IssueKey)
+		return nil
 	}
+	broadcast(ctx, a.d.Channels, run.Product, fmt.Sprintf("%s\nAnswer it in the Slack thread of %s.", questionText(run.IssueKey, *ask), run.IssueKey))
 	return nil
 }
 
