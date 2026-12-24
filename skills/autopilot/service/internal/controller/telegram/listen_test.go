@@ -61,7 +61,7 @@ func TestHandler_AllowedSenderInAMappedChat_GoesToTheIntakeWithItsQuote(t *testi
 	intake := &takenMessages{}
 	h := newHandler(intake)
 	u := textUpdate(9001, 42, gizmosChat, allowedUser, "add a dark mode")
-	u.Message.ReplyToMessage = &telegram.Message{MessageID: 41, Text: "Which screen?"}
+	u.Message.ReplyToMessage = &telegram.Message{MessageID: 41, From: &telegram.User{ID: allowedUser}, Text: "Which screen?"}
 
 	h.Update(context.Background(), u)
 	h.Wait()

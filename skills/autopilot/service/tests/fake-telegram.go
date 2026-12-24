@@ -213,6 +213,10 @@ func telegramInt(v any) (int64, bool) {
 	switch n := v.(type) {
 	case float64:
 		return int64(n), true
+	case int64:
+		return n, true
+	case int:
+		return int64(n), true
 	case string:
 		i, err := strconv.ParseInt(n, 10, 64)
 		return i, err == nil
