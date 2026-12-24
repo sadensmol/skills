@@ -557,6 +557,10 @@ func (s *PRTestTestSuite) TestTest_LowMemoryRefusesTheStart() {
 	s.Equal(usecase.TestFailed, state.Phase)
 	s.Contains(state.Detail, "1024 MiB of memory is free")
 	s.NoFileExists(filepath.Join(s.checkout(), "started"))
+	// the failed phase shows before the stop commands end in the workspace; the thread line comes after them
+	s.Require().Eventually(func() bool {
+		return strings.Contains(s.lastPost(), "The test of "+prRepo+" could not start yet")
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func (s *PRTestTestSuite) TestTest_ClickOfARepoWithoutATestIsIgnored() {

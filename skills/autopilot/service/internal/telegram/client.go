@@ -31,13 +31,20 @@ type Update struct {
 	Message  *Message `json:"message"`
 }
 
-// Message is a Telegram message; From is nil for a message sent on behalf of a channel.
+// Message is a Telegram message; From is nil for a message sent on behalf of a channel. ForwardOrigin is set when
+// the message is forwarded: its text is then another person's words, though From is the one who forwarded it.
 type Message struct {
-	MessageID      int64    `json:"message_id"`
-	From           *User    `json:"from"`
-	Chat           Chat     `json:"chat"`
-	Text           string   `json:"text"`
-	ReplyToMessage *Message `json:"reply_to_message"`
+	MessageID      int64          `json:"message_id"`
+	From           *User          `json:"from"`
+	Chat           Chat           `json:"chat"`
+	Text           string         `json:"text"`
+	ReplyToMessage *Message       `json:"reply_to_message"`
+	ForwardOrigin  *MessageOrigin `json:"forward_origin"`
+}
+
+// MessageOrigin is where a forwarded message came from: user, hidden_user, chat or channel.
+type MessageOrigin struct {
+	Type string `json:"type"`
 }
 
 type User struct {
@@ -79,6 +86,15 @@ func NewClient(endpoint, token string, httpClient *http.Client) *Client {
 		httpClient = http.DefaultClient
 	}
 	return &Client{endpoint: strings.TrimRight(endpoint, "/"), token: token, http: httpClient}
+}
+
+// Me reads the bot's own user: the service knows its own messages by its id.
+func (c *Client) Me(ctx context.Context) (User, error) {
+	var me User
+	if err := c.call(ctx, "getMe", map[string]any{}, &me); err != nil {
+		return User{}, err
+	}
+	return me, nil
 }
 
 // Updates long-polls getUpdates for the messages from offset on, waiting up to wait for one.

@@ -869,25 +869,31 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		}
 	}()
 	if telegramClient != nil {
-		telegramHandler := controllertelegram.NewHandler(ctx, controllertelegram.HandlerData{
-			AllowedUserIDs: settings.Telegram.AllowedUserIDs,
-			Chats:          slices.Collect(maps.Keys(telegramChats)),
-			Intake:         intake,
-		})
 		// Slack stays the main channel: a Telegram fault only logs and retries, and never ends the serve
 		telegramCtx, stopTelegram := context.WithCancel(ctx)
-		telegramDone := make(chan error, 1)
+		telegramDone := make(chan struct{})
 		go func() {
-			telegramDone <- controllertelegram.Listen(telegramCtx, telegramClient, telegramHandler, controllertelegram.DefaultBackoff)
-		}()
-		defer func() {
-			stopTelegram()
-			if err := <-telegramDone; err != nil {
+			defer close(telegramDone)
+			bot, ok := telegramBot(telegramCtx, telegramClient, controllertelegram.DefaultBackoff)
+			if !ok {
+				return
+			}
+			telegramHandler := controllertelegram.NewHandler(ctx, controllertelegram.HandlerData{
+				BotUserID:      bot.ID,
+				AllowedUserIDs: settings.Telegram.AllowedUserIDs,
+				Chats:          slices.Collect(maps.Keys(telegramChats)),
+				Intake:         intake,
+			})
+			log.Info().Msgf("serving %d telegram chat(s)", len(telegramChats))
+			if err := controllertelegram.Listen(telegramCtx, telegramClient, telegramHandler, controllertelegram.DefaultBackoff); err != nil {
 				log.Error().Err(err).Msg("the telegram listener stopped with an error")
 			}
 			telegramHandler.Wait()
 		}()
-		log.Info().Msgf("serving %d telegram chat(s)", len(telegramChats))
+		defer func() {
+			stopTelegram()
+			<-telegramDone
+		}()
 	}
 	socket := socketmode.New(api)
 	log.Info().Msgf("serving %d channel(s)", len(channelIDs))
@@ -897,6 +903,28 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		return errRestartRequested
 	}
 	return err
+}
+
+// telegramBot reads the bot's own user, trying again with a growing pause until it succeeds or ctx ends: the
+// listener needs the bot's id to keep the quotes of the bot's own messages and no other bot's.
+func telegramBot(ctx context.Context, client *telegram.Client, backoff controllertelegram.Backoff) (telegram.User, bool) {
+	pause := backoff.First
+	for {
+		bot, err := client.Me(ctx)
+		if err == nil {
+			return bot, true
+		}
+		if ctx.Err() != nil {
+			return telegram.User{}, false
+		}
+		log.Warn().Err(err).Msgf("cannot read the telegram bot: next try in %s", pause)
+		select {
+		case <-ctx.Done():
+			return telegram.User{}, false
+		case <-time.After(pause):
+		}
+		pause = min(2*pause, backoff.Max)
+	}
 }
 
 // testCleanup removes the untagged images and the build cache that no image uses, so old test builds never fill the

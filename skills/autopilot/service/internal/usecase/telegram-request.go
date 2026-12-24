@@ -3,6 +3,7 @@ package usecase
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -22,6 +23,25 @@ const (
 	telegramRecoverText = "The service restarted before it decided this message. Send it again, please."
 )
 
+// maxQuoteRunes caps the replied-to text in a request line: it is context, and a long one would crowd the line.
+const maxQuoteRunes = 500
+
+// dataMarker is the "(data)" of the markers that open a data segment of a request line, such as "Message (data):".
+var dataMarker = regexp.MustCompile(`(?i)\(\s*data\s*\)`)
+
+// quoteNote is the context of a reply: the replied-to text on one line, capped, with every data marker in it
+// defused, so it cannot pose as a segment of the line, and who wrote it. It is empty when the message has no quote.
+func quoteNote(m controllerslack.Message) string {
+	quote := flatText(m.Quote)
+	if quote == "" {
+		return ""
+	}
+	if runes := []rune(quote); len(runes) > maxQuoteRunes {
+		quote = string(runes[:maxQuoteRunes]) + "…"
+	}
+	return fmt.Sprintf("In reply to (data): %s. That message is by %s. ", dataMarker.ReplaceAllString(quote, "[data]"), m.QuoteAuthor)
+}
+
 // slackEscaper writes text as Slack writes a message, so plainText gives the Telegram text back as it was written.
 var slackEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
@@ -40,6 +60,12 @@ func (i *Intake) TelegramRequest(ctx context.Context, t controllertelegram.Messa
 		Text:      slackEscaper.Replace(t.Text),
 		TS:        strconv.FormatInt(t.ID, 10),
 		Quote:     slackEscaper.Replace(t.Quote),
+	}
+	if t.Quote != "" {
+		m.QuoteAuthor = "an allowed sender"
+		if t.QuoteFromBot {
+			m.QuoteAuthor = "this service (one of your own answers)"
+		}
 	}
 	key := channelID + "|" + m.TS
 	if !i.begin(key) {

@@ -31,6 +31,8 @@ type Message struct {
 	Voice bool
 	// Quote is the text of the message that a Telegram message replies to; Slack messages have none.
 	Quote string
+	// QuoteAuthor names who wrote Quote, in words for the control room.
+	QuoteAuthor string
 }
 
 // File is a file attached to a message; URL needs the bot token and the files:read scope.

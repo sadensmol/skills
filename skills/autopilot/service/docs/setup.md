@@ -107,7 +107,9 @@ passes a Telegram message to the control room like a Slack message and sends the
 reply, but runs, cards, buttons and tests stay in the project's Slack channel. Work asked in Telegram starts its run
 in a new line of that channel, and a test request from Telegram is refused. The service takes a message only from an
 allowed sender in a chat that a project file maps; it drops every other message with no reply. It reads only text:
-photos, files and voice messages are dropped.
+photos, files and voice messages are dropped, and so is a forwarded message, whose words are not the sender's own. A
+reply carries the text it replies to as context only when an allowed sender or the bot wrote that text; the service
+reads the bot's own id from Telegram (`getMe`) at start, and tries again until Telegram answers.
 
 1. In Telegram, open `@BotFather` and send `/newbot`. Pick a name. BotFather prints the token: it is
    `TELEGRAM_BOT_TOKEN`. Move it into `secrets.env` unseen (section 6), never into a chat or a log.

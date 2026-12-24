@@ -636,10 +636,7 @@ func (i *Intake) handOverRequest(ctx context.Context, request, reply controllers
 		earlier = fmt.Sprintf("%sEarlier in the thread (data): %s; the owner's reply follows. ", earlier, flatText(request.Text))
 	}
 	if _, ok := domain.TelegramChatOf(request.ChannelID); ok {
-		earlier = earlier + telegramNote
-		if quote := flatText(handed.Quote); quote != "" {
-			earlier = fmt.Sprintf("%sIn reply to (data): %s. ", earlier, quote)
-		}
+		earlier = earlier + telegramNote + quoteNote(handed)
 	}
 	attached := ""
 	if len(files) > 0 {
