@@ -210,6 +210,12 @@ func TestLoadSettings_Telegram_RefusesAHalfOrInvalidSetupAndNamesTheKeyAndFile(t
 		"token_empty_allow_list":   {cfg: validConfig + "telegram:\n  allowed_user_ids: []\n", secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
 		"zero_user_id":             {cfg: validConfig + "telegram:\n  allowed_user_ids: [0]\n", secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
 		"negative_user_id":         {cfg: validConfig + "telegram:\n  allowed_user_ids: [123456789, -1001234567890]\n", secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
+		"convert_audio_without_in": {cfg: validConfig + telegramConfig + "  convert_audio: [/bin/sh, convert.sh, in.wav, \"{out}\"]\n", secrets: withToken,
+			wantKey: "telegram.convert_audio", wantFile: "config.yaml"},
+		"convert_audio_without_out": {cfg: validConfig + telegramConfig + "  convert_audio: [/bin/sh, convert.sh, \"{in}\", out.ogg]\n", secrets: withToken,
+			wantKey: "telegram.convert_audio", wantFile: "config.yaml"},
+		"convert_audio_unknown_program": {cfg: validConfig + telegramConfig + "  convert_audio: [no-such-converter-qa, \"{in}\", \"{out}\"]\n", secrets: withToken,
+			wantKey: "telegram.convert_audio", wantFile: "config.yaml"},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
