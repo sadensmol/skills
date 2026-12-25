@@ -1276,19 +1276,23 @@ func TestStallWatch_AHostWaitEscalatesAndEndsAlsoWhileAnotherWaitApplies(t *test
 	require.Empty(t, f.fakes.nudged)
 }
 
-type brokenHostWaits struct{}
-
-func (brokenHostWaits) FindOpen(context.Context, domain.IssueKey) (domain.HostWait, error) {
-	return domain.HostWait{}, errors.New("database is locked")
+type failingHostWaits struct {
+	wait    domain.HostWait
+	findErr error
+	endErr  error
 }
-func (brokenHostWaits) Escalate(context.Context, domain.HostWait, time.Time) error { return nil }
-func (brokenHostWaits) End(context.Context, domain.IssueKey) error                 { return nil }
+
+func (h failingHostWaits) FindOpen(context.Context, domain.IssueKey) (domain.HostWait, error) {
+	return h.wait, h.findErr
+}
+func (failingHostWaits) Escalate(context.Context, domain.HostWait, time.Time) error { return nil }
+func (h failingHostWaits) End(context.Context, domain.IssueKey) error               { return h.endErr }
 
 func TestStallWatch_AnUnreadableHostWaitIsAFailedCheckNotAWait(t *testing.T) {
 	// fails when a broken host-wait store counts as a valid wait and hides a stalled run
 	t.Parallel()
 	f := newStallFixture(t)
-	f.data.HostWaits = brokenHostWaits{}
+	f.data.HostWaits = failingHostWaits{findErr: errors.New("database is locked")}
 	f.watch = usecase.NewStallWatch(f.data)
 	f.look(0)
 
@@ -1296,4 +1300,38 @@ func TestStallWatch_AnUnreadableHostWaitIsAFailedCheckNotAWait(t *testing.T) {
 
 	require.Len(t, f.fakes.faults, 1)
 	require.Contains(t, f.fakes.faults[0], "health checks keep failing")
+}
+
+func TestStallWatch_AHostWaitThatCannotEndAtItsLimitIsAFailedCheck(t *testing.T) {
+	// fails when a host wait that the store cannot end still counts as a wait and hides the run after 24 hours
+	t.Parallel()
+	f := newStallFixture(t)
+	f.data.HostWaits = failingHostWaits{
+		wait:   domain.HostWait{IssueKey: stallKey, Request: stallHostRequest, CreatedAt: f.now.Add(-25 * time.Hour), EscalatedAt: f.now.Add(-24 * time.Hour)},
+		endErr: errors.New("database is locked"),
+	}
+	f.watch = usecase.NewStallWatch(f.data)
+	f.look(0)
+
+	f.look(stallQuiet)
+
+	require.Len(t, f.fakes.faults, 1)
+	require.Contains(t, f.fakes.faults[0], "health checks keep failing")
+	require.Empty(t, f.fakes.nudged)
+}
+
+func TestStallWatch_AnEndedRunGetsNoHostWaitLine(t *testing.T) {
+	// fails when the host wait that an ended run leaves in the store still sends its escalation line
+	t.Parallel()
+	f := newStallFixture(t)
+	waits := f.hostWaits()
+	f.fakes.runs[0].EndedAt = f.now
+	waits.record(stallHostRequest, f.now.Add(-2*time.Hour))
+	f.look(0)
+
+	f.look(time.Hour)
+
+	require.Empty(t, f.fakes.faults)
+	require.Zero(t, waits.escalations())
+	require.Empty(t, f.fakes.nudged)
 }

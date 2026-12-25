@@ -144,3 +144,33 @@ func (s *HostWaitRepositoryTestSuite) TestReopenedRunStartsWithNoHostWait() {
 	_, err = s.waits.FindOpen(s.Ctx, "ACM-2")
 	s.NoError(err)
 }
+
+func (s *HostWaitRepositoryTestSuite) TestStoreFailuresAreErrorsNotAMissingWait() {
+	// fails when a store failure reads as "no host wait" or is dropped, so a valid wait is lost without a word
+	s.open("ACM-1", hostWaitFirstRequest)
+	wait, err := s.waits.FindOpen(s.Ctx, "ACM-1")
+	s.Require().NoError(err)
+	db, err := repository.Open(s.Ctx, s.DBPath)
+	s.Require().NoError(err)
+	closed := repository.NewHostWait(db)
+	s.Require().NoError(db.Close())
+
+	_, err = closed.FindOpen(s.Ctx, "ACM-1")
+	s.Error(err)
+	s.NotErrorIs(err, domain.ErrNotFound)
+	s.Error(closed.Escalate(s.Ctx, wait, s.Clock.Now()))
+	s.Error(closed.End(s.Ctx, "ACM-1"))
+}
+
+func (s *HostWaitRepositoryTestSuite) TestACorruptTimeIsAnErrorNotAWait() {
+	// fails when a corrupt stored time reads as the zero time, which makes the wait look ancient and ends it at once
+	for _, row := range [][2]string{{"not a time", ""}, {"2026-11-14T05:00:00Z", "not a time"}} {
+		_, err := s.DB.ExecContext(s.Ctx, `INSERT OR REPLACE INTO host_wait (issue_key, request, created_at, escalated_at) VALUES ('ACM-1', 'r', ?, NULLIF(?, ''))`, row[0], row[1])
+		s.Require().NoError(err)
+
+		_, err = s.waits.FindOpen(s.Ctx, "ACM-1")
+
+		s.Error(err, "%q", row)
+		s.NotErrorIs(err, domain.ErrNotFound, "%q", row)
+	}
+}
