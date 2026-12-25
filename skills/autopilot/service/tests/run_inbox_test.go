@@ -536,3 +536,21 @@ func TestTellHandler_AHostWaitThatCannotCloseIsAnErrorAfterTheLineArrived(t *tes
 	require.Contains(t, resp.Error, string(inboxRunKey))
 	require.Len(t, runs.lines, 1, "the line is delivered before the wait closes")
 }
+
+type failingHostWaitOpener struct{}
+
+func (failingHostWaitOpener) Open(context.Context, domain.IssueKey, string, time.Time) error {
+	return errors.New("database is locked")
+}
+
+func TestHostWaitHandler_AWaitThatCannotBeRecordedIsAnError(t *testing.T) {
+	// fails when the control room hears that a host wait is open although the store refused it
+	t.Parallel()
+	run := domain.Run{IssueKey: inboxRunKey, Phase: "implementing"}
+
+	resp := socket.NewHostWaitHandler(inboxRuns{run: run}, failingHostWaitOpener{}, time.Now)(t.Context(), socket.Request{Verb: socket.VerbHostWait, Key: string(inboxRunKey), Text: tellText})
+
+	require.Equal(t, socket.CodeError, resp.Code)
+	require.Contains(t, resp.Error, string(inboxRunKey))
+	require.Empty(t, resp.Output)
+}

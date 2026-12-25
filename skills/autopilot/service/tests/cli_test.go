@@ -1331,3 +1331,19 @@ func TestHostRequestScript_RecordsAHostWaitOnlyWhenTheRunIsNamed(t *testing.T) {
 		t.Errorf("with --run the host wait of ACM-9 is recorded, got %q", records)
 	}
 }
+
+func TestHostRequestScript_AFailedNotificationRecordsNoHostWait(t *testing.T) {
+	// fails when the script records a host wait for a request that never reached the host
+	t.Parallel()
+	h := newHostScript(t)
+	h.exit["agtermctl"] = 1
+
+	code, stderr := h.run("--run", "ACM-9", cliHostRequest)
+
+	if code == 0 {
+		t.Fatalf("a notification that did not go out must fail the script, stderr: %s", stderr)
+	}
+	if records := h.calls("autopilot"); len(records) != 0 {
+		t.Errorf("no host wait may be recorded for an unsent request, got %q", records)
+	}
+}

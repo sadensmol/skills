@@ -1257,3 +1257,43 @@ func TestStallWatch_AHostWaitEndsAtItsDayLimitAndTheRunIsWatchedAsUsual(t *testi
 	require.Equal(t, []domain.IssueKey{stallKey}, f.fakes.nudged)
 	require.Contains(t, f.fakes.lines[0], "health check 1")
 }
+
+func TestStallWatch_AHostWaitEscalatesAndEndsAlsoWhileAnotherWaitApplies(t *testing.T) {
+	// fails when the host-wait check runs after the other waits, so a paused run keeps a stale host wait forever
+	t.Parallel()
+	f := newStallFixture(t)
+	waits := f.hostWaits()
+	f.fakes.runs[0].Pause = domain.PauseLane
+	waits.record(stallHostRequest, f.now)
+	f.look(0)
+
+	f.look(time.Hour)
+	require.Len(t, f.fakes.faults, 1)
+	require.Contains(t, f.fakes.faults[0], stallHostRequest)
+	f.look(23 * time.Hour)
+
+	require.Equal(t, []domain.IssueKey{stallKey}, waits.endedKeys())
+	require.Empty(t, f.fakes.nudged)
+}
+
+type brokenHostWaits struct{}
+
+func (brokenHostWaits) FindOpen(context.Context, domain.IssueKey) (domain.HostWait, error) {
+	return domain.HostWait{}, errors.New("database is locked")
+}
+func (brokenHostWaits) Escalate(context.Context, domain.HostWait, time.Time) error { return nil }
+func (brokenHostWaits) End(context.Context, domain.IssueKey) error                 { return nil }
+
+func TestStallWatch_AnUnreadableHostWaitIsAFailedCheckNotAWait(t *testing.T) {
+	// fails when a broken host-wait store counts as a valid wait and hides a stalled run
+	t.Parallel()
+	f := newStallFixture(t)
+	f.data.HostWaits = brokenHostWaits{}
+	f.watch = usecase.NewStallWatch(f.data)
+	f.look(0)
+
+	f.look(stallQuiet)
+
+	require.Len(t, f.fakes.faults, 1)
+	require.Contains(t, f.fakes.faults[0], "health checks keep failing")
+}
