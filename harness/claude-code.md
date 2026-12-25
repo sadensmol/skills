@@ -26,6 +26,8 @@ choices are not exclusive. Options carry an optional `preview` for side-by-side 
 Open the page with the blocking call in `Bash` `run_in_background: true`: you are re-invoked
 when the user answers, with no 600000 ms limit. Then read the answer from its output.
 
+In an autopilot run worktree (a path part `.autopilot-runs`), the `autopilot-ask-guard` hook refuses `AskUserQuestion` and `agtermctl ask|pick`: decide yourself; only a critical business-logic question goes through `autopilot ask <KEY>`.
+
 ## track-todos
 
 Not available in this build. Keep the plan in your reply text instead, and do not claim a

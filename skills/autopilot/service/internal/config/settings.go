@@ -22,10 +22,15 @@ const (
 // requiredSecrets are the keys secrets.env must hold.
 var requiredSecrets = []string{"SLACK_APP_TOKEN", "SLACK_BOT_TOKEN", "LINEAR_API_KEY"}
 
+// whatsAppSecrets are the keys secrets.env must hold when the whatsapp block is set.
+var whatsAppSecrets = []string{"WHATSAPP_ACCESS_TOKEN", "WHATSAPP_APP_SECRET", "WHATSAPP_VERIFY_TOKEN"}
+
 // Settings is the local, never-committed configuration of one workspace folder.
 type Settings struct {
 	Owner struct {
 		SlackUserID string `yaml:"slack_user_id"`
+		// WhatsAppUserID is the owner's business-scoped WhatsApp user id, the from_user_id of the owner's messages.
+		WhatsAppUserID string `yaml:"whatsapp_user_id"`
 	} `yaml:"owner"`
 	Service struct {
 		SourceDir string `yaml:"source_dir"`
@@ -55,21 +60,25 @@ type Settings struct {
 		ResumeTicks int `yaml:"resume_ticks"`
 	} `yaml:"resources"`
 	// Voice holds the speech commands; with both empty, voice messages are off.
-	Voice              Voice             `yaml:"voice"`
+	Voice Voice `yaml:"voice"`
 	// Telegram is the Telegram text channel; it is on with TELEGRAM_BOT_TOKEN in secrets.env.
-	Telegram           Telegram          `yaml:"telegram"`
-	RepoPaths          map[string]string `yaml:"repo_paths"`
-	HeartbeatMinutes   int               `yaml:"heartbeat_minutes"`
-	LoopCap            int               `yaml:"loop_cap"`
+	Telegram         Telegram          `yaml:"telegram"`
+	WhatsApp         WhatsApp          `yaml:"whatsapp"`
+	RepoPaths        map[string]string `yaml:"repo_paths"`
+	HeartbeatMinutes int               `yaml:"heartbeat_minutes"`
+	LoopCap          int               `yaml:"loop_cap"`
 	// WaveTimeoutMinutes is ignored: config files of earlier versions hold it.
-	WaveTimeoutMinutes int               `yaml:"wave_timeout_minutes"`
-	PRPollMinutes      int               `yaml:"pr_poll_minutes"`
-	GateTimeoutMinutes int               `yaml:"gate_timeout_minutes"`
-	SlackAppToken      string            `yaml:"-"`
-	SlackBotToken      string            `yaml:"-"`
-	LinearAPIKey       string            `yaml:"-"`
-	TelegramBotToken   string            `yaml:"-"`
-	WorkspaceFolder    string            `yaml:"-"`
+	WaveTimeoutMinutes  int    `yaml:"wave_timeout_minutes"`
+	PRPollMinutes       int    `yaml:"pr_poll_minutes"`
+	GateTimeoutMinutes  int    `yaml:"gate_timeout_minutes"`
+	SlackAppToken       string `yaml:"-"`
+	SlackBotToken       string `yaml:"-"`
+	LinearAPIKey        string `yaml:"-"`
+	TelegramBotToken    string `yaml:"-"`
+	WhatsAppAccessToken string `yaml:"-"`
+	WhatsAppAppSecret   string `yaml:"-"`
+	WhatsAppVerifyToken string `yaml:"-"`
+	WorkspaceFolder     string `yaml:"-"`
 }
 
 // Voice is the pair of speech commands, one argument per item and run without a shell.
@@ -98,6 +107,30 @@ func (t Telegram) validate(path string) error {
 		}
 	}
 	return nil
+}
+
+// WhatsApp is the official WhatsApp Business Cloud API channel; with the block absent, WhatsApp is off.
+type WhatsApp struct {
+	PhoneNumberID     string `yaml:"phone_number_id"`
+	BusinessAccountID string `yaml:"business_account_id"`
+	// Listen is the local address of the webhook; a public TLS address forwards to it.
+	Listen string `yaml:"listen"`
+	// GraphURL is the Cloud API base URL; empty means whatsapp.DefaultGraphURL.
+	GraphURL string `yaml:"graph_url"`
+	// ConvertAudio turns the WAV file that replaces {in} into the Ogg/Opus file that replaces {out}, without a shell.
+	ConvertAudio  []string      `yaml:"convert_audio"`
+	EventTemplate EventTemplate `yaml:"event_template"`
+}
+
+// EventTemplate is the approved message template for run events outside the group's service window.
+type EventTemplate struct {
+	Name     string `yaml:"name"`
+	Language string `yaml:"language"`
+}
+
+func (w WhatsApp) Enabled() bool {
+	return w.PhoneNumberID != "" || w.BusinessAccountID != "" || w.Listen != "" || w.GraphURL != "" || len(w.ConvertAudio) > 0 ||
+		w.EventTemplate != (EventTemplate{})
 }
 
 // TunnelCloudflared is the one test_page.tunnel kind.
@@ -179,6 +212,16 @@ func LoadSettings(dir string) (Settings, error) {
 		return Settings{}, fmt.Errorf("key TELEGRAM_BOT_TOKEN is missing in %s: telegram.allowed_user_ids of config.yaml needs it",
 			filepath.Join(dir, secretsFile))
 	}
+	if s.WhatsApp.Enabled() {
+		for _, key := range whatsAppSecrets {
+			if secrets[key] == "" {
+				return Settings{}, fmt.Errorf("key %s is missing in %s: the whatsapp block needs it", key, filepath.Join(dir, secretsFile))
+			}
+		}
+		s.WhatsAppAccessToken = secrets["WHATSAPP_ACCESS_TOKEN"]
+		s.WhatsAppAppSecret = secrets["WHATSAPP_APP_SECRET"]
+		s.WhatsAppVerifyToken = secrets["WHATSAPP_VERIFY_TOKEN"]
+	}
 	return s, nil
 }
 
@@ -234,7 +277,46 @@ func (s Settings) validate(path string) error {
 	if err := s.Telegram.validate(path); err != nil {
 		return err
 	}
-	return s.Voice.validate(path)
+	if err := s.Voice.validate(path); err != nil {
+		return err
+	}
+	return s.validateWhatsApp(path)
+}
+
+// validateWhatsApp accepts no whatsapp block, or one with every key the channel needs.
+func (s Settings) validateWhatsApp(path string) error {
+	w := s.WhatsApp
+	if !w.Enabled() {
+		return nil
+	}
+	for _, k := range []struct{ key, val string }{
+		{"whatsapp.phone_number_id", w.PhoneNumberID},
+		{"whatsapp.business_account_id", w.BusinessAccountID},
+		{"whatsapp.listen", w.Listen},
+		{"owner.whatsapp_user_id", s.Owner.WhatsAppUserID},
+	} {
+		if k.val == "" {
+			return fmt.Errorf("key %s is missing in %s: the whatsapp block needs it", k.key, path)
+		}
+	}
+	if (w.EventTemplate.Name == "") != (w.EventTemplate.Language == "") {
+		return fmt.Errorf("key whatsapp.event_template needs both name and language in %s", path)
+	}
+	if len(w.ConvertAudio) == 0 {
+		if len(s.Voice.Speak) > 0 {
+			return fmt.Errorf("key whatsapp.convert_audio is missing in %s: voice answers to WhatsApp need it", path)
+		}
+		return nil
+	}
+	for _, placeholder := range []string{"{in}", "{out}"} {
+		if !slices.ContainsFunc(w.ConvertAudio, func(arg string) bool { return strings.Contains(arg, placeholder) }) {
+			return fmt.Errorf("key whatsapp.convert_audio needs an argument with %s in %s", placeholder, path)
+		}
+	}
+	if _, err := exec.LookPath(w.ConvertAudio[0]); err != nil {
+		return fmt.Errorf("key whatsapp.convert_audio: program %s is not found in %s", w.ConvertAudio[0], path)
+	}
+	return nil
 }
 
 // validate accepts no voice settings, or both commands with their placeholder and a program that is found.

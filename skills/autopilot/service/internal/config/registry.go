@@ -30,7 +30,6 @@ const (
 // telegramChatKey maps a Telegram chat to a project in a project file.
 const telegramChatKey = "telegram_chat_id"
 
-
 // phases are the run phases that need a Linear status name.
 var phases = []string{"todo", "planning", "implementing", "qa", "review", "pr", "blocked", "done", "canceled"}
 
@@ -65,7 +64,9 @@ type Project struct {
 	SlackChannel string
 	// TelegramChat is the Telegram chat of the project, from the key telegram_chat_id; zero when it has none.
 	TelegramChat domain.TelegramChat
-	LinearTeam   string
+	// WhatsAppGroup is the id of the project's WhatsApp group, from whatsapp.group_id; empty when it has none.
+	WhatsAppGroup string
+	LinearTeam    string
 	// LinearProject is the Linear project of LinearTeam that new issues go to; it is required only when
 	// several projects share LinearTeam. Empty: new issues get no Linear project.
 	LinearProject string
@@ -79,7 +80,7 @@ type Project struct {
 	// AutoMerge merges a ready PR of the project at once, with no merge or review buttons.
 	AutoMerge bool
 	// File is the project file the project comes from; the service writes the measured memory figures there.
-	File string
+	File   string
 	policy *projectPriorityPolicy
 }
 
@@ -96,7 +97,7 @@ type Repo struct {
 	// QAMemoryMB includes agents and tools under the run folder.
 	QAMemoryMB int
 	// TestMemoryMB is the legacy mixed budget, used until scoped startup measurements exist.
-	TestMemoryMB int
+	TestMemoryMB        int
 	TestStartupMemoryMB int `json:",omitempty"`
 	TestRuntimeMemoryMB int `json:",omitempty"`
 }
@@ -114,9 +115,9 @@ type RepoTest struct {
 }
 
 type RepoReview struct {
-	Paths []string
-	Port int
-	Mode string
+	Paths     []string
+	Port      int
+	Mode      string
 	AssetRoot string
 }
 
@@ -217,6 +218,7 @@ func LoadRegistry(workspaceFolder string) (Registry, error) {
 	}
 	fileOf := make(map[string]string, len(files))
 	chatFileOf := map[domain.TelegramChat]string{}
+	groupFile := map[string]string{}
 	for _, file := range files {
 		obj, err := readObject(file)
 		if err != nil {
@@ -235,6 +237,12 @@ func LoadRegistry(workspaceFolder string) (Registry, error) {
 				return Registry{}, fmt.Errorf("key %s %d is in both %s and %s: a chat maps to one project", telegramChatKey, p.TelegramChat, other, file)
 			}
 			chatFileOf[p.TelegramChat] = file
+		}
+		if p.WhatsAppGroup != "" {
+			if other, ok := groupFile[p.WhatsAppGroup]; ok {
+				return Registry{}, fmt.Errorf("whatsapp.group_id %s is in both %s and %s", p.WhatsAppGroup, other, file)
+			}
+			groupFile[p.WhatsAppGroup] = file
 		}
 		p.File = file
 		r.Projects = append(r.Projects, p)
@@ -369,6 +377,15 @@ func projectOf(o jsonObject, workspace Registry) (Project, error) {
 	if p.LinearProject, err = o.str("linear_project"); err != nil {
 		return Project{}, err
 	}
+	wa, err := o.object("whatsapp")
+	if err != nil {
+		return Project{}, err
+	}
+	if wa.keys != nil {
+		if p.WhatsAppGroup, err = wa.required("group_id"); err != nil {
+			return Project{}, err
+		}
+	}
 	level, err := o.str(ProjectPriorityKey)
 	if err != nil {
 		return Project{}, err
@@ -424,7 +441,9 @@ func repoOf(o jsonObject) (Repo, error) {
 	if post, err := o.object("post_deploy"); err != nil {
 		return Repo{}, err
 	} else if post.keys != nil {
-		if r.PostDeploy.Handoff, err = post.required("handoff"); err != nil { return Repo{}, err }
+		if r.PostDeploy.Handoff, err = post.required("handoff"); err != nil {
+			return Repo{}, err
+		}
 		if r.Deploy.Manual != "" || strings.TrimSpace(r.PostDeploy.Handoff) == "" || strings.ContainsAny(r.PostDeploy.Handoff, "\n\r") {
 			return Repo{}, fmt.Errorf("key %s requires an automatic verified deploy and a single-line handoff name in %s", post.prefix, o.path)
 		}
@@ -432,10 +451,18 @@ func repoOf(o jsonObject) (Repo, error) {
 	if review, err := o.object("review"); err != nil {
 		return Repo{}, err
 	} else if review.keys != nil {
-		if r.Review.Mode, err = review.str("mode"); err != nil { return Repo{}, err }
-		if r.Review.Mode != "" && r.Review.Mode != "pr" && r.Review.Mode != "local" { return Repo{}, fmt.Errorf("key %s must be pr or local in %s", review.key("mode"), o.path) }
-		if r.Review.AssetRoot, err = review.str("asset_root"); err != nil { return Repo{}, err }
-		if root := r.Review.AssetRoot; root != "" && (filepath.IsAbs(root) || filepath.ToSlash(filepath.Clean(root)) != root || root == ".." || strings.HasPrefix(root, "../") || strings.ContainsAny(root, "\\\n\r")) { return Repo{}, fmt.Errorf("key %s needs a clean repo-relative directory in %s", review.key("asset_root"), o.path) }
+		if r.Review.Mode, err = review.str("mode"); err != nil {
+			return Repo{}, err
+		}
+		if r.Review.Mode != "" && r.Review.Mode != "pr" && r.Review.Mode != "local" {
+			return Repo{}, fmt.Errorf("key %s must be pr or local in %s", review.key("mode"), o.path)
+		}
+		if r.Review.AssetRoot, err = review.str("asset_root"); err != nil {
+			return Repo{}, err
+		}
+		if root := r.Review.AssetRoot; root != "" && (filepath.IsAbs(root) || filepath.ToSlash(filepath.Clean(root)) != root || root == ".." || strings.HasPrefix(root, "../") || strings.ContainsAny(root, "\\\n\r")) {
+			return Repo{}, fmt.Errorf("key %s needs a clean repo-relative directory in %s", review.key("asset_root"), o.path)
+		}
 		if err := json.Unmarshal(review.keys["paths"], &r.Review.Paths); err != nil || len(r.Review.Paths) == 0 {
 			return Repo{}, fmt.Errorf("key %s needs nonempty repo-relative file paths or directory prefixes in %s", review.key("paths"), o.path)
 		}

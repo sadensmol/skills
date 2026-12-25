@@ -471,6 +471,32 @@ func (s *StartRunTestSuite) TestStart_WritesIssueMdVerbatim() {
 	s.Len(entries, 1, "no temp file stays")
 }
 
+func (s *StartRunTestSuite) TestStart_WritesTheLinkedLinearProjectAndItsIssues() {
+	s.issueWithDescription("This issue has been converted to a project [Admin](<https://linear.app/acme/project/admin-tokens-7dcf800c7037>)")
+	s.linear.On("LinkedProject", func(vars map[string]any) LinearReply {
+		s.Equal("7dcf800c7037", vars["slug"])
+		return LinearReply{Data: map[string]any{"projects": map[string]any{"nodes": []any{map[string]any{
+			"name": "Admin", "url": "https://linear.app/acme/project/admin-tokens-7dcf800c7037",
+			"description": "Short summary", "content": "Admins grant 100 free tokens.",
+			"issues": map[string]any{"nodes": []any{map[string]any{
+				"identifier": "ACM-8", "title": "Grant tokens", "url": "https://linear.example/ACM-8",
+				"description": "Admin grants tokens.", "state": map[string]any{"name": "Todo", "type": "unstarted"},
+			}}},
+		}}}}}
+	})
+
+	s.Require().NoError(s.start())
+
+	data, err := os.ReadFile(filepath.Join(s.base(), "run", "issue.md"))
+	s.Require().NoError(err)
+	text := string(data)
+	s.Contains(text, "## Linked project: Admin\n")
+	s.Contains(text, "Short summary")
+	s.Contains(text, "Admins grant 100 free tokens.")
+	s.Contains(text, "### ACM-8: Grant tokens (Todo)\n")
+	s.Contains(text, "Admin grants tokens.")
+}
+
 func (s *StartRunTestSuite) issueWithDescription(description string) {
 	s.linear.On("IssueByKey", func(map[string]any) LinearReply {
 		return LinearReply{Data: map[string]any{"issue": map[string]any{
@@ -1454,6 +1480,46 @@ func (s *StartRunTestSuite) TestReviveStuck_LiveSessionAtItsPrompt_GetsTheContin
 	s.Equal([]string{restartLine}, inboxLines(s.T(), s.base()))
 	s.Len(s.callsOf("session", "new"), 1)
 	s.Empty(s.slack.Posts())
+}
+
+func (s *StartRunTestSuite) reviveWithDependency(blockers []linear.IssueRef, waits []domain.Wait) []string {
+	s.writeFake("text.txt", readyScreen)
+	s.Require().NoError(s.start())
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, "ACM-7", "planning", s.Clock.Now()))
+	starter := s.newStarterWith(func(d *usecase.RunStarterData) {
+		d.Blockers = func(_ context.Context, keys []string) (map[string][]linear.IssueRef, error) {
+			s.Equal([]string{"ACM-7"}, keys)
+			return map[string][]linear.IssueRef{"ACM-7": blockers}, nil
+		}
+		d.Waits = fakeOpenWaits(waits)
+	})
+
+	starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
+	starter.Wait()
+
+	return inboxLines(s.T(), s.base())
+}
+
+type fakeOpenWaits []domain.Wait
+
+func (w fakeOpenWaits) ListOpen(context.Context) ([]domain.Wait, error) { return w, nil }
+
+func (s *StartRunTestSuite) TestReviveStuck_LiveRunWithAnOpenLinearBlocker_GetsNoContinueLine() {
+	lines := s.reviveWithDependency([]linear.IssueRef{{Key: "ACM-9", StateType: "started"}}, nil)
+
+	s.Empty(lines, "a run in a dependency wait gets its line when the blocker is done, not at each restart")
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_LiveRunWithAnOpenIssueWait_GetsNoContinueLine() {
+	lines := s.reviveWithDependency(nil, []domain.Wait{{IssueKey: "ACM-7", After: []domain.IssueKey{"ACM-9"}}})
+
+	s.Empty(lines)
+}
+
+func (s *StartRunTestSuite) TestReviveStuck_LiveRunWhoseBlockersAreDone_GetsTheContinueLine() {
+	lines := s.reviveWithDependency([]linear.IssueRef{{Key: "ACM-9", StateType: linear.StateCompleted}, {Key: "ACM-8", StateType: linear.StateCanceled}}, nil)
+
+	s.Equal([]string{restartLine}, lines)
 }
 
 type schedulingInbox struct {

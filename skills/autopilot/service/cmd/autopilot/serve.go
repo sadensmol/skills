@@ -1,16 +1,16 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
-	"bufio"
 	"io"
 	"maps"
 	"math"
-	"net/http"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -27,12 +27,14 @@ import (
 
 	"github.com/sadensmol/autopilot/internal/agterm"
 	"github.com/sadensmol/autopilot/internal/antigravity"
+	"github.com/sadensmol/autopilot/internal/channel"
 	"github.com/sadensmol/autopilot/internal/config"
-	"github.com/sadensmol/autopilot/internal/domain"
 	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	controllertelegram "github.com/sadensmol/autopilot/internal/controller/telegram"
 	controllertestpage "github.com/sadensmol/autopilot/internal/controller/testpage"
+	controllerwhatsapp "github.com/sadensmol/autopilot/internal/controller/whatsapp"
+	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/gate"
 	"github.com/sadensmol/autopilot/internal/gate/profile"
 	"github.com/sadensmol/autopilot/internal/gh"
@@ -49,6 +51,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/tunnel"
 	"github.com/sadensmol/autopilot/internal/usecase"
 	"github.com/sadensmol/autopilot/internal/voice"
+	"github.com/sadensmol/autopilot/internal/whatsapp"
 )
 
 // serve loads the configuration, runs the start checks and listens to Slack until ctx ends.
@@ -135,6 +138,18 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	api := slack.New(settings.SlackBotToken, slack.OptionAppLevelToken(settings.SlackAppToken))
 	poster := slackpost.NewPoster(api)
 	mux.Register(socket.VerbChannelHistory, socket.NewChannelHistoryHandler(poster, registry))
+	// the router sends each line to the transport of its channel and copies the run events to the WhatsApp groups
+	var waClient *whatsapp.Client
+	var waGroups socket.IWhatsAppGroups
+	if settings.WhatsApp.Enabled() {
+		waClient = whatsapp.NewClient(whatsapp.ClientData{GraphURL: settings.WhatsApp.GraphURL, PhoneNumberID: settings.WhatsApp.PhoneNumberID,
+			Token: settings.WhatsAppAccessToken})
+		waGroups = usecase.NewWhatsAppGroups(usecase.WhatsAppGroupsData{Client: waClient, Registry: registry, Sleep: sleepContext, Now: timeNow})
+	}
+	mux.Register(socket.VerbWhatsAppGroup, socket.NewWhatsAppGroupHandler(waGroups))
+	channelMessages := repository.NewChannelMessage(db)
+	router := channel.NewRouter(channel.RouterData{Slack: poster, WhatsApp: waClient, Messages: channelMessages, Registry: registry,
+		ConvertAudio: settings.WhatsApp.ConvertAudio, EventTemplate: settings.WhatsApp.EventTemplate, Now: timeNow})
 	linearClient := linear.NewClient(linear.DefaultEndpoint, settings.LinearAPIKey, nil)
 	agtermClient := agterm.New("agtermctl", agtermSocket)
 	var quotaGate atomic.Pointer[usecase.QuotaWatch]
@@ -163,8 +178,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			}
 			return transcript.AntigravityTokens(antigravityBrain(), conversation)
 		},
-		Tick:            controlQueueTick,
-		Now:             timeNow,
+		Tick: controlQueueTick,
+		Now:  timeNow,
 	})
 	controlCtx, stopControl := context.WithCancel(ctx)
 	controlDone := make(chan struct{})
@@ -194,7 +209,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	starterCtx, stopStarter := context.WithCancel(ctx)
 	fixtureStore := repository.NewFixture(db)
 	starter := usecase.NewRunStarter(usecase.RunStarterData{
-		FixtureBranch: fixtureStore.Branch,
+		FixtureBranch:    fixtureStore.Branch,
 		WorkspaceFolder:  settings.WorkspaceFolder,
 		Registry:         registry,
 		Projects:         projects,
@@ -208,6 +223,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Worktrees:        git.New(),
 		Sessions:         agtermClient,
 		Inbox:            runInbox,
+		Blockers:         linearClient.BlockersOf,
+		Waits:            repository.NewWait(db),
 		Now:              timeNow,
 		Background:       starterCtx,
 		PollInterval:     startPollInterval,
@@ -228,7 +245,31 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	}()
 	speech := voice.New(voice.Commands{Transcribe: settings.Voice.Transcribe, Speak: settings.Voice.Speak})
 	voiceReplies := usecase.NewVoiceReplies()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("cannot find the home folder for the test slot: %w", err)
+	}
+	testSlots := testslot.New(filepath.Join(home, testSlotFolder))
+	ghClient := gh.New("gh", ghTimeout)
+	reviewCtx, stopReviews := context.WithCancel(ctx)
+	reviews := usecase.NewDocumentReviews(usecase.DocumentReviewsData{
+		Dir: filepath.Join(settingsDir, "document-reviews"), Workspace: registry.AgtermWorkspace,
+		Registry: registry, Runs: repository.NewRun(db), Slots: testSlots, GH: ghClient, Slack: poster,
+		Waker: starter, Bin: "plannotator", Background: reviewCtx,
+		OpenTunnel: func(ctx context.Context, origin string) (string, error) {
+			quick, err := tunnel.Open(ctx, "cloudflared", origin, tunnelWait)
+			return quick.URL, err
+		},
+		OpenLink: func(ctx context.Context, origin string) (usecase.ReviewLink, error) {
+			quick, err := tunnel.Open(ctx, "cloudflared", origin, tunnelWait)
+			return usecase.ReviewLink{URL: quick.URL, Closed: quick.Ended}, err
+		},
+	})
+	reviewsDone := make(chan struct{})
+	go func() { reviews.Run(reviewCtx); close(reviewsDone) }()
+	defer func() { stopReviews(); <-reviewsDone }()
 	asks := usecase.NewAsk(usecase.AskData{
+		Channels:     router,
 		OwnerID:      settings.Owner.SlackUserID,
 		Registry:     registry,
 		Linear:       linearClient,
@@ -238,6 +279,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Sessions:     agtermClient,
 		Waker:        starter,
 		VoiceReplies: voiceReplies,
+		Reviews:      reviews,
 		Now:          timeNow,
 		Sleep:        sleepContext,
 	})
@@ -245,6 +287,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbAsk, socket.NewAskHandler(asks))
 	mux.Register(socket.VerbAskWait, socket.NewAskWaitHandler(asks))
 	status := usecase.NewStatus(usecase.StatusData{
+		Channels:     router,
 		Projects:     projects,
 		Registry:     registry,
 		LoopCap:      settings.LoopCap,
@@ -301,11 +344,6 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			log.Error().Err(err).Msg("quota watch stopped with an error")
 		}
 	}()
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return fmt.Errorf("cannot find the home folder for the test slot: %w", err)
-	}
-	testSlots := testslot.New(filepath.Join(home, testSlotFolder))
 	resourceWatch := usecase.NewResourceWatch(usecase.ResourceWatchData{
 		Limits: domain.ResourceLimits{
 			MemoryCriticalPercent: settings.Resources.MemoryCriticalPercent,
@@ -354,23 +392,24 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbResume, socket.NewResumeHandler(status))
 	mux.Register(socket.VerbPost, socket.NewPostHandler(status))
 	gates := usecase.NewGate(usecase.GateData{
-		Migrations: repository.NewProofMigration(db),
-		MigrationAudits: nativeActivity().VerifyProofMigrationAudits,
+		Migrations:        repository.NewProofMigration(db),
+		MigrationAudits:   nativeActivity().VerifyProofMigrationAudits,
 		MigrationApproval: nativeActivity().VerifyProofMigrationApproval,
-		OwnerAsks: repository.NewAsk(db),
-		Fixtures: fixtureStore,
-		FixtureGit: git.New(),
-		Review: nativeActivity().VerifyReview,
-		Guard: asks,
-		Audits: nativeActivity().VerifyAudits,
-		Registry: registry,
-		Runs:     repository.NewRun(db),
-		Verdicts: repository.NewVerdict(db),
-		Checker:  gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: time.Duration(settings.GateTimeoutMinutes) * time.Minute}),
-		Now:      timeNow,
+		OwnerAsks:         repository.NewAsk(db),
+		Fixtures:          fixtureStore,
+		FixtureGit:        git.New(),
+		Review:            nativeActivity().VerifyReview,
+		Guard:             asks,
+		Audits:            nativeActivity().VerifyAudits,
+		Registry:          registry,
+		Runs:              repository.NewRun(db),
+		Verdicts:          repository.NewVerdict(db),
+		Checker:           gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: time.Duration(settings.GateTimeoutMinutes) * time.Minute}),
+		Now:               timeNow,
 	})
-	mux.Register(socket.VerbRed, socket.InitialProofStage(status, repository.NewRun(db),
-		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewRedHandler(gates))))
+	detached := socket.NewDetached(ctx, repository.NewRun(db), detachedRunCheck)
+	mux.Register(socket.VerbRed, detached.Wrap(socket.InitialProofStage(status, repository.NewRun(db),
+		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewRedHandler(gates)))))
 	mux.Register(socket.VerbFixtureAccept, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewFixtureHandler(gates)))
 	mux.Register(socket.VerbProofMigrationState, socket.NewProofMigrationHandler(gates))
 	mux.Register(socket.VerbProofMigrationReserve, socket.PauseGuard(repository.NewRun(db), asks, timeNow, socket.NewProofMigrationHandler(gates)))
@@ -379,23 +418,10 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	for _, verb := range []string{socket.VerbFixtureReplace, socket.VerbFixturePrepare, socket.VerbFixtureReview} {
 		mux.Register(verb, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewFixtureGenerationHandler(gates)))
 	}
-	mux.Register(socket.VerbGate, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates)))
+	mux.Register(socket.VerbGate, detached.Wrap(socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates))))
 	mux.Register(socket.VerbManualPolicyRefresh, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewManualPolicyHandler(gates)))
-	ghClient := gh.New("gh", ghTimeout)
 	pageURL, appURLs := openTunnels(ctx, settings, registry)
 	testPages := usecase.NewLiveTestPages(pageURL, registry)
-	reviewCtx, stopReviews := context.WithCancel(ctx)
-	reviews := usecase.NewDocumentReviews(usecase.DocumentReviewsData{
-		Dir: filepath.Join(settingsDir, "document-reviews"), Workspace: registry.AgtermWorkspace,
-		Registry: registry, Runs: repository.NewRun(db), Slots: testSlots, GH: ghClient, Slack: poster,
-		Waker: starter, Bin: "plannotator", Background: reviewCtx,
-		OpenTunnel: func(ctx context.Context, origin string) (string, error) {
-			return tunnel.Open(ctx, "cloudflared", origin, tunnelWait)
-		},
-	})
-	reviewsDone := make(chan struct{})
-	go func() { reviews.Run(reviewCtx); close(reviewsDone) }()
-	defer func() { stopReviews(); <-reviewsDone }()
 	mux.Register(socket.VerbPRReview, socket.NewDocumentReviewHandler(reviews, true))
 	mux.Register(socket.VerbPRReviewStatus, socket.NewDocumentReviewHandler(reviews, false))
 	mux.Register(socket.VerbLocalReview, socket.NewLocalReviewHandler(reviews, false))
@@ -403,7 +429,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbLocalReviewStatus, socket.NewDocumentReviewHandler(reviews, false))
 	mux.Register(socket.VerbLocalReviewStop, socket.NewLocalReviewStopHandler(reviews))
 	mux.Register(socket.VerbLocalReviewAdopt, socket.NewNativeReviewAdoptHandler(reviews))
+	mux.Register(socket.VerbLocalReviewApprove, socket.NewThreadReviewApproveHandler(reviews))
 	prTest := usecase.NewPRTest(usecase.PRTestData{
+		Channels:        router,
 		Cleanup:         testCleanup,
 		Workspace:       registry.AgtermWorkspace,
 		WorkspaceFolder: settings.WorkspaceFolder,
@@ -443,30 +471,31 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbTestStop, socket.NewTestStopHandler(prTest))
 	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
 		FixtureCheck: gates.RequireCurrentGate,
-		Verdicts:  repository.NewVerdict(db),
-		Reviews:   reviews,
-		GH:        ghClient,
-		OwnerID:   settings.Owner.SlackUserID,
-		Slack:     poster,
-		Runs:      repository.NewRun(db),
-		TestPages: testPages,
-		Now:       timeNow,
+		Verdicts:     repository.NewVerdict(db),
+		Reviews:      reviews,
+		GH:           ghClient,
+		OwnerID:      settings.Owner.SlackUserID,
+		Slack:        poster,
+		Runs:         repository.NewRun(db),
+		TestPages:    testPages,
+		Now:          timeNow,
 	})
 	mux.Register(socket.VerbMerge, socket.NewMergeRequestHandler(prMerge))
 	prOpen := usecase.NewPROpen(usecase.PROpenData{
+		Channels:     router,
 		FixtureCheck: gates.RequireCurrentGate,
-		Reviews:   reviews,
-		Registry:  registry,
-		GH:        ghClient,
-		OwnerID:   settings.Owner.SlackUserID,
-		Slack:     poster,
-		Runs:      repository.NewRun(db),
-		Verdicts:  repository.NewVerdict(db),
-		Guard:     asks,
-		TestPages: testPages,
-		Tests:     prTest,
-		Merger:    prMerge,
-		Now:       timeNow,
+		Reviews:      reviews,
+		Registry:     registry,
+		GH:           ghClient,
+		OwnerID:      settings.Owner.SlackUserID,
+		Slack:        poster,
+		Runs:         repository.NewRun(db),
+		Verdicts:     repository.NewVerdict(db),
+		Guard:        asks,
+		TestPages:    testPages,
+		Tests:        prTest,
+		Merger:       prMerge,
+		Now:          timeNow,
 	})
 	mux.Register(socket.VerbRework, socket.NewReworkHandler(prOpen))
 	mux.Register(socket.VerbPR, socket.NewPRHandler(prOpen))
@@ -524,7 +553,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	cards := usecase.NewCardReconciliation(usecase.CardReconciliationData{
 		TestFix: func(ctx context.Context, key domain.IssueKey, diagnose bool) (string, error) {
 			intake := testReplies.intake.Load()
-			if intake == nil { return "", errors.New("test intake is still starting") }
+			if intake == nil {
+				return "", errors.New("test intake is still starting")
+			}
 			return intake.ReconcileTestFix(ctx, key, diagnose)
 		},
 		Runs:  repository.NewRun(db),
@@ -535,27 +566,29 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbCardsReconcile, socket.NewCardReconciliationHandler(cards))
 	prWatch := usecase.NewPRWatch(usecase.PRWatchData{
+		Channels:   router,
 		Cards:      cards,
 		PostDeploy: postDeploy,
-		Reviews:   reviews,
-		Registry:  registry,
-		Interval:  time.Duration(settings.PRPollMinutes) * time.Minute,
-		Linear:    linearClient,
-		OwnerID:   settings.Owner.SlackUserID,
-		Slack:     poster,
-		Runs:      repository.NewRun(db),
-		Asks:      asks,
-		Sessions:  agtermClient,
-		Waker:     starter,
-		GH:        ghClient,
-		Worktrees: git.New(),
-		RepoPath:  settings.RepoPath,
-		Guard:     asks,
-		Tests:     prTest,
-		Now:       timeNow,
-		Sleep:     sleepContext,
+		Reviews:    reviews,
+		Registry:   registry,
+		Interval:   time.Duration(settings.PRPollMinutes) * time.Minute,
+		Linear:     linearClient,
+		OwnerID:    settings.Owner.SlackUserID,
+		Slack:      poster,
+		Runs:       repository.NewRun(db),
+		Asks:       asks,
+		Sessions:   agtermClient,
+		Waker:      starter,
+		GH:         ghClient,
+		Worktrees:  git.New(),
+		RepoPath:   settings.RepoPath,
+		Guard:      asks,
+		Tests:      prTest,
+		Now:        timeNow,
+		Sleep:      sleepContext,
 	})
 	canceller := usecase.NewCanceller(usecase.CancellerData{
+		Channels: router,
 		Registry: registry,
 		Linear:   linearClient,
 		Slack:    poster,
@@ -576,6 +609,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})))
 	mux.Register(socket.VerbCancel, socket.NewCancelHandler(canceller))
 	mux.Register(socket.VerbFinish, socket.NewFinishHandler(usecase.NewFinisher(usecase.FinisherData{
+		Channels: router,
 		Registry: registry,
 		Linear:   linearClient,
 		Slack:    poster,
@@ -583,6 +617,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Asks:     asks,
 		Sessions: agtermClient,
 		Guard:    asks,
+		Git:      git.New(),
 		Now:      timeNow,
 	})))
 	mux.Register(socket.VerbTestAnswer, socket.NewTestAnswerHandler(testReplies))
@@ -603,6 +638,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})))
 	relation := usecase.NewRelation(linearClient)
 	mux.Register(socket.VerbRelate, socket.NewRelateHandler(relation))
+	mux.Register(socket.VerbIssueNew, socket.NewIssueNewHandler(testReplies, relation))
 	mux.Register(socket.VerbFix, socket.NewFixHandler(usecase.NewFixMerge(usecase.FixMergeData{
 		Registry: registry,
 		GH:       ghClient,
@@ -622,7 +658,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		}
 	}()
 	deployWatch := usecase.NewDeployWatch(usecase.DeployWatchData{
-		PostDeploy: postDeploy,
+		Channels:        router,
+		PostDeploy:      postDeploy,
 		Registry:        registry,
 		Interval:        time.Duration(settings.PRPollMinutes) * time.Minute,
 		Linear:          linearClient,
@@ -684,7 +721,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 
 	board := usecase.NewBoard(usecase.BoardData{
 		Linear: linearClient,
-		Slack:  poster,
+		Slack:  router,
 		Runs:   repository.NewRun(db),
 		Waits:  repository.NewWait(db),
 		Asks:   repository.NewAsk(db),
@@ -692,8 +729,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Merger: prMerge,
 		Now:    timeNow,
 	})
-	// lines for a Telegram request go to its chat; with Telegram off every line goes to Slack as before
-	chatPoster := usecase.ChatSlack{ISlack: poster}
+	// lines for a Telegram request go to its chat; every other line goes through the router, as without Telegram
+	chatPoster := usecase.ChatSlack{ISlack: router}
 	telegramChats := map[domain.TelegramChat]config.Project{}
 	var telegramClient *telegram.Client
 	for _, product := range served {
@@ -710,9 +747,10 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		telegramChats = nil
 	}
 	intake := usecase.NewIntake(usecase.IntakeData{
+		Channels:        router,
 		BotUserID:       auth.UserID,
 		Registry:        registry,
-		ChannelProducts: served,
+		ChannelProducts: withWhatsApp(served, settings.WhatsApp.Enabled()),
 		TelegramChats:   telegramChats,
 		RepoPath:        settings.RepoPath,
 		Linear:          linearClient,
@@ -739,7 +777,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Linear:  linearClient,
 		Waits:   repository.NewWait(db),
 		Starter: intake,
-		Slack:   chatPoster,
+		Slack:   usecase.ChatSlack{ISlack: poster, Telegram: chatPoster.Telegram},
 		Tick:    waitTick,
 		Now:     timeNow,
 		Sleep:   sleepContext,
@@ -815,15 +853,43 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Merger:     prMerge,
 		Tester:     prTest,
 		Board:      board,
+		Reviewer:   reviews,
 	})
 	starter.ReviveStuck(ctx, served)
+	if settings.WhatsApp.Enabled() {
+		webhook := controllerwhatsapp.NewHandler(ctx, controllerwhatsapp.HandlerData{
+			AppSecret:         settings.WhatsAppAppSecret,
+			VerifyToken:       settings.WhatsAppVerifyToken,
+			PhoneNumberID:     settings.WhatsApp.PhoneNumberID,
+			BusinessAccountID: settings.WhatsApp.BusinessAccountID,
+			OwnerUserID:       settings.Owner.WhatsAppUserID,
+			GroupIDs:          whatsAppGroups(registry),
+			Messages:          channelMessages,
+			Taken:             repository.NewIntakeRequest(db),
+			Intake:            intake,
+			Notices:           router,
+			Joins:             waClient,
+			Now:               timeNow,
+		})
+		webhookCtx, stopWebhook := context.WithCancel(ctx)
+		webhookDone := make(chan error, 1)
+		go func() { webhookDone <- controllerwhatsapp.Serve(webhookCtx, settings.WhatsApp.Listen, webhook) }()
+		defer func() {
+			stopWebhook()
+			if err := <-webhookDone; err != nil {
+				log.Error().Err(err).Msg("the WhatsApp webhook stopped with an error")
+			}
+			webhook.Wait()
+		}()
+		log.Info().Msgf("serving the WhatsApp webhook on %s%s for %d group(s)", settings.WhatsApp.Listen, controllerwhatsapp.Path, len(whatsAppGroups(registry)))
+	}
 	stallWatch := usecase.NewStallWatch(usecase.StallWatchData{
-		Runs:           repository.NewRun(db),
-		Steps:          steps,
-		Asks:           repository.NewAsk(db),
-		Inbox:          runInbox,
-		Control:        controlQueue,
-		Progress:       nativeActivity().RunProgress,
+		Runs:     repository.NewRun(db),
+		Steps:    steps,
+		Asks:     repository.NewAsk(db),
+		Inbox:    runInbox,
+		Control:  controlQueue,
+		Progress: nativeActivity().RunProgress,
 		Waiting: func(run domain.Run) (bool, error) {
 			product, ok := served[run.ChannelID]
 			if !ok {
@@ -843,13 +909,13 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			}
 			return false, nil
 		},
-		Blockers:       linearClient.BlockersOf,
-		Tick:           stallTick,
-		Quiet:          stallQuiet,
-		Recovery:       5 * time.Minute,
-		MaxNudges:      2,
-		Now:            timeNow,
-		Sleep:          sleepContext,
+		Blockers:  linearClient.BlockersOf,
+		Tick:      stallTick,
+		Quiet:     stallQuiet,
+		Recovery:  5 * time.Minute,
+		MaxNudges: 2,
+		Now:       timeNow,
+		Sleep:     sleepContext,
 	})
 	relation.OnBlock(func(key domain.IssueKey) { stallWatch.InvalidateBlockers(key) })
 	stallCtx, stopStall := context.WithCancel(ctx)
@@ -1001,6 +1067,14 @@ func (s *startingIntake) StartIssue(ctx context.Context, key domain.IssueKey) er
 	return intake.StartIssue(ctx, key)
 }
 
+func (s *startingIntake) NewIssue(ctx context.Context, project, title, body string) (linear.Issue, error) {
+	intake := s.intake.Load()
+	if intake == nil {
+		return linear.Issue{}, errIntakeStarting
+	}
+	return intake.NewIssue(ctx, project, title, body)
+}
+
 func (s *startingIntake) DecideAnswer(ctx context.Context, id int64, answer string) error {
 	intake := s.intake.Load()
 	if intake == nil {
@@ -1043,7 +1117,9 @@ func (s *startingIntake) ReopenRequest(ctx context.Context, link string) error {
 
 func (s *startingIntake) CorrectEndedBug(ctx context.Context, d usecase.BugCorrectionData) (usecase.BugCorrectionResult, error) {
 	intake := s.intake.Load()
-	if intake == nil { return usecase.BugCorrectionResult{}, errIntakeStarting }
+	if intake == nil {
+		return usecase.BugCorrectionResult{}, errIntakeStarting
+	}
 	return intake.CorrectEndedBug(ctx, d)
 }
 
@@ -1075,8 +1151,10 @@ const (
 	// testMarksTick is the pause between two checks of the open test.
 	testMarksTick = 5 * time.Second
 	// stallTick is the pause between two looks for run sessions that make no progress.
-	stallTick = time.Minute
+	stallTick  = time.Minute
 	stallQuiet = 10 * time.Minute
+	// detachedRunCheck is the pause between two checks that the run of a detached red proof or gate has not ended.
+	detachedRunCheck = 30 * time.Second
 	// heardFile, in the settings folder, holds when the service last listened to Slack.
 	heardFile = "slack-heard"
 	// missedTick is the pause between two records of it.
@@ -1090,13 +1168,13 @@ const (
 	// resourceTick is one minute, the window of the load average that the resource watch reads.
 	resourceTick = time.Minute
 	// meterTick is how often the memory is read while a QA step or a test is measured alone.
-	meterTick = 2 * time.Second
-	ghTimeout         = time.Minute
-	realizedAttempts  = 720 // one hour for a sleeping Mac
-	dialogAttempts    = 12  // one minute after the session is realized
-	testTimeout       = time.Hour
-	testPollInterval  = 5 * time.Second
-	testProbeTimeout  = 5 * time.Second
+	meterTick          = 2 * time.Second
+	ghTimeout          = time.Minute
+	realizedAttempts   = 720 // one hour for a sleeping Mac
+	dialogAttempts     = 12  // one minute after the session is realized
+	testTimeout        = time.Hour
+	testPollInterval   = 5 * time.Second
+	testProbeTimeout   = 5 * time.Second
 	restartAnswerGrace = time.Second
 	// restartDrainLimit bounds the wait of a restart for the running red proofs and gates; the restart is called off after it.
 	restartDrainLimit = 10 * time.Minute
@@ -1204,4 +1282,27 @@ func openTunnels(ctx context.Context, settings config.Settings, registry config.
 		}
 	}
 	return pageURL, urls
+}
+
+// withWhatsApp adds the WhatsApp group of each served project to the channels that intake takes messages from.
+func withWhatsApp(served map[string]config.Project, enabled bool) map[string]config.Project {
+	products := make(map[string]config.Project, len(served))
+	for id, p := range served {
+		products[id] = p
+		if enabled && p.WhatsAppGroup != "" {
+			products[string(domain.WhatsAppChannel(p.WhatsAppGroup))] = p
+		}
+	}
+	return products
+}
+
+// whatsAppGroups are the WhatsApp group ids of the registry's projects.
+func whatsAppGroups(registry config.Registry) []string {
+	var groups []string
+	for _, p := range registry.Projects {
+		if p.WhatsAppGroup != "" {
+			groups = append(groups, p.WhatsAppGroup)
+		}
+	}
+	return groups
 }

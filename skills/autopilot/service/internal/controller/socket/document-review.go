@@ -23,6 +23,27 @@ type INativeReviewAdoption interface {
 	AdoptLocal(ctx context.Context, key domain.IssueKey, data usecase.AdoptLocalReviewData) (domain.DocumentReview, error)
 }
 
+type IThreadReviewApproval interface {
+	ApproveLocalInThread(ctx context.Context, key domain.IssueKey, data usecase.ThreadApprovalData) (domain.DocumentReview, error)
+}
+
+func NewThreadReviewApproveHandler(reviews IThreadReviewApproval) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		if req.Key == "" || req.Repo == "" || req.SHA == "" || req.ThreadTS == "" {
+			return Response{Code: CodeError, Error: "thread approval requires run, repo, local HEAD SHA and the owner's message ts"}
+		}
+		record, err := reviews.ApproveLocalInThread(ctx, domain.IssueKey(req.Key), usecase.ThreadApprovalData{Repo: req.Repo, SHA: req.SHA, MessageTS: req.ThreadTS})
+		if err != nil {
+			return Response{Code: CodeError, Error: err.Error()}
+		}
+		body, err := json.Marshal(record)
+		if err != nil {
+			return Response{Code: CodeError, Error: err.Error()}
+		}
+		return Response{Output: string(body)}
+	}
+}
+
 func NewNativeReviewAdoptHandler(reviews INativeReviewAdoption) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {
 		if req.Key == "" || req.Repo == "" || req.File == "" || req.Body == "" { return Response{Code: CodeError, Error: "native adoption requires run, repo, binding and result paths"} }

@@ -214,6 +214,7 @@ func TestStallWatch_EachKindOfProgressKeepsTheSession(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, []byte(stallCompleteReport), 0o644))
 		},
 		"a product file":          func(f *stallFixture) { f.touch(filepath.Join(f.base, "repo", "source.go")) },
+		"a mission checkpoint":    func(f *stallFixture) { f.touch(filepath.Join(f.base, "run", "checkpoints", "builder-1.md")) },
 		"a working child transcript": func(f *stallFixture) {
 			path := filepath.Join(f.projects, "project", stallAgent, "subagents", "agent-a1.jsonl")
 			f.touch(path)

@@ -49,6 +49,8 @@ not `question` or `agtermctl ask` (MUST FOLLOW). Read `harness/README.md` → *a
 agterm* first. Run the blocking open call in the foreground `shell` with a timeout long enough
 for the answer.
 
+In an autopilot run worktree (a path part `.autopilot-runs`), the `autopilot-ask-guard` hook refuses `question` and `agtermctl ask|pick`: decide yourself; only a critical business-logic question goes through `autopilot ask <KEY>`.
+
 ## track-todos
 
 `todowrite` exists only when the `todo` flag is on (`experimental.todo: true` in the config, or

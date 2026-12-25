@@ -66,6 +66,10 @@ running. Handle its health alerts through `references/control-room.md` → *Run 
 Run coordinators handle health nudges through `references/run.md` → *Recover a stalled mission*.
 A delivered ping, changing status line or waiting process does not prove recovery.
 
+**A run session is safe to close at any time (MUST FOLLOW).** Each mission keeps a checkpoint of its
+finished sub-steps, and a restart goes on from it, never from the start of a phase. `red` and `gate`
+go on in the service. Follow `references/run.md` → *Checkpoints* in every harness.
+
 **Owner tests expire after one hour (MUST FOLLOW).** Every PR or default-branch test has
 one hour from its original start. The service stops it and releases its resources through
 the normal lifecycle without another approval. Restarting the service or showing another
@@ -176,6 +180,7 @@ The same run-worktree restriction applies to `manual-policy-refresh`.
 | `autopilot quota reset <KEY>: continue the run …` (after provider quota resets) | run engine | `references/run.md` → *Recover after a quota reset* |
 | `autopilot restarted <KEY>: continue the run` | run engine | `references/run.md` → *Inputs and setup*, step 9 |
 | `autopilot owner message on <KEY>: …` | run engine | `references/run.md` → *Owner message* |
+| `Local review feedback on <KEY>: Document review <decision> …` | run engine | `references/run.md` → *PR*, step 2 |
 | `autopilot quota reset: …` (after provider quota resets, from the inbox of `auto main`) | control room: quota reset recovery | `references/control-room.md` → *Quota reset recovery* |
 | `autopilot fault <KEY>: <text>` (a run's fault, from the inbox of `auto main`) | control room: fault | `references/control-room.md` → *Faults* |
 | `autopilot test expiry fault <repo>: …` (a default-branch test whose stop failed) | control room: fault | `references/control-room.md` → *Test lifetime*, then *Faults* |
@@ -252,6 +257,9 @@ installed, go on with this skill alone.
 
 ## Rules for both modes
 
+- **Fully autonomous: never ask the owner (MUST FOLLOW).** No session asks the owner to choose, approve or push:
+  only a critical business-logic question goes through `autopilot ask` (`references/run.md` → *Ask the owner*).
+  Control-room releases, dependency moves and faults are the control room's own work.
 - **Intent before mutation.** Replies to completed work go to control-room intent triage first.
   A question, status request, or reminder never automatically files a bug, reopens an issue, or starts a run.
   Create or restart work only after a clear work/fix request receives the normal decision.

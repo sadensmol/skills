@@ -119,7 +119,7 @@ Pending reports keep their classification queue; their cards show accepted or qu
 The service stops the test through its normal lifecycle and starts or reuses the associated issue's run.
 An existing run in another thread must not cause duplicate creation or block cleanup.
 Later findings join the same task and trigger affected planning refresh before affected work continues.
-With `auto_fix` on, the card says `Auto fix` without buttons; automatic execution still waits for an active owner test.
+With `auto_fix` on, the card says `Auto fix` without buttons, and the run starts at once in model-only planning beside an active owner test; its local execution waits for the test through resource admission.
 **Cancel** cancels the issue in Linear and keeps the test running; the next bug starts a new issue.
 Repeated Fix reconciles all controls without duplicate work. The accepted test thread continues to route replies to its associated run.
 A `test` message that finds the device busy ends there.
@@ -195,6 +195,22 @@ The service adds 👀 (`eyes`) to each owner message in a project channel, top-l
 as its first step, before any slow work such as a voice transcript or the control room's decision. It shows
 the owner that the service read the message. A message in the thread of an active run that answers no open ask
 goes to the run session, which answers it in the thread.
+
+## Other channels
+
+Slack is the main channel. A project can also have a WhatsApp group (`service/docs/whatsapp.md`). Two rules route
+every line:
+
+- A general run event goes to every channel of the project: the run start, a question that needs the owner, a ready
+  PR, a rework, the live line, a stuck run, a cancel, a closed PR, a done run and a test that is up. The Slack post
+  stays the main copy; the group gets the same line as plain text, or the event template outside the 24-hour window.
+  A failed WhatsApp copy is logged and never stops the run.
+- An answer goes only to the channel where the owner asked: a WhatsApp question gets its answer in the group, a
+  Slack question in its Slack thread.
+
+A request from the group runs in a new line of the project's Slack channel: `▶️ <KEY> <title>: started from
+WhatsApp.` or `🧪 Test of <repo> asked from WhatsApp.` Its card, buttons and bug thread are there. `status` in the
+group gets a text board of the Slack channel, with `merge <KEY>` in place of the buttons.
 
 ## Notes
 

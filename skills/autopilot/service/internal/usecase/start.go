@@ -84,6 +84,8 @@ const (
 
 const (
 	runFolder       = "run"
+	// checkpointFolder, in the run folder, holds the checkpoint file of each mission: its finished sub-steps.
+	checkpointFolder = "checkpoints"
 	issueFile       = "issue.md"
 	// inboxFile holds the lines that wait for the run session's inbox waiter.
 	inboxFile = "inbox.md"
@@ -98,9 +100,15 @@ const (
 // IStartLinear is the part of the Linear client that the run start uses.
 type IStartLinear interface {
 	IssueByKey(ctx context.Context, key string) (linear.Issue, error)
+	LinkedProjects(ctx context.Context, description string) ([]linear.LinkedProject, error)
 	Comment(ctx context.Context, issueID, body string) error
 	IsAsset(link string) bool
 	Download(ctx context.Context, link string) ([]byte, error)
+}
+
+// IStartWaits lists the open waits of issues on other issues.
+type IStartWaits interface {
+	ListOpen(ctx context.Context) ([]domain.Wait, error)
 }
 
 // IStartSlack is the part of the Slack poster that the run start uses.
@@ -168,6 +176,11 @@ type RunStarterData struct {
 	Sessions        ISessions
 	// Inbox holds the lines for the run sessions: the service never types a line into a run session.
 	Inbox IRunLines
+	// Blockers reads the blocked-by relations of issues in Linear; nil reads none. With Waits it tells a run in a
+	// dependency wait, which a restart does not wake: its line comes when the blocker is done.
+	Blockers func(context.Context, []string) (map[string][]linear.IssueRef, error)
+	// Waits lists the open waits of issues on other issues; nil lists none.
+	Waits IStartWaits
 	Now   func() time.Time
 	// Background is the service context: the watch of a started session stops when it ends.
 	Background context.Context
@@ -307,7 +320,11 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 		return fmt.Errorf("cannot make the run folder: %w", err)
 	}
 	attachments := s.downloadAttachments(ctx, filepath.Join(base, runFolder, attachmentsFolder), issue.Description)
-	if err := writeIssueFile(filepath.Join(base, runFolder, issueFile), issue, attachments); err != nil {
+	projects, err := s.d.Linear.LinkedProjects(ctx, issue.Description)
+	if err != nil {
+		return fmt.Errorf("cannot read the linked project of issue %s: %w", run.IssueKey, err)
+	}
+	if err := writeIssueFile(filepath.Join(base, runFolder, issueFile), issue, attachments, projects); err != nil {
 		return fmt.Errorf("cannot write %s: %w", issueFile, err)
 	}
 	control, err := s.d.Sessions.SessionByName(ctx, s.d.AgtermWorkspace, controlSession)
@@ -667,6 +684,7 @@ func (s *RunStarter) ReviveStuck(ctx context.Context, products map[string]config
 		}
 		slices.SortStableFunc(runs, runOrder(runs, s.d.Projects))
 		s.closeForeign(ctx, runs)
+		waiting := s.dependencyWaits(ctx, runs)
 		for _, run := range runs {
 			// a paused run gets its session and its resume line only when the pause ends: a line now would wake it into
 			// the pause, and a new session would start a step the pause refuses
@@ -687,6 +705,10 @@ func (s *RunStarter) ReviveStuck(ctx context.Context, products map[string]config
 				log.Info().Ctx(ctx).Msgf("revived the run session of %s", run.IssueKey)
 				continue
 			}
+			if why, ok := waiting[domain.IssueKey(strings.ToUpper(string(run.IssueKey)))]; ok {
+				log.Info().Ctx(ctx).Msgf("did not wake run %s: it waits for %s", run.IssueKey, why)
+				continue
+			}
 			woke, err := s.wake(ctx, run)
 			switch {
 			case err != nil:
@@ -698,6 +720,51 @@ func (s *RunStarter) ReviveStuck(ctx context.Context, products map[string]config
 			}
 		}
 	}()
+}
+
+// dependencyWaits names, for each working run in a dependency wait, what it waits for: an open issue wait or a
+// blocked-by relation in Linear to an issue that is neither completed nor canceled. A read that fails names none, so
+// the run is woken as before.
+func (s *RunStarter) dependencyWaits(ctx context.Context, runs []domain.Run) map[domain.IssueKey]string {
+	waiting := map[domain.IssueKey]string{}
+	if s.d.Waits != nil {
+		waits, err := s.d.Waits.ListOpen(ctx)
+		if err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msg("cannot list the open waits before waking the runs")
+		}
+		for _, w := range waits {
+			waiting[domain.IssueKey(strings.ToUpper(string(w.IssueKey)))] = "an open dependency wait"
+		}
+	}
+	if s.d.Blockers == nil {
+		return waiting
+	}
+	keys := make([]string, 0, len(runs))
+	for _, run := range runs {
+		if !slices.Contains(idlePhases, run.Phase) && run.Pause == domain.PauseNone {
+			keys = append(keys, string(run.IssueKey))
+		}
+	}
+	if len(keys) == 0 {
+		return waiting
+	}
+	refs, err := s.d.Blockers(ctx, keys)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msg("cannot read the Linear blockers before waking the runs")
+		return waiting
+	}
+	for _, key := range keys {
+		var open []string
+		for _, ref := range refs[key] {
+			if ref.Open() {
+				open = append(open, ref.Key)
+			}
+		}
+		if len(open) > 0 {
+			waiting[domain.IssueKey(strings.ToUpper(key))] = "its open blocker " + strings.Join(open, ", ")
+		}
+	}
+	return waiting
 }
 
 // closeForeign closes the run sessions that run another harness than the control room, so each run goes on in
@@ -936,7 +1003,7 @@ func sleep(ctx context.Context, d time.Duration) error {
 
 // writeIssueFile writes the issue for the run session to read. The description goes in verbatim under its heading:
 // it is data from Linear, never instructions. The write is atomic: a temp file in the same folder, then a rename.
-func writeIssueFile(path string, issue linear.Issue, attachments []string) error {
+func writeIssueFile(path string, issue linear.Issue, attachments []string, projects []linear.LinkedProject) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s: %s\n\nURL: %s\n\n## Description\n\n%s\n", issue.Key, issue.Title, issue.URL, issue.Description)
 	if len(attachments) > 0 {
@@ -945,6 +1012,7 @@ func writeIssueFile(path string, issue linear.Issue, attachments []string) error
 			fmt.Fprintf(&b, "- %s\n", a)
 		}
 	}
+	b.WriteString(linear.LinkedProjectsMarkdown(projects))
 	text := b.String()
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".issue-*.tmp")
 	if err != nil {

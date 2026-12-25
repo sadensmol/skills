@@ -38,6 +38,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/transcript"
 	"github.com/sadensmol/autopilot/internal/usecase"
 	"github.com/sadensmol/autopilot/tests"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -3472,6 +3473,67 @@ func Idle(s State) State { return s }
 	s.Equal(head, s.git(s.checkout, "rev-parse", "HEAD"))
 }
 
+func (s *GateTestSuite) TestRed_ReProofComposesOverlappingReplacementsFromTheNeutralContractAdaptation() {
+	for _, adaptation := range []string{"matching", "stale"} {
+		s.proofScenario(adaptation, func(s *GateTestSuite) {
+			const original = "package model\n\ntype State struct{ Value int }\n"
+			const contract = "package model\n\ntype State struct{ Value, Combat int }\n"
+			const upstream = "package model\n\ntype State struct{ Value, Outfit int }\n"
+			const adapted = "package model\n\ntype State struct{ Value, Outfit, Combat int }\n"
+			s.git(s.checkout, "checkout", "--quiet", "main")
+			s.commit("original model", map[string]string{"src/model.go": original, "src/version.txt": "one\n"})
+			s.git(s.checkout, "push", "--quiet", "origin", "main")
+			s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+			s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
+			contractSHA := s.commit("neutral contract", map[string]string{"src/model.go": contract})
+			p := &compositionProfile{StubProfile: s.stub}
+			s.uc = usecase.NewGate(usecase.GateData{
+				Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
+				Checker: gate.New(gate.Data{Timeout: gateTimeout, Detect: func(dir string, overrides map[string]string) (gate.Detected, error) {
+					detected, err := s.stub.Detect(dir, overrides)
+					detected.Profile = p
+					return detected, err
+				}}),
+			})
+			s.mixedProofSetup()
+			s.provenRed(nil)
+			s.git(s.checkout, "checkout", "--quiet", "main")
+			older := s.git(s.checkout, "rev-parse", "HEAD")
+			merged := s.commit("upstream model", map[string]string{"src/model.go": upstream, "src/version.txt": "two\n"})
+			s.git(s.checkout, "push", "--quiet", "origin", "main")
+			parent := merged
+			if adaptation == "stale" {
+				parent = older
+			}
+			s.git(s.checkout, "checkout", "--quiet", "--detach", parent)
+			s.commit("resolution", map[string]string{"src/model.go": adapted, "src/version.txt": "not main\n"})
+			tree := s.git(s.checkout, "rev-parse", "HEAD^{tree}")
+			adaptationSHA := s.git(s.checkout, "commit-tree", tree, "-p", parent, "-p", contractSHA, "-m", "contract adaptation")
+			s.git(s.checkout, "update-ref", "refs/autopilot/contract-adaptation/"+contractSHA, adaptationSHA)
+			s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+			s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
+			head := s.commit("integrate model", map[string]string{"src/model.go": adapted})
+			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+
+			proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+			if adaptation == "stale" {
+				s.Require().ErrorIs(err, gate.ErrRefused)
+				s.Contains(err.Error(), "refs/autopilot/contract-adaptation/"+contractSHA)
+				s.Contains(err.Error(), merged)
+				return
+			}
+			s.Require().NoError(err)
+			s.Equal(strings.TrimSpace(adapted), s.git(s.checkout, "show", fmt.Sprintf("%s:src/model.go", proof.BaseSHA)))
+			s.Equal("two", s.git(s.checkout, "show", fmt.Sprintf("%s:src/version.txt", proof.BaseSHA)), "an adaptation resolves only conflicted files")
+			s.Equal(merged, s.git(s.checkout, "rev-parse", fmt.Sprintf("%s^1", proof.BaseSHA)))
+			s.Equal(contractSHA, s.git(s.checkout, "rev-parse", fmt.Sprintf("%s^2", proof.BaseSHA)))
+			s.Equal(head, proof.TestsSHA)
+			s.Empty(s.git(s.checkout, "status", "--porcelain"))
+		})
+	}
+}
+
 func (s *GateTestSuite) TestRed_ReProofCompositionRefusalPreservesProofAndRefs() {
 	for _, failure := range []string{"overlapping replacements", "incompatible types", "compiler mutation", "compiler index mutation", "compiler untracked source", "passing red"} {
 		s.proofScenario(failure, func(s *GateTestSuite) {
@@ -5828,5 +5890,114 @@ func (s *GateTestSuite) TestFixtureGenerationGateRefusesProtectedStaleAndRacingC
 				s.Empty(f.steps.Running())
 			})
 		}
+	}
+}
+
+type detachedRuns struct {
+	mu    sync.Mutex
+	ended bool
+}
+
+func (r *detachedRuns) FindByKey(context.Context, domain.IssueKey) (domain.Run, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.ended {
+		return domain.Run{IssueKey: gateKey, EndedAt: time.Now()}, nil
+	}
+	return domain.Run{IssueKey: gateKey}, nil
+}
+
+func (r *detachedRuns) SetPauseHit(context.Context, domain.IssueKey, time.Time) error { return nil }
+
+func (r *detachedRuns) end() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.ended = true
+}
+
+const detachedVerdict = "gate PASS for acme-api at abc1234"
+
+type detachedStep struct {
+	starts  atomic.Int32
+	release chan struct{}
+	stopped chan error
+}
+
+func newDetachedStep() *detachedStep {
+	return &detachedStep{release: make(chan struct{}), stopped: make(chan error, 1)}
+}
+
+func (s *detachedStep) handle(ctx context.Context, _ socket.Request) socket.Response {
+	s.starts.Add(1)
+	select {
+	case <-s.release:
+		return socket.Response{Output: detachedVerdict}
+	case <-ctx.Done():
+		s.stopped <- context.Cause(ctx)
+		return socket.Response{Code: socket.CodeError, Error: "stopped"}
+	}
+}
+
+func detachedGateRequest(sha string) socket.Request {
+	return socket.Request{Verb: socket.VerbGate, Key: string(gateKey), Repo: gateRepo, SHA: sha}
+}
+
+func TestDetachedGate_ARestartedSessionTakesTheAnswerOfTheGateItsDeadSessionStarted(t *testing.T) {
+	step := newDetachedStep()
+	handler := socket.NewDetached(context.Background(), &detachedRuns{}, time.Hour).Wrap(step.handle)
+	session, die := context.WithCancel(context.Background())
+	left := make(chan socket.Response)
+	go func() { left <- handler(session, detachedGateRequest("abc1234")) }()
+	require.Eventually(t, func() bool { return step.starts.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+
+	die()
+	require.Equal(t, socket.CodeError, (<-left).Code)
+	close(step.release)
+	resp := handler(context.Background(), detachedGateRequest("abc1234"))
+
+	require.Equal(t, detachedVerdict, resp.Output)
+	require.Equal(t, int32(1), step.starts.Load())
+	require.Empty(t, step.stopped)
+}
+
+func TestDetachedGate_ANewSHARunsAgainAfterTheAnswerWasTaken(t *testing.T) {
+	step := newDetachedStep()
+	close(step.release)
+	handler := socket.NewDetached(context.Background(), &detachedRuns{}, time.Hour).Wrap(step.handle)
+
+	handler(context.Background(), detachedGateRequest("abc1234"))
+	handler(context.Background(), detachedGateRequest("abc1234"))
+	handler(context.Background(), detachedGateRequest("def5678"))
+
+	require.Equal(t, int32(3), step.starts.Load())
+}
+
+func TestDetachedGate_TheStepStopsWhenNothingWillReadItsAnswer(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		stop func(runs *detachedRuns, service context.CancelFunc)
+	}{
+		{"the run ended", func(runs *detachedRuns, _ context.CancelFunc) { runs.end() }},
+		{"the service stops", func(_ *detachedRuns, service context.CancelFunc) { service() }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			runs := &detachedRuns{}
+			service, stopService := context.WithCancel(context.Background())
+			defer stopService()
+			step := newDetachedStep()
+			handler := socket.NewDetached(service, runs, 10*time.Millisecond).Wrap(step.handle)
+			session, die := context.WithCancel(context.Background())
+			go handler(session, detachedGateRequest("abc1234"))
+			require.Eventually(t, func() bool { return step.starts.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+			die()
+
+			tt.stop(runs, stopService)
+
+			select {
+			case <-step.stopped:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the step went on with no reader")
+			}
+		})
 	}
 }

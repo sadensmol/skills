@@ -970,10 +970,20 @@ func (w *ResourceWatch) endTools(ctx context.Context, active, holders []domain.R
 func (w *ResourceWatch) restoreAfterTest(ctx context.Context, p lanePlan) (bool, error) {
 	restored := false
 	for _, run := range p.active {
-		if run.Pause != domain.PauseTest || run.Phase == qaPhase {
+		if run.Pause != domain.PauseTest {
 			continue
 		}
-		if run.Phase != "planning" && run.Phase != "todo" && projectBarrier(p.active, w.d.Projects, run) != "" { continue }
+		// the test ended: a higher unfinished project, not the test, now holds this run's local execution
+		if why := projectBarrier(p.active, w.d.Projects, run); why != "" && run.Phase != "planning" && run.Phase != "todo" && slices.Contains(workPhases, run.Phase) {
+			if err := w.d.Runs.SetPause(ctx, run.IssueKey, domain.PauseParked, nil, w.d.Now()); err != nil {
+				return restored, fmt.Errorf("cannot hand the ended test's pause of run %s to the project barrier: %w", run.IssueKey, err)
+			}
+			log.Info().Ctx(ctx).Msgf("run %s stays parked after the owner's test ended: %s", run.IssueKey, why)
+			continue
+		}
+		if run.Phase == qaPhase {
+			continue
+		}
 		if !slices.Contains(workPhases, run.Phase) {
 			if err := w.d.Runs.SetPause(ctx, run.IssueKey, domain.PauseNone, nil, w.d.Now()); err != nil {
 				return restored, fmt.Errorf("cannot clear the test pause of inactive run %s: %w", run.IssueKey, err)

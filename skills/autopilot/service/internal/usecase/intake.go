@@ -66,10 +66,10 @@ var (
 	// startPattern is a request that names an existing issue: start, then an issue key or a Linear issue link.
 	// issueKeyPattern is a tracker issue key such as ABC-123.
 	issueKeyPattern = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*-[0-9]+$`)
-	startPattern = regexp.MustCompile(`(?i)^start\s+(?:\S*/issue/)?([a-z][a-z0-9]*-[0-9]+)(?:/\S*)?$`)
-	unescaper      = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&amp;", "&")
-	bracketEscaper = strings.NewReplacer("<", `\<`, ">", `\>`)
-	linkEscaper    = strings.NewReplacer("[", "(", "]", ")", "\n", " ")
+	startPattern    = regexp.MustCompile(`(?i)^start\s+(?:\S*/issue/)?([a-z][a-z0-9]*-[0-9]+)(?:/\S*)?$`)
+	unescaper       = strings.NewReplacer("&lt;", "<", "&gt;", ">", "&amp;", "&")
+	bracketEscaper  = strings.NewReplacer("<", `\<`, ">", `\>`)
+	linkEscaper     = strings.NewReplacer("[", "(", "]", ")", "\n", " ")
 )
 
 // ILinear is the part of the Linear client that intake uses.
@@ -81,6 +81,7 @@ type ILinear interface {
 	ProjectByName(ctx context.Context, team linear.Team, name string) (linear.Project, error)
 	CreateIssue(ctx context.Context, d linear.CreateIssueData) (linear.Issue, error)
 	IssueByKey(ctx context.Context, key string) (linear.Issue, error)
+	LinkedProjects(ctx context.Context, description string) ([]linear.LinkedProject, error)
 	SetDescription(ctx context.Context, issueID, description string) error
 	Comment(ctx context.Context, issueID, body string) error
 	UploadFile(ctx context.Context, d linear.UploadFileData) (string, error)
@@ -185,6 +186,8 @@ type IThreadReplies interface {
 }
 
 type IntakeData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	// Control queues the lines for the control room by project priority; nil types them at once.
 	Control IControlRoom
 	// BotUserID is the Slack user id of the app; a mention of it does not stop a request.
@@ -193,18 +196,18 @@ type IntakeData struct {
 	ChannelProducts map[string]config.Project
 	// TelegramChats are the projects of the mapped Telegram chats.
 	TelegramChats map[domain.TelegramChat]config.Project
-	RepoPath        func(repo string) string
-	Linear          ILinear
-	Slack           ISlack
-	Runs            IRunStore
-	Requests        IRequestStore
-	Waits           IWaitStore
-	Starter         IRunStarter
-	Replies         IThreadReplies
-	Tests           IMainTests
-	TestSlots       ITestMarkSlots
-	Board           IStatusBoard
-	Usable          UsableFunc
+	RepoPath      func(repo string) string
+	Linear        ILinear
+	Slack         ISlack
+	Runs          IRunStore
+	Requests      IRequestStore
+	Waits         IWaitStore
+	Starter       IRunStarter
+	Replies       IThreadReplies
+	Tests         IMainTests
+	TestSlots     ITestMarkSlots
+	Board         IStatusBoard
+	Usable        UsableFunc
 	// AgtermWorkspace holds the control room session, which decides what each reply of a test thread is.
 	AgtermWorkspace string
 	Sessions        IControlSessions
@@ -214,7 +217,7 @@ type IntakeData struct {
 	Voice IVoice
 	// VoiceReplies gets the run that a voice message reopened: its first post is spoken.
 	VoiceReplies *VoiceReplies
-	Now   func() time.Time
+	Now          func() time.Time
 }
 
 // Intake hands an owner's top-level message to the control room, which answers a question, starts a test or creates
@@ -227,7 +230,7 @@ type Intake struct {
 	// handling counts the owner messages that are on their way to the control room or to a run.
 	handling atomic.Int32
 	mu       sync.Mutex
-	claimed map[string]bool
+	claimed  map[string]bool
 	// testMu takes the replies of test threads one at a time, so two quick bugs make one issue.
 	testMu sync.Mutex
 	// openReplies are the test thread replies the control room has not answered or filed yet, by reply id.
@@ -356,6 +359,9 @@ func (i *Intake) newRequest(ctx context.Context, m controllerslack.Message, prod
 		return err
 	}
 	if repo, ok := testCommand(m.Text, product); ok {
+		if !fromSlack(m) {
+			return i.testFromChannel(ctx, m, product, repo)
+		}
 		return i.startTest(ctx, m, product, repo)
 	}
 	key := m.ChannelID + "|" + m.TS
@@ -389,6 +395,9 @@ func (i *Intake) newRequest(ctx context.Context, m controllerslack.Message, prod
 		issue, handled, err := i.linkedIssue(ctx, m, key)
 		if handled || err != nil {
 			return err
+		}
+		if !fromSlack(m) {
+			return i.startFromChannel(ctx, m, product, issue)
 		}
 		req.Issue = domain.IntakeIssue{ID: issue.ID, Key: issue.Key, Title: issue.Title, URL: issue.URL}
 		if err := i.d.Requests.SetIssue(ctx, m.ChannelID, m.TS, req.Issue, i.d.Now()); err != nil {
@@ -493,6 +502,12 @@ func (i *Intake) startInChannel(ctx context.Context, issue linear.Issue, line st
 	if err != nil {
 		return err
 	}
+	return i.startInProduct(ctx, issue, line, asked, channelID, product)
+}
+
+// startInProduct runs the issue in a project whose Slack channel is known, as startInChannel does.
+func (i *Intake) startInProduct(ctx context.Context, issue linear.Issue, line string, asked controllerslack.Message, channelID string, product config.Project) error {
+	key := domain.IssueKey(issue.Key)
 	report := InspectProduct(ctx, i.d.Linear, i.d.RepoPath, product)
 	if err := report.Err(); err != nil {
 		return fmt.Errorf("cannot start %s: %w", key, err)
@@ -532,7 +547,7 @@ func (i *Intake) startInChannel(ctx context.Context, issue linear.Issue, line st
 func (i *Intake) issueProduct(key domain.IssueKey, linearProject string) (string, config.Project, error) {
 	team, _, _ := strings.Cut(string(key), "-")
 	for channelID, product := range i.d.ChannelProducts {
-		if !strings.EqualFold(product.LinearTeam, team) {
+		if !strings.EqualFold(product.LinearTeam, team) || domain.ChannelID(channelID).Kind() != domain.ChannelSlack {
 			continue
 		}
 		if product.LinearProject == "" || strings.EqualFold(product.LinearProject, linearProject) {
@@ -642,7 +657,7 @@ func (i *Intake) handOverRequest(ctx context.Context, request, reply controllers
 	if len(files) > 0 {
 		attached = fmt.Sprintf("; attached files: %s", strings.Join(files, ", "))
 	}
-	line := fmt.Sprintf(requestLine, id, product.SlackChannel, earlier+spokenNote(handed)+languageNote(handed), flatText(handed.Text), attached)
+	line := fmt.Sprintf(requestLine, id, channelLabel(product, handed.ChannelID), earlier+spokenNote(handed)+languageNote(handed), flatText(handed.Text), attached)
 	if err := i.toControl(ctx, product, line); err != nil {
 		i.closeRequest(ctx, id)
 		i.tell(ctx, request, fmt.Sprintf("Could not pass this message to the control room, so nothing was done: %s. Send it again when auto main runs.", err))
@@ -907,9 +922,9 @@ func (i *Intake) DecideIssue(ctx context.Context, id int64, d IssueDecision) (do
 			i.tell(ctx, m, issueFailedText)
 			return domain.IntakeIssue{}, fmt.Errorf("cannot read the permalink of request %d: %w", id, err)
 		}
-		source = "Slack: " + permalink
+		source = permalink
 	}
-	description := descriptionOf(m.Text, source) + i.attachments(ctx, m)
+	description := descriptionOf(m.ChannelID, m.Text, source) + i.attachments(ctx, m)
 	if open.reply.TS != "" {
 		description = fmt.Sprintf("%s\n\nThe owner's reply in the thread:\n\n%s%s", description, quoteOf(open.reply.Text), i.attachments(ctx, open.reply))
 	}
@@ -942,6 +957,9 @@ func (i *Intake) DecideIssue(ctx context.Context, id int64, d IssueDecision) (do
 	}
 	if len(blockers) > 0 {
 		return intakeIssue, i.wait(ctx, m, issueWait{issue: intakeIssue, blockers: blockers, quiet: d.More || d.Say != ""})
+	}
+	if !fromSlack(m) {
+		return intakeIssue, i.startFromChannel(ctx, open.record, product, issue)
 	}
 	// a Telegram chat holds no run: its run starts in a new line of the project's Slack channel
 	thread := !telegram
@@ -1011,6 +1029,9 @@ func (i *Intake) IssueDetails(ctx context.Context, key domain.IssueKey) (linear.
 	if err != nil {
 		return linear.Issue{}, nil, fmt.Errorf("cannot read the blockers of %s: %w", key, err)
 	}
+	if issue.Projects, err = i.d.Linear.LinkedProjects(ctx, issue.Description); err != nil {
+		return linear.Issue{}, nil, fmt.Errorf("cannot read the linked project of %s: %w", key, err)
+	}
 	return issue, blockers, nil
 }
 
@@ -1069,7 +1090,11 @@ func (i *Intake) wait(ctx context.Context, m controllerslack.Message, w issueWai
 	if w.quiet {
 		return nil
 	}
-	i.tell(ctx, m, fmt.Sprintf("⏸ %s %s: waits for %s. It starts when they are done.", issue.Key, issue.Title, strings.Join(names, ", ")))
+	line := fmt.Sprintf("⏸ %s %s: waits for %s. It starts when they are done.", issue.Key, issue.Title, strings.Join(names, ", "))
+	i.tell(ctx, m, line)
+	if product, ok := i.d.ChannelProducts[m.ChannelID]; ok && fromSlack(m) {
+		broadcast(ctx, i.d.Channels, product.SlackChannel, line)
+	}
 	return nil
 }
 
@@ -1178,10 +1203,16 @@ func (i *Intake) RecoverRequests(ctx context.Context) error {
 
 func (i *Intake) recoverDecidingRequest(ctx context.Context, req domain.IntakeRequest) error {
 	read, err := i.d.Slack.Message(ctx, req.ChannelID, req.RequestTS)
-	if err != nil { return fmt.Errorf("cannot read waiting message %s: %w", req.RequestTS, err) }
+	if err != nil {
+		return fmt.Errorf("cannot read waiting message %s: %w", req.RequestTS, err)
+	}
 	m, heard, err := i.hear(ctx, readMessage(req.ChannelID, req.RequestTS, read))
-	if err != nil { return fmt.Errorf("cannot hear waiting message %s: %w", req.RequestTS, err) }
-	if !heard { return nil }
+	if err != nil {
+		return fmt.Errorf("cannot hear waiting message %s: %w", req.RequestTS, err)
+	}
+	if !heard {
+		return nil
+	}
 	return i.handOverRequest(ctx, m, controllerslack.Message{})
 }
 
@@ -1226,6 +1257,33 @@ func linkedIssueKey(text, team string) (string, bool) {
 		return "", false
 	}
 	return key, true
+}
+
+// NewIssue creates an issue in the registered project named by its Slack channel or its project file, in the same
+// team and Linear project as a request's issue. It starts no run.
+func (i *Intake) NewIssue(ctx context.Context, project, title, body string) (linear.Issue, error) {
+	if strings.TrimSpace(title) == "" {
+		return linear.Issue{}, fmt.Errorf("the title of the new issue is empty")
+	}
+	p, ok := i.registeredProject(project)
+	if !ok {
+		return linear.Issue{}, fmt.Errorf("project %q is not registered: %w", project, domain.ErrNotFound)
+	}
+	report := ProductReport{Project: p}
+	if report.Team, report.ProjectID, report.LinearErr = linearProject(ctx, i.d.Linear, p); report.LinearErr != nil {
+		return linear.Issue{}, report.LinearErr
+	}
+	return i.createIssue(ctx, report, strings.TrimSpace(title), body)
+}
+
+func (i *Intake) registeredProject(name string) (config.Project, bool) {
+	name = strings.TrimSpace(name)
+	for _, p := range i.d.Registry.Projects {
+		if p.SlackChannel == name || (p.File != "" && strings.TrimSuffix(filepath.Base(p.File), ".json") == name) {
+			return p, true
+		}
+	}
+	return config.Project{}, false
 }
 
 func (i *Intake) createIssue(ctx context.Context, product ProductReport, title, description string) (linear.Issue, error) {
@@ -1352,10 +1410,14 @@ func (i *Intake) startTest(ctx context.Context, m controllerslack.Message, produ
 // runMainTest starts the default branch test of repo in the thread of the message and records whether it started.
 func (i *Intake) runMainTest(ctx context.Context, m controllerslack.Message, repo config.Repo) error {
 	receipt, err := i.d.Requests.Find(ctx, m.ChannelID, m.TS)
-	if err != nil { return fmt.Errorf("cannot read test request receipt: %w", err) }
+	if err != nil {
+		return fmt.Errorf("cannot read test request receipt: %w", err)
+	}
 	ack := m
 	ack.ThreadTS = m.TS
-	if err := i.acknowledgeTestReply(ctx, ack, receipt); err != nil { return err }
+	if err := i.acknowledgeTestReply(ctx, ack, receipt); err != nil {
+		return err
+	}
 	started, err := i.d.Tests.TestMain(ctx, MainTest{ChannelID: m.ChannelID, ThreadTS: m.TS, Repo: repo})
 	if err != nil {
 		return fmt.Errorf("cannot start the test of request %s: %w", m.TS, err)
@@ -1467,41 +1529,71 @@ func (i *Intake) testReply(ctx context.Context, m controllerslack.Message) (bool
 	if err != nil {
 		return false, fmt.Errorf("cannot find the request of thread %s: %w", m.ThreadTS, err)
 	}
-	if req.TestRepo == "" { return false, nil }
+	if req.TestRepo == "" {
+		return false, nil
+	}
 	if receiptErr == nil && receipt.ReplyThreadTS != "" && receipt.State == domain.IntakeAnswered {
-		if strings.EqualFold(replyWord(m), fixReply) { return true, i.fix(ctx, m, product, req) }
+		if strings.EqualFold(replyWord(m), fixReply) {
+			return true, i.fix(ctx, m, product, req)
+		}
 		return true, nil
 	}
 	if strings.EqualFold(replyWord(m), fixReply) {
 		receipt, err := i.d.Requests.ClaimTestReply(ctx, domain.TakenMessage{ChannelID: m.ChannelID, TS: m.TS, ThreadTS: m.ThreadTS}, i.d.Now())
-		if err != nil { return true, fmt.Errorf("cannot record Fix message: %w", err) }
-		if err := i.acknowledgeTestReply(ctx, m, receipt); err != nil { return true, err }
+		if err != nil {
+			return true, fmt.Errorf("cannot record Fix message: %w", err)
+		}
+		if err := i.acknowledgeTestReply(ctx, m, receipt); err != nil {
+			return true, err
+		}
 		req.FixRequested = domain.FixExplicit
-		if err := i.d.Requests.SetFixRequested(ctx, req, i.d.Now()); err != nil { return true, err }
-		if err := i.d.Requests.SetState(ctx, m.ChannelID, m.TS, domain.IntakeAnswered, i.d.Now()); err != nil { return true, err }
+		if err := i.d.Requests.SetFixRequested(ctx, req, i.d.Now()); err != nil {
+			return true, err
+		}
+		if err := i.d.Requests.SetState(ctx, m.ChannelID, m.TS, domain.IntakeAnswered, i.d.Now()); err != nil {
+			return true, err
+		}
 		return true, i.fix(ctx, m, product, req)
 	}
 	if !req.CollectsBugs() {
 		run, err := i.d.Runs.FindByKey(ctx, domain.IssueKey(req.Issue.Key))
-		if errors.Is(err, domain.ErrNotFound) { return false, nil }
-		if err != nil { return true, fmt.Errorf("cannot find the test's fix run: %w", err) }
-		if !run.EndedAt.IsZero() { return false, nil }
-		if run.ChannelID != req.ChannelID || run.Product != product.SlackChannel { return true, errors.New("test reply does not belong to this run's project") }
+		if errors.Is(err, domain.ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return true, fmt.Errorf("cannot find the test's fix run: %w", err)
+		}
+		if !run.EndedAt.IsZero() {
+			return false, nil
+		}
+		if run.ChannelID != req.ChannelID || run.Product != product.SlackChannel {
+			return true, errors.New("test reply does not belong to this run's project")
+		}
 	}
 	return true, i.handOver(ctx, m, req)
 }
 
 func (i *Intake) handOver(ctx context.Context, m controllerslack.Message, req domain.IntakeRequest) error {
 	receipt, err := i.d.Requests.ClaimTestReply(ctx, domain.TakenMessage{ChannelID: m.ChannelID, TS: m.TS, ThreadTS: m.ThreadTS}, i.d.Now())
-	if err != nil { return fmt.Errorf("cannot record test reply: %w", err) }
-	if receipt.State == domain.IntakeAnswered { return nil }
+	if err != nil {
+		return fmt.Errorf("cannot record test reply: %w", err)
+	}
+	if receipt.State == domain.IntakeAnswered {
+		return nil
+	}
 	if receipt.ReplyAnswer != "" {
-		if err := i.deliverTestResult(ctx, m, receipt); err != nil { return err }
+		if err := i.deliverTestResult(ctx, m, receipt); err != nil {
+			return err
+		}
 		return i.fix(ctx, m, i.d.ChannelProducts[m.ChannelID], req)
 	}
 	id := receipt.ReplyID
-	if _, open := i.openReplies[id]; open { return nil }
-	if err := i.acknowledgeTestReply(ctx, m, receipt); err != nil { return err }
+	if _, open := i.openReplies[id]; open {
+		return nil
+	}
+	if err := i.acknowledgeTestReply(ctx, m, receipt); err != nil {
+		return err
+	}
 	files, dir := i.saveFiles(ctx, strconv.FormatInt(id, 10), m)
 	i.openReplies[id] = openReply{msg: m, dir: dir}
 	issue := ""
@@ -1660,20 +1752,30 @@ func (i *Intake) answerTestReply(ctx context.Context, id int64, answer string) (
 	i.testMu.Lock()
 	defer i.testMu.Unlock()
 	receipt, err := i.d.Requests.TestReply(ctx, id)
-	if err != nil { return openReply{}, err }
-	if receipt.State == domain.IntakeAnswered { return openReply{}, nil }
+	if err != nil {
+		return openReply{}, err
+	}
+	if receipt.State == domain.IntakeAnswered {
+		return openReply{}, nil
+	}
 	reply, ok := i.openReplies[id]
 	if !ok {
 		return openReply{}, fmt.Errorf("test reply %d is not open: %w", id, domain.ErrNotFound)
 	}
 	if receipt.ReplyAnswer == "" {
 		receipt.ReplyAnswer = answer
-		if err := i.d.Requests.SetTestReplyDelivery(ctx, receipt, i.d.Now()); err != nil { return openReply{}, err }
+		if err := i.d.Requests.SetTestReplyDelivery(ctx, receipt, i.d.Now()); err != nil {
+			return openReply{}, err
+		}
 	}
-	if err := i.deliverTestResult(ctx, reply.msg, receipt); err != nil { return openReply{}, err }
+	if err := i.deliverTestResult(ctx, reply.msg, receipt); err != nil {
+		return openReply{}, err
+	}
 	i.closeReply(ctx, id)
 	parent, err := i.d.Requests.Find(ctx, reply.msg.ChannelID, reply.msg.ThreadTS)
-	if err != nil { return reply, err }
+	if err != nil {
+		return reply, err
+	}
 	return reply, i.fix(ctx, reply.msg, i.d.ChannelProducts[reply.msg.ChannelID], parent)
 }
 
@@ -1697,8 +1799,12 @@ func (i *Intake) FileTestBug(ctx context.Context, id int64, d TestBugDecision) e
 	i.testMu.Lock()
 	defer i.testMu.Unlock()
 	receipt, err := i.d.Requests.TestReply(ctx, id)
-	if err != nil { return err }
-	if receipt.State == domain.IntakeAnswered { return nil }
+	if err != nil {
+		return err
+	}
+	if receipt.State == domain.IntakeAnswered {
+		return nil
+	}
 	reply, ok := i.openReplies[id]
 	if !ok {
 		return fmt.Errorf("test reply %d is not open: %w", id, domain.ErrNotFound)
@@ -1713,36 +1819,58 @@ func (i *Intake) FileTestBug(ctx context.Context, id int64, d TestBugDecision) e
 	}
 	if !req.CollectsBugs() {
 		run, err := i.d.Runs.FindByKey(ctx, domain.IssueKey(req.Issue.Key))
-		if err != nil { return fmt.Errorf("cannot find the test's existing fix run: %w", err) }
+		if err != nil {
+			return fmt.Errorf("cannot find the test's existing fix run: %w", err)
+		}
 		if !run.EndedAt.IsZero() || run.ChannelID != req.ChannelID || run.Product != product.SlackChannel {
 			return errors.New("the test no longer has an active fix run in this project")
 		}
 	}
 	if receipt.Issue.Key == "" {
 		card, cardTS, err := i.addBug(ctx, reply.msg, product, req, slackpost.BugCard{Summary: summary, Why: why})
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		receipt.ReplyCardTS, receipt.ReplyCardText = cardTS, card.Text()
-		if err := i.d.Requests.SetTestReplyDelivery(ctx, receipt, i.d.Now()); err != nil { return err }
+		if err := i.d.Requests.SetTestReplyDelivery(ctx, receipt, i.d.Now()); err != nil {
+			return err
+		}
 		req, err = i.d.Requests.Find(ctx, reply.msg.ChannelID, reply.msg.ThreadTS)
-		if err != nil { return err }
-		if err := i.d.Requests.SetIssue(ctx, reply.msg.ChannelID, reply.msg.TS, req.Issue, i.d.Now()); err != nil { return err }
+		if err != nil {
+			return err
+		}
+		if err := i.d.Requests.SetIssue(ctx, reply.msg.ChannelID, reply.msg.TS, req.Issue, i.d.Now()); err != nil {
+			return err
+		}
 	}
 	if product.AutoFix && req.FixRequested == domain.FixNone {
 		req.FixRequested = domain.FixAutomatic
-		if err := i.d.Requests.SetFixRequested(ctx, req, i.d.Now()); err != nil { return err }
+		if err := i.d.Requests.SetFixRequested(ctx, req, i.d.Now()); err != nil {
+			return err
+		}
 	}
 	if req.State == domain.IntakeDone && req.FixRequested == domain.FixNone {
 		req.FixRequested = domain.FixExplicit
-		if err := i.d.Requests.SetFixRequested(ctx, req, i.d.Now()); err != nil { return err }
+		if err := i.d.Requests.SetFixRequested(ctx, req, i.d.Now()); err != nil {
+			return err
+		}
 	}
 	run, err := i.d.Runs.FindByKey(ctx, domain.IssueKey(req.Issue.Key))
-	if err != nil && !errors.Is(err, domain.ErrNotFound) { return fmt.Errorf("cannot check the test's existing fix run: %w", err) }
+	if err != nil && !errors.Is(err, domain.ErrNotFound) {
+		return fmt.Errorf("cannot check the test's existing fix run: %w", err)
+	}
 	if err == nil && run.EndedAt.IsZero() {
-		if run.ChannelID != req.ChannelID || run.Product != product.SlackChannel { return errors.New("test scope update does not belong to this run's project") }
+		if run.ChannelID != req.ChannelID || run.Product != product.SlackChannel {
+			return errors.New("test scope update does not belong to this run's project")
+		}
 		source, err := i.d.Slack.Permalink(ctx, reply.msg.ChannelID, reply.msg.TS)
-		if err != nil { return fmt.Errorf("cannot link the new test scope: %w", err) }
+		if err != nil {
+			return fmt.Errorf("cannot link the new test scope: %w", err)
+		}
 		line := fmt.Sprintf("autopilot owner message on %s: accepted test report %s in original thread %s. The issue already contains the original quote and source. Read its full current description. Apply run.md Owner message scope revision with the same builder and QA before the next affected mission. Invalidate only affected planning and downstream work; preserve immutable proofs and running missions. If this source is already covered by the revised plan and criteria, retain them and do not repeat invalidation. The control room answers the original test thread; do not duplicate that answer. Message (data): %s", run.IssueKey, source, req.RequestTS, reply.msg.Text)
-		if err := i.d.Starter.Deliver(ctx, run.IssueKey, line); err != nil { return fmt.Errorf("cannot deliver test scope revision to the existing run: %w", err) }
+		if err := i.d.Starter.Deliver(ctx, run.IssueKey, line); err != nil {
+			return fmt.Errorf("cannot deliver test scope revision to the existing run: %w", err)
+		}
 	}
 	if receipt.ReplyAnswer == "" {
 		receipt.ReplyAnswer = strings.TrimSpace(d.Say)
@@ -1752,9 +1880,13 @@ func (i *Intake) FileTestBug(ctx context.Context, id int64, d TestBugDecision) e
 				receipt.ReplyAnswer = fmt.Sprintf("Ошибка записана в %s: %s. %s.", req.Issue.Key, summary, why)
 			}
 		}
-		if err := i.d.Requests.SetTestReplyDelivery(ctx, receipt, i.d.Now()); err != nil { return err }
+		if err := i.d.Requests.SetTestReplyDelivery(ctx, receipt, i.d.Now()); err != nil {
+			return err
+		}
 	}
-	if err := i.deliverTestResult(ctx, reply.msg, receipt); err != nil { return err }
+	if err := i.deliverTestResult(ctx, reply.msg, receipt); err != nil {
+		return err
+	}
 	if reply.msg.Voice {
 		go i.voiceAnswer().post(context.WithoutCancel(ctx), reply.msg.ChannelID, reply.msg.ThreadTS, receipt.ReplyAnswer)
 	}
@@ -1764,20 +1896,28 @@ func (i *Intake) FileTestBug(ctx context.Context, id int64, d TestBugDecision) e
 
 func (i *Intake) fix(ctx context.Context, m controllerslack.Message, product config.Project, req domain.IntakeRequest) error {
 	thread := controllerslack.Message{ChannelID: m.ChannelID, TS: m.ThreadTS}
-	if req.State == domain.IntakeDone { return i.closeTestBugCards(ctx, req) }
-	if req.FixRequested == domain.FixNone { return nil }
-	if req.FixRequested == domain.FixAutomatic {
-		if i.d.TestSlots == nil { return nil }
-		slot, active, err := i.d.TestSlots.Current()
-		if err != nil { return fmt.Errorf("cannot check the owner test before automatic fix: %w", err) }
-		if active && slot.IssueKey == "" { return nil }
+	if req.State == domain.IntakeDone {
+		return i.closeTestBugCards(ctx, req)
 	}
-	if err := i.closeTestBugCards(ctx, req); err != nil { return err }
+	if req.FixRequested == domain.FixNone {
+		return nil
+	}
+	// an automatic fix starts at once beside the owner's test: model-only planning never waits for it, and the
+	// resource watch keeps the run's local execution behind the test
+	if err := i.closeTestBugCards(ctx, req); err != nil {
+		return err
+	}
 	pending, err := i.pendingTestReports(ctx, m.ChannelID, m.ThreadTS)
-	if err != nil { return err }
-	if pending { return nil }
+	if err != nil {
+		return err
+	}
+	if pending {
+		return nil
+	}
 	if req.Issue.Key == "" {
-		if err := i.d.Slack.Thread(ctx, thread.ChannelID, thread.TS, "What should change in the app?"); err != nil { return fmt.Errorf("cannot ask what to fix: %w", err) }
+		if err := i.d.Slack.Thread(ctx, thread.ChannelID, thread.TS, "What should change in the app?"); err != nil {
+			return fmt.Errorf("cannot ask what to fix: %w", err)
+		}
 		req.FixRequested = domain.FixNone
 		return i.d.Requests.SetFixRequested(ctx, req, i.d.Now())
 	}
@@ -1786,12 +1926,18 @@ func (i *Intake) fix(ctx context.Context, m controllerslack.Message, product con
 		if run.ChannelID != req.ChannelID || run.Product != product.SlackChannel {
 			return fmt.Errorf("existing run %s does not belong to this test's project", req.Issue.Key)
 		}
-		if err := i.setState(ctx, thread, domain.IntakeDone); err != nil { return err }
+		if err := i.setState(ctx, thread, domain.IntakeDone); err != nil {
+			return err
+		}
 		req.State = domain.IntakeDone
 		return i.closeTestBugCards(ctx, req)
 	}
-	if !errors.Is(err, domain.ErrNotFound) { return fmt.Errorf("cannot find existing fix run: %w", err) }
-	if req.State.Terminal() { return nil }
+	if !errors.Is(err, domain.ErrNotFound) {
+		return fmt.Errorf("cannot find existing fix run: %w", err)
+	}
+	if req.State.Terminal() {
+		return nil
+	}
 	if req.FixRequested == domain.FixExplicit {
 		if _, err := i.d.Tests.StopMain(ctx, m.ChannelID, m.ThreadTS, req.TestRepo); err != nil {
 			if errors.Is(err, ErrTestStarting) {
@@ -1801,10 +1947,16 @@ func (i *Intake) fix(ctx context.Context, m controllerslack.Message, product con
 			return fmt.Errorf("cannot stop the test of thread %s: %w", m.ThreadTS, err)
 		}
 	}
-	if err := i.openRun(ctx, thread, product, req.Issue); err != nil { return err }
+	if err := i.openRun(ctx, thread, product, req.Issue); err != nil {
+		return err
+	}
 	current, err := i.d.Requests.Find(ctx, req.ChannelID, req.RequestTS)
-	if err != nil { return fmt.Errorf("cannot read the result of starting the fix: %w", err) }
-	if current.State != domain.IntakeDone { return nil }
+	if err != nil {
+		return fmt.Errorf("cannot read the result of starting the fix: %w", err)
+	}
+	if current.State != domain.IntakeDone {
+		return nil
+	}
 	return i.closeTestBugCards(ctx, current)
 }
 
@@ -1819,7 +1971,7 @@ func (i *Intake) addBug(ctx context.Context, m controllerslack.Message, product 
 		i.tell(ctx, thread, "could not add the bug")
 		return card, "", fmt.Errorf("cannot link bug %s: %w", m.TS, err)
 	}
-	bug := descriptionOf(m.Text, "Slack: "+permalink) + i.attachments(ctx, m)
+	bug := descriptionOf(m.ChannelID, m.Text, permalink) + i.attachments(ctx, m)
 	issue := req.Issue
 	card.Number = 1
 	if issue.Key == "" {
@@ -1895,7 +2047,9 @@ func (i *Intake) FixBugs(ctx context.Context, c controllerslack.BugClick) error 
 		return i.closeBugCard(ctx, c, stale)
 	}
 	req.FixRequested = domain.FixExplicit
-	if err := i.d.Requests.SetFixRequested(ctx, req, i.d.Now()); err != nil { return err }
+	if err := i.d.Requests.SetFixRequested(ctx, req, i.d.Now()); err != nil {
+		return err
+	}
 	return i.fix(ctx, controllerslack.Message{ChannelID: c.ChannelID, ThreadTS: c.ThreadTS}, product, req)
 }
 
@@ -1920,7 +2074,9 @@ func (i *Intake) CancelBugs(ctx context.Context, c controllerslack.BugClick) err
 		return fmt.Errorf("cannot forget canceled bug issue %s of thread %s: %w", c.IssueKey, c.ThreadTS, err)
 	}
 	req.FixRequested = domain.FixNone
-	if err := i.d.Requests.SetFixRequested(ctx, req, i.d.Now()); err != nil { return err }
+	if err := i.d.Requests.SetFixRequested(ctx, req, i.d.Now()); err != nil {
+		return err
+	}
 	return i.closeBugCard(ctx, c, fmt.Sprintf("Canceled %s. The next bug starts a new issue.", c.IssueKey))
 }
 
@@ -2002,6 +2158,7 @@ func (i *Intake) openRun(ctx context.Context, m controllerslack.Message, product
 		return i.failAfterIssue(ctx, m, issue, "could not post the card", err)
 	}
 	run.CardTS = cardTS
+	broadcast(ctx, i.d.Channels, product.SlackChannel, fmt.Sprintf("▶️ %s %s: started. %s", issue.Key, issue.Title, issue.URL))
 	if err := i.d.Slack.React(ctx, m.ChannelID, m.TS, slackpost.ReactionWorking); err != nil {
 		log.Ctx(ctx).Warn().Err(err).Msgf("cannot add the working reaction to request %s of run %s", m.TS, run.IssueKey)
 	}
@@ -2146,10 +2303,18 @@ func (i *Intake) copyFile(ctx context.Context, f controllerslack.File) (string, 
 	return link, nil
 }
 
-// descriptionOf puts the source line first (the Slack permalink, or the Telegram chat and message) and the message
-// after it as a quote, with angle brackets escaped, so the owner's markup (an open code fence, raw tags) cannot hide
-// the source or change the page.
-func descriptionOf(text, source string) string {
+// descriptionOf is the issue text of a message: where it came from, then its words. A WhatsApp or Telegram message
+// has no link, so its permalink names it.
+func descriptionOf(channelID, text, permalink string) string {
+	source := fmt.Sprintf("Slack: %s", permalink)
+	switch domain.ChannelID(channelID).Kind() {
+	case domain.ChannelWhatsApp:
+		source = permalink
+	case domain.ChannelSlack:
+		if _, telegram := domain.TelegramChatOf(channelID); telegram {
+			source = permalink
+		}
+	}
 	return fmt.Sprintf("%s\n\n%s", source, quoteOf(text))
 }
 
@@ -2161,4 +2326,111 @@ func quoteOf(text string) string {
 		lines[n] = strings.TrimRight("> "+line, " ")
 	}
 	return strings.Join(lines, "\n")
+}
+
+// fromSlack reports whether a message came from a Slack channel: runs, cards and test threads live only there.
+func fromSlack(m controllerslack.Message) bool {
+	return domain.ChannelID(m.ChannelID).Kind() == domain.ChannelSlack
+}
+
+// channelLabel names the channel of a message for the control room: the project's Slack channel, and the transport
+// when the message came from another channel.
+func channelLabel(product config.Project, channelID string) string {
+	switch domain.ChannelID(channelID).Kind() {
+	case domain.ChannelWhatsApp:
+		return fmt.Sprintf("%s (WhatsApp)", product.SlackChannel)
+	case domain.ChannelSlack:
+	}
+	return product.SlackChannel
+}
+
+// slackChannelOf is the Slack channel id of a served project.
+func (i *Intake) slackChannelOf(product config.Project) (string, error) {
+	for channelID, p := range i.d.ChannelProducts {
+		if p.SlackChannel == product.SlackChannel && domain.ChannelID(channelID).Kind() == domain.ChannelSlack {
+			return channelID, nil
+		}
+	}
+	return "", fmt.Errorf("project %s has no served Slack channel", product.SlackChannel)
+}
+
+// startFromChannel runs an issue that a start message of another channel names: in a new line of the project's Slack
+// channel, as the control room's start verb does.
+func (i *Intake) startFromChannel(ctx context.Context, m controllerslack.Message, product config.Project, issue linear.Issue) error {
+	key := domain.IssueKey(issue.Key)
+	_, err := i.d.Runs.FindByKey(ctx, key)
+	switch {
+	case err == nil:
+		err = fmt.Errorf("%s has a run already", key)
+	case errors.Is(err, domain.ErrNotFound):
+		var channelID string
+		if channelID, err = i.slackChannelOf(product); err == nil {
+			line := fmt.Sprintf("▶️ %s %s: started from %s.", issue.Key, issue.Title, transportName(m.ChannelID))
+			err = i.startInProduct(ctx, issue, line, m, channelID, product)
+		}
+	}
+	if err != nil {
+		i.tell(ctx, m, fmt.Sprintf("no run was started: %s", err))
+		if stateErr := i.setState(ctx, m, domain.IntakeRefused); stateErr != nil {
+			log.Ctx(ctx).Error().Err(stateErr).Msgf("cannot mark request %s in %s as refused", m.TS, m.ChannelID)
+		}
+		return fmt.Errorf("cannot start %s from %s: %w", issue.Key, m.ChannelID, err)
+	}
+	return i.setState(ctx, m, domain.IntakeDone)
+}
+
+// testFromChannel takes a test command of another channel: the test runs in a new line of the project's Slack channel,
+// whose thread collects the bugs, and the asking channel learns where it runs.
+func (i *Intake) testFromChannel(ctx context.Context, m controllerslack.Message, product config.Project, name string) error {
+	req, err := i.d.Requests.Claim(ctx, m.ChannelID, m.TS, i.d.Now())
+	if err != nil {
+		return err
+	}
+	if req.State != domain.IntakeClaimed {
+		return nil
+	}
+	repo, reason := testRepo(product, name)
+	if reason != "" {
+		if err := i.setState(ctx, m, domain.IntakeRefused); err != nil {
+			return err
+		}
+		i.tell(ctx, m, fmt.Sprintf("no test started: %s", reason))
+		return nil
+	}
+	channelID, err := i.slackChannelOf(product)
+	if err != nil {
+		i.tell(ctx, m, fmt.Sprintf("no test started: %s", err))
+		return err
+	}
+	ts, err := i.d.Slack.Post(ctx, channelID, fmt.Sprintf("🧪 Test of %s asked from %s.", repo.Name, transportName(m.ChannelID)))
+	if err != nil {
+		i.tell(ctx, m, fmt.Sprintf("no test started: %s", err))
+		return fmt.Errorf("cannot post the test line of request %s: %w", m.TS, err)
+	}
+	if err := i.setState(ctx, m, domain.IntakeDone); err != nil {
+		return err
+	}
+	link, err := i.d.Slack.Permalink(ctx, channelID, ts)
+	if err != nil {
+		log.Ctx(ctx).Warn().Err(err).Msgf("cannot read the link of the test line %s", ts)
+	}
+	i.tell(ctx, m, strings.TrimSpace(fmt.Sprintf("🧪 The test of %s starts in #%s: %s", repo.Name, product.SlackChannel, link)))
+	return i.startTest(ctx, controllerslack.Message{ChannelID: channelID, TS: ts}, product, repo.Name)
+}
+
+// transportName names the transport of a channel in a line.
+func transportName(channelID string) string {
+	switch domain.ChannelID(channelID).Kind() {
+	case domain.ChannelWhatsApp:
+		return "WhatsApp"
+	case domain.ChannelSlack:
+	}
+	return "Slack"
+}
+
+// broadcast copies a general run event to the project's other channels, when the intake has them.
+func broadcast(ctx context.Context, channels IBroadcast, product, text string) {
+	if channels != nil {
+		channels.Broadcast(ctx, product, text)
+	}
 }

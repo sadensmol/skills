@@ -134,6 +134,10 @@ In Go (rules: `sadensmol-programming` → *Types and Domain Modelling*, *Layers*
   named in the project docs). Only when the project defines no way, use `go test`.
 - Parallel like CI (`sadensmol-tests` → *Running tests*): Go's default `-p` and the CI
   `-parallel` value, through the project's test entry point. Never `-p 1` or `-parallel 1`.
+- **One test package per run when you run tests yourself (MUST FOLLOW).** Never one run over
+  `./...` or several packages: Go holds each package's output until it ends, so a run looks
+  finished while it still runs. List the test packages, then start one run (and one session
+  or log) per package, in parallel.
   Each suite owns its isolated stack, since other sessions may run tests at the same time.
 
 ## Read on demand

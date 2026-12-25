@@ -54,9 +54,28 @@ func (g *Gate) mergedBase(ctx context.Context, d mergedBaseData) (string, error)
 	if mergeErr != nil && unmerged == "" {
 		return "", fmt.Errorf("cannot compose the red baseline: %w", mergeErr)
 	}
+	contract := d.previous
+	if builtRedBase(ctx, d.checkout, d.previous) {
+		if contract, err = git(ctx, d.checkout, "rev-parse", "--verify", "--end-of-options", fmt.Sprintf("%s^2", d.previous)); err != nil {
+			return "", fmt.Errorf("cannot read the original neutral contract: %w", err)
+		}
+	}
+	adaptation, unusable, err := contractAdaptation(ctx, d.checkout, d.merged, contract)
+	if err != nil {
+		return "", err
+	}
 	for _, file := range splitZ(unmerged) {
+		if adaptation != "" {
+			if _, err := git(ctx, dir, "checkout", "--no-overlay", adaptation, "--", file); err != nil {
+				return "", fmt.Errorf("cannot take %s from the neutral contract adaptation %s: %w", file, adaptation, err)
+			}
+			continue
+		}
 		body, err := composeFile(ctx, compositionFileData{checkout: d.checkout, common: common, previous: d.previous, merged: d.merged, file: file})
 		if err != nil {
+			if errors.Is(err, ErrRefused) {
+				return "", fmt.Errorf("%w; %s", err, adaptationHint(d.merged, contract, unusable))
+			}
 			return "", err
 		}
 		if err := os.WriteFile(filepath.Join(dir, file), []byte(body), 0o644); err != nil {
@@ -101,18 +120,45 @@ func (g *Gate) mergedBase(ctx context.Context, d mergedBaseData) (string, error)
 	if others != "" {
 		return "", fmt.Errorf("%w: baseline compiler created untracked candidate files", ErrRefused)
 	}
-	contract := d.previous
-	if builtRedBase(ctx, d.checkout, d.previous) {
-		if contract, err = git(ctx, d.checkout, "rev-parse", "--verify", "--end-of-options", fmt.Sprintf("%s^2", d.previous)); err != nil {
-			return "", fmt.Errorf("cannot read the original neutral contract: %w", err)
-		}
-	}
 	commit, err := git(ctx, d.checkout, "-c", "user.name=autopilot", "-c", "user.email=autopilot@localhost", "commit-tree", tree, "-p", d.merged, "-p", contract,
 		"-m", fmt.Sprintf("%s %s with the contract of %s", redBaseSubject, d.merged, contract))
 	if err != nil {
 		return "", fmt.Errorf("cannot write the validated red baseline: %w", err)
 	}
 	return commit, nil
+}
+
+const contractAdaptationRef = "refs/autopilot/contract-adaptation/"
+
+// contractAdaptation is the commit that refs/autopilot/contract-adaptation/<contract> names when its parents are
+// exactly merged and contract: the run's own resolution of the conflicted files of merged plus the neutral contract.
+// The red base takes only the conflicted files from it. unusable says why an existing ref does not apply.
+func contractAdaptation(ctx context.Context, checkout, merged, contract string) (commit, unusable string, err error) {
+	ref := contractAdaptationRef + contract
+	if _, err := git(ctx, checkout, "rev-parse", "--verify", "--quiet", "--end-of-options", ref); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return "", "", nil
+		}
+		return "", "", fmt.Errorf("cannot read %s: %w", ref, err)
+	}
+	parents, err := git(ctx, checkout, "rev-list", "--no-walk", "--parents", "--end-of-options", ref+"^{commit}")
+	if err != nil {
+		return "", "", fmt.Errorf("cannot read the neutral contract adaptation %s: %w", ref, err)
+	}
+	fields := strings.Fields(parents)
+	if len(fields) != 3 || fields[1] != merged || fields[2] != contract {
+		return "", fmt.Sprintf("%s names %s with parents %s, not %s %s", ref, fields[0], strings.Join(fields[1:], " "), merged, contract), nil
+	}
+	return fields[0], "", nil
+}
+
+func adaptationHint(merged, contract, unusable string) string {
+	hint := fmt.Sprintf("commit the resolution of the conflicted files with parents %s %s and point %s%s at it", merged, contract, contractAdaptationRef, contract)
+	if unusable != "" {
+		hint = unusable + "; " + hint
+	}
+	return hint
 }
 
 type compositionFileData struct {

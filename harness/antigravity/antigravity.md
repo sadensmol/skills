@@ -52,6 +52,8 @@ not `ask_question` or `agtermctl ask` (MUST FOLLOW). Read `harness/README.md` â†
 agterm* first. Start the blocking open call with `run_command` and `WaitMsBeforeAsync` 500: it
 continues as a background task, and you are notified when the user answers.
 
+In an autopilot run worktree (a path part `.autopilot-runs`), the `autopilot-ask-guard` hook refuses `ask_question` and `agtermctl ask|pick`: decide yourself; only a critical business-logic question goes through `autopilot ask <KEY>`.
+
 ## track-todos
 
 No todo tool. Keep the plan in your reply text, and do not claim a todo list exists.

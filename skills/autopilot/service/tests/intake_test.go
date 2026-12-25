@@ -1414,7 +1414,6 @@ func (s *IntakeTestSuite) TestIntake_FixReply_StopsTheTestAndStartsARunOnTheBugI
 
 // prevents board polling from stealing a bug issue before its test thread approves Fix.
 func (s *IntakeTestSuite) TestIntake_BoardStartKeepsBugIssueInItsOwnerTest() {
-	s.product.AutoFix = true
 	s.fileOneBug()
 	s.linear.On("IssueByKey", func(map[string]any) LinearReply {
 		return LinearReply{Data: map[string]any{"issue": map[string]any{
@@ -1517,7 +1516,8 @@ func (s *IntakeTestSuite) TestIntake_FixRecoversSplitThreadRunAndClosesEveryCard
 	}
 }
 
-func (s *IntakeTestSuite) TestIntake_BugOfAnAutoFixProject_StartsAfterTheOwnerTestEndsWithNoFixClick() {
+// prevents an auto-fix bug from queueing model-only planning behind the owner's still running test.
+func (s *IntakeTestSuite) TestIntake_BugOfAnAutoFixProject_StartsPlanningAtOnceWhileTheOwnerTestRuns() {
 	s.product.AutoFix = true
 	s.testable("web")
 	s.onBugIssue()
@@ -1525,15 +1525,10 @@ func (s *IntakeTestSuite) TestIntake_BugOfAnAutoFixProject_StartsAfterTheOwnerTe
 	s.send(threadReply("1700003000.000200", testThreadTS, "The login button does nothing"))
 
 	s.Require().NoError(s.intake.FileTestBug(s.Ctx, s.handedReplies()[0], usecase.TestBugDecision{Summary: "Login button does nothing", Why: "the button has no click handler"}))
-	s.Empty(s.starter.Started())
-	s.Empty(s.tests.Stopped())
-	_, err := s.tests.StopMain(s.Ctx, channelID, testThreadTS, "web")
-	s.Require().NoError(err)
-	s.intake.Remind(s.Ctx)
 
-	s.Equal([]string{testThreadTS + " web"}, s.tests.Stopped())
+	s.Empty(s.tests.Stopped(), "auto fix must keep the owner's test running")
 	started := s.starter.Started()
-	s.Require().Len(started, 1)
+	s.Require().Len(started, 1, "the fix run must start at once, in planning, while the owner's test runs")
 	s.Equal(domain.IssueKey("ACM-7"), started[0].Run.IssueKey)
 	s.Equal(testThreadTS, started[0].Run.ThreadTS)
 	s.Equal(domain.IntakeDone, s.requestRow(testThreadTS).State)
@@ -1544,6 +1539,17 @@ func (s *IntakeTestSuite) TestIntake_BugOfAnAutoFixProject_StartsAfterTheOwnerTe
 	s.Equal(cards[0].TS, updates[0].TS)
 	s.Contains(updates[0].Blocks, "Auto fix")
 	s.NotContains(updates[0].Blocks, slackpost.FixBugsAction)
+
+	s.send(threadReply("1700003000.000300", testThreadTS, "The menu hides the player"))
+	ids := s.handedReplies()
+	s.Require().Len(ids, 2, "a later report of the running test must reach the control room")
+	s.Require().NoError(s.intake.FileTestBug(s.Ctx, ids[1], usecase.TestBugDecision{Summary: "Menu hides the player", Why: "the player must remain visible"}))
+
+	s.Len(s.created, 1, "the later report joins the same task")
+	s.Len(s.starter.Started(), 1, "the later report must not start a second run")
+	s.Require().Len(s.starter.wakes, 1)
+	s.Contains(s.starter.wakes[0], "p1700003000000300")
+	s.Empty(s.tests.Stopped())
 }
 
 // prevents late test reports from disappearing after Fix or bypassing same-run scope revision.
@@ -3041,4 +3047,27 @@ func (s *IntakeTestSuite) TestIntake_AMessageThatStaysUndecided_TellsTheOwnerOnc
 	s.Require().Len(posts, 1)
 	s.Equal(questionTS, posts[0].ThreadTS)
 	s.Contains(posts[0].Text, "I have your message")
+}
+
+func (s *IntakeTestSuite) TestIssueDetails_CarriesTheLinkedLinearProject() {
+	s.linear.On("IssueByKey", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"issue": map[string]any{"id": "iss-9", "identifier": "ACM-9", "title": "Admin",
+			"description": "Converted to a project [Admin](<https://linear.app/acme/project/admin-7dcf800c7037>)"}}}
+	})
+	s.linear.On("Blockers", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"issue": map[string]any{"inverseRelations": map[string]any{"nodes": []any{}}}}}
+	})
+	s.linear.On("LinkedProject", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"projects": map[string]any{"nodes": []any{map[string]any{
+			"name": "Admin", "content": "Admins grant free tokens.",
+			"issues": map[string]any{"nodes": []any{map[string]any{"identifier": "ACM-10", "title": "Grant tokens"}}},
+		}}}}}
+	})
+
+	issue, _, err := s.intake.IssueDetails(s.Ctx, "ACM-9")
+
+	s.Require().NoError(err)
+	s.Require().Len(issue.Projects, 1)
+	s.Equal("Admins grant free tokens.", issue.Projects[0].Content)
+	s.Equal("ACM-10", issue.Projects[0].Issues[0].Key)
 }
