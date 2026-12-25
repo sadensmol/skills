@@ -157,3 +157,52 @@ func TestListen_TooManyRequests_WaitsAsLongAsTelegramAsks(t *testing.T) {
 		t.Fatalf("pause after a 429 = %s, want at least the %s Telegram asked for", gap, retryAfter)
 	}
 }
+
+func TestClient_Send_EmptyText_IsRefusedBeforeAnyCall(t *testing.T) {
+	fake := tests.NewFakeTelegram(t, botToken)
+	client := telegram.NewClient(fake.URL(), botToken, nil)
+
+	err := client.Send(context.Background(), groupChat, requestMessageID, "")
+
+	if err == nil {
+		t.Fatal("Send of an empty text returned no error: Telegram refuses it, and the caller would think it arrived")
+	}
+	if calls := fake.CallsOf("sendMessage"); len(calls) != 0 {
+		t.Fatalf("sendMessage was called %d times for an empty text", len(calls))
+	}
+}
+
+// rawServer answers every call with this status and body.
+func rawServer(t *testing.T, status int, body string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestClient_ReplyThatIsNotTelegrams_IsAnErrorWithoutTheToken(t *testing.T) {
+	cases := map[string]struct {
+		endpoint func(t *testing.T) string
+	}{
+		"ok_status_with_a_page":    {endpoint: func(t *testing.T) string { return rawServer(t, http.StatusOK, proxyErrorPage).URL }},
+		"result_of_the_wrong_kind": {endpoint: func(t *testing.T) string { return rawServer(t, http.StatusOK, `{"ok":true,"result":"not a list"}`).URL }},
+		"endpoint_is_no_url":       {endpoint: func(*testing.T) string { return "http://[::1" }},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			client := telegram.NewClient(tc.endpoint(t), botToken, nil)
+
+			updates, err := client.Updates(context.Background(), 0, updatesWait)
+
+			if err == nil {
+				t.Fatalf("Updates = %v with no error, want an error: a broken reply is not an empty one", updates)
+			}
+			if strings.Contains(err.Error(), botToken) {
+				t.Fatalf("error shows the bot token: %v", err)
+			}
+		})
+	}
+}
