@@ -234,6 +234,10 @@ and no open or canceled Linear blockers, and starts them automatically in schedu
 Meaningful progress or a verified valid wait resolves the fault, not inbox receipt. Active
 service proofs and valid pauses keep their existing protection.
 The service logs each scan's active, inspected and per-run checked/waiting/failed states.
+An open host wait (`remote.md` → *Host requests*) is a valid wait: the run gets no nudge and no fault while it
+lasts. When it stays open for one hour, the service sends one `autopilot fault <KEY>` line that names the request.
+Check that the owner delivered it and the host session works on it, or send it again. The next `autopilot tell
+<KEY>` closes the wait. After 24 hours the wait ends and the run is watched as usual.
 
 1. Read `autopilot runs`. Match each run to its recorded session id, phase and pause reason.
    Read its run log and current mission report. Check worker activity through the calling
@@ -242,7 +246,7 @@ The service logs each scan's active, inspected and per-run checked/waiting/faile
    Fetch missing dates through the normal tracker path; never use issue numbers or run-start timestamps as substitutes.
    Verify exclusions for dependencies, owner decisions, technical waits and protected running work before choosing the next task.
    Never promote a newer task because it reached QA or another phase first.
-2. Distinguish real progress from a valid wait. A running proof, owner test, resource pause,
+2. Distinguish real progress from a valid wait. A running proof, owner test, resource pause, open host request,
    dependency, open product question or owner PR approval is a wait with a named cause.
    Never restart it merely because it is old. Confirm the cause still exists.
    Apply `SKILL.md` → *Planning stays active*: an ordinary resource pause is not valid for model-only planning.

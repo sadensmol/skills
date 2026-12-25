@@ -84,16 +84,31 @@ type IHostWaitEnder interface {
 // NewHostWaitHandler records that an active run waits for the host request the control room sent for it.
 func NewHostWaitHandler(runs IFaultRuns, waits IHostWaitOpener, now func() time.Time) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {
-		return Response{}
+		key := domain.IssueKey(req.Key)
+		run, err := runs.FindByKey(ctx, key)
+		if err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("host-wait %s: %v", req.Key, err)}
+		}
+		if !run.EndedAt.IsZero() {
+			return Response{Code: CodeError, Error: fmt.Sprintf("host-wait %s: the run has ended", req.Key)}
+		}
+		if err := waits.Open(ctx, key, req.Text, now()); err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("host-wait %s: %v", req.Key, err)}
+		}
+		return Response{Output: fmt.Sprintf("the host wait of %s is open; the next autopilot tell %s closes it", req.Key, req.Key)}
 	}
 }
 
-// NewTellHandler hands the control room's line to a run session's inbox: what it changed, so the run goes on.
+// NewTellHandler hands the control room's line to a run session's inbox: what it changed, so the run goes on. The
+// line also ends the run's host wait.
 func NewTellHandler(runs IRunDeliverer, waits IHostWaitEnder) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {
 		line := fmt.Sprintf("control room: %s; continue the run", req.Text)
 		if err := runs.Deliver(ctx, domain.IssueKey(req.Key), line); err != nil {
 			return Response{Code: CodeError, Error: fmt.Sprintf("tell %s: %v", req.Key, err)}
+		}
+		if err := waits.End(ctx, domain.IssueKey(req.Key)); err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("tell %s: the run has the line, but its host wait is still open: %v", req.Key, err)}
 		}
 		return Response{Output: fmt.Sprintf("the run session of %s has the line", req.Key)}
 	}

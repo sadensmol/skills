@@ -298,6 +298,12 @@ bash <this-skill-dir>/scripts/host-request.sh "<what is needed, for which repo o
 
 A run session's request names its run by itself. Never put a secret in it.
 
+**A host request for a run (MUST FOLLOW).** The control room sends a request on behalf of a run with
+`host-request.sh --run <KEY> "<what is needed, and why>"`. The script names the run in the text and records a host
+wait for it (`autopilot host-wait <KEY> "<request>"`). The service then counts the run's wait as valid. The next
+`autopilot tell <KEY>` closes the wait. When the record fails, the script prints the command to run again; run it.
+A run session's own request records no wait: the run goes on with other work.
+
 **On the host.** The Mac's agterm hook (`on notify … host-request.sh --event`, which `remote` installs) asks the
 owner in a dialog on the parent session. Anything in the box can send the notification, so only the owner's
 **Deliver** passes it on; the hook then types it into the parent session when that session is idle. The parent

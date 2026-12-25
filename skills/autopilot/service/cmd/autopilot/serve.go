@@ -828,6 +828,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			return false, nil
 		},
 		Blockers:       linearClient.BlockersOf,
+		HostWaits:      hostWaits,
 		Tick:           stallTick,
 		Quiet:          stallQuiet,
 		Recovery:       5 * time.Minute,

@@ -235,7 +235,10 @@ var specs = map[string]verbSpec{
 	socket.VerbHostWait: {
 		usage: `autopilot host-wait <KEY> "<what the host must do>"`,
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
-			return socket.Request{Verb: socket.VerbHostWait}, nil
+			if err := exactly(2)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbHostWait, Key: pos[0], Text: pos[1]}, nil
 		},
 	},
 	socket.VerbPing: {

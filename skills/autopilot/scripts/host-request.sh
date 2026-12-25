@@ -9,16 +9,31 @@ set -uo pipefail
 
 title="autopilot host request"
 if [ "${1:-}" != --event ]; then
+  usage='usage: host-request.sh [--run <KEY>] "<what the box needs from the host, and why>"'
+  run=""
   if [ "${1:-}" = --run ]; then
+    run="${2:?$usage}"
     shift 2
   fi
-  text="${1:?usage: host-request.sh \"<what the box needs from the host, and why>\"}"
-  # a run session names its run, so the host can tell it the result
-  case "$PWD" in */.autopilot-runs/*) key="${PWD#*/.autopilot-runs/}"; text="run ${key%%/*}: $text" ;; esac
+  text="${1:?$usage}"
+  if [ -n "$run" ]; then
+    # the control room names the run it asks for; the service then counts the run's wait as valid
+    text="run $run: $text"
+  else
+    # a run session names its run, so the host can tell it the result
+    case "$PWD" in */.autopilot-runs/*) key="${PWD#*/.autopilot-runs/}"; text="run ${key%%/*}: $text" ;; esac
+  fi
   ctl="$HOME/.local/bin/agtermctl"
   [ -x "$ctl" ] || ctl=agtermctl
   "$ctl" notify "$(printf '%s' "$text" | tr '\n\t' '  ' | head -c 600)" --title "$title" --target "${AGTERM_SESSION_ID:?run it in a box session}" --socket "${AGTERM_SOCKET:?run it in a box session}" >/dev/null \
     || { echo "host-request: the notification did not go out" >&2; exit 1; }
+  if [ -n "$run" ]; then
+    ap="$(command -v autopilot || echo "$HOME/.local/bin/autopilot")"
+    "$ap" host-wait "$run" "$text" >/dev/null || {
+      printf 'host-request: sent, but the host wait of %s was not recorded; run: autopilot host-wait %s %q\n' "$run" "$run" "$text" >&2
+      exit 1
+    }
+  fi
   echo "host-request: sent; the owner decides on the Mac, and the host session answers in this workspace's thread or log"
   exit 0
 fi

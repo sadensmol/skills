@@ -85,7 +85,10 @@ Unanswered nudges escalate to the control room; do not reset recovery by merely 
 - The worker still makes meaningful progress: keep its mission running and record that
   evidence. Do not poll it or send a concurrent continuation. Wait for its notification.
 - A real wait still applies: record the exact wait and next event. Never bypass an owner
-  approval, resource pause, dependency or running proof to satisfy a health check.
+  approval, resource pause, dependency, open host request or running proof to satisfy a health check.
+  A host request that the control room sent for the run is a valid wait for the service only when the control room
+  recorded it (`remote.md` → *Host requests*). A health nudge during such a wait means the record is missing: send
+  `autopilot fault <KEY>` so that the control room records it.
 - A prerequisite or safe checkpoint clears the recorded wait: notify the control room immediately through the native channel.
   The control room must complete the handoff under `SKILL.md` → *Resolve dependencies and complete handoffs*.
   Preserve the exact saved command and verify the same worker resumes; do not keep repeating an obsolete wait.
