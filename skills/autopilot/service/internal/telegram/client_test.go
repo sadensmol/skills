@@ -385,7 +385,8 @@ func TestClient_VoiceCall_Fails_NamesTheCauseButNeverTheToken(t *testing.T) {
 			call: download,
 			prepare: func(fake *tests.FakeTelegram) string {
 				fake.AddFile(voiceFileID, voiceFilePath, []byte("OggS"))
-				fake.FailFileLink(tests.TelegramFailure{Hangup: true})
+				dropped := tests.TelegramFailure{Hangup: true}
+				fake.FailFileLink(dropped, dropped, dropped)
 				return fake.URL()
 			},
 		},
