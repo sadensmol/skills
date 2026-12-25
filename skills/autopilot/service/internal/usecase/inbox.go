@@ -46,14 +46,14 @@ func (r *waitRoom) notify() {
 	r.changed = make(chan struct{})
 }
 
-// enter records a waiter of the target.
+// enter records a waiter of the target until it leaves.
 func (r *waitRoom) enter(target string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.waiting[target]++
 }
 
-// next is the channel that the next line closes.
+// next returns the channel that the next line closes.
 func (r *waitRoom) next() <-chan struct{} {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -76,8 +76,8 @@ func (r *waitRoom) attached(target string) bool {
 }
 
 // take calls try until it finds a line, and waits for the next line between two calls, until the context ends. The
-// waiter stays recorded from the first try to the return, so no wake line is typed between two tries; the channel is
-// read before each try, so a line that arrives during the try still wakes it.
+// waiter stays recorded from its first try to its return, so it never looks detached between two tries, and it
+// takes the channel of the next line before each try, so a line that arrives during the try still wakes it.
 func take[T any](ctx context.Context, r *waitRoom, target string, try func() (T, bool, error)) (T, error) {
 	r.enter(target)
 	defer r.leave(target)

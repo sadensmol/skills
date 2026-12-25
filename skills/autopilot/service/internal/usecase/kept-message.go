@@ -27,6 +27,8 @@ func (i *Intake) keeping(ctx context.Context, m controllerslack.Message, handle 
 	i.handling.Add(1)
 	defer i.handling.Add(-1)
 	fresh, err := i.d.Requests.Keep(ctx, domain.TakenMessage{ChannelID: m.ChannelID, TS: m.TS, ThreadTS: m.ThreadTS}, i.d.Now())
+	// a WhatsApp webhook keeps its message before it answers Meta, and stores it once, so this handling owns the record
+	fresh = fresh || !fromSlack(m)
 	if err != nil {
 		log.Error().Ctx(ctx).Err(err).Msgf("message %s in %s is not safe from a restart", m.TS, m.ChannelID)
 	}

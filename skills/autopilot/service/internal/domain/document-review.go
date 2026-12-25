@@ -39,4 +39,16 @@ type DocumentReview struct {
 	Delivered bool `json:"delivered,omitempty"`
 	StatusReported bool `json:"status_reported,omitempty"`
 	Adoption *NativeReviewAdoption `json:"adoption,omitempty"`
+	ChatApproval string `json:"chat_approval,omitempty"`
+	DecidedBy string `json:"decided_by,omitempty"`
+	DecidedAt time.Time `json:"decided_at,omitzero"`
+	DecidedIn string `json:"decided_in,omitempty"`
+	Messages []string `json:"messages,omitempty"`
+	PromptedReplies []string `json:"prompted_replies,omitempty"`
+	ButtonsClosed bool `json:"buttons_closed,omitempty"`
+}
+
+// AwaitsDecision reports whether a local review still waits for a person's Approve or Request changes.
+func (r DocumentReview) AwaitsDecision() bool {
+	return r.Local && (r.Decision == "open" || r.Decision == "dismissed")
 }

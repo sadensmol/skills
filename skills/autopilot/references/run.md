@@ -426,7 +426,8 @@ Only the run session commits. Subagents never commit.
    (`linear-protocol.md` → *Child issues*), post the result in the thread, then run
    `autopilot finish <KEY>`. The service sets the issue and the run to done and closes the
    sessions. Never wait for the owner to close such a run: no PR merge ever ends it. The
-   service refuses `finish` once the run left `planning` or has a PR.
+   service refuses `finish` for a run with a PR. A run past planning may finish only when QA
+   proved the issue needs no change and every repo has no commit ahead of its default branch.
 
 ### 2. Each changed repo, one after another
 
@@ -520,6 +521,16 @@ For each changed repo (commits ahead of `origin/<default_branch>`):
    send the control room the local file and SHA so it can start headless `local-review` and post its Slack link.
    Keep writing, revisions, images, and local commits off GitHub until the owner finishes review and approves the current draft.
    Apply returned feedback locally and repeat; never open pages automatically or treat dismissal as approval.
+   The service posts the link with **Approve** and **Request changes** buttons. Only a person records a decision: a
+   click, the page's own Approve, or the owner's explicit approval reply that the control room records with its owner
+   verb `local-review-approve`. This session never records an approval, and a thread text such as "looks good" never
+   approves by itself: the service answers it with the same buttons. A closed tab never dismisses the review: the page opens
+   again behind the same link, and a broken link is reposted once.
+   The decision comes back as `Local review feedback on <KEY>: Document review <decision> …`. On `approved`, run
+   `local-review-check` again for the same HEAD and go on with this step (push), then the PR; the merge follows the
+   owner's auto-merge policy or a **Merge** click. On `annotated`, read the saved page comments and the owner's next
+   thread message, rework the draft, commit, and request a new review. On `dismissed` (the page was closed with its
+   Close button), wait: the buttons stay usable for that version.
    Metadata-only changes need the current check again; unchanged content can reuse its matching approval without another owner prompt.
    With the required approval and gate/reviewer checks satisfied, `git -C <base>/<repo> push -u origin HEAD`. Never force-push.
 3. Write `<base>/run/pr-<repo>.md` with these sections:
@@ -678,6 +689,9 @@ The owner writes in the run's thread, and no ask is open. The service sends
 runs, the line waits until the turn ends. A subagent that works goes on; never stop it for a message.
 A line that says `It is a voice message` holds the transcript of the owner's voice message, and the service
 also speaks your next `autopilot post` into the thread: keep it plain, with no links or code.
+A line that says `A local review waits` means the service already answered the message with the review buttons:
+the text never approves the draft by itself. Never record an approval; answer that the buttons decide, and wait for
+the `Local review feedback` line.
 A line that says `The owner writes in <language>: answer in <language>` names the language of the
 message; without that note the message is English.
 

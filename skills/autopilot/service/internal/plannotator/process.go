@@ -93,6 +93,10 @@ func Start(ctx context.Context, d StartData) (*Session, error) {
 		}
 		select {
 		case <-s.done:
+			// a page that a person decided before this poll saw it ready still ends with its result
+			if _, err := os.Stat(filepath.Join(d.Dir, "result.json")); err == nil {
+				return s, nil
+			}
 			return nil, fmt.Errorf("Plannotator ended before its review opened; see %s", filepath.Join(d.Dir, "process.log"))
 		case <-readyCtx.Done():
 			syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)

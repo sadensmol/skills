@@ -4,7 +4,7 @@ This guide lists every manual step to run autopilot for one workspace. Never pas
 
 ## 1. Overview
 
-- **Autopilot** is a Go service. It listens to Slack, turns a request into a Linear issue, and runs the plan, QA, implementation, gate and review phases in agterm sessions. The pull request is the only human gate.
+- **Autopilot** is a Go service. It listens to Slack (and, when it is set up, to Telegram text messages: section 4b), turns a request into a Linear issue, and runs the plan, QA, implementation, gate and review phases in agterm sessions. The pull request is the only human gate.
 - **Settings and secrets** are local. They live in `<workspace folder>/.workspace/autopilot/` and never enter a repo.
 - **The workspace registry** (workspace name, Slack and Linear workspaces, Linear statuses, projects, repos) is local too. It lives in `<workspace folder>/.workspace/settings.json` and `<workspace folder>/.workspace/projects/<project>.json`. The service finds it from the settings folder. Autopilot knows no project by itself: it serves the projects of the registry.
 
@@ -15,7 +15,7 @@ This guide lists every manual step to run autopilot for one workspace. Never pas
 | Tokens, API keys | `.workspace/autopilot/secrets.env` (mode 600) |
 | Owner id, folders, timings | `.workspace/autopilot/config.yaml` (mode 600 advised) |
 | Workspace, statuses, default label | `.workspace/settings.json` |
-| One project: channel, Linear team and project, repos | `.workspace/projects/<project>.json` |
+| One project: channel, Telegram chat, Linear team and project, repos | `.workspace/projects/<project>.json` |
 
 The service refuses to start when the folder `.workspace/autopilot` has a mode other than 700, or when `secrets.env` has a mode other than 600. The error names the folder or file.
 
@@ -37,6 +37,8 @@ The service refuses to start when the folder `.workspace/autopilot` has a mode o
      seconds, doubling up to 5 minutes), as when several quick tunnels at once hit the trycloudflare rate limit
      (HTTP 429); a card reads the tunnel address when it posts.
    - `voice` (optional): the two speech commands of voice messages, see section 4a. Without it, voice messages are off.
+   - `telegram` (optional): `allowed_user_ids`, the Telegram user ids whose messages the service takes, see
+     section 4b. It needs `TELEGRAM_BOT_TOKEN` in `secrets.env`, and the token needs it.
    - Timings, all whole numbers above zero. Defaults: `heartbeat_minutes` 30, `loop_cap` 3, `pr_poll_minutes` 5, `gate_timeout_minutes` 45.
    - `resources` (optional): the limits of the resource watch. Every minute it reads the free memory (`/proc/meminfo`;
       on macOS memory counts as free) and the one-minute load per CPU. Ordinary pressure defers local execution,
@@ -62,7 +64,7 @@ The service refuses to start when the folder `.workspace/autopilot` has a mode o
 
 ## 4a. Voice messages (optional)
 
-The owner can send Slack voice messages. The service downloads the audio, turns it into text with a local
+The owner can send voice messages in Slack, and voice notes in Telegram (section 4b). The service downloads the audio, turns it into text with a local
 speech-to-text command, and handles the text like a typed message. An answer to a voice message comes as text
 first, then as an audio file of the same text, made by a local text-to-speech command. Nothing leaves the device:
 Claude Code cannot read audio, so local models do the work. The owner can write and speak English or Russian, and
@@ -98,6 +100,69 @@ each answer, text and voice, comes in the language of the message.
 
 A spoken `fix` in a test thread and `retry` in a run thread work like the typed words.
 
+## 4b. Telegram text and voice channel (optional)
+
+The owner can also write or speak requests to an autopilot bot in Telegram. Slack stays the main channel: the service
+passes a Telegram message to the control room like a Slack message and sends the answer back to the same chat as a
+reply, but runs, cards, buttons and tests stay in the project's Slack channel. Work asked in Telegram starts its run
+in a new line of that channel, and a test request from Telegram is refused. The service takes a message only from an
+allowed sender in a chat that a project file maps; it drops every other message with no reply. It reads text and
+voice notes: photos, files, music files and round videos are dropped, and so is a forwarded message, whose words are
+not the sender's own. A voice note works as in section 4a: its caption, when it has one, comes before the transcript,
+and its answer comes as a text reply and then as a voice note in the same chat. A reply carries the text it replies to as context only when an allowed sender or the bot wrote that text; the service
+reads the bot's own id from Telegram (`getMe`) at start, and tries again until Telegram answers.
+
+1. In Telegram, open `@BotFather` and send `/newbot`. Pick a name. BotFather prints the token: it is
+   `TELEGRAM_BOT_TOKEN`. Move it into `secrets.env` unseen (section 6), never into a chat or a log.
+2. In a group, a bot sees only commands and replies to it. Send `/setprivacy` to BotFather, pick the bot and choose
+   **Disable**, or make the bot an admin of the group. Then add the bot to the group of the project. A private chat
+   with the bot works too.
+3. The service reads messages by long polling (`getUpdates`), so the device needs no public address. A bot with a
+   webhook gets no updates this way: use a new bot, or remove its webhook. Give each running service its own bot:
+   two services that poll one token make Telegram refuse both.
+4. Find the ids. Send a message in the chat, then read the update once with the token from `secrets.env`, without
+   printing the token:
+   `( set -a; . .workspace/autopilot/secrets.env; set +a; curl -fsS "https://api.telegram.org/bot$TELEGRAM_BOT_TOKEN/getUpdates" ) | jq '.result[].message | {chat: .chat.id, from: .from.id}'`.
+   Stop the service first: a running service takes the updates. `chat` is the chat id (a group id is negative),
+   `from` is your user id.
+5. Add your user id, and the id of each other person who may write, to `config.yaml`:
+
+   ```yaml
+   telegram:
+     allowed_user_ids: [123456789]
+   ```
+
+6. Add the chat id to the project file as text: `"telegram_chat_id": "-1001234567890"` (section 7). One chat maps to
+   one project.
+7. Optional, for voice notes: with the voice commands of section 4a set, add a converter of the spoken WAV answer
+   into the Ogg/Opus voice note that Telegram plays, for example with `ffmpeg` on the device:
+
+   ```yaml
+   telegram:
+     allowed_user_ids: [123456789]
+     convert_audio: ["ffmpeg", "-y", "-i", "{in}", "-c:a", "libopus", "{out}"]
+   ```
+
+   The service runs it without a shell: `{in}` is the WAV file, `{out}` the Ogg/Opus file to write. Its program must be
+   on `PATH`. Without `convert_audio` the voice notes of the owner still work, and each voice answer fails with one
+   reply in the chat while its text still comes. Voice off, no speech, a failed download and a failed transcription
+   each give one reply, and the message goes no further. Telegram gives a bot files up to 20 MB.
+8. Restart the service. Its log says `serving 1 telegram chat(s)`. Without the token, the log names the projects
+   that map a chat and Telegram stays off. Telegram faults (no network, a refused call) are logged and retried with
+   a pause that grows from 1 second to 1 minute; Slack keeps working.
+
+A Telegram message that waits for the control room when the service restarts gets one reply that asks to send it
+again: the Bot API cannot read the chat's history back.
+
+The channel layer is in the service. Claude Code, OpenCode and Antigravity use Telegram text and voice through the
+same `autopilot` verbs: `request-answer` and `request-issue`.
+
+## 4c. WhatsApp group (optional)
+
+A project can have a WhatsApp group next to its Slack channel, through the official WhatsApp Business Cloud API only.
+`docs/whatsapp.md` says how to set up the Meta app, the webhook, the `whatsapp` block of `config.yaml`, the three
+`WHATSAPP_*` secrets and the group of each project. Without the `whatsapp` block the service is Slack only.
+
 ## 5. Linear
 
 1. Open Linear → Settings → Account → Security & access. Create a personal API key. It is `LINEAR_API_KEY`.
@@ -110,7 +175,8 @@ A spoken `fix` in a test thread and `retry` in a run thread work like the typed 
 
 1. `touch .workspace/autopilot/secrets.env && chmod 600 .workspace/autopilot/secrets.env`.
 2. Add the lines `SLACK_APP_TOKEN=...`, `SLACK_BOT_TOKEN=...` and `LINEAR_API_KEY=...`. These three keys are required.
-3. Check the key names only: `cut -d= -f1 .workspace/autopilot/secrets.env | sort`. Expect `LINEAR_API_KEY`, `SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN`.
+3. Optional: add `TELEGRAM_BOT_TOKEN=...` for the Telegram channel (section 4b). It needs `telegram.allowed_user_ids` in `config.yaml`.
+4. Check the key names only: `cut -d= -f1 .workspace/autopilot/secrets.env | sort`. Expect `LINEAR_API_KEY`, `SLACK_APP_TOKEN` and `SLACK_BOT_TOKEN`, and `TELEGRAM_BOT_TOKEN` when Telegram is on.
 
 ## 7. Workspace registry
 
@@ -130,7 +196,9 @@ Copy `deploy/examples/settings.json` to `<workspace folder>/.workspace/settings.
   - `manual`: the repo has no automatic deploy. The text says how a person deploys it. The run is done at the merge, and the done line shows the text.
 
   `manual` stands alone. Without it, `deploy` needs `job`, `check` or both. A missing or wrong `deploy` stops `check-config`; the error names the repo, the key and the file.
-- Two project files with the same `slack_channel` are an error. The error names both files.
+- `telegram_chat_id` (optional): the id of the project's Telegram chat, as text that holds a whole number, such as `"-1001234567890"` (section 4b). A number in its place is an error.
+- Two project files with the same `slack_channel`, or the same `telegram_chat_id`, are an error. The error names both files.
+- `whatsapp.group_id` (optional) is the WhatsApp group of the project (`docs/whatsapp.md`). One group id in two project files is an error that names both files.
 - A project file can hold other keys, for example tokens of that project. The service never reads them and never prints them.
 - There must be at least one project file.
 

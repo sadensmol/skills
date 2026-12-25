@@ -29,6 +29,10 @@ type Message struct {
 	Files    []File
 	// Voice is true when Text holds the transcript of an audio file of the message.
 	Voice bool
+	// Quote is the text of the message that a Telegram message replies to; Slack messages have none.
+	Quote string
+	// QuoteAuthor names who wrote Quote, in words for the control room.
+	QuoteAuthor string
 }
 
 // File is a file attached to a message; URL needs the bot token and the files:read scope.
@@ -145,6 +149,22 @@ type IBoard interface {
 	StopTestClick(ctx context.Context, c BoardStopTestClick) error
 }
 
+// ReviewClick is a click on the Approve or Request changes button of a local review message. Approve is false for
+// Request changes.
+type ReviewClick struct {
+	IssueKey  string
+	ReviewID  string
+	UserID    string
+	ChannelID string
+	MessageTS string
+	Approve   bool
+}
+
+// IReviewer takes the decisions on local document reviews.
+type IReviewer interface {
+	Decide(ctx context.Context, c ReviewClick) error
+}
+
 // IConnection hears when the connection to Slack comes and goes: no event arrives in between.
 type IConnection interface {
 	Connected()
@@ -161,6 +181,7 @@ type HandlerData struct {
 	Merger     IMerger
 	Tester     ITester
 	Board      IBoard
+	Reviewer   IReviewer
 }
 
 // Handler gates events to the owner and the served channels, then runs the work after the ack.
@@ -172,6 +193,7 @@ type Handler struct {
 	merger     IMerger
 	tester     ITester
 	board      IBoard
+	reviewer   IReviewer
 	connection IConnection
 	background context.Context
 	pending    sync.WaitGroup
@@ -187,6 +209,7 @@ func NewHandler(background context.Context, d HandlerData) *Handler {
 		merger:     d.Merger,
 		tester:     d.Tester,
 		board:      d.Board,
+		reviewer:   d.Reviewer,
 		connection: d.Connection,
 		background: background,
 	}

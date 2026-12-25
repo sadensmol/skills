@@ -72,10 +72,12 @@ type FakeSlack struct {
 	counter int
 	// files are the attached files by name, served at /files/<name>.
 	files map[string][]byte
+	// replies are raw JSON thread replies by channel|thread ts|ts, for a read of one reply.
+	replies map[string]string
 }
 
 func NewFakeSlack(t *testing.T) *FakeSlack {
-	f := &FakeSlack{reacted: map[string]bool{}, files: map[string][]byte{}, pending: map[string]*SlackUpload{}}
+	f := &FakeSlack{reacted: map[string]bool{}, files: map[string][]byte{}, pending: map[string]*SlackUpload{}, replies: map[string]string{}}
 	f.Server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.Server.Close)
 	return f
@@ -116,6 +118,13 @@ func (f *FakeSlack) AddFile(name string, content []byte) string {
 	defer f.mu.Unlock()
 	f.files[name] = content
 	return f.Server.URL + "/files/" + name
+}
+
+// AddReply makes one raw JSON message readable as the reply ts in the thread of a channel.
+func (f *FakeSlack) AddReply(channel, threadTS, ts, message string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.replies[fmt.Sprintf("%s|%s|%s", channel, threadTS, ts)] = message
 }
 
 func (f *FakeSlack) serve(w http.ResponseWriter, r *http.Request) {
@@ -180,6 +189,10 @@ func (f *FakeSlack) serve(w http.ResponseWriter, r *http.Request) {
 	case "conversations.replies":
 		if r.Form.Get("latest") == "" {
 			fmt.Fprintf(w, `{"ok":true,"messages":[%s]}`, strings.Join(f.Threads[r.Form.Get("channel")+"|"+r.Form.Get("ts")], ","))
+			return
+		}
+		if reply, found := f.replies[r.Form.Get("channel")+"|"+r.Form.Get("ts")+"|"+r.Form.Get("latest")]; found {
+			fmt.Fprintf(w, `{"ok":true,"messages":[%s]}`, reply)
 			return
 		}
 		for _, post := range f.posts {

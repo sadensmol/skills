@@ -17,20 +17,28 @@ import (
 
 var publicURL = regexp.MustCompile(`https://[a-z0-9-]+\.trycloudflare\.com`)
 
+// Tunnel is an open quick tunnel: Ended is closed when cloudflared exits.
+type Tunnel struct {
+	URL   string
+	Ended <-chan struct{}
+}
+
 // Open starts `cloudflared tunnel --url origin` and returns the public URL it prints. The tunnel runs until ctx
 // ends. Open fails when cloudflared exits, or prints no URL within wait.
-func Open(ctx context.Context, bin, origin string, wait time.Duration) (string, error) {
+func Open(ctx context.Context, bin, origin string, wait time.Duration) (Tunnel, error) {
 	cmd := exec.CommandContext(ctx, bin, "tunnel", "--no-autoupdate", "--url", origin)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
-		return "", fmt.Errorf("cannot read the output of cloudflared: %w", err)
+		return Tunnel{}, fmt.Errorf("cannot read the output of cloudflared: %w", err)
 	}
 	if err := cmd.Start(); err != nil {
-		return "", fmt.Errorf("cannot start cloudflared for %s: %w", origin, err)
+		return Tunnel{}, fmt.Errorf("cannot start cloudflared for %s: %w", origin, err)
 	}
 	found := make(chan string, 1)
 	done := make(chan error, 1)
+	ended := make(chan struct{})
 	go func() {
+		defer close(ended)
 		var tail []string
 		scanner := bufio.NewScanner(stderr)
 		sent := false
@@ -59,14 +67,14 @@ func Open(ctx context.Context, bin, origin string, wait time.Duration) (string, 
 	defer timer.Stop()
 	select {
 	case url := <-found:
-		return url, nil
+		return Tunnel{URL: url, Ended: ended}, nil
 	case err := <-done:
-		return "", err
+		return Tunnel{}, err
 	case <-timer.C:
 		_ = cmd.Process.Kill()
-		return "", fmt.Errorf("cloudflared for %s printed no URL in %s", origin, wait)
+		return Tunnel{}, fmt.Errorf("cloudflared for %s printed no URL in %s", origin, wait)
 	case <-ctx.Done():
-		return "", errors.Join(fmt.Errorf("the tunnel to %s was not opened", origin), ctx.Err())
+		return Tunnel{}, errors.Join(fmt.Errorf("the tunnel to %s was not opened", origin), ctx.Err())
 	}
 }
 
@@ -121,9 +129,9 @@ func (u *URLs) Keep(ctx context.Context, spec Spec) {
 	go func() {
 		delay := spec.Retry
 		for {
-			url, err := Open(ctx, spec.Bin, spec.Origin, spec.Wait)
+			quick, err := Open(ctx, spec.Bin, spec.Origin, spec.Wait)
 			if err == nil {
-				url += spec.Path
+				url := fmt.Sprintf("%s%s", quick.URL, spec.Path)
 				u.mu.Lock()
 				u.urls[spec.Name] = url
 				u.mu.Unlock()
