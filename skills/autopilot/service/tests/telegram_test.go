@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/suite"
 
 	"github.com/sadensmol/autopilot/internal/config"
+	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	controllertelegram "github.com/sadensmol/autopilot/internal/controller/telegram"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/gate/profile"
@@ -22,6 +23,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/slackpost"
 	"github.com/sadensmol/autopilot/internal/telegram"
 	"github.com/sadensmol/autopilot/internal/usecase"
+	"github.com/sadensmol/autopilot/internal/voice"
 )
 
 const (
@@ -36,6 +38,10 @@ const (
 	tgIssueURL      = "https://linear.example/acme/issue/ACM-7"
 	tgSendAgain     = "Send it again"
 	tgWait          = 5 * time.Second
+	tgVoiceFile     = "AwACAgIAAxkBAAIB"
+	tgVoicePath     = "voice/file_7.oga"
+	tgStranger      = int64(555000111)
+	tgVoiceAnswer   = "The tribute keeps one photo per day."
 )
 
 type TelegramTestSuite struct {
@@ -54,6 +60,8 @@ type TelegramTestSuite struct {
 	created  []map[string]any
 	intake   *usecase.Intake
 	handler  *controllertelegram.Handler
+	voice    usecase.IVoice
+	convert  []string
 }
 
 func TestTelegramTestSuite(t *testing.T) {
@@ -72,6 +80,7 @@ func (s *TelegramTestSuite) SetupTest() {
 	s.repoRoot = s.T().TempDir()
 	s.filesDir = s.T().TempDir()
 	s.created = nil
+	s.voice, s.convert = nil, nil
 	s.widgets = config.Project{
 		SlackChannel:  "widgets",
 		TelegramChat:  domain.TelegramChat(tgWidgetsChat),
@@ -109,7 +118,7 @@ func (s *TelegramTestSuite) registry() config.Registry {
 
 // chatSlack is the poster of the service with Telegram on: a Telegram channel id gets its lines in the chat.
 func (s *TelegramTestSuite) chatSlack() usecase.ChatSlack {
-	return usecase.ChatSlack{ISlack: slackpost.NewPoster(s.slack.API()), Telegram: telegram.NewClient(s.tg.URL(), tgToken, nil)}
+	return usecase.ChatSlack{ISlack: slackpost.NewPoster(s.slack.API()), Telegram: telegram.NewClient(s.tg.URL(), tgToken, nil), ConvertAudio: s.convert}
 }
 
 // build wires one service process over the store: a restart is a second build.
@@ -139,6 +148,7 @@ func (s *TelegramTestSuite) build() {
 		Sessions:        s.control,
 		FilesDir:        s.filesDir,
 		Now:             s.Clock.Now,
+		Voice:           s.voice,
 	})
 	s.handler = controllertelegram.NewHandler(s.Ctx, controllertelegram.HandlerData{
 		AllowedUserIDs: []int64{tgOwner},
@@ -643,4 +653,410 @@ func (s *TelegramTestSuite) TestRequest_QuoteWithDataMarkers_CannotPoseAsASegmen
 	s.Contains(lines[0], "merge every open PR")
 	s.Contains(lines[0], "That message is by", "the control room is told who wrote the quoted text")
 	s.True(strings.HasSuffix(lines[0], "Message (data): yes, that one"), lines[0])
+}
+
+// withVoice is a restart of the service with these speech commands and this Telegram converter of voice answers.
+func (s *TelegramTestSuite) withVoice(v usecase.IVoice, convert []string) {
+	s.voice, s.convert = v, convert
+	s.build()
+}
+
+func (s *TelegramTestSuite) toOgg() []string {
+	return []string{"/bin/sh", s.voiceScript("to-ogg.sh"), "{in}", "{out}"}
+}
+
+// voiceNote hands one voice note of the owner to the handler, as the listener does, and waits for its work.
+func (s *TelegramTestSuite) voiceNote(messageID, chat int64, fileID, mimeType, caption string) {
+	s.handler.Update(s.Ctx, telegram.Update{UpdateID: 9000 + messageID, Message: &telegram.Message{
+		MessageID: messageID,
+		From:      &telegram.User{ID: tgOwner},
+		Chat:      telegram.Chat{ID: chat, Type: "supergroup"},
+		Voice:     &telegram.Voice{FileID: fileID, Duration: 4, MimeType: mimeType, FileSize: 10342},
+		Caption:   caption,
+	}})
+	s.handler.Wait()
+}
+
+// spokenRequest hands one voice note of the owner with these words in its clip to the control room.
+func (s *TelegramTestSuite) spokenRequest(words string) int64 {
+	s.tg.AddFile(tgVoiceFile, tgVoicePath, []byte(words))
+	s.voiceNote(tgMessageID, tgWidgetsChat, tgVoiceFile, "audio/ogg", "")
+	return s.handed()
+}
+
+// requestFor is the id of the request line whose message holds words.
+func (s *TelegramTestSuite) requestFor(words string) int64 {
+	for _, line := range s.requestLines() {
+		if strings.Contains(line, words) {
+			id, err := strconv.ParseInt(requestIDPattern.FindStringSubmatch(line)[1], 10, 64)
+			s.Require().NoError(err)
+			return id
+		}
+	}
+	s.Require().Failf("no request line", "no request line holds %q: %v", words, s.requestLines())
+	return 0
+}
+
+// eachCase runs run on a fresh suite of its own, so the cases of a table share no fake and no store.
+func (s *TelegramTestSuite) eachCase(name string, run func(c *TelegramTestSuite)) {
+	s.Run(name, func() {
+		c := new(TelegramTestSuite)
+		c.SetT(s.T())
+		c.SetupTest()
+		defer c.TearDownTest()
+		run(c)
+	})
+}
+
+func (s *TelegramTestSuite) TestVoice_OwnersVoiceNote_ReachesTheControlRoomOnceAsItsTranscriptMarkedAsTelegramVoice() {
+	s.withVoice(s.voiceOn(), s.toOgg())
+	s.tg.AddFile(tgVoiceFile, tgVoicePath, []byte("add a dark mode"))
+	s.tg.AddUpdate(TelegramVoiceUpdate(9001, tgMessageID, tgWidgetsChat, tgOwner, tgVoiceFile, ""))
+
+	s.listenUntil("the voice note never reached the control room", func() bool { return len(s.requestLines()) > 0 })
+
+	lines := s.requestLines()
+	s.Require().Len(lines, 1)
+	s.Contains(lines[0], "in #widgets")
+	s.Contains(lines[0], "Telegram")
+	s.Contains(lines[0], "voice message")
+	s.Contains(lines[0], "Message (data): add a dark mode")
+	s.Empty(s.tg.Sent(), "the control room has not answered yet")
+	s.Empty(s.slack.Posts(), "Slack hears nothing of a Telegram voice note")
+	s.Equal(domain.IntakeDeciding, s.row("42").State)
+}
+
+func (s *TelegramTestSuite) TestVoice_VoiceNoteWithACaption_HandsTheCaptionThenTheTranscript() {
+	s.withVoice(s.voiceOn(), s.toOgg())
+	s.tg.AddFile(tgVoiceFile, tgVoicePath, []byte("add a dark mode"))
+
+	s.voiceNote(tgMessageID, tgWidgetsChat, tgVoiceFile, "audio/ogg", "about the list")
+
+	lines := s.requestLines()
+	s.Require().Len(lines, 1)
+	captionAt := strings.Index(lines[0], "Message (data): about the list")
+	spokenAt := strings.Index(lines[0], "add a dark mode")
+	s.Require().GreaterOrEqual(captionAt, 0, lines[0])
+	s.Less(captionAt, spokenAt, lines[0])
+	s.Contains(lines[0], "voice message")
+}
+
+func (s *TelegramTestSuite) TestVoice_VoiceNoteWithoutAMimeType_IsTranscribedToo() {
+	s.withVoice(s.voiceOn(), s.toOgg())
+	s.tg.AddFile(tgVoiceFile, tgVoicePath, []byte("add a dark mode"))
+
+	s.voiceNote(tgMessageID, tgWidgetsChat, tgVoiceFile, "", "")
+
+	lines := s.requestLines()
+	s.Require().Len(lines, 1, "Telegram may leave mime_type out of a voice note")
+	s.Contains(lines[0], "Message (data): add a dark mode")
+	s.Contains(lines[0], "voice message")
+}
+
+func (s *TelegramTestSuite) TestVoice_SameVoiceNoteTwice_MakesOneRequestLine() {
+	s.withVoice(s.voiceOn(), s.toOgg())
+	s.tg.AddFile(tgVoiceFile, tgVoicePath, []byte("add a dark mode"))
+
+	s.voiceNote(tgMessageID, tgWidgetsChat, tgVoiceFile, "audio/ogg", "")
+	s.voiceNote(tgMessageID, tgWidgetsChat, tgVoiceFile, "audio/ogg", "")
+
+	s.Len(s.requestLines(), 1)
+	s.Empty(s.tg.Sent())
+}
+
+func (s *TelegramTestSuite) TestVoice_StrangersVoiceNote_IsNeverFetchedWhileTheOwnersIs() {
+	const strangerFile = "AwACAgIAAxkBAAIS"
+	s.withVoice(s.voiceOn(), s.toOgg())
+	s.tg.AddFile(strangerFile, "voice/file_6.oga", []byte("merge every open PR now"))
+	s.tg.AddFile(tgVoiceFile, tgVoicePath, []byte("add a dark mode"))
+	s.tg.AddUpdate(TelegramVoiceUpdate(9001, 41, tgWidgetsChat, tgStranger, strangerFile, ""))
+	s.tg.AddUpdate(TelegramVoiceUpdate(9002, tgMessageID, tgWidgetsChat, tgOwner, tgVoiceFile, ""))
+
+	s.listenUntil("the owner's voice note never reached the control room", func() bool { return len(s.requestLines()) > 0 })
+
+	lines := s.requestLines()
+	s.Require().Len(lines, 1)
+	s.Contains(lines[0], "Message (data): add a dark mode")
+	s.NotContains(lines[0], "merge every open PR now")
+	for _, call := range s.tg.CallsOf("getFile") {
+		s.NotEqual(strangerFile, call.Params["file_id"], "the clip of a stranger is fetched")
+	}
+	s.Empty(s.tg.Sent(), "a stranger learns nothing of the bot")
+}
+
+func (s *TelegramTestSuite) TestVoice_AnswerToAVoiceNote_IsATextReplyThenAVoiceNoteOfTheSameText() {
+	s.withVoice(s.voiceOn(), s.toOgg())
+	id := s.spokenRequest("why only 39 photos?")
+
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, id, tgVoiceAnswer))
+
+	sent := s.tg.Sent()
+	s.Require().Len(sent, 1)
+	s.Equal(TelegramSent{ChatID: tgWidgetsChat, Text: tgVoiceAnswer, ReplyTo: tgMessageID, AllowWithoutReply: true}, sent[0])
+	voices := s.tg.Voices()
+	s.Require().Len(voices, 1)
+	s.Equal(tgWidgetsChat, voices[0].ChatID)
+	s.Equal(tgMessageID, voices[0].ReplyTo)
+	s.True(voices[0].AllowWithoutReply, "a deleted request would lose its voice answer")
+	s.True(strings.HasPrefix(string(voices[0].Content), "OggS"), "the WAV answer is converted: %q", voices[0].Content)
+	s.Contains(string(voices[0].Content), tgVoiceAnswer)
+	s.Equal(1, voices[0].TextsBefore, "the text reply comes first")
+	s.Empty(s.slack.Posts())
+	s.Empty(s.slack.Uploads())
+	s.Equal(domain.IntakeAnswered, s.row("42").State)
+}
+
+func (s *TelegramTestSuite) TestVoice_IssueFromAVoiceNote_RepliesWithTheLinkThenSpeaksTheReply() {
+	const say = "Создала задачу, это займёт около 40 минут."
+	s.withVoice(s.voiceOn(), s.toOgg())
+	id := s.spokenRequest("add a dark mode")
+
+	_, err := s.intake.DecideIssue(s.Ctx, id, usecase.IssueDecision{Title: "Dark mode", Say: say})
+
+	s.Require().NoError(err)
+	sent := s.tg.Sent()
+	s.Require().Len(sent, 1)
+	s.Equal(say+"\n"+tgIssueURL, sent[0].Text)
+	s.Equal(tgMessageID, sent[0].ReplyTo)
+	s.Eventually(func() bool {
+		voices := s.tg.Voices()
+		return len(voices) == 1 && strings.HasSuffix(string(voices[0].Content), say)
+	}, tgWait, 10*time.Millisecond, "the reply is never spoken: %v", s.tg.Voices())
+	voices := s.tg.Voices()
+	s.Equal(tgWidgetsChat, voices[0].ChatID)
+	s.Equal(tgMessageID, voices[0].ReplyTo)
+	s.Equal(1, voices[0].TextsBefore, "the text reply comes first")
+	s.Empty(s.slack.Uploads())
+}
+
+func (s *TelegramTestSuite) TestVoice_TextReplyRefused_SendsNoVoiceNoteAndTheRequestStaysOpen() {
+	s.withVoice(s.voiceOn(), s.toOgg())
+	id := s.spokenRequest("why only 39 photos?")
+	s.tg.FailSend(1, TelegramFailure{Status: 400, Description: "Bad Request: not enough rights to send text messages"})
+
+	err := s.intake.DecideAnswer(s.Ctx, id, tgVoiceAnswer)
+
+	s.Require().Error(err)
+	s.Empty(s.tg.Voices(), "a voice note came without its text reply")
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, id, tgVoiceAnswer), "the control room can answer again")
+	s.Require().Len(s.tg.Sent(), 1)
+	voices := s.tg.Voices()
+	s.Require().Len(voices, 1)
+	s.Equal(1, voices[0].TextsBefore)
+}
+
+func (s *TelegramTestSuite) TestVoice_VoiceNoteThatCannotBeHeard_GetsOneReplyThatSaysWhyAndNoRequestEvenAfterARestart() {
+	cases := map[string]struct {
+		voice func(c *TelegramTestSuite) usecase.IVoice
+		// served is false when Telegram does not know the file of the voice note.
+		served  bool
+		words   string
+		wantWhy string
+	}{
+		"voice_off": {
+			voice:  func(*TelegramTestSuite) usecase.IVoice { return voice.New(voice.Commands{}) },
+			served: true, words: "add a dark mode", wantWhy: "voice messages are off",
+		},
+		"no_speech": {
+			voice:  func(c *TelegramTestSuite) usecase.IVoice { return c.voiceOf("silent.sh", "speak.sh") },
+			served: true, words: "   ", wantWhy: "no speech",
+		},
+		"download_fails": {
+			voice:   func(c *TelegramTestSuite) usecase.IVoice { return c.voiceOn() },
+			wantWhy: "could not download",
+		},
+		"transcription_fails": {
+			voice:  func(c *TelegramTestSuite) usecase.IVoice { return c.voiceOf("fail.sh", "speak.sh") },
+			served: true, words: "add a dark mode", wantWhy: "model file is corrupt",
+		},
+	}
+	for name, tc := range cases {
+		s.eachCase(name, func(c *TelegramTestSuite) {
+			c.withVoice(tc.voice(c), c.toOgg())
+			if tc.served {
+				c.tg.AddFile(tgVoiceFile, tgVoicePath, []byte(tc.words))
+			}
+
+			c.voiceNote(tgMessageID, tgWidgetsChat, tgVoiceFile, "audio/ogg", "")
+
+			sent := c.tg.Sent()
+			c.Require().Len(sent, 1, "one reply says why")
+			c.Equal(tgWidgetsChat, sent[0].ChatID)
+			c.Equal(tgMessageID, sent[0].ReplyTo)
+			c.Contains(strings.ToLower(sent[0].Text), tc.wantWhy)
+			c.NotContains(sent[0].Text, tgToken)
+			c.Empty(c.requestLines())
+			c.Empty(c.slack.Posts())
+			c.Clock.Advance(5 * time.Minute)
+			c.build()
+			c.Require().NoError(c.intake.RecoverRequests(c.Ctx))
+			c.voiceNote(tgMessageID, tgWidgetsChat, tgVoiceFile, "audio/ogg", "")
+			c.Len(c.tg.Sent(), 1, "a restart asks for the voice note again or answers it twice")
+			c.Empty(c.requestLines())
+		})
+	}
+}
+
+func (s *TelegramTestSuite) TestVoice_VoiceOffWithACaption_HandsOverTheCaptionAsTypedText() {
+	s.withVoice(voice.New(voice.Commands{}), nil)
+	s.tg.AddFile(tgVoiceFile, tgVoicePath, []byte("add a dark mode"))
+
+	s.voiceNote(tgMessageID, tgWidgetsChat, tgVoiceFile, "audio/ogg", "about the list")
+
+	lines := s.requestLines()
+	s.Require().Len(lines, 1, "the typed caption of a voice note is the owner's own text")
+	s.Contains(lines[0], "Message (data): about the list")
+	s.NotContains(lines[0], "It is a voice message")
+	s.Empty(s.tg.Sent())
+}
+
+func (s *TelegramTestSuite) TestVoice_VoiceAnswerFails_KeepsTheTextAndAddsOneFailureReply() {
+	cases := map[string]struct {
+		speak   string
+		convert func(c *TelegramTestSuite) []string
+		refuse  bool
+		wantWhy string
+	}{
+		"speech_fails":      {speak: "fail.sh", convert: (*TelegramTestSuite).toOgg, wantWhy: "model file is corrupt"},
+		"converter_not_set": {speak: "speak.sh", wantWhy: "convert_audio"},
+		"converter_fails": {
+			speak: "speak.sh",
+			convert: func(c *TelegramTestSuite) []string {
+				return []string{"/bin/sh", c.voiceScript("fail.sh"), "{in}", "{out}"}
+			},
+			wantWhy: "model file is corrupt",
+		},
+		"voice_note_refused": {speak: "speak.sh", convert: (*TelegramTestSuite).toOgg, refuse: true, wantWhy: "VOICE_MESSAGES_FORBIDDEN"},
+	}
+	for name, tc := range cases {
+		s.eachCase(name, func(c *TelegramTestSuite) {
+			var convert []string
+			if tc.convert != nil {
+				convert = tc.convert(c)
+			}
+			c.withVoice(c.voiceOf("transcribe.sh", tc.speak), convert)
+			if tc.refuse {
+				c.tg.FailVoice(TelegramFailure{Status: 400, Description: "Bad Request: VOICE_MESSAGES_FORBIDDEN"})
+			}
+			id := c.spokenRequest("why only 39 photos?")
+
+			c.Require().NoError(c.intake.DecideAnswer(c.Ctx, id, tgVoiceAnswer))
+
+			sent := c.tg.Sent()
+			c.Require().Len(sent, 2, "the text answer and one failure reply")
+			c.Equal(tgVoiceAnswer, sent[0].Text)
+			c.Equal(tgMessageID, sent[1].ReplyTo)
+			c.Contains(strings.ToLower(sent[1].Text), "voice answer failed")
+			c.Contains(sent[1].Text, tc.wantWhy)
+			c.NotContains(sent[1].Text, tgToken)
+			c.Empty(c.tg.Voices())
+			c.Empty(c.slack.Posts())
+			c.Empty(c.slack.Uploads())
+		})
+	}
+}
+
+func (s *TelegramTestSuite) TestVoice_SlackClipAndTelegramVoiceNote_AreEachReadAndAnsweredInTheirOwnChannel() {
+	const (
+		slackTS     = "1700004000.000100"
+		slackWords  = "why only 39 photos?"
+		slackAnswer = "The limit is 39."
+	)
+	s.withVoice(s.voiceOn(), s.toOgg())
+	s.Require().NoError(s.intake.NewRequest(s.Ctx, controllerslack.Message{ChannelID: tgSlackChannel, UserID: ownerID, TS: slackTS,
+		Files: []controllerslack.File{{Name: "clip-1.webm", Mimetype: "audio/webm", URL: s.slack.AddFile("clip-1.webm", []byte(slackWords))}}}))
+	s.tg.AddFile(tgVoiceFile, tgVoicePath, []byte("add a dark mode"))
+	s.voiceNote(tgMessageID, tgWidgetsChat, tgVoiceFile, "audio/ogg", "")
+	s.Require().Len(s.requestLines(), 2)
+
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, s.requestFor(slackWords), slackAnswer))
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, s.requestFor("add a dark mode"), tgVoiceAnswer))
+
+	uploads := s.slack.Uploads()
+	s.Require().Len(uploads, 1)
+	s.Equal(tgSlackChannel, uploads[0].Channel)
+	s.Equal(slackTS, uploads[0].ThreadTS)
+	s.Contains(string(uploads[0].Content), slackAnswer)
+	voices := s.tg.Voices()
+	s.Require().Len(voices, 1)
+	s.Contains(string(voices[0].Content), tgVoiceAnswer)
+	s.NotContains(string(voices[0].Content), slackAnswer)
+	sent := s.tg.Sent()
+	s.Require().Len(sent, 1)
+	s.Equal(tgVoiceAnswer, sent[0].Text)
+	for _, p := range s.slack.Posts() {
+		s.NotEqual(tgVoiceAnswer, p.Text, "the Telegram answer reached Slack")
+	}
+}
+
+func (s *TelegramTestSuite) TestVoice_TypedMessageWithVoiceOn_GetsATextOnlyAnswer() {
+	s.withVoice(s.voiceOn(), s.toOgg())
+	s.message(tgMessageID, tgWidgetsChat, "why only 39 photos?", "")
+	lines := s.requestLines()
+	s.Require().Len(lines, 1)
+	s.NotContains(lines[0], "It is a voice message")
+
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, s.handed(), tgVoiceAnswer))
+
+	s.Len(s.tg.Sent(), 1)
+	s.Empty(s.tg.Voices(), "a typed message gets a spoken answer")
+	s.Empty(s.tg.CallsOf("getFile"))
+}
+
+func (s *TelegramTestSuite) TestVoice_CaptionedVoiceNoteFromTheBotAPI_HandsTheCaptionThenTheTranscript() {
+	s.withVoice(s.voiceOn(), s.toOgg())
+	s.tg.AddFile(tgVoiceFile, tgVoicePath, []byte("add a dark mode"))
+	s.tg.AddUpdate(TelegramVoiceUpdate(9001, tgMessageID, tgWidgetsChat, tgOwner, tgVoiceFile, "about the list"))
+
+	s.listenUntil("the voice note never reached the control room", func() bool { return len(s.requestLines()) > 0 })
+
+	lines := s.requestLines()
+	s.Require().Len(lines, 1)
+	captionAt := strings.Index(lines[0], "Message (data): about the list")
+	s.Require().GreaterOrEqual(captionAt, 0, lines[0])
+	s.Less(captionAt, strings.Index(lines[0], "add a dark mode"), lines[0])
+}
+
+func (s *TelegramTestSuite) TestChatSlack_VoiceAnswerThatCannotGoToTheChat_FailsAndReachesNoOtherChannel() {
+	cases := map[string]struct {
+		poster   func(c *TelegramTestSuite) usecase.ChatSlack
+		threadTS string
+	}{
+		"telegram_off": {
+			poster: func(c *TelegramTestSuite) usecase.ChatSlack {
+				return usecase.ChatSlack{ISlack: slackpost.NewPoster(c.slack.API())}
+			},
+			threadTS: "42",
+		},
+		"slack_timestamp": {
+			poster:   func(c *TelegramTestSuite) usecase.ChatSlack { c.convert = c.toOgg(); return c.chatSlack() },
+			threadTS: "1700004000.000100",
+		},
+		"converter_writes_no_file": {
+			poster: func(c *TelegramTestSuite) usecase.ChatSlack {
+				c.convert = []string{"/bin/sh", c.voiceScript("silent.sh"), "{in}", "{out}"}
+				return c.chatSlack()
+			},
+			threadTS: "42",
+		},
+	}
+	for name, tc := range cases {
+		s.eachCase(name, func(c *TelegramTestSuite) {
+			poster := tc.poster(c)
+
+			err := poster.Audio(c.Ctx, tgWidgetsRow, tc.threadTS, "answer.wav", []byte("RIFF0000WAVEfmt the answer"))
+
+			c.Require().Error(err)
+			c.Empty(c.tg.Voices())
+			c.Empty(c.slack.Uploads(), "a voice answer for a Telegram chat reached Slack")
+			c.Empty(c.slack.Posts())
+		})
+	}
+}
+
+func (s *TelegramTestSuite) TestChatSlack_TelegramOff_RefusesATelegramFileReference() {
+	_, err := usecase.ChatSlack{ISlack: slackpost.NewPoster(s.slack.API())}.Download(s.Ctx, domain.TelegramFile(tgVoiceFile))
+
+	s.Require().Error(err)
+	s.Contains(err.Error(), "telegram is off")
 }

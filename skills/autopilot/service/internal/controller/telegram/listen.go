@@ -20,7 +20,7 @@ const (
 	pollWait = 50 * time.Second
 )
 
-// Message is one text message of an allowed sender in a mapped chat.
+// Message is one text message or voice note of an allowed sender in a mapped chat.
 type Message struct {
 	Chat   domain.TelegramChat
 	ID     int64
@@ -31,6 +31,9 @@ type Message struct {
 	Quote string
 	// QuoteFromBot is true when the bot itself wrote the quoted message: often its own question to the owner.
 	QuoteFromBot bool
+	// VoiceFileID is the file id of the message's voice note, empty for a text message; Text then holds its caption.
+	VoiceFileID   string
+	VoiceMimeType string
 }
 
 // IIntake takes the kept Telegram messages.
@@ -86,17 +89,20 @@ func (h *Handler) Wait() {
 	h.pending.Wait()
 }
 
-// Update takes one update: a text message of an allowed sender in a mapped chat goes to the intake. Any other
-// update is dropped without a reply, so a stranger learns nothing of the bot; a forwarded message is dropped too, as
-// its text is not the sender's own.
+// Update takes one update: a text message or a voice note of an allowed sender in a mapped chat goes to the intake.
+// Any other update is dropped without a reply, so a stranger learns nothing of the bot; a forwarded message is dropped
+// too, as its words are not the sender's own.
 func (h *Handler) Update(ctx context.Context, u telegram.Update) {
 	m := u.Message
-	if m == nil || m.From == nil || m.From.IsBot || m.Text == "" || m.ForwardOrigin != nil ||
+	if m == nil || m.From == nil || m.From.IsBot || (m.Text == "" && m.Voice == nil) || m.ForwardOrigin != nil ||
 		!slices.Contains(h.allowedUserIDs, m.From.ID) || !slices.Contains(h.chats, domain.TelegramChat(m.Chat.ID)) {
 		log.Ctx(ctx).Debug().Msgf("telegram update %d dropped", u.UpdateID)
 		return
 	}
 	taken := Message{Chat: domain.TelegramChat(m.Chat.ID), ID: m.MessageID, UserID: m.From.ID, Text: m.Text}
+	if m.Voice != nil {
+		taken.Text, taken.VoiceFileID, taken.VoiceMimeType = m.Caption, m.Voice.FileID, m.Voice.MimeType
+	}
 	if quoted := m.ReplyToMessage; quoted != nil && quoted.From != nil && quoted.ForwardOrigin == nil {
 		switch {
 		case h.botUserID != 0 && quoted.From.ID == h.botUserID:

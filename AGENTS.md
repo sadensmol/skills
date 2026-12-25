@@ -38,5 +38,5 @@
 - Autopilot is fully autonomous: no run or control-room session asks the owner to choose, approve or push; only a critical business-logic question goes through `autopilot ask`, and a hook refuses the harness question tool inside run worktrees in every harness.
 - Record a local review approval only from a person for the exact reviewed commit and digests: an Approve click (the Slack button or the review page), or the owner's explicit approval reply in the run thread that the control room records with the owner-only `local-review-approve` verb after the service verifies it; never infer approval from a reaction or a vague reply, and never let a run session record it.
 - Keep a local review page open until a decision, a draft change or the run end; a closed tab never dismisses it, and a broken link is reposted once with its buttons.
-- Slack is the main channel of the Autopilot service; Telegram is a secondary text channel, and adding to it never changes Slack behaviour.
+- Slack is the main channel of the Autopilot service; Telegram is a secondary text and voice channel, and adding to it never changes Slack behaviour.
 - Accept Telegram messages only from allow-listed sender ids in chats that a project maps in the workspace registry; ignore every other message without a reply.

@@ -19,6 +19,8 @@ const (
 	gizmosChat   = domain.TelegramChat(-1009876543210)
 	unmappedChat = domain.TelegramChat(-1005550001111)
 	pollTimeout  = 3 * time.Second
+	voiceFile    = "AwACAgIAAxkBAAIB"
+	nextFile     = "AwACAgIAAxkBAAIC"
 )
 
 // takenMessages stands in for the intake: it keeps every message the handler hands over.
@@ -55,6 +57,70 @@ func textUpdate(updateID, messageID int64, chat domain.TelegramChat, user int64,
 		Chat:      telegram.Chat{ID: int64(chat), Type: "supergroup"},
 		Text:      text,
 	}}
+}
+
+func voiceUpdate(updateID, messageID int64, chat domain.TelegramChat, user int64, fileID, caption string) telegram.Update {
+	return telegram.Update{UpdateID: updateID, Message: &telegram.Message{
+		MessageID: messageID,
+		From:      &telegram.User{ID: user},
+		Chat:      telegram.Chat{ID: int64(chat), Type: "supergroup"},
+		Voice:     &telegram.Voice{FileID: fileID, Duration: 4, MimeType: "audio/ogg", FileSize: 10342},
+		Caption:   caption,
+	}}
+}
+
+func TestHandler_VoiceNoteOfAnAllowedSender_GoesToTheIntakeWithItsFileAndCaption(t *testing.T) {
+	for name, caption := range map[string]string{"with_caption": "about the list", "without_caption": ""} {
+		t.Run(name, func(t *testing.T) {
+			intake := &takenMessages{}
+			h := newHandler(intake)
+
+			h.Update(context.Background(), voiceUpdate(9001, 42, gizmosChat, allowedUser, voiceFile, caption))
+			h.Wait()
+
+			want := controllertelegram.Message{Chat: gizmosChat, ID: 42, UserID: allowedUser, Text: caption, VoiceFileID: voiceFile, VoiceMimeType: "audio/ogg"}
+			if taken := intake.Taken(); len(taken) != 1 || taken[0] != want {
+				t.Fatalf("intake got %+v, want only %+v", taken, want)
+			}
+		})
+	}
+}
+
+func TestHandler_DroppedVoiceNote_ReachesNothingWhileTheNextAllowedVoiceNoteDoes(t *testing.T) {
+	cases := map[string]telegram.Update{
+		"forwarded": func() telegram.Update {
+			u := voiceUpdate(9001, 41, widgetsChat, allowedUser, voiceFile, "")
+			u.Message.ForwardOrigin = &telegram.MessageOrigin{Type: "user"}
+			return u
+		}(),
+		"bot_sender": func() telegram.Update {
+			u := voiceUpdate(9001, 41, widgetsChat, allowedUser, voiceFile, "")
+			u.Message.From.IsBot = true
+			return u
+		}(),
+		"sender_not_allowed": voiceUpdate(9001, 41, widgetsChat, strangerUser, voiceFile, ""),
+		"chat_not_mapped":    voiceUpdate(9001, 41, unmappedChat, allowedUser, voiceFile, ""),
+		"caption_without_voice_note": func() telegram.Update {
+			u := voiceUpdate(9001, 41, widgetsChat, allowedUser, voiceFile, "look at this photo")
+			u.Message.Voice = nil
+			return u
+		}(),
+	}
+	for name, dropped := range cases {
+		t.Run(name, func(t *testing.T) {
+			intake := &takenMessages{}
+			h := newHandler(intake)
+
+			h.Update(context.Background(), dropped)
+			h.Update(context.Background(), voiceUpdate(9002, 43, widgetsChat, allowedUser, nextFile, ""))
+			h.Wait()
+
+			taken := intake.Taken()
+			if len(taken) != 1 || taken[0].ID != 43 || taken[0].VoiceFileID != nextFile {
+				t.Fatalf("intake got %+v, want only the allowed voice note 43", taken)
+			}
+		})
+	}
 }
 
 func TestHandler_AllowedSenderInAMappedChat_GoesToTheIntakeWithItsQuote(t *testing.T) {

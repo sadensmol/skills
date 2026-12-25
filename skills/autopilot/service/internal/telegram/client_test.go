@@ -3,6 +3,10 @@ package telegram_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -30,6 +34,9 @@ const (
 	longTextLines       = 60
 	emojiCount          = 3000
 	plainLongTextLength = 9000
+	voiceFileID         = "AwACAgIAAxkBAAIB"
+	voiceFilePath       = "voice/file_7.oga"
+	voiceRefused        = "Bad Request: VOICE_MESSAGES_FORBIDDEN"
 )
 
 func utf16Len(s string) int {
@@ -267,5 +274,218 @@ func TestClient_WrongToken_IsRefusedWithoutShowingIt(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), wrongToken) {
 		t.Fatalf("error shows the token: %v", err)
+	}
+}
+
+func TestClient_Download_ReadsTheFileThroughGetFileAndTheFileLinkOfTheBot(t *testing.T) {
+	clip := []byte("OggS a voice note of the owner")
+	fake := tests.NewFakeTelegram(t, botToken)
+	fake.AddFile(voiceFileID, voiceFilePath, clip)
+	client := telegram.NewClient(fake.URL(), botToken, nil)
+
+	got, err := client.Download(context.Background(), voiceFileID)
+
+	if err != nil {
+		t.Fatalf("Download: %v", err)
+	}
+	if !bytes.Equal(got, clip) {
+		t.Fatalf("Download = %q, want the bytes of the file %q", got, clip)
+	}
+	calls := fake.CallsOf("getFile")
+	if len(calls) != 1 || calls[0].Params["file_id"] != voiceFileID {
+		t.Fatalf("getFile calls = %+v, want one for file %s", calls, voiceFileID)
+	}
+	if links := fake.Downloads(); len(links) != 1 || links[0] != voiceFilePath {
+		t.Fatalf("file links read = %v, want only %s", links, voiceFilePath)
+	}
+}
+
+func TestClient_Download_FileSize_AllowsUpToTwentyMegabytesAndRefusesMore(t *testing.T) {
+	cases := map[string]struct {
+		size    int
+		refused bool
+	}{
+		"large_but_allowed": {size: 19 * 1000 * 1000},
+		"over_the_limit":    {size: 21 * 1024 * 1024, refused: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			fake := tests.NewFakeTelegram(t, botToken)
+			fake.AddFile(voiceFileID, voiceFilePath, bytes.Repeat([]byte{'v'}, tc.size))
+			client := telegram.NewClient(fake.URL(), botToken, nil)
+
+			got, err := client.Download(context.Background(), voiceFileID)
+
+			if tc.refused {
+				if err == nil || len(got) != 0 {
+					t.Fatalf("Download of %d bytes = %d bytes, error %v; want a refusal: Telegram serves files up to 20 MB", tc.size, len(got), err)
+				}
+				if strings.Contains(err.Error(), botToken) {
+					t.Fatalf("error shows the bot token: %v", err)
+				}
+				return
+			}
+			if err != nil || len(got) != tc.size {
+				t.Fatalf("Download of %d bytes = %d bytes, error %v; want the whole file", tc.size, len(got), err)
+			}
+		})
+	}
+}
+
+func TestClient_SendVoice_IsOneVoiceNoteReplyingToTheRequest(t *testing.T) {
+	ogg := []byte("OggS the spoken answer")
+	fake := tests.NewFakeTelegram(t, botToken)
+	client := telegram.NewClient(fake.URL(), botToken, nil)
+
+	err := client.SendVoice(context.Background(), groupChat, requestMessageID, ogg)
+
+	if err != nil {
+		t.Fatalf("SendVoice: %v", err)
+	}
+	voices := fake.Voices()
+	if len(voices) != 1 {
+		t.Fatalf("sent %d voice notes, want 1: %+v", len(voices), voices)
+	}
+	got := voices[0]
+	if got.ChatID != int64(groupChat) || got.ReplyTo != requestMessageID || !bytes.Equal(got.Content, ogg) {
+		t.Fatalf("voice note = %+v, want %q to chat %d as a reply to %d", got, ogg, groupChat, requestMessageID)
+	}
+	if !got.AllowWithoutReply {
+		t.Fatal("allow_sending_without_reply is not set: a deleted request would lose its voice answer")
+	}
+	if len(fake.Sent()) != 0 {
+		t.Fatalf("text messages = %+v, want none", fake.Sent())
+	}
+}
+
+func TestClient_VoiceCall_Fails_NamesTheCauseButNeverTheToken(t *testing.T) {
+	download := func(ctx context.Context, c *telegram.Client) error {
+		_, err := c.Download(ctx, voiceFileID)
+		return err
+	}
+	sendVoice := func(ctx context.Context, c *telegram.Client) error {
+		return c.SendVoice(ctx, groupChat, requestMessageID, []byte("OggS the spoken answer"))
+	}
+	cases := map[string]struct {
+		call    func(ctx context.Context, c *telegram.Client) error
+		prepare func(fake *tests.FakeTelegram) string
+		// wantText is a word of the cause the error must keep; empty when only the token check applies.
+		wantText string
+	}{
+		"getFile_refuses_the_file": {
+			call:     download,
+			prepare:  func(fake *tests.FakeTelegram) string { return fake.URL() },
+			wantText: "invalid file_id",
+		},
+		"file_link_not_found": {
+			call: download,
+			prepare: func(fake *tests.FakeTelegram) string {
+				fake.AddFile(voiceFileID, voiceFilePath, []byte("OggS"))
+				fake.FailFileLink(tests.TelegramFailure{Status: 404, Raw: proxyErrorPage})
+				return fake.URL()
+			},
+		},
+		"file_link_connection_dropped": {
+			call: download,
+			prepare: func(fake *tests.FakeTelegram) string {
+				fake.AddFile(voiceFileID, voiceFilePath, []byte("OggS"))
+				dropped := tests.TelegramFailure{Hangup: true}
+				fake.FailFileLink(dropped, dropped, dropped)
+				return fake.URL()
+			},
+		},
+		"download_unreachable": {
+			call: download,
+			prepare: func(fake *tests.FakeTelegram) string {
+				url := fake.URL()
+				fake.Server.Close()
+				return url
+			},
+		},
+		"sendVoice_refused": {
+			call: sendVoice,
+			prepare: func(fake *tests.FakeTelegram) string {
+				fake.FailVoice(tests.TelegramFailure{Status: 400, Description: voiceRefused})
+				return fake.URL()
+			},
+			wantText: "VOICE_MESSAGES_FORBIDDEN",
+		},
+		"sendVoice_connection_dropped": {
+			call: sendVoice,
+			prepare: func(fake *tests.FakeTelegram) string {
+				fake.FailVoice(tests.TelegramFailure{Hangup: true})
+				return fake.URL()
+			},
+		},
+		"sendVoice_unreachable": {
+			call: sendVoice,
+			prepare: func(fake *tests.FakeTelegram) string {
+				url := fake.URL()
+				fake.Server.Close()
+				return url
+			},
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			ctx, logs := captureLogs(t)
+			fake := tests.NewFakeTelegram(t, botToken)
+			client := telegram.NewClient(tc.prepare(fake), botToken, nil)
+
+			err := tc.call(ctx, client)
+
+			if err == nil {
+				t.Fatal("the call returned no error")
+			}
+			if strings.Contains(err.Error(), botToken) {
+				t.Fatalf("error shows the bot token: %v", err)
+			}
+			if tc.wantText != "" && !strings.Contains(err.Error(), tc.wantText) {
+				t.Fatalf("error = %v, want it to keep %q", err, tc.wantText)
+			}
+			if strings.Contains(logs.String(), botToken) {
+				t.Fatal("a log line shows the bot token")
+			}
+		})
+	}
+}
+
+func TestClient_Download_GetFileWithoutTheSizeOrThePath_IsRefusedWithoutTheToken(t *testing.T) {
+	cases := map[string]struct {
+		// result is the getFile result; the file link serves link bytes.
+		result map[string]any
+		link   int
+	}{
+		"no_file_size_and_over_the_limit": {result: map[string]any{"file_id": voiceFileID, "file_path": voiceFilePath}, link: 21 * 1024 * 1024},
+		"no_file_path":                    {result: map[string]any{"file_id": voiceFileID, "file_size": 4}, link: 4},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case fmt.Sprintf("/bot%s/getFile", botToken):
+					if err := json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": tc.result}); err != nil {
+						t.Error(err)
+					}
+				case fmt.Sprintf("/file/bot%s/%s", botToken, voiceFilePath):
+					if _, err := w.Write(bytes.Repeat([]byte{'v'}, tc.link)); err != nil {
+						t.Error(err)
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+			client := telegram.NewClient(server.URL, botToken, nil)
+
+			got, err := client.Download(context.Background(), voiceFileID)
+
+			if err == nil || len(got) != 0 {
+				t.Fatalf("Download = %d bytes, error %v; want a refusal", len(got), err)
+			}
+			if strings.Contains(err.Error(), botToken) {
+				t.Fatalf("error shows the bot token: %v", err)
+			}
+		})
 	}
 }

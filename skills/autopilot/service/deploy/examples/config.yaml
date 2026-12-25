@@ -21,10 +21,13 @@ service:
 # voice:
 #   transcribe: ["uv", "run", "--script", "/path/to/skills/autopilot/service/deploy/voice/transcribe.py", "{in}"]
 #   speak: ["uv", "run", "--script", "/path/to/skills/autopilot/service/deploy/voice/speak.py", "{out}"]
-# Optional. The Telegram user ids whose text messages the service takes (docs/setup.md, section 4b). It needs
-# TELEGRAM_BOT_TOKEN in secrets.env; each project file maps its chat with telegram_chat_id.
+# Optional. The Telegram user ids whose text messages and voice notes the service takes (docs/setup.md, section 4b).
+# It needs TELEGRAM_BOT_TOKEN in secrets.env; each project file maps its chat with telegram_chat_id. convert_audio
+# turns the spoken WAV answer ({in}) into the Ogg/Opus voice note ({out}) that Telegram plays; without it each voice
+# answer fails with one line.
 # telegram:
 #   allowed_user_ids: [123456789]
+#   convert_audio: ["ffmpeg", "-y", "-i", "{in}", "-c:a", "libopus", "{out}"]
 heartbeat_minutes: 30
 loop_cap: 3
 pr_poll_minutes: 5

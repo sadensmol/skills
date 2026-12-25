@@ -3,6 +3,7 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -210,6 +211,12 @@ func TestLoadSettings_Telegram_RefusesAHalfOrInvalidSetupAndNamesTheKeyAndFile(t
 		"token_empty_allow_list":   {cfg: validConfig + "telegram:\n  allowed_user_ids: []\n", secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
 		"zero_user_id":             {cfg: validConfig + "telegram:\n  allowed_user_ids: [0]\n", secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
 		"negative_user_id":         {cfg: validConfig + "telegram:\n  allowed_user_ids: [123456789, -1001234567890]\n", secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
+		"convert_audio_without_in": {cfg: validConfig + telegramConfig + "  convert_audio: [/bin/sh, convert.sh, in.wav, \"{out}\"]\n", secrets: withToken,
+			wantKey: "telegram.convert_audio", wantFile: "config.yaml"},
+		"convert_audio_without_out": {cfg: validConfig + telegramConfig + "  convert_audio: [/bin/sh, convert.sh, \"{in}\", out.ogg]\n", secrets: withToken,
+			wantKey: "telegram.convert_audio", wantFile: "config.yaml"},
+		"convert_audio_unknown_program": {cfg: validConfig + telegramConfig + "  convert_audio: [no-such-converter-qa, \"{in}\", \"{out}\"]\n", secrets: withToken,
+			wantKey: "telegram.convert_audio", wantFile: "config.yaml"},
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -224,6 +231,38 @@ func TestLoadSettings_Telegram_RefusesAHalfOrInvalidSetupAndNamesTheKeyAndFile(t
 				if strings.Contains(err.Error(), v) {
 					t.Fatalf("error leaks a value: %v", err)
 				}
+			}
+		})
+	}
+}
+
+func TestLoadSettings_Telegram_ConvertAudio_IsOptionalAndReadWhenSet(t *testing.T) {
+	const (
+		telegramToken  = "qa-telegram-secret-token-5" // pragma: allowlist secret
+		telegramVoice  = "voice:\n  transcribe: [/bin/sh, transcribe.sh, \"{in}\"]\n  speak: [/bin/sh, speak.sh, \"{out}\"]\n"
+		telegramConfig = "telegram:\n  allowed_user_ids: [123456789]\n"
+	)
+	tests := map[string]struct {
+		convert string
+		want    []string
+	}{
+		"not_set_with_voice_on": {},
+		"set": {
+			convert: "  convert_audio: [/bin/sh, convert.sh, \"{in}\", \"{out}\"]\n",
+			want:    []string{"/bin/sh", "convert.sh", "{in}", "{out}"},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := newDir(t, validConfig+telegramVoice+telegramConfig+tc.convert, validSecrets+"TELEGRAM_BOT_TOKEN="+telegramToken+"\n", 0o700, 0o600)
+
+			s, err := config.LoadSettings(dir)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v; a missing converter must not stop the service, and with it Slack", err)
+			}
+			if !slices.Equal(s.Telegram.ConvertAudio, tc.want) {
+				t.Fatalf("telegram.convert_audio = %q, want %q", s.Telegram.ConvertAudio, tc.want)
 			}
 		})
 	}
