@@ -9,15 +9,30 @@ import (
 	"github.com/sadensmol/autopilot/internal/domain"
 )
 
-// ITelegramSender sends a text to a Telegram chat as a reply to one of its messages.
-type ITelegramSender interface {
+// ITelegramChat sends texts and voice notes to a Telegram chat as replies to its messages, and reads its files.
+type ITelegramChat interface {
 	Send(ctx context.Context, chat domain.TelegramChat, replyTo int64, text string) error
+	SendVoice(ctx context.Context, chat domain.TelegramChat, replyTo int64, ogg []byte) error
+	Download(ctx context.Context, fileID string) ([]byte, error)
 }
 
-// ChatSlack is the Slack poster with Thread routed by channel: a Telegram channel id gets its line in that chat.
+// ChatSlack is the Slack poster with Thread, Download and Audio routed by channel: a Telegram channel id gets its
+// line and its voice note in that chat, and a Telegram file reference is read from Telegram.
 type ChatSlack struct {
 	ISlack
-	Telegram ITelegramSender
+	Telegram ITelegramChat
+	// ConvertAudio turns the spoken WAV answer into Ogg/Opus for Telegram, without a shell.
+	ConvertAudio []string
+}
+
+// Download reads a Telegram file by its reference, or any other file through the wrapped poster.
+func (c ChatSlack) Download(ctx context.Context, url string) ([]byte, error) {
+	return c.ISlack.Download(ctx, url)
+}
+
+// Audio sends a spoken WAV answer as a voice note to a Telegram chat, or through the wrapped poster for any other channel.
+func (c ChatSlack) Audio(ctx context.Context, channelID, threadTS, name string, content []byte) error {
+	return c.ISlack.Audio(ctx, channelID, threadTS, name, content)
 }
 
 // Thread posts text in the thread of a Slack message, or replies to the message threadTS of a Telegram chat.

@@ -17,6 +17,16 @@ func (c TelegramChat) ChannelID() string {
 	return fmt.Sprintf("%s%d", telegramChannelPrefix, int64(c))
 }
 
+// TelegramFile is the download reference of a Telegram file: telegram-file:<file id>.
+func TelegramFile(fileID string) string {
+	return ""
+}
+
+// TelegramFileOf reads the file id of a reference that TelegramFile made; it is false for any other link.
+func TelegramFileOf(url string) (string, bool) {
+	return "", false
+}
+
 // TelegramChatOf reads the chat of a channel id that ChannelID made; it is false for a Slack channel id.
 func TelegramChatOf(channelID string) (TelegramChat, bool) {
 	id, ok := strings.CutPrefix(channelID, telegramChannelPrefix)

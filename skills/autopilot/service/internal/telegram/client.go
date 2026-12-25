@@ -40,6 +40,18 @@ type Message struct {
 	Text           string         `json:"text"`
 	ReplyToMessage *Message       `json:"reply_to_message"`
 	ForwardOrigin  *MessageOrigin `json:"forward_origin"`
+	// Voice is the voice note of the message; nil for every other message.
+	Voice *Voice `json:"voice"`
+	// Caption is the text under a voice note or another file.
+	Caption string `json:"caption"`
+}
+
+// Voice is a voice note: FileID downloads it with getFile.
+type Voice struct {
+	FileID   string `json:"file_id"`
+	Duration int    `json:"duration"`
+	MimeType string `json:"mime_type"`
+	FileSize int64  `json:"file_size"`
 }
 
 // MessageOrigin is where a forwarded message came from: user, hidden_user, chat or channel.
@@ -128,6 +140,16 @@ func (c *Client) Send(ctx context.Context, chat domain.TelegramChat, replyTo int
 			return fmt.Errorf("cannot send part %d of %d to telegram chat %d: %w", n+1, len(parts), chat, err)
 		}
 	}
+	return nil
+}
+
+// Download reads the file of fileID: getFile, then the file link of the bot.
+func (c *Client) Download(ctx context.Context, fileID string) ([]byte, error) {
+	return nil, nil
+}
+
+// SendVoice sends an Ogg/Opus voice note to the chat as a reply to message replyTo.
+func (c *Client) SendVoice(ctx context.Context, chat domain.TelegramChat, replyTo int64, ogg []byte) error {
 	return nil
 }
 

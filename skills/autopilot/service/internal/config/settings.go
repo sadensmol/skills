@@ -92,6 +92,8 @@ type Voice struct {
 // Telegram holds the Telegram user ids whose messages the service takes.
 type Telegram struct {
 	AllowedUserIDs []int64 `yaml:"allowed_user_ids"`
+	// ConvertAudio turns the WAV file that replaces {in} into the Ogg/Opus file that replaces {out}, without a shell.
+	ConvertAudio []string `yaml:"convert_audio"`
 }
 
 // Enabled reports whether the Telegram channel is on; LoadSettings allows an allow-list only with a token.

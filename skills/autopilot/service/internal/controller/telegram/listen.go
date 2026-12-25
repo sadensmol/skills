@@ -31,6 +31,9 @@ type Message struct {
 	Quote string
 	// QuoteFromBot is true when the bot itself wrote the quoted message: often its own question to the owner.
 	QuoteFromBot bool
+	// VoiceFileID is the file id of the message's voice note, empty for a text message; Text then holds its caption.
+	VoiceFileID   string
+	VoiceMimeType string
 }
 
 // IIntake takes the kept Telegram messages.
