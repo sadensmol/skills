@@ -95,6 +95,8 @@ type stallState struct {
 	initialized bool
 	failedSince time.Time
 	failedAt    time.Time
+	cpu         map[int]time.Duration
+	sampled     time.Time
 }
 
 func NewStallWatch(d StallWatchData) *StallWatch {
@@ -404,14 +406,15 @@ func (w *StallWatch) look(ctx context.Context, run domain.Run, last *stallState,
 			last.reports[path] = digest
 		}
 	}
+	grew := w.cpuGrew(ctx, run, last, now)
 	var progress transcript.Progress
 	if w.d.Progress != nil {
 		progress, err = w.d.Progress(ctx, run)
-		if err != nil && last.initialized && files == last.files && !reportChanged {
+		if err != nil && last.initialized && files == last.files && !reportChanged && !grew {
 			return fmt.Errorf("cannot read worker activity of run %s: %w", run.IssueKey, err)
 		}
 		if err != nil && last.initialized {
-			log.Warn().Ctx(ctx).Err(err).Msgf("run %s changed work files or completed reports but its native activity could not be read", run.IssueKey)
+			log.Warn().Ctx(ctx).Err(err).Msgf("run %s changed work files, completed reports or used cpu but its native activity could not be read", run.IssueKey)
 		}
 	}
 	if !last.initialized {
@@ -424,11 +427,11 @@ func (w *StallWatch) look(ctx context.Context, run domain.Run, last *stallState,
 		}
 		return nil
 	}
-	if files != last.files || reportChanged || progress.At.After(last.activity) {
+	if files != last.files || reportChanged || progress.At.After(last.activity) || grew {
 		if last.nudges > 0 {
 			log.Info().Ctx(ctx).Msgf("run %s recovered: meaningful work advanced after its health nudge", run.IssueKey)
 		}
-		*last = stallState{files: files, reports: last.reports, activity: progress.At, since: now, initialized: true}
+		*last = stallState{files: files, reports: last.reports, activity: progress.At, since: now, initialized: true, cpu: last.cpu, sampled: last.sampled}
 		return nil
 	}
 	if !last.escalatedAt.IsZero() && now.Sub(last.escalatedAt) < max(stallFaultReminder, w.d.Recovery) {
@@ -471,6 +474,33 @@ func (w *StallWatch) look(ctx context.Context, run domain.Run, last *stallState,
 	}
 	log.Warn().Ctx(ctx).Msgf("run %s stalled: queued health nudge %d, awaiting meaningful work", run.IssueKey, last.nudges)
 	return nil
+}
+
+func (w *StallWatch) cpuGrew(ctx context.Context, run domain.Run, last *stallState, now time.Time) bool {
+	if w.d.Processes == nil {
+		return false
+	}
+	previous, elapsed := last.cpu, now.Sub(last.sampled)
+	last.cpu, last.sampled = nil, now
+	pids, err := w.d.Processes.Execution(ctx, run.WorktreeBase)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot list the commands of run %s: its cpu time is not counted", run.IssueKey)
+		return false
+	}
+	times, err := w.d.Processes.CPUTimes(ctx, pids)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the cpu time of run %s: it is not counted", run.IssueKey)
+		return false
+	}
+	last.cpu = times
+	for pid, used := range times {
+		before, ok := previous[pid]
+		if growth := used - before; ok && growth > 0 && growth*60 >= elapsed {
+			log.Debug().Ctx(ctx).Msgf("run %s: process %d used %s of cpu in %s: counted as progress", run.IssueKey, pid, growth, elapsed.Round(time.Second))
+			return true
+		}
+	}
+	return false
 }
 
 func workFiles(ctx context.Context, base string) ([sha256.Size]byte, map[string][sha256.Size]byte, error) {

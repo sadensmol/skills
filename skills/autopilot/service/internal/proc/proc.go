@@ -243,8 +243,41 @@ func (s *System) Memory(_ context.Context, pids []int) (uint64, error) {
 	return total, nil
 }
 
-func (s *System) CPUTimes(_ context.Context, _ []int) (map[int]time.Duration, error) {
-	return map[int]time.Duration{}, nil
+// CPUTimes maps each live process to the user and system time that it and its reaped children used so far; a
+// process that is gone is left out. Off Linux the map is empty.
+func (s *System) CPUTimes(_ context.Context, pids []int) (map[int]time.Duration, error) {
+	times := map[int]time.Duration{}
+	if runtime.GOOS != "linux" {
+		return times, nil
+	}
+	for _, pid := range pids {
+		data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+				continue
+			}
+			return nil, fmt.Errorf("cannot read the cpu time of process %d: %w", pid, err)
+		}
+		rest := string(data)
+		if i := strings.LastIndexByte(rest, ')'); i >= 0 {
+			rest = rest[i+1:]
+		}
+		fields := strings.Fields(rest)
+		// utime, stime, cutime and cstime are fields 14 to 17 of the line, 12 to 15 after the name
+		if len(fields) < 15 {
+			continue
+		}
+		var ticks uint64
+		for _, f := range fields[11:15] {
+			n, err := strconv.ParseUint(f, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("cannot parse the cpu time %q of process %d: %w", f, pid, err)
+			}
+			ticks += n
+		}
+		times[pid] = time.Duration(ticks) * (time.Second / 100)
+	}
+	return times, nil
 }
 
 // CPUTime sums the user and system time that the processes used so far; a process that is gone is skipped. Off
