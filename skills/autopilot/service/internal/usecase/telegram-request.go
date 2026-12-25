@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/rs/zerolog/log"
 
@@ -24,6 +25,8 @@ const (
 	telegramRecoverText = "The service restarted before it decided this message. Send it again, please."
 	// telegramClipName gives a voice note the extension the transcribe command reads its format from.
 	telegramClipName = "voice.ogg"
+	// telegramCloseTimeout bounds the write that ends a voice note which was not heard; it runs past a stop.
+	telegramCloseTimeout = 10 * time.Second
 )
 
 // maxQuoteRunes caps the replied-to text in a request line: it is context, and a long one would crowd the line.
@@ -89,8 +92,15 @@ func (i *Intake) TelegramRequest(ctx context.Context, t controllertelegram.Messa
 	}
 	heard, ok, err := i.hear(ctx, m)
 	if !ok {
-		// the owner was told why: a redelivery or a restart must not tell it again
-		if setErr := i.setState(ctx, m, domain.IntakeFailed); setErr != nil {
+		// a told owner must not be told again on a redelivery or a restart. A stop that cut the hearing off told the
+		// owner nothing: the row waits as deciding, so the next start asks for the voice note again
+		state := domain.IntakeFailed
+		if ctx.Err() != nil {
+			state = domain.IntakeDeciding
+		}
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), telegramCloseTimeout)
+		defer cancel()
+		if setErr := i.setState(closeCtx, m, state); setErr != nil {
 			if err != nil {
 				log.Ctx(ctx).Error().Err(setErr).Msgf("cannot close telegram voice note %s in %s", m.TS, channelID)
 				return err
