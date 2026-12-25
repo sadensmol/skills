@@ -3,6 +3,7 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -230,6 +231,38 @@ func TestLoadSettings_Telegram_RefusesAHalfOrInvalidSetupAndNamesTheKeyAndFile(t
 				if strings.Contains(err.Error(), v) {
 					t.Fatalf("error leaks a value: %v", err)
 				}
+			}
+		})
+	}
+}
+
+func TestLoadSettings_Telegram_ConvertAudio_IsOptionalAndReadWhenSet(t *testing.T) {
+	const (
+		telegramToken  = "qa-telegram-secret-token-5" // pragma: allowlist secret
+		telegramVoice  = "voice:\n  transcribe: [/bin/sh, transcribe.sh, \"{in}\"]\n  speak: [/bin/sh, speak.sh, \"{out}\"]\n"
+		telegramConfig = "telegram:\n  allowed_user_ids: [123456789]\n"
+	)
+	tests := map[string]struct {
+		convert string
+		want    []string
+	}{
+		"not_set_with_voice_on": {},
+		"set": {
+			convert: "  convert_audio: [/bin/sh, convert.sh, \"{in}\", \"{out}\"]\n",
+			want:    []string{"/bin/sh", "convert.sh", "{in}", "{out}"},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := newDir(t, validConfig+telegramVoice+telegramConfig+tc.convert, validSecrets+"TELEGRAM_BOT_TOKEN="+telegramToken+"\n", 0o700, 0o600)
+
+			s, err := config.LoadSettings(dir)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v; a missing converter must not stop the service, and with it Slack", err)
+			}
+			if !slices.Equal(s.Telegram.ConvertAudio, tc.want) {
+				t.Fatalf("telegram.convert_audio = %q, want %q", s.Telegram.ConvertAudio, tc.want)
 			}
 		})
 	}

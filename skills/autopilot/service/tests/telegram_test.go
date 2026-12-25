@@ -988,3 +988,75 @@ func (s *TelegramTestSuite) TestVoice_SlackClipAndTelegramVoiceNote_AreEachReadA
 		s.NotEqual(tgVoiceAnswer, p.Text, "the Telegram answer reached Slack")
 	}
 }
+
+func (s *TelegramTestSuite) TestVoice_TypedMessageWithVoiceOn_GetsATextOnlyAnswer() {
+	s.withVoice(s.voiceOn(), s.toOgg())
+	s.message(tgMessageID, tgWidgetsChat, "why only 39 photos?", "")
+	lines := s.requestLines()
+	s.Require().Len(lines, 1)
+	s.NotContains(lines[0], "It is a voice message")
+
+	s.Require().NoError(s.intake.DecideAnswer(s.Ctx, s.handed(), tgVoiceAnswer))
+
+	s.Len(s.tg.Sent(), 1)
+	s.Empty(s.tg.Voices(), "a typed message gets a spoken answer")
+	s.Empty(s.tg.CallsOf("getFile"))
+}
+
+func (s *TelegramTestSuite) TestVoice_CaptionedVoiceNoteFromTheBotAPI_HandsTheCaptionThenTheTranscript() {
+	s.withVoice(s.voiceOn(), s.toOgg())
+	s.tg.AddFile(tgVoiceFile, tgVoicePath, []byte("add a dark mode"))
+	s.tg.AddUpdate(TelegramVoiceUpdate(9001, tgMessageID, tgWidgetsChat, tgOwner, tgVoiceFile, "about the list"))
+
+	s.listenUntil("the voice note never reached the control room", func() bool { return len(s.requestLines()) > 0 })
+
+	lines := s.requestLines()
+	s.Require().Len(lines, 1)
+	captionAt := strings.Index(lines[0], "Message (data): about the list")
+	s.Require().GreaterOrEqual(captionAt, 0, lines[0])
+	s.Less(captionAt, strings.Index(lines[0], "add a dark mode"), lines[0])
+}
+
+func (s *TelegramTestSuite) TestChatSlack_VoiceAnswerThatCannotGoToTheChat_FailsAndReachesNoOtherChannel() {
+	cases := map[string]struct {
+		poster   func(c *TelegramTestSuite) usecase.ChatSlack
+		threadTS string
+	}{
+		"telegram_off": {
+			poster: func(c *TelegramTestSuite) usecase.ChatSlack {
+				return usecase.ChatSlack{ISlack: slackpost.NewPoster(c.slack.API())}
+			},
+			threadTS: "42",
+		},
+		"slack_timestamp": {
+			poster:   func(c *TelegramTestSuite) usecase.ChatSlack { c.convert = c.toOgg(); return c.chatSlack() },
+			threadTS: "1700004000.000100",
+		},
+		"converter_writes_no_file": {
+			poster: func(c *TelegramTestSuite) usecase.ChatSlack {
+				c.convert = []string{"/bin/sh", c.voiceScript("silent.sh"), "{in}", "{out}"}
+				return c.chatSlack()
+			},
+			threadTS: "42",
+		},
+	}
+	for name, tc := range cases {
+		s.eachCase(name, func(c *TelegramTestSuite) {
+			poster := tc.poster(c)
+
+			err := poster.Audio(c.Ctx, tgWidgetsRow, tc.threadTS, "answer.wav", []byte("RIFF0000WAVEfmt the answer"))
+
+			c.Require().Error(err)
+			c.Empty(c.tg.Voices())
+			c.Empty(c.slack.Uploads(), "a voice answer for a Telegram chat reached Slack")
+			c.Empty(c.slack.Posts())
+		})
+	}
+}
+
+func (s *TelegramTestSuite) TestChatSlack_TelegramOff_RefusesATelegramFileReference() {
+	_, err := usecase.ChatSlack{ISlack: slackpost.NewPoster(s.slack.API())}.Download(s.Ctx, domain.TelegramFile(tgVoiceFile))
+
+	s.Require().Error(err)
+	s.Contains(err.Error(), "telegram is off")
+}

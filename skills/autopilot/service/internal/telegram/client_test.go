@@ -3,6 +3,10 @@ package telegram_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -441,6 +445,46 @@ func TestClient_VoiceCall_Fails_NamesTheCauseButNeverTheToken(t *testing.T) {
 			}
 			if strings.Contains(logs.String(), botToken) {
 				t.Fatal("a log line shows the bot token")
+			}
+		})
+	}
+}
+
+func TestClient_Download_GetFileWithoutTheSizeOrThePath_IsRefusedWithoutTheToken(t *testing.T) {
+	cases := map[string]struct {
+		// result is the getFile result; the file link serves link bytes.
+		result map[string]any
+		link   int
+	}{
+		"no_file_size_and_over_the_limit": {result: map[string]any{"file_id": voiceFileID, "file_path": voiceFilePath}, link: 21 * 1024 * 1024},
+		"no_file_path":                    {result: map[string]any{"file_id": voiceFileID, "file_size": 4}, link: 4},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case fmt.Sprintf("/bot%s/getFile", botToken):
+					if err := json.NewEncoder(w).Encode(map[string]any{"ok": true, "result": tc.result}); err != nil {
+						t.Error(err)
+					}
+				case fmt.Sprintf("/file/bot%s/%s", botToken, voiceFilePath):
+					if _, err := w.Write(bytes.Repeat([]byte{'v'}, tc.link)); err != nil {
+						t.Error(err)
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(server.Close)
+			client := telegram.NewClient(server.URL, botToken, nil)
+
+			got, err := client.Download(context.Background(), voiceFileID)
+
+			if err == nil || len(got) != 0 {
+				t.Fatalf("Download = %d bytes, error %v; want a refusal", len(got), err)
+			}
+			if strings.Contains(err.Error(), botToken) {
+				t.Fatalf("error shows the bot token: %v", err)
 			}
 		})
 	}
