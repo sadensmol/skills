@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "measured": "2026-12-25",
+  "method": "python3 skills/autopilot/scripts/run_cost.py cache <runs folder>/*/ on the local records of 164 autopilot runs. ttl_seconds is the end of the longest idle gap after which at least 3 of 4 subagent calls still read most of their prompt from the cache; warm_seconds is ttl_seconds minus 60 for the time to send the next mission.",
+  "harnesses": {
+    "claude-code": {
+      "ttl_seconds": 300,
+      "warm_seconds": 240,
+      "note": "claude-opus-5-5 subagents: 48 calls after a 4-5 minute gap hit 99.7% (median), 50 calls after 5-6 minutes 12.1%. Subagents use the 5-minute cache."
+    },
+    "opencode": {
+      "providers": {
+        "openai": {
+          "ttl_seconds": 2400,
+          "warm_seconds": 2340,
+          "note": "openai/gpt-6.1-sol subagents: calls that still hit after 20-30 minutes 87% (70 calls), 30-40 minutes 79% (42), 40-50 minutes 52% (25), over 6 hours 0%. Eviction is gradual, not a fixed lifetime."
+        },
+        "google-ai-plan": {
+          "ttl_seconds": 3000,
+          "warm_seconds": 2940,
+          "note": "google-ai-plan/gemini-4-neon subagents: every call hit up to 50 minutes, but only 10 calls after a gap over 5 minutes and none after 50 minutes."
+        }
+      }
+    },
+    "antigravity": {
+      "providers": {
+        "google": {
+          "ttl_seconds": 4500,
+          "warm_seconds": 4440,
+          "note": "gemini-4-neon-high subagents: calls that still hit after 60-75 minutes 83% (6 calls), 75-90 minutes 60% (5), 90-180 minutes 33% (6). input_tokens excludes the cached part: the cache read is larger than the input in 5971 of 6015 cached steps."
+        }
+      }
+    }
+  }
+}

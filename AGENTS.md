@@ -31,3 +31,4 @@
 - The Mac owns Autopilot remote row restoration; every `autopilot remote` start must restore and verify live run rows and companions before reporting success.
 - Keep every Autopilot run safe to close at any moment: each mission records a checkpoint per finished sub-step and a restart resumes from it, and red proofs and gates survive their session and answer the next request at the same SHA.
 - Autopilot is fully autonomous: no run or control-room session asks the owner to choose, approve or push; only a critical business-logic question goes through `autopilot ask`, and a hook refuses the harness question tool inside run worktrees in every harness.
+- Continue an Autopilot role worker only while its prompt cache is warm (the measured window of its harness); otherwise start a fresh worker of the same role from its checkpoint, last report and `PLAN.md`, in Claude Code, OpenCode and Antigravity.

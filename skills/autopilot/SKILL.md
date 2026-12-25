@@ -56,8 +56,10 @@ Follow `references/remote.md` → *Mac-owned restoration* in every harness.
 **Keep the workflow explicit.** Autopilot starts from `/autopilot` or a service-issued
 run mission. It never starts merely because a task works autonomously or uses permission
 bypass flags. A run is one session per Slack thread. Its work runs in three subagents of that
-session (`autopilot-builder`, `autopilot-qa`, `autopilot-reviewer`), each started once and
-continued for the whole run (`references/run.md`). The rows under the run session, one per
+session (`autopilot-builder`, `autopilot-qa`, `autopilot-reviewer`). A role is continued while its
+worker's prompt cache is warm; in a `cache-aware` run a cold role goes on in a fresh worker of the same
+role, from its checkpoint, last report and `PLAN.md` (`references/run.md` → *One session, three
+subagents*). The rows under the run session, one per
 problem or fix, are viewers with no agent behind them. Never use the task planner.
 
 **Monitor progress, not just session existence (MUST FOLLOW).** The control room owns the

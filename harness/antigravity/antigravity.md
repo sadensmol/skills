@@ -131,6 +131,16 @@ child's result, and never poll for it.
 `manage_subagents` with `Action: "kill"` and the child's conversation id. It also kills the
 child's own children and deletes their branched workspaces, so integrate their edits first.
 
+## warm-subagent
+
+Run `python3 <autopilot skill>/scripts/run_cost.py warm --harness antigravity --worker <child conversation id>`. It prints
+`warm <id> idle <n>s window <m>s` or `cold <id> …` from the child's last model call and the
+measured window in `harness/prompt-cache.json`; a child with no record or no window is `cold`.
+The window depends on the provider of the child's model: `google` 4440 seconds; any other
+provider (a Claude model in agy) is not measured and counts as cold. Warm → `send_message` with
+the child's conversation id; cold → `invoke_subagent` with the same `TypeName` starts a fresh
+child.
+
 ## write-file
 
 A native file write is `write_file`, or `edit_file` on a file that exists. A file written by `run_command` is no native write.
