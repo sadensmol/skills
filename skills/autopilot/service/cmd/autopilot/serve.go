@@ -1,16 +1,16 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"bufio"
 	"io"
 	"maps"
 	"math"
-	"net"
 	"net/http"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -29,12 +29,12 @@ import (
 	"github.com/sadensmol/autopilot/internal/antigravity"
 	"github.com/sadensmol/autopilot/internal/channel"
 	"github.com/sadensmol/autopilot/internal/config"
+	"github.com/sadensmol/autopilot/internal/domain"
 	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	controllertelegram "github.com/sadensmol/autopilot/internal/controller/telegram"
 	controllertestpage "github.com/sadensmol/autopilot/internal/controller/testpage"
 	controllerwhatsapp "github.com/sadensmol/autopilot/internal/controller/whatsapp"
-	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/gate"
 	"github.com/sadensmol/autopilot/internal/gate/profile"
 	"github.com/sadensmol/autopilot/internal/gh"
@@ -178,8 +178,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			}
 			return transcript.AntigravityTokens(antigravityBrain(), conversation)
 		},
-		Tick: controlQueueTick,
-		Now:  timeNow,
+		Tick:            controlQueueTick,
+		Now:             timeNow,
 	})
 	controlCtx, stopControl := context.WithCancel(ctx)
 	controlDone := make(chan struct{})
@@ -209,7 +209,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	starterCtx, stopStarter := context.WithCancel(ctx)
 	fixtureStore := repository.NewFixture(db)
 	starter := usecase.NewRunStarter(usecase.RunStarterData{
-		FixtureBranch:    fixtureStore.Branch,
+		FixtureBranch: fixtureStore.Branch,
 		WorkspaceFolder:  settings.WorkspaceFolder,
 		Registry:         registry,
 		Projects:         projects,
@@ -392,20 +392,20 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbResume, socket.NewResumeHandler(status))
 	mux.Register(socket.VerbPost, socket.NewPostHandler(status))
 	gates := usecase.NewGate(usecase.GateData{
-		Migrations:        repository.NewProofMigration(db),
-		MigrationAudits:   nativeActivity().VerifyProofMigrationAudits,
+		Migrations: repository.NewProofMigration(db),
+		MigrationAudits: nativeActivity().VerifyProofMigrationAudits,
 		MigrationApproval: nativeActivity().VerifyProofMigrationApproval,
-		OwnerAsks:         repository.NewAsk(db),
-		Fixtures:          fixtureStore,
-		FixtureGit:        git.New(),
-		Review:            nativeActivity().VerifyReview,
-		Guard:             asks,
-		Audits:            nativeActivity().VerifyAudits,
-		Registry:          registry,
-		Runs:              repository.NewRun(db),
-		Verdicts:          repository.NewVerdict(db),
-		Checker:           gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: time.Duration(settings.GateTimeoutMinutes) * time.Minute}),
-		Now:               timeNow,
+		OwnerAsks: repository.NewAsk(db),
+		Fixtures: fixtureStore,
+		FixtureGit: git.New(),
+		Review: nativeActivity().VerifyReview,
+		Guard: asks,
+		Audits: nativeActivity().VerifyAudits,
+		Registry: registry,
+		Runs:     repository.NewRun(db),
+		Verdicts: repository.NewVerdict(db),
+		Checker:  gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: time.Duration(settings.GateTimeoutMinutes) * time.Minute}),
+		Now:      timeNow,
 	})
 	detached := socket.NewDetached(ctx, repository.NewRun(db), detachedRunCheck)
 	mux.Register(socket.VerbRed, detached.Wrap(socket.InitialProofStage(status, repository.NewRun(db),
@@ -471,31 +471,31 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbTestStop, socket.NewTestStopHandler(prTest))
 	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
 		FixtureCheck: gates.RequireCurrentGate,
-		Verdicts:     repository.NewVerdict(db),
-		Reviews:      reviews,
-		GH:           ghClient,
-		OwnerID:      settings.Owner.SlackUserID,
-		Slack:        poster,
-		Runs:         repository.NewRun(db),
-		TestPages:    testPages,
-		Now:          timeNow,
+		Verdicts:  repository.NewVerdict(db),
+		Reviews:   reviews,
+		GH:        ghClient,
+		OwnerID:   settings.Owner.SlackUserID,
+		Slack:     poster,
+		Runs:      repository.NewRun(db),
+		TestPages: testPages,
+		Now:       timeNow,
 	})
 	mux.Register(socket.VerbMerge, socket.NewMergeRequestHandler(prMerge))
 	prOpen := usecase.NewPROpen(usecase.PROpenData{
 		Channels:     router,
 		FixtureCheck: gates.RequireCurrentGate,
-		Reviews:      reviews,
-		Registry:     registry,
-		GH:           ghClient,
-		OwnerID:      settings.Owner.SlackUserID,
-		Slack:        poster,
-		Runs:         repository.NewRun(db),
-		Verdicts:     repository.NewVerdict(db),
-		Guard:        asks,
-		TestPages:    testPages,
-		Tests:        prTest,
-		Merger:       prMerge,
-		Now:          timeNow,
+		Reviews:   reviews,
+		Registry:  registry,
+		GH:        ghClient,
+		OwnerID:   settings.Owner.SlackUserID,
+		Slack:     poster,
+		Runs:      repository.NewRun(db),
+		Verdicts:  repository.NewVerdict(db),
+		Guard:     asks,
+		TestPages: testPages,
+		Tests:     prTest,
+		Merger:    prMerge,
+		Now:       timeNow,
 	})
 	mux.Register(socket.VerbRework, socket.NewReworkHandler(prOpen))
 	mux.Register(socket.VerbPR, socket.NewPRHandler(prOpen))
@@ -553,9 +553,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	cards := usecase.NewCardReconciliation(usecase.CardReconciliationData{
 		TestFix: func(ctx context.Context, key domain.IssueKey, diagnose bool) (string, error) {
 			intake := testReplies.intake.Load()
-			if intake == nil {
-				return "", errors.New("test intake is still starting")
-			}
+			if intake == nil { return "", errors.New("test intake is still starting") }
 			return intake.ReconcileTestFix(ctx, key, diagnose)
 		},
 		Runs:  repository.NewRun(db),
@@ -569,23 +567,23 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Channels:   router,
 		Cards:      cards,
 		PostDeploy: postDeploy,
-		Reviews:    reviews,
-		Registry:   registry,
-		Interval:   time.Duration(settings.PRPollMinutes) * time.Minute,
-		Linear:     linearClient,
-		OwnerID:    settings.Owner.SlackUserID,
-		Slack:      poster,
-		Runs:       repository.NewRun(db),
-		Asks:       asks,
-		Sessions:   agtermClient,
-		Waker:      starter,
-		GH:         ghClient,
-		Worktrees:  git.New(),
-		RepoPath:   settings.RepoPath,
-		Guard:      asks,
-		Tests:      prTest,
-		Now:        timeNow,
-		Sleep:      sleepContext,
+		Reviews:   reviews,
+		Registry:  registry,
+		Interval:  time.Duration(settings.PRPollMinutes) * time.Minute,
+		Linear:    linearClient,
+		OwnerID:   settings.Owner.SlackUserID,
+		Slack:     poster,
+		Runs:      repository.NewRun(db),
+		Asks:      asks,
+		Sessions:  agtermClient,
+		Waker:     starter,
+		GH:        ghClient,
+		Worktrees: git.New(),
+		RepoPath:  settings.RepoPath,
+		Guard:     asks,
+		Tests:     prTest,
+		Now:       timeNow,
+		Sleep:     sleepContext,
 	})
 	canceller := usecase.NewCanceller(usecase.CancellerData{
 		Channels: router,
@@ -658,8 +656,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		}
 	}()
 	deployWatch := usecase.NewDeployWatch(usecase.DeployWatchData{
-		Channels:        router,
-		PostDeploy:      postDeploy,
+		Channels:   router,
+		PostDeploy: postDeploy,
 		Registry:        registry,
 		Interval:        time.Duration(settings.PRPollMinutes) * time.Minute,
 		Linear:          linearClient,
@@ -884,12 +882,12 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		log.Info().Msgf("serving the WhatsApp webhook on %s%s for %d group(s)", settings.WhatsApp.Listen, controllerwhatsapp.Path, len(whatsAppGroups(registry)))
 	}
 	stallWatch := usecase.NewStallWatch(usecase.StallWatchData{
-		Runs:     repository.NewRun(db),
-		Steps:    steps,
-		Asks:     repository.NewAsk(db),
-		Inbox:    runInbox,
-		Control:  controlQueue,
-		Progress: nativeActivity().RunProgress,
+		Runs:           repository.NewRun(db),
+		Steps:          steps,
+		Asks:           repository.NewAsk(db),
+		Inbox:          runInbox,
+		Control:        controlQueue,
+		Progress:       nativeActivity().RunProgress,
 		Waiting: func(run domain.Run) (bool, error) {
 			product, ok := served[run.ChannelID]
 			if !ok {
@@ -909,13 +907,13 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			}
 			return false, nil
 		},
-		Blockers:  linearClient.BlockersOf,
-		Tick:      stallTick,
-		Quiet:     stallQuiet,
-		Recovery:  5 * time.Minute,
-		MaxNudges: 2,
-		Now:       timeNow,
-		Sleep:     sleepContext,
+		Blockers:       linearClient.BlockersOf,
+		Tick:           stallTick,
+		Quiet:          stallQuiet,
+		Recovery:       5 * time.Minute,
+		MaxNudges:      2,
+		Now:            timeNow,
+		Sleep:          sleepContext,
 	})
 	relation.OnBlock(func(key domain.IssueKey) { stallWatch.InvalidateBlockers(key) })
 	stallCtx, stopStall := context.WithCancel(ctx)
@@ -1117,9 +1115,7 @@ func (s *startingIntake) ReopenRequest(ctx context.Context, link string) error {
 
 func (s *startingIntake) CorrectEndedBug(ctx context.Context, d usecase.BugCorrectionData) (usecase.BugCorrectionResult, error) {
 	intake := s.intake.Load()
-	if intake == nil {
-		return usecase.BugCorrectionResult{}, errIntakeStarting
-	}
+	if intake == nil { return usecase.BugCorrectionResult{}, errIntakeStarting }
 	return intake.CorrectEndedBug(ctx, d)
 }
 
@@ -1151,7 +1147,7 @@ const (
 	// testMarksTick is the pause between two checks of the open test.
 	testMarksTick = 5 * time.Second
 	// stallTick is the pause between two looks for run sessions that make no progress.
-	stallTick  = time.Minute
+	stallTick = time.Minute
 	stallQuiet = 10 * time.Minute
 	// detachedRunCheck is the pause between two checks that the run of a detached red proof or gate has not ended.
 	detachedRunCheck = 30 * time.Second
@@ -1168,13 +1164,13 @@ const (
 	// resourceTick is one minute, the window of the load average that the resource watch reads.
 	resourceTick = time.Minute
 	// meterTick is how often the memory is read while a QA step or a test is measured alone.
-	meterTick          = 2 * time.Second
-	ghTimeout          = time.Minute
-	realizedAttempts   = 720 // one hour for a sleeping Mac
-	dialogAttempts     = 12  // one minute after the session is realized
-	testTimeout        = time.Hour
-	testPollInterval   = 5 * time.Second
-	testProbeTimeout   = 5 * time.Second
+	meterTick = 2 * time.Second
+	ghTimeout         = time.Minute
+	realizedAttempts  = 720 // one hour for a sleeping Mac
+	dialogAttempts    = 12  // one minute after the session is realized
+	testTimeout       = time.Hour
+	testPollInterval  = 5 * time.Second
+	testProbeTimeout  = 5 * time.Second
 	restartAnswerGrace = time.Second
 	// restartDrainLimit bounds the wait of a restart for the running red proofs and gates; the restart is called off after it.
 	restartDrainLimit = 10 * time.Minute
