@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"bufio"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -30,6 +32,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/domain"
 	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
+	controllertelegram "github.com/sadensmol/autopilot/internal/controller/telegram"
 	controllertestpage "github.com/sadensmol/autopilot/internal/controller/testpage"
 	controllerwhatsapp "github.com/sadensmol/autopilot/internal/controller/whatsapp"
 	"github.com/sadensmol/autopilot/internal/gate"
@@ -42,6 +45,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/repository"
 	"github.com/sadensmol/autopilot/internal/shell"
 	"github.com/sadensmol/autopilot/internal/slackpost"
+	"github.com/sadensmol/autopilot/internal/telegram"
 	"github.com/sadensmol/autopilot/internal/testslot"
 	"github.com/sadensmol/autopilot/internal/transcript"
 	"github.com/sadensmol/autopilot/internal/tunnel"
@@ -723,14 +727,32 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Merger: prMerge,
 		Now:    timeNow,
 	})
+	// lines for a Telegram request go to its chat; every other line goes through the router, as without Telegram
+	chatPoster := usecase.ChatSlack{ISlack: router}
+	telegramChats := map[domain.TelegramChat]config.Project{}
+	var telegramClient *telegram.Client
+	for _, product := range served {
+		if product.TelegramChat != 0 {
+			telegramChats[product.TelegramChat] = product
+		}
+	}
+	switch {
+	case settings.Telegram.Enabled():
+		telegramClient = telegram.NewClient(telegram.DefaultEndpoint, settings.TelegramBotToken, nil)
+		chatPoster.Telegram = telegramClient
+	case len(telegramChats) > 0:
+		log.Warn().Msgf("%d project(s) name a telegram_chat_id, but TELEGRAM_BOT_TOKEN is not set in secrets.env: Telegram is off", len(telegramChats))
+		telegramChats = nil
+	}
 	intake := usecase.NewIntake(usecase.IntakeData{
 		Channels:        router,
 		BotUserID:       auth.UserID,
 		Registry:        registry,
 		ChannelProducts: withWhatsApp(served, settings.WhatsApp.Enabled()),
+		TelegramChats:   telegramChats,
 		RepoPath:        settings.RepoPath,
 		Linear:          linearClient,
-		Slack:           router,
+		Slack:           chatPoster,
 		Runs:            repository.NewRun(db),
 		Requests:        repository.NewIntakeRequest(db),
 		Waits:           repository.NewWait(db),
@@ -753,7 +775,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Linear:  linearClient,
 		Waits:   repository.NewWait(db),
 		Starter: intake,
-		Slack:   poster,
+		Slack:   usecase.ChatSlack{ISlack: poster, Telegram: chatPoster.Telegram},
 		Tick:    waitTick,
 		Now:     timeNow,
 		Sleep:   sleepContext,
@@ -910,6 +932,33 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			log.Error().Err(err).Msg("cannot hand the waiting messages to the control room again")
 		}
 	}()
+	if telegramClient != nil {
+		// Slack stays the main channel: a Telegram fault only logs and retries, and never ends the serve
+		telegramCtx, stopTelegram := context.WithCancel(ctx)
+		telegramDone := make(chan struct{})
+		go func() {
+			defer close(telegramDone)
+			bot, ok := telegramBot(telegramCtx, telegramClient, controllertelegram.DefaultBackoff)
+			if !ok {
+				return
+			}
+			telegramHandler := controllertelegram.NewHandler(ctx, controllertelegram.HandlerData{
+				BotUserID:      bot.ID,
+				AllowedUserIDs: settings.Telegram.AllowedUserIDs,
+				Chats:          slices.Collect(maps.Keys(telegramChats)),
+				Intake:         intake,
+			})
+			log.Info().Msgf("serving %d telegram chat(s)", len(telegramChats))
+			if err := controllertelegram.Listen(telegramCtx, telegramClient, telegramHandler, controllertelegram.DefaultBackoff); err != nil {
+				log.Error().Err(err).Msg("the telegram listener stopped with an error")
+			}
+			telegramHandler.Wait()
+		}()
+		defer func() {
+			stopTelegram()
+			<-telegramDone
+		}()
+	}
 	socket := socketmode.New(api)
 	log.Info().Msgf("serving %d channel(s)", len(channelIDs))
 	err = controllerslack.Listen(ctx, socket, socket.Events, handler)
@@ -918,6 +967,28 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		return errRestartRequested
 	}
 	return err
+}
+
+// telegramBot reads the bot's own user, trying again with a growing pause until it succeeds or ctx ends: the
+// listener needs the bot's id to keep the quotes of the bot's own messages and no other bot's.
+func telegramBot(ctx context.Context, client *telegram.Client, backoff controllertelegram.Backoff) (telegram.User, bool) {
+	pause := backoff.First
+	for {
+		bot, err := client.Me(ctx)
+		if err == nil {
+			return bot, true
+		}
+		if ctx.Err() != nil {
+			return telegram.User{}, false
+		}
+		log.Warn().Err(err).Msgf("cannot read the telegram bot: next try in %s", pause)
+		select {
+		case <-ctx.Done():
+			return telegram.User{}, false
+		case <-time.After(pause):
+		}
+		pause = min(2*pause, backoff.Max)
+	}
 }
 
 // testCleanup removes the untagged images and the build cache that no image uses, so old test builds never fill the

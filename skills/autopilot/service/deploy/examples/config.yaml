@@ -21,6 +21,10 @@ service:
 # voice:
 #   transcribe: ["uv", "run", "--script", "/path/to/skills/autopilot/service/deploy/voice/transcribe.py", "{in}"]
 #   speak: ["uv", "run", "--script", "/path/to/skills/autopilot/service/deploy/voice/speak.py", "{out}"]
+# Optional. The Telegram user ids whose text messages the service takes (docs/setup.md, section 4b). It needs
+# TELEGRAM_BOT_TOKEN in secrets.env; each project file maps its chat with telegram_chat_id.
+# telegram:
+#   allowed_user_ids: [123456789]
 heartbeat_minutes: 30
 loop_cap: 3
 pr_poll_minutes: 5

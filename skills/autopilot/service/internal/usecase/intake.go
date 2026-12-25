@@ -194,6 +194,8 @@ type IntakeData struct {
 	BotUserID       string
 	Registry        config.Registry
 	ChannelProducts map[string]config.Project
+	// TelegramChats are the projects of the mapped Telegram chats.
+	TelegramChats map[domain.TelegramChat]config.Project
 	RepoPath        func(repo string) string
 	Linear          ILinear
 	Slack           ISlack
@@ -593,7 +595,7 @@ func (i *Intake) toControl(ctx context.Context, product config.Project, line str
 // The service has no model to tell a question from a request for work, so the control room decides. A redelivery
 // of a message that waits for the control room in this process is dropped.
 func (i *Intake) handOverRequest(ctx context.Context, request, reply controllerslack.Message) error {
-	product, ok := i.d.ChannelProducts[request.ChannelID]
+	product, ok := i.productOf(request.ChannelID)
 	if !ok {
 		return nil
 	}
@@ -647,6 +649,9 @@ func (i *Intake) handOverRequest(ctx context.Context, request, reply controllers
 	i.openRequests[id] = openRequest{record: record, request: request, reply: reply, dir: dir}
 	if reply.TS != "" && request.Text != "" {
 		earlier = fmt.Sprintf("%sEarlier in the thread (data): %s; the owner's reply follows. ", earlier, flatText(request.Text))
+	}
+	if _, ok := domain.TelegramChatOf(request.ChannelID); ok {
+		earlier = earlier + telegramNote + quoteNote(handed)
 	}
 	attached := ""
 	if len(files) > 0 {
@@ -808,9 +813,13 @@ func (i *Intake) DecideTest(ctx context.Context, id int64, name string) error {
 		return err
 	}
 	m := open.request
-	product, ok := i.d.ChannelProducts[m.ChannelID]
+	product, ok := i.productOf(m.ChannelID)
 	if !ok {
 		return fmt.Errorf("channel %s of request %d is not served", m.ChannelID, id)
+	}
+	if _, telegram := domain.TelegramChatOf(m.ChannelID); telegram {
+		return fmt.Errorf("request %d came from Telegram, and a test starts only from the Slack channel #%s: "+
+			"answer the owner with request-answer that the test starts there", id, product.SlackChannel)
 	}
 	if name != "" {
 		if _, ok := product.Repo(name); !ok {
@@ -869,10 +878,11 @@ func (i *Intake) DecideIssue(ctx context.Context, id int64, d IssueDecision) (do
 		return domain.IntakeIssue{}, err
 	}
 	m := open.request
-	product, ok := i.d.ChannelProducts[m.ChannelID]
+	product, ok := i.productOf(m.ChannelID)
 	if !ok {
 		return domain.IntakeIssue{}, fmt.Errorf("channel %s of request %d is not served", m.ChannelID, id)
 	}
+	chat, telegram := domain.TelegramChatOf(m.ChannelID)
 	key := m.ChannelID + "|" + m.TS
 	if !i.begin(key) {
 		return domain.IntakeIssue{}, fmt.Errorf("request %d is in work already", id)
@@ -905,12 +915,16 @@ func (i *Intake) DecideIssue(ctx context.Context, id int64, d IssueDecision) (do
 			return domain.IntakeIssue{}, fmt.Errorf("cannot read %s, which request %d follows up: %w", finished.IssueKey, id, err)
 		}
 	}
-	permalink, err := i.d.Slack.Permalink(ctx, m.ChannelID, m.TS)
-	if err != nil {
-		i.tell(ctx, m, issueFailedText)
-		return domain.IntakeIssue{}, fmt.Errorf("cannot read the permalink of request %d: %w", id, err)
+	source, permalink := fmt.Sprintf("Telegram: chat %d, message %s", chat, m.TS), "Telegram"
+	if !telegram {
+		permalink, err = i.d.Slack.Permalink(ctx, m.ChannelID, m.TS)
+		if err != nil {
+			i.tell(ctx, m, issueFailedText)
+			return domain.IntakeIssue{}, fmt.Errorf("cannot read the permalink of request %d: %w", id, err)
+		}
+		source = permalink
 	}
-	description := descriptionOf(m.ChannelID, m.Text, permalink) + i.attachments(ctx, m)
+	description := descriptionOf(m.ChannelID, m.Text, source) + i.attachments(ctx, m)
 	if open.reply.TS != "" {
 		description = fmt.Sprintf("%s\n\nThe owner's reply in the thread:\n\n%s%s", description, quoteOf(open.reply.Text), i.attachments(ctx, open.reply))
 	}
@@ -928,7 +942,7 @@ func (i *Intake) DecideIssue(ctx context.Context, id int64, d IssueDecision) (do
 		}
 	}
 	intakeIssue := domain.IntakeIssue{ID: issue.ID, Key: issue.Key, Title: issue.Title, URL: issue.URL}
-	if open.record.TS != open.request.TS {
+	if open.record.TS != open.request.TS || telegram {
 		if err := i.d.Requests.SetIssue(ctx, open.record.ChannelID, open.record.TS, intakeIssue, i.d.Now()); err != nil {
 			return intakeIssue, fmt.Errorf("issue was created but its closed-thread decision could not be recorded: %w", err)
 		}
@@ -947,9 +961,12 @@ func (i *Intake) DecideIssue(ctx context.Context, id int64, d IssueDecision) (do
 	if !fromSlack(m) {
 		return intakeIssue, i.startFromChannel(ctx, open.record, product, issue)
 	}
-	thread, err := i.threadIsFree(ctx, m)
-	if err != nil {
-		return intakeIssue, err
+	// a Telegram chat holds no run: its run starts in a new line of the project's Slack channel
+	thread := !telegram
+	if !telegram {
+		if thread, err = i.threadIsFree(ctx, m); err != nil {
+			return intakeIssue, err
+		}
 	}
 	if !thread {
 		if err := i.startInChannel(ctx, issue, fmt.Sprintf("▶️ %s %s: started from %s.", issue.Key, issue.Title, permalink), controllerslack.Message{}); err != nil {
@@ -976,7 +993,7 @@ func (i *Intake) RequestIssues(ctx context.Context, id int64, word string) ([]li
 	if err != nil {
 		return nil, err
 	}
-	product, ok := i.d.ChannelProducts[open.request.ChannelID]
+	product, ok := i.productOf(open.request.ChannelID)
 	if !ok {
 		return nil, fmt.Errorf("channel %s of request %d is not served", open.request.ChannelID, id)
 	}
@@ -1160,10 +1177,16 @@ func (i *Intake) RecoverRequests(ctx context.Context) error {
 		return errors.Join(append(errs, err)...)
 	}
 	for _, req := range waiting {
-		if _, ok := i.d.ChannelProducts[req.ChannelID]; !ok {
+		if i.isOpen(controllerslack.Message{ChannelID: req.ChannelID, TS: req.RequestTS}) {
 			continue
 		}
-		if i.isOpen(controllerslack.Message{ChannelID: req.ChannelID, TS: req.RequestTS}) {
+		if _, ok := domain.TelegramChatOf(req.ChannelID); ok {
+			if err := i.recoverTelegramRequest(ctx, req); err != nil {
+				errs = append(errs, err)
+			}
+			continue
+		}
+		if _, ok := i.d.ChannelProducts[req.ChannelID]; !ok {
 			continue
 		}
 		itemCtx, cancel := context.WithTimeout(ctx, recoveryItemTimeout)
@@ -2174,14 +2197,17 @@ func (i *Intake) copyFile(ctx context.Context, f controllerslack.File) (string, 
 	return link, nil
 }
 
-// descriptionOf is the issue text of a message: where it came from, then its words. A WhatsApp message has no link,
-// so its permalink names it.
+// descriptionOf is the issue text of a message: where it came from, then its words. A WhatsApp or Telegram message
+// has no link, so its permalink names it.
 func descriptionOf(channelID, text, permalink string) string {
 	source := fmt.Sprintf("Slack: %s", permalink)
 	switch domain.ChannelID(channelID).Kind() {
 	case domain.ChannelWhatsApp:
 		source = permalink
 	case domain.ChannelSlack:
+		if _, telegram := domain.TelegramChatOf(channelID); telegram {
+			source = permalink
+		}
 	}
 	return fmt.Sprintf("%s\n\n%s", source, quoteOf(text))
 }

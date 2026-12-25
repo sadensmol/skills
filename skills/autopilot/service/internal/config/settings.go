@@ -60,22 +60,25 @@ type Settings struct {
 		ResumeTicks int `yaml:"resume_ticks"`
 	} `yaml:"resources"`
 	// Voice holds the speech commands; with both empty, voice messages are off.
-	Voice              Voice             `yaml:"voice"`
-	WhatsApp           WhatsApp          `yaml:"whatsapp"`
-	RepoPaths          map[string]string `yaml:"repo_paths"`
-	HeartbeatMinutes   int               `yaml:"heartbeat_minutes"`
-	LoopCap            int               `yaml:"loop_cap"`
+	Voice Voice `yaml:"voice"`
+	// Telegram is the Telegram text channel; it is on with TELEGRAM_BOT_TOKEN in secrets.env.
+	Telegram         Telegram          `yaml:"telegram"`
+	WhatsApp         WhatsApp          `yaml:"whatsapp"`
+	RepoPaths        map[string]string `yaml:"repo_paths"`
+	HeartbeatMinutes int               `yaml:"heartbeat_minutes"`
+	LoopCap          int               `yaml:"loop_cap"`
 	// WaveTimeoutMinutes is ignored: config files of earlier versions hold it.
-	WaveTimeoutMinutes int               `yaml:"wave_timeout_minutes"`
-	PRPollMinutes      int               `yaml:"pr_poll_minutes"`
-	GateTimeoutMinutes int               `yaml:"gate_timeout_minutes"`
-	SlackAppToken      string            `yaml:"-"`
-	SlackBotToken      string            `yaml:"-"`
-	LinearAPIKey       string            `yaml:"-"`
-	WhatsAppAccessToken string           `yaml:"-"`
-	WhatsAppAppSecret   string           `yaml:"-"`
-	WhatsAppVerifyToken string           `yaml:"-"`
-	WorkspaceFolder    string            `yaml:"-"`
+	WaveTimeoutMinutes  int    `yaml:"wave_timeout_minutes"`
+	PRPollMinutes       int    `yaml:"pr_poll_minutes"`
+	GateTimeoutMinutes  int    `yaml:"gate_timeout_minutes"`
+	SlackAppToken       string `yaml:"-"`
+	SlackBotToken       string `yaml:"-"`
+	LinearAPIKey        string `yaml:"-"`
+	TelegramBotToken    string `yaml:"-"`
+	WhatsAppAccessToken string `yaml:"-"`
+	WhatsAppAppSecret   string `yaml:"-"`
+	WhatsAppVerifyToken string `yaml:"-"`
+	WorkspaceFolder     string `yaml:"-"`
 }
 
 // Voice is the pair of speech commands, one argument per item and run without a shell.
@@ -84,6 +87,26 @@ type Voice struct {
 	Transcribe []string `yaml:"transcribe"`
 	// Speak reads a text on stdin and writes its speech to the file that replaces {out}.
 	Speak []string `yaml:"speak"`
+}
+
+// Telegram holds the Telegram user ids whose messages the service takes.
+type Telegram struct {
+	AllowedUserIDs []int64 `yaml:"allowed_user_ids"`
+}
+
+// Enabled reports whether the Telegram channel is on; LoadSettings allows an allow-list only with a token.
+func (t Telegram) Enabled() bool {
+	return len(t.AllowedUserIDs) > 0
+}
+
+// validate accepts no allow-list, or one of Telegram user ids, which are above zero; a chat id may be negative.
+func (t Telegram) validate(path string) error {
+	for _, id := range t.AllowedUserIDs {
+		if id <= 0 {
+			return fmt.Errorf("key telegram.allowed_user_ids holds %d in %s: a Telegram user id is above zero", id, path)
+		}
+	}
+	return nil
 }
 
 // WhatsApp is the official WhatsApp Business Cloud API channel; with the block absent, WhatsApp is off.
@@ -180,6 +203,15 @@ func LoadSettings(dir string) (Settings, error) {
 	s.SlackAppToken = secrets["SLACK_APP_TOKEN"]
 	s.SlackBotToken = secrets["SLACK_BOT_TOKEN"]
 	s.LinearAPIKey = secrets["LINEAR_API_KEY"]
+	s.TelegramBotToken = secrets["TELEGRAM_BOT_TOKEN"]
+	switch {
+	case s.TelegramBotToken != "" && !s.Telegram.Enabled():
+		return Settings{}, fmt.Errorf("key telegram.allowed_user_ids is missing in %s: TELEGRAM_BOT_TOKEN of secrets.env needs it",
+			filepath.Join(dir, configFile))
+	case s.TelegramBotToken == "" && s.Telegram.Enabled():
+		return Settings{}, fmt.Errorf("key TELEGRAM_BOT_TOKEN is missing in %s: telegram.allowed_user_ids of config.yaml needs it",
+			filepath.Join(dir, secretsFile))
+	}
 	if s.WhatsApp.Enabled() {
 		for _, key := range whatsAppSecrets {
 			if secrets[key] == "" {
@@ -241,6 +273,9 @@ func (s Settings) validate(path string) error {
 		if p == "" {
 			return fmt.Errorf("key repo_paths.%s is empty in %s", repo, path)
 		}
+	}
+	if err := s.Telegram.validate(path); err != nil {
+		return err
 	}
 	if err := s.Voice.validate(path); err != nil {
 		return err

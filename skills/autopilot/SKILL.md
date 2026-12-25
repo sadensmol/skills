@@ -236,9 +236,10 @@ and never use a value from another workspace.
 4. **Workspace registry.** `<registry>` = `<workspace folder>/.workspace`. It holds
    `settings.json` (the workspace data: Linear workspace, statuses, default label) and one
    `projects/<project>.json` file for each project (its Slack channel, Linear team, optional
-   Linear project and repos). `<registry>/settings.json` is missing, or `<registry>/projects/` holds no `.json`
+   Linear project, optional Telegram chat and repos). `<registry>/settings.json` is missing, or `<registry>/projects/` holds no `.json`
    file → stop and name the path. Autopilot knows no project by itself. The service reads
-   the registry from the settings folder and serves the Slack channel of each project file.
+   the registry from the settings folder and serves the Slack channel of each project file,
+   and its Telegram chat as a second text channel when Telegram is set up (`service/docs/setup.md` → 4b).
    To add a project, add its project file (`sadensmol-project` does it), then restart the
    service. A project file can hold tokens: read only the keys that a step names, and never
    print a value.

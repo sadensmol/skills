@@ -163,6 +163,72 @@ func TestLoadSettings_RepoPathsMustStayInsideTheWorkspaceFolder(t *testing.T) {
 	}
 }
 
+func TestLoadSettings_Telegram_ReadsTheTokenAndTheAllowList(t *testing.T) {
+	const (
+		telegramToken  = "qa-telegram-secret-token-5" // pragma: allowlist secret
+		telegramConfig = "telegram:\n  allowed_user_ids: [123456789, 987654321]\n"
+	)
+	on := newDir(t, validConfig+telegramConfig, validSecrets+"TELEGRAM_BOT_TOKEN="+telegramToken+"\n", 0o700, 0o600)
+	off := newDir(t, validConfig, validSecrets, 0o700, 0o600)
+
+	s, err := config.LoadSettings(on)
+	plain, plainErr := config.LoadSettings(off)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if s.TelegramBotToken != telegramToken {
+		t.Fatal("TELEGRAM_BOT_TOKEN is not read from secrets.env")
+	}
+	if ids := s.Telegram.AllowedUserIDs; len(ids) != 2 || ids[0] != 123456789 || ids[1] != 987654321 {
+		t.Fatalf("allowed_user_ids = %v", ids)
+	}
+	if !s.Telegram.Enabled() {
+		t.Fatal("Telegram is off with a token and an allow-list")
+	}
+	if plainErr != nil {
+		t.Fatalf("settings without telegram keys: %v", plainErr)
+	}
+	if plain.Telegram.Enabled() || plain.TelegramBotToken != "" {
+		t.Fatal("Telegram is on without telegram keys")
+	}
+}
+
+func TestLoadSettings_Telegram_RefusesAHalfOrInvalidSetupAndNamesTheKeyAndFile(t *testing.T) {
+	const (
+		telegramToken  = "qa-telegram-secret-token-5" // pragma: allowlist secret
+		telegramConfig = "telegram:\n  allowed_user_ids: [123456789, 987654321]\n"
+	)
+	withToken := validSecrets + "TELEGRAM_BOT_TOKEN=" + telegramToken + "\n"
+	tests := map[string]struct {
+		cfg, secrets      string
+		wantKey, wantFile string
+	}{
+		"allow_list_without_token": {cfg: validConfig + telegramConfig, secrets: validSecrets, wantKey: "TELEGRAM_BOT_TOKEN", wantFile: "secrets.env"},
+		"allow_list_empty_token":   {cfg: validConfig + telegramConfig, secrets: validSecrets + "TELEGRAM_BOT_TOKEN=\n", wantKey: "TELEGRAM_BOT_TOKEN", wantFile: "secrets.env"},
+		"token_without_allow_list": {cfg: validConfig, secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
+		"token_empty_allow_list":   {cfg: validConfig + "telegram:\n  allowed_user_ids: []\n", secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
+		"zero_user_id":             {cfg: validConfig + "telegram:\n  allowed_user_ids: [0]\n", secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
+		"negative_user_id":         {cfg: validConfig + "telegram:\n  allowed_user_ids: [123456789, -1001234567890]\n", secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := newDir(t, tc.cfg, tc.secrets, 0o700, 0o600)
+
+			_, err := config.LoadSettings(dir)
+
+			if err == nil || !strings.Contains(err.Error(), tc.wantKey) || !strings.Contains(err.Error(), tc.wantFile) {
+				t.Fatalf("error = %v, want it to name %q and %q", err, tc.wantKey, tc.wantFile)
+			}
+			for _, v := range append(secretValues, telegramToken) {
+				if strings.Contains(err.Error(), v) {
+					t.Fatalf("error leaks a value: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestLoadSettings_WhatsApp_ReadsTheBlockAndItsSecrets(t *testing.T) {
 	const whatsAppConfig = `owner:
   slack_user_id: U0ABC
