@@ -19,7 +19,8 @@ const (
 	IntakeTesting IntakeState = "testing"
 	// IntakeRefused: a repo has no usable profile; nothing more happens for this message.
 	IntakeRefused IntakeState = "refused"
-	// IntakeFailed: a step after the issue failed and the owner was told; nothing more happens.
+	// IntakeFailed: a step failed and the owner was told, such as one after the issue or the hearing of a Telegram voice
+	// note; nothing more happens.
 	IntakeFailed IntakeState = "failed"
 	// IntakeDone: the run is stored and its card is posted.
 	IntakeDone IntakeState = "done"

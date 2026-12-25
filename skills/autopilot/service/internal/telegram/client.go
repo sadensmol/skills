@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -23,6 +26,9 @@ const DefaultEndpoint = "https://api.telegram.org"
 const (
 	// maxMessageUnits is the most UTF-16 code units Telegram takes in one message.
 	maxMessageUnits = 4096
+	// maxFileBytes is the largest file a bot can download from Telegram.
+	maxFileBytes = 20 << 20
+	voiceNoteName = "answer.ogg"
 )
 
 // Update is one update of getUpdates; Message is nil for every kind the service does not read.
@@ -143,13 +149,79 @@ func (c *Client) Send(ctx context.Context, chat domain.TelegramChat, replyTo int
 	return nil
 }
 
-// Download reads the file of fileID: getFile, then the file link of the bot.
+// Download reads the file of fileID: getFile tells its path, then the file link of the bot serves it. A file over
+// 20 MB is refused, as Telegram serves no larger file to a bot.
 func (c *Client) Download(ctx context.Context, fileID string) ([]byte, error) {
-	return nil, nil
+	var file struct {
+		FileSize int64  `json:"file_size"`
+		FilePath string `json:"file_path"`
+	}
+	if err := c.call(ctx, "getFile", map[string]any{"file_id": fileID}, &file); err != nil {
+		return nil, err
+	}
+	if file.FilePath == "" {
+		return nil, fmt.Errorf("telegram getFile gave no path for file %s", fileID)
+	}
+	if file.FileSize > maxFileBytes {
+		return nil, fmt.Errorf("telegram file %s has %d bytes: a bot can download at most %d", fileID, file.FileSize, maxFileBytes)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/file/bot%s/%s", c.endpoint, c.token, file.FilePath), nil)
+	if err != nil {
+		// the error of a bad URL quotes the URL, which holds the token
+		return nil, fmt.Errorf("cannot build the download request of telegram file %s: check the endpoint", fileID)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			// a url.Error prints the URL, and the URL holds the token
+			err = urlErr.Err
+		}
+		return nil, fmt.Errorf("telegram file %s download failed: %w", fileID, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("telegram file %s download failed: HTTP %d", fileID, resp.StatusCode)
+	}
+	content, err := io.ReadAll(io.LimitReader(resp.Body, maxFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("cannot read telegram file %s: %w", fileID, err)
+	}
+	if len(content) > maxFileBytes {
+		return nil, fmt.Errorf("telegram file %s is over %d bytes: a bot can download at most that", fileID, maxFileBytes)
+	}
+	return content, nil
 }
 
 // SendVoice sends an Ogg/Opus voice note to the chat as a reply to message replyTo.
 func (c *Client) SendVoice(ctx context.Context, chat domain.TelegramChat, replyTo int64, ogg []byte) error {
+	reply, err := json.Marshal(map[string]any{"message_id": replyTo, "allow_sending_without_reply": true})
+	if err != nil {
+		return fmt.Errorf("cannot encode the reply of a telegram voice note: %w", err)
+	}
+	var body bytes.Buffer
+	form := multipart.NewWriter(&body)
+	for _, field := range [][2]string{{"chat_id", strconv.FormatInt(int64(chat), 10)}, {"reply_parameters", string(reply)}} {
+		if err := form.WriteField(field[0], field[1]); err != nil {
+			return fmt.Errorf("cannot write field %s of a telegram voice note: %w", field[0], err)
+		}
+	}
+	header := textproto.MIMEHeader{}
+	header.Set("Content-Disposition", fmt.Sprintf(`form-data; name="voice"; filename=%q`, voiceNoteName))
+	header.Set("Content-Type", "audio/ogg")
+	part, err := form.CreatePart(header)
+	if err != nil {
+		return fmt.Errorf("cannot add the audio of a telegram voice note: %w", err)
+	}
+	if _, err := part.Write(ogg); err != nil {
+		return fmt.Errorf("cannot write the audio of a telegram voice note: %w", err)
+	}
+	if err := form.Close(); err != nil {
+		return fmt.Errorf("cannot end the form of a telegram voice note: %w", err)
+	}
+	if err := c.post(ctx, "sendVoice", form.FormDataContentType(), &body, nil); err != nil {
+		return fmt.Errorf("cannot send a voice note to telegram chat %d: %w", chat, err)
+	}
 	return nil
 }
 
@@ -159,12 +231,17 @@ func (c *Client) call(ctx context.Context, method string, params map[string]any,
 	if err != nil {
 		return fmt.Errorf("cannot encode telegram %s request: %w", method, err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/bot%s/%s", c.endpoint, c.token, method), bytes.NewReader(body))
+	return c.post(ctx, method, "application/json", bytes.NewReader(body), out)
+}
+
+// post sends body of contentType to method and decodes the result into out, when out is not nil.
+func (c *Client) post(ctx context.Context, method, contentType string, body io.Reader, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("%s/bot%s/%s", c.endpoint, c.token, method), body)
 	if err != nil {
 		// the error of a bad URL quotes the URL, which holds the token
 		return fmt.Errorf("cannot build telegram %s request: check the endpoint", method)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Type", contentType)
 	resp, err := c.http.Do(req)
 	if err != nil {
 		var urlErr *url.Error

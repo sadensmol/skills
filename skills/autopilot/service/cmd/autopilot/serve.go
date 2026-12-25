@@ -728,7 +728,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:    timeNow,
 	})
 	// lines for a Telegram request go to its chat; every other line goes through the router, as without Telegram
-	chatPoster := usecase.ChatSlack{ISlack: router}
+	chatPoster := usecase.ChatSlack{ISlack: router, ConvertAudio: settings.Telegram.ConvertAudio}
 	telegramChats := map[domain.TelegramChat]config.Project{}
 	var telegramClient *telegram.Client
 	for _, product := range served {
@@ -740,6 +740,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	case settings.Telegram.Enabled():
 		telegramClient = telegram.NewClient(telegram.DefaultEndpoint, settings.TelegramBotToken, nil)
 		chatPoster.Telegram = telegramClient
+		if speech.Enabled() && len(settings.Telegram.ConvertAudio) == 0 {
+			log.Warn().Msg("telegram.convert_audio is not set in config.yaml: each voice answer in Telegram fails with one line, and its text still comes")
+		}
 	case len(telegramChats) > 0:
 		log.Warn().Msgf("%d project(s) name a telegram_chat_id, but TELEGRAM_BOT_TOKEN is not set in secrets.env: Telegram is off", len(telegramChats))
 		telegramChats = nil
@@ -775,7 +778,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Linear:  linearClient,
 		Waits:   repository.NewWait(db),
 		Starter: intake,
-		Slack:   usecase.ChatSlack{ISlack: poster, Telegram: chatPoster.Telegram},
+		Slack:   usecase.ChatSlack{ISlack: poster, Telegram: chatPoster.Telegram, ConvertAudio: chatPoster.ConvertAudio},
 		Tick:    waitTick,
 		Now:     timeNow,
 		Sleep:   sleepContext,

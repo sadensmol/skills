@@ -1,6 +1,7 @@
 package usecase
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"regexp"
@@ -21,6 +22,8 @@ const (
 	// telegramRecoverText asks the owner again for a Telegram message that a restart forgot: the Bot API cannot read
 	// a chat's history back, as Slack can.
 	telegramRecoverText = "The service restarted before it decided this message. Send it again, please."
+	// telegramClipName gives a voice note the extension the transcribe command reads its format from.
+	telegramClipName = "voice.ogg"
 )
 
 // maxQuoteRunes caps the replied-to text in a request line: it is context, and a long one would crowd the line.
@@ -45,8 +48,9 @@ func quoteNote(m controllerslack.Message) string {
 // slackEscaper writes text as Slack writes a message, so plainText gives the Telegram text back as it was written.
 var slackEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
-// TelegramRequest takes a text message of an allowed sender in a mapped Telegram chat and hands it to the control room.
-// The message is claimed in the store first: a message the store knows already is not handed over again.
+// TelegramRequest takes a text message or a voice note of an allowed sender in a mapped Telegram chat and hands it to
+// the control room; a voice note goes as its transcript. The message is claimed in the store first: a message the
+// store knows already is not handed over again. A voice note that cannot be heard ends with one reply that says why.
 func (i *Intake) TelegramRequest(ctx context.Context, t controllertelegram.Message) error {
 	channelID := t.Chat.ChannelID()
 	if _, ok := i.d.TelegramChats[t.Chat]; !ok {
@@ -60,6 +64,9 @@ func (i *Intake) TelegramRequest(ctx context.Context, t controllertelegram.Messa
 		Text:      slackEscaper.Replace(t.Text),
 		TS:        strconv.FormatInt(t.ID, 10),
 		Quote:     slackEscaper.Replace(t.Quote),
+	}
+	if t.VoiceFileID != "" {
+		m.Files = []controllerslack.File{{Name: telegramClipName, Mimetype: cmp.Or(t.VoiceMimeType, "audio/ogg"), URL: domain.TelegramFile(t.VoiceFileID)}}
 	}
 	if t.Quote != "" {
 		m.QuoteAuthor = "an allowed sender"
@@ -80,7 +87,19 @@ func (i *Intake) TelegramRequest(ctx context.Context, t controllertelegram.Messa
 		log.Ctx(ctx).Debug().Msgf("telegram message %s in %s is known already: %s", m.TS, channelID, req.State)
 		return nil
 	}
-	return i.handOverRequest(ctx, m, controllerslack.Message{})
+	heard, ok, err := i.hear(ctx, m)
+	if !ok {
+		// the owner was told why: a redelivery or a restart must not tell it again
+		if setErr := i.setState(ctx, m, domain.IntakeFailed); setErr != nil {
+			if err != nil {
+				log.Ctx(ctx).Error().Err(setErr).Msgf("cannot close telegram voice note %s in %s", m.TS, channelID)
+				return err
+			}
+			return setErr
+		}
+		return err
+	}
+	return i.handOverRequest(ctx, heard, controllerslack.Message{})
 }
 
 // productOf returns the served project of a Slack channel id or of a Telegram channel id.

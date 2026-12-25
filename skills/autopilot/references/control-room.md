@@ -448,7 +448,8 @@ additions of `request-duplicate` and `test-duplicate`, and every line in this se
 7. Not clear: ask the owner one short question with `autopilot request-answer <id> "<question>"`, for example
    "Do you want an answer, or should I fix it?". Do nothing else. The owner's reply comes back as a new line.
    **A Telegram request (MUST FOLLOW).** A line that says `It came from the project's Telegram chat` holds a text
-   message of an allowed sender in the project's Telegram chat. Decide it as above: `request-answer` and the
+   message or a voice note of an allowed sender in the project's Telegram chat. A voice note comes as its transcript
+   with `It is a voice message`, and the service speaks your answer into the chat too, so keep it short. Decide it as above: `request-answer` and the
    `--say` of `request-issue` reach the owner in that chat, and work starts its run in a new line of the project's
    Slack channel. Slack stays the main channel: `request-test` refuses a Telegram request, so answer with
    `request-answer` that the test starts from the Slack channel. A Telegram message has no thread: `In reply to

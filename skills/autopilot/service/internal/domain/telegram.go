@@ -6,8 +6,13 @@ import (
 	"strings"
 )
 
-// telegramChannelPrefix leads the channel id of a Telegram chat; a Slack channel id never holds a colon.
-const telegramChannelPrefix = "telegram:"
+const (
+	// telegramChannelPrefix leads the channel id of a Telegram chat; a Slack channel id never holds a colon.
+	telegramChannelPrefix = "telegram:"
+	// telegramFilePrefix leads the download reference of a Telegram file; a Slack file link holds "://", and a
+	// WhatsApp media id is digits.
+	telegramFilePrefix = "telegram-file:"
+)
 
 // TelegramChat is the id of a Telegram chat that a project maps; a group or supergroup id is negative.
 type TelegramChat int64
@@ -19,12 +24,16 @@ func (c TelegramChat) ChannelID() string {
 
 // TelegramFile is the download reference of a Telegram file: telegram-file:<file id>.
 func TelegramFile(fileID string) string {
-	return ""
+	return fmt.Sprintf("%s%s", telegramFilePrefix, fileID)
 }
 
 // TelegramFileOf reads the file id of a reference that TelegramFile made; it is false for any other link.
 func TelegramFileOf(url string) (string, bool) {
-	return "", false
+	id, ok := strings.CutPrefix(url, telegramFilePrefix)
+	if !ok || id == "" {
+		return "", false
+	}
+	return id, true
 }
 
 // TelegramChatOf reads the chat of a channel id that ChannelID made; it is false for a Slack channel id.
