@@ -623,10 +623,10 @@ func (t *PRTest) run(ctx context.Context, run domain.Run, repo config.Repo, d st
 	}
 	if err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("test of %s in run %s failed", repo.Name, run.IssueKey)
-		t.setState(k, TestState{Phase: TestFailed, Detail: fmt.Sprintf("%s; log: %s", err, logPath)})
 		if stopErr := t.abort(ctx, d.slot); stopErr != nil {
 			log.Error().Ctx(ctx).Err(stopErr).Msgf("cannot stop the failed test of %s", d.slot.Label())
 		}
+		t.setState(k, TestState{Phase: TestFailed, Detail: fmt.Sprintf("%s; log: %s", err, logPath)})
 		line := fmt.Sprintf("Test of %s failed: %s. Log: %s", repo.Name, err, logPath)
 		var resourceFailure *testResourceFailure
 		if errors.As(err, &resourceFailure) {
@@ -902,10 +902,10 @@ func (t *PRTest) runMain(ctx context.Context, m MainTest, slot domain.TestSlot) 
 	}
 	if err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("test of %s on %s failed", m.Repo.Name, m.Repo.DefaultBranch)
-		t.setState(k, TestState{Phase: TestFailed, Detail: fmt.Sprintf("%s; log: %s", err, logPath)})
 		if stopErr := t.abort(ctx, slot); stopErr != nil {
 			log.Error().Ctx(ctx).Err(stopErr).Msgf("cannot stop the failed test of %s", slot.Label())
 		}
+		t.setState(k, TestState{Phase: TestFailed, Detail: fmt.Sprintf("%s; log: %s", err, logPath)})
 		line := fmt.Sprintf("Test of %s failed: %s. Log: %s", m.Repo.Name, err, logPath)
 		var resourceFailure *testResourceFailure
 		if errors.As(err, &resourceFailure) {
