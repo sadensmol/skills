@@ -59,12 +59,14 @@ func (r DocumentReview) AwaitsDecision() bool {
 	return r.Local && (r.Decision == "open" || r.Decision == "dismissed")
 }
 
-// ReviewEventKind is what the service saw happen to a document review: it opened the review, or the owner approved it.
+// ReviewEventKind is what the service saw happen to a document review: it opened the review, the owner approved it,
+// or the service verified that a newer head carries the same reviewed documents.
 type ReviewEventKind string
 
 const (
-	ReviewOpened   ReviewEventKind = "opened"
-	ReviewApproved ReviewEventKind = "approved"
+	ReviewOpened         ReviewEventKind = "opened"
+	ReviewApproved       ReviewEventKind = "approved"
+	ReviewEquivalentHead ReviewEventKind = "equivalent-head"
 )
 
 // ReviewApprovalSource is the owner action that the service verified for an approval.
@@ -86,6 +88,8 @@ type DocumentReviewEvent struct {
 	Repo          string
 	SHA           string
 	ContentSHA256 string
+	// SnapshotSHA256 digests the page copies of an opened review, as ContentSHA256 digests the reviewed files.
+	SnapshotSHA256 string
 	Source        ReviewApprovalSource
 	Evidence      string
 	CreatedAt     time.Time
@@ -101,7 +105,7 @@ func (r DocumentReview) ContentSHA256() string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(lines, ""))))
 }
 
-// Matches reports whether the event is about this review at its commit and content.
-func (e DocumentReviewEvent) Matches(r DocumentReview) bool {
-	return e.ReviewID == r.ID && e.IssueKey == r.IssueKey && e.Repo == r.Repo && e.SHA == r.SHA && e.ContentSHA256 == r.ContentSHA256()
+// Matches reports whether the event is about this review's content at the commit sha.
+func (e DocumentReviewEvent) Matches(r DocumentReview, sha string) bool {
+	return e.ReviewID == r.ID && e.IssueKey == r.IssueKey && e.Repo == r.Repo && e.SHA == sha && e.ContentSHA256 == r.ContentSHA256()
 }

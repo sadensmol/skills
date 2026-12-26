@@ -337,6 +337,10 @@ func (r *DocumentReviews) relaunch(ctx context.Context, run domain.Run, record d
 		log.Debug().Err(err).Msgf("review %s is not opened again: the service did not open it", record.ID)
 		return
 	}
+	if err := r.snapshotsIntact(ctx, record); err != nil {
+		log.Warn().Err(err).Msgf("review %s is not opened again", record.ID)
+		return
+	}
 	project, err := runProject(r.d.Registry, run)
 	if err != nil {
 		log.Warn().Err(err).Msgf("cannot open review %s again", record.ID)
@@ -349,7 +353,12 @@ func (r *DocumentReviews) relaunch(ctx context.Context, run domain.Run, record d
 	}
 	var documents []string
 	for _, doc := range record.Documents {
-		documents = append(documents, doc.Snapshot)
+		snapshot, err := r.snapshotPath(record, doc.Path)
+		if err != nil {
+			log.Warn().Err(err).Msgf("review %s is not opened again", record.ID)
+			return
+		}
+		documents = append(documents, snapshot)
 	}
 	if _, err := r.launch(ctx, documentReviewLaunch{run: run, repo: repo, record: record, documents: documents, relaunch: true}); err != nil {
 		log.Warn().Err(err).Msgf("cannot open review %s again; the service tries again", record.ID)

@@ -125,6 +125,9 @@ func (r *DocumentReviews) StartLocal(ctx context.Context, key domain.IssueKey, d
 	if err != nil && !errors.Is(err, domain.ErrNotFound) { return domain.DocumentReview{}, err }
 	unchanged := err == nil && draft.matches(current)
 	if unchanged && !r.relaunchable(current) && r.known(ctx, current) {
+		if current.SHA != sha {
+			if err := r.recordEquivalentHead(ctx, current, sha); err != nil { return domain.DocumentReview{}, err }
+		}
 		if current.SHA != sha && !slices.Contains(current.EquivalentHeads, sha) {
 			current.EquivalentHeads = append(current.EquivalentHeads, sha)
 			if err := r.store.Save(current, false); err != nil { return domain.DocumentReview{}, err }

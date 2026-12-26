@@ -186,6 +186,9 @@ func (r *DocumentReviews) Start(ctx context.Context, key domain.IssueKey, name s
 		})
 	}
 	if unchanged && !r.relaunchable(current) && r.known(ctx, current) {
+		if current.SHA != slot.SHA {
+			if err := r.recordEquivalentHead(ctx, current, slot.SHA); err != nil { return domain.DocumentReview{}, err }
+		}
 		if current.SHA != slot.SHA && !slices.Contains(current.EquivalentHeads, slot.SHA) {
 			current.EquivalentHeads = append(current.EquivalentHeads, slot.SHA)
 			current.StatusReported = false
@@ -757,6 +760,9 @@ func (r *DocumentReviews) Require(ctx context.Context, run domain.Run, repo doma
 	}
 	if err := r.recorded(ctx, current, domain.ReviewApproved); err != nil {
 		return fmt.Errorf("document review approval is not recorded by the service; request a new review before merge: %w", err)
+	}
+	if err := r.coversHead(ctx, current, head); err != nil {
+		return fmt.Errorf("document review approval does not cover this exact PR head; request a new review before merge: %w", err)
 	}
 	for _, file := range files {
 		if !slices.ContainsFunc(current.Documents, func(doc domain.ReviewedDocument) bool { return doc.Path == file }) {

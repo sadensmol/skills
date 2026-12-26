@@ -84,8 +84,9 @@ func (s *System) Sample(ctx context.Context) (domain.Resources, error) {
 	return r, nil
 }
 
-// WorksIn reports whether pid, or one of its ancestors up to and including its harness session (Claude Code,
-// OpenCode, Antigravity), has its working folder at dir or inside it; ancestors above the session never count.
+// WorksIn reports whether pid, or one of its ancestors up to its first harness process (Claude Code, OpenCode,
+// Antigravity), has its working folder at dir or inside it. Above that process only harness processes count: a
+// terminal host above a session never does, and a copy named like a harness never hides the session above it.
 func (s *System) WorksIn(ctx context.Context, pid int, dir string) (bool, error) {
 	if real, err := filepath.EvalSymlinks(dir); err == nil {
 		dir = real
@@ -113,13 +114,20 @@ func (s *System) WorksIn(ctx context.Context, pid int, dir string) (bool, error)
 	if _, read := cwds[pid]; !read {
 		return false, fmt.Errorf("cannot read the working folder of process %d", pid)
 	}
+	inSession := false
 	for _, p := range chain {
-		if cwd, read := cwds[p]; read && (cwd == dir || strings.HasPrefix(cwd, dir+string(filepath.Separator))) {
+		harness := harnessProgram(ctx, p)
+		if inSession && !harness {
+			continue
+		}
+		cwd, read := cwds[p]
+		if !read && harness {
+			return false, fmt.Errorf("cannot read the working folder of harness process %d", p)
+		}
+		if read && (cwd == dir || strings.HasPrefix(cwd, dir+string(filepath.Separator))) {
 			return true, nil
 		}
-		if harnessProgram(ctx, p) {
-			return false, nil
-		}
+		inSession = inSession || harness
 	}
 	return false, nil
 }
