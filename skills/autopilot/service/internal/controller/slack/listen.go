@@ -17,25 +17,43 @@ type ISocket interface {
 	AckCtx(ctx context.Context, envelopeID string, payload any) error
 }
 
-// Listen runs the socket and hands every event to h until ctx ends; for the real client pass client.Events.
+// Listen runs the socket and hands every event to h until ctx ends; for the real client pass client.Events. A
+// connection that the handler finds deaf is dialed again.
 func Listen(ctx context.Context, socket ISocket, events <-chan socketmode.Event, h *Handler) error {
+	for {
+		redial, err := listenOnce(ctx, socket, events, h)
+		if !redial {
+			return err
+		}
+		log.Ctx(ctx).Warn().Msg("the slack connection hears nothing: dialing again")
+		h.lost()
+	}
+}
+
+func listenOnce(ctx context.Context, socket ISocket, events <-chan socketmode.Event, h *Handler) (bool, error) {
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	runErr := make(chan error, 1)
 	go func() {
-		runErr <- socket.RunContext(ctx)
+		runErr <- socket.RunContext(runCtx)
 	}()
 	for {
 		select {
 		case <-ctx.Done():
 			<-runErr
-			return nil
+			return false, nil
+		case <-h.deaf():
+			cancel()
+			<-runErr
+			return ctx.Err() == nil, nil
 		case err := <-runErr:
 			if ctx.Err() != nil {
-				return nil
+				return false, nil
 			}
 			if err == nil {
-				return errors.New("slack connection ended")
+				return false, errors.New("slack connection ended")
 			}
-			return fmt.Errorf("slack connection ended: %w", err)
+			return false, fmt.Errorf("slack connection ended: %w", err)
 		case evt := <-events:
 			dispatch(ctx, socket, h, evt)
 		}

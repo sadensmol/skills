@@ -17,6 +17,7 @@ type mergedBaseData struct {
 	checkout string
 	merged string
 	previous string
+	sha string
 	files []string
 	overrides map[string]string
 	out string
@@ -89,6 +90,18 @@ func (g *Gate) mergedBase(ctx context.Context, d mergedBaseData) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("cannot bind the composed tree: %w", err)
 	}
+	// the composed base is validated with QA's red-proof files of sha applied, as the red run builds it: an existing
+	// test file that only QA's version fixes does not refuse the base
+	validated := tree
+	if len(d.files) > 0 {
+		args := append([]string{"checkout", "--quiet", d.sha, "--"}, d.files...)
+		if _, err := git(ctx, dir, args...); err != nil {
+			return "", fmt.Errorf("cannot apply QA's test files to the composed tree: %w", err)
+		}
+		if validated, err = git(ctx, dir, "write-tree"); err != nil {
+			return "", fmt.Errorf("cannot bind the composed tree with QA's test files: %w", err)
+		}
+	}
 	dirs, err := testDirs(dir, filepath.Join(d.out, "composition"), d.overrides, d.files)
 	if err != nil {
 		return "", err
@@ -110,7 +123,7 @@ func (g *Gate) mergedBase(ctx context.Context, d mergedBaseData) (string, error)
 	if err != nil {
 		return "", fmt.Errorf("cannot recheck the composed tree: %w", err)
 	}
-	if again != tree {
+	if again != validated {
 		return "", fmt.Errorf("%w: baseline compiler changed the candidate index", ErrRefused)
 	}
 	others, err := gitRaw(ctx, dir, "ls-files", "--others", "--exclude-standard", "-z")

@@ -162,7 +162,7 @@ func (g *Gate) ProveMigration(ctx context.Context, d ProofMigrationData) (domain
 	if problems := engine.ValidateCriteria(criteria, detected.Language); len(problems) > 0 {
 		return domain.RedBase{}, fmt.Errorf("%w: migration criteria: %s", ErrRefused, strings.Join(problems, "; "))
 	}
-	if err := g.proveRetained(boxCtx, trees, retainedData{checkout: d.Checkout, sha: sha, parent: d.Binding.Incoming, previousBase: d.Binding.Incoming,
+	if _, err := g.proveRetained(boxCtx, trees, retainedData{checkout: d.Checkout, sha: sha, parent: d.Binding.Incoming, previousBase: d.Binding.Incoming,
 		previous: d.Selected.CriteriaTests, tests: claims, overrides: d.Overrides, out: out}); err != nil {
 		return domain.RedBase{}, fmt.Errorf("cannot independently prove retained migration cases: %w", err)
 	}

@@ -96,6 +96,10 @@ EOF
     "$(img C)" $((s - 90*86400)) $((s - 86400))    10MB  "pulled:1" \
     "$(img D)" $((s - 86400))    $((s - 86400))    10MB  "new:1" > "$dd/images"
   printf 'c1\t%s\n' "$(img B)" > "$dd/containers"
+  # Build cache: size, shared, in use, last used. Only the first one is prunable at 7 days.
+  printf '%s\n' "1.5GB false false $(date -u -d "@$((s - 20*86400))" '+%Y-%m-%d %H:%M:%S.0 +0000 UTC' 2>/dev/null || date -u -r $((s - 20*86400)) '+%Y-%m-%d %H:%M:%S.0 +0000 UTC')" \
+    "2GB true false $(date -u -d "@$((s - 20*86400))" '+%Y-%m-%d %H:%M:%S.0 +0000 UTC' 2>/dev/null || date -u -r $((s - 20*86400)) '+%Y-%m-%d %H:%M:%S.0 +0000 UTC')" \
+    "3MB false false $(date -u -d "@$((s - 86400))" '+%Y-%m-%d %H:%M:%S.0 +0000 UTC' 2>/dev/null || date -u -r $((s - 86400)) '+%Y-%m-%d %H:%M:%S.0 +0000 UTC')" > "$dd/buildcache"
   printf '#!/usr/bin/env bash\nD="%s"\n' "$dd" > "$h/bin/docker"
   cat >> "$h/bin/docker" <<'FAKE'
 case "$1 $2" in
@@ -104,7 +108,8 @@ case "$1 $2" in
   "ps -aq") cut -f1 "$D/containers" ;;
   "inspect --format") shift 2; for c in "$@"; do awk -F'\t' -v c="$c" '$1 == c { print $2 }' "$D/containers"; done ;;
   "image ls") a="$*"; h="${a##*until=}"; h="${h%%h*}"; awk -F'\t' -v c=$(( $(date +%s) - h * 3600 )) '$2 < c { print $1 }' "$D/images" ;;
-  "system df") awk -F'\t' '{ print $1, $4 }' "$D/images" ;;
+  "system df") case "$*" in *BuildCache*) cat "$D/buildcache" ;; *) awk -F'\t' '{ print $1, $4 }' "$D/images" ;; esac ;;
+  "builder prune") echo "$*" >> "$D/prune.log"; sed -i.bak 1d "$D/buildcache" ;;
   "image inspect")
     if [ "$3" = --format ]; then f="$4"; shift 4; else f=""; shift 2; fi
     for id in "$@"; do
@@ -299,9 +304,36 @@ exists "$A/conversation_summaries.db"                  "conversation index kept"
 exists "$A/installation_id"                            "installation id kept"
 has "$h/delete.out" "skipped: not a conversation id: 1" "a bad conversation id is refused"
 
+# --- 7b. caches by the cache age, build cache, the daily job -------------------
+h="$(new_home)"; M="$h/manifest.tsv"
+mk "$h/.claude/debug/ten-days.txt"; mk "$h/.claude/todos/ten-days.json"; mk "$h/.claude/debug/today.txt"
+touch -d '10 days ago' "$h/.claude/debug/ten-days.txt" "$h/.claude/todos/ten-days.json" 2>/dev/null ||
+  touch -t "$(date -v-10d +%Y%m%d%H%M)" "$h/.claude/debug/ten-days.txt" "$h/.claude/todos/ten-days.json"
+run "$h" scan --out "$M" > "$h/scan.out" 2>&1
+grep -q $'^cache\tClaude Code|debug\t[0-9]*\t'"$h/.claude/debug/ten-days.txt" "$M" && ok "10-day-old cache listed at 7 days" || bad "10-day-old cache listed at 7 days" "$(grep debug "$M")"
+lacks "$M" "todos/ten-days.json"                       "10-day-old todo kept at 30 days"
+lacks "$M" "debug/today.txt"                           "fresh cache not listed"
+has   "$M" "# cache-days=7"                            "manifest records the cache age"
+grep -q $'^docker-build-cache\tDocker|build cache\t1464843\tuntil=168h$' "$M" && ok "only unshared old build cache counted" || bad "only unshared old build cache counted" "$(grep build "$M")"
+run "$h" scan --cache-days 30 --out "$h/m30" > /dev/null 2>&1
+lacks "$h/m30" "debug/ten-days.txt"                    "--cache-days 30 keeps a 10-day-old cache"
+lacks "$h/m30" "docker-build-cache"                    "--cache-days 30 lists no 20-day-old build cache"
+run "$h" delete --manifest "$M" > "$h/delete.out" 2>&1
+gone   "$h/.claude/debug/ten-days.txt"                 "old cache deleted"
+has   "$h/docker/prune.log" "builder prune -f --filter until=168h" "build cache pruned with the cache age"
+has   "$h/delete.out" "| Docker | build cache | 1 | 0 | 0 | 1.4 GB |" "freed build cache reported"
+h="$(new_home)"; mk "$h/.claude/debug/ten-days.txt"; touch -d '10 days ago' "$h/.claude/debug/ten-days.txt"
+run "$h" daily > /dev/null 2>&1; rc=$?
+[ "$rc" = 0 ] && ok "daily exits 0" || bad "daily exits 0" "rc=$rc"
+gone   "$h/.claude/debug/ten-days.txt"                 "daily deletes old cache"
+gone   "$h/.claude/projects/-work-acme/11111111-aaaa-bbbb-cccc-000000000001.jsonl" "daily deletes old transcript"
+exists "$h/.claude/projects/-work-acme/memory/MEMORY.md" "daily keeps memory"
+has   "$h/.local/state/sadensmol-cleanup/daily.log" "| **Total** |" "daily logs the result table"
+
 # --- 8. argument checks --------------------------------------------------------
 h="$(new_home)"
 run "$h" scan --days 0 --out "$h/m" > /dev/null 2>&1; [ $? = 2 ] && ok "--days 0 refused" || bad "--days 0 refused"
+run "$h" scan --cache-days x --out "$h/m" > /dev/null 2>&1; [ $? = 2 ] && ok "bad --cache-days refused" || bad "bad --cache-days refused"
 run "$h" scan > /dev/null 2>&1;                        [ $? = 2 ] && ok "missing --out refused" || bad "missing --out refused"
 printf 'path\tX|y\t1\t%s\n' "$h/.claude/todos/old.json" > "$h/noheader"
 run "$h" delete --manifest "$h/noheader" > /dev/null 2>&1; [ $? = 2 ] && ok "manifest without days header refused" || bad "manifest without days header refused"

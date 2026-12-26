@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -234,7 +235,10 @@ func readMergeParents(ctx context.Context, d MergeWorkData) (mergeParents, error
 func proveMergeWork(ctx context.Context, d MergeWorkData, receipt mergeReceipt) error {
 	parents, state := receipt.Parents, receipt.State
 	protected := append(receipt.QA.AllOwnedFiles(), receipt.IncomingQA.allFiles()...)
-	scratch := filepath.Join(RunFolder(d.Base), "work-merge")
+	scratch, err := filepath.Abs(filepath.Join(RunFolder(d.Base), "work-merge"))
+	if err != nil {
+		return fmt.Errorf("cannot resolve merge scratch folder: %w", err)
+	}
 	if err := os.MkdirAll(scratch, 0o700); err != nil {
 		return fmt.Errorf("cannot create merge scratch folder: %w", err)
 	}
@@ -400,6 +404,13 @@ func mergeWorkChanges(ctx context.Context, d WorkData) ([]string, error) {
 		inSuppFile := slices.ContainsFunc(qa.SupplementaryFiles, func(q string) bool { return SameFile(q, f) })
 		inProofTest := slices.ContainsFunc(qa.Tests, func(q QATest) bool { return SameFile(q.File, f) })
 		if !inProofFile && !inSuppFile {
+			gone, err := mergeLeavesDeleted(ctx, parents, f)
+			if err != nil {
+				return nil, err
+			}
+			if gone {
+				continue
+			}
 			return nil, fmt.Errorf("incoming QA ownership is missing: %s", f)
 		}
 		alreadyWholeProof := slices.ContainsFunc(receipt.QA.Files, func(q string) bool { return SameFile(q, f) })
@@ -407,13 +418,27 @@ func mergeWorkChanges(ctx context.Context, d WorkData) ([]string, error) {
 			return nil, fmt.Errorf("new incoming QA file must be supplementary: %s", f)
 		}
 	}
+	var foldedFiles []string
 	for _, t := range receipt.IncomingQA.Tests {
 		inProof := slices.ContainsFunc(qa.Files, func(q string) bool { return SameFile(q, t.File) }) ||
 			slices.ContainsFunc(qa.Tests, func(q QATest) bool { return SameQATest(q, t) })
 		inSupp := slices.ContainsFunc(qa.SupplementaryFiles, func(q string) bool { return SameFile(q, t.File) }) ||
 			slices.ContainsFunc(qa.SupplementaryTests, func(q QATest) bool { return SameQATest(q, t) })
 		if !inProof && !inSupp {
-			return nil, fmt.Errorf("incoming QA test ownership is missing: %s in %s", t.Name, t.File)
+			gone, err := mergeLeavesDeleted(ctx, parents, t.File)
+			if err != nil {
+				return nil, err
+			}
+			if gone {
+				continue
+			}
+			successor, ok := foldedSuccessor(parents.Repo, qa, t)
+			if !ok {
+				return nil, fmt.Errorf("incoming QA test ownership is missing: %s in %s", t.Name, t.File)
+			}
+			foldedFiles = append(foldedFiles, t.File)
+			inProof = slices.ContainsFunc(qa.Tests, func(q QATest) bool { return SameQATest(q, successor) })
+			inSupp = slices.ContainsFunc(qa.SupplementaryTests, func(q QATest) bool { return SameQATest(q, successor) })
 		}
 		alreadyProof := slices.ContainsFunc(receipt.QA.Files, func(q string) bool { return SameFile(q, t.File) }) ||
 			slices.ContainsFunc(receipt.QA.Tests, func(q QATest) bool { return SameQATest(q, t) })
@@ -464,11 +489,108 @@ func mergeWorkChanges(ctx context.Context, d WorkData) ([]string, error) {
 	}
 	var changed []string
 	for _, f := range unionWorkFiles(receipt.State.Files, state.Files) {
-		if receipt.State.Files[f] != state.Files[f] {
+		folded := slices.ContainsFunc(foldedFiles, func(q string) bool { return SameFile(q, f) }) && state.Files[f] == (workFile{})
+		if receipt.State.Files[f] != state.Files[f] && !folded {
 			changed = append(changed, f)
 		}
 	}
 	return changed, nil
+}
+
+// mergeLeavesDeleted reports an incoming path that the merge does not bring back: absent at the recorded head and
+// in the working tree, and unchanged upstream since the merge base.
+func mergeLeavesDeleted(ctx context.Context, parents mergeParents, path string) (bool, error) {
+	atHead, err := mergeGit(ctx, parents.Repo, "ls-tree", "--full-tree", "--name-only", parents.Head, "--", path)
+	if err != nil {
+		return false, fmt.Errorf("cannot read incoming QA path %s at the recorded head: %w", path, err)
+	}
+	if strings.TrimSpace(atHead) != "" {
+		return false, nil
+	}
+	if _, err := os.Lstat(filepath.Join(parents.Repo, path)); !errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	base, err := mergeGit(ctx, parents.Repo, "merge-base", parents.Head, parents.Incoming)
+	if err != nil {
+		return false, fmt.Errorf("cannot find the merge base of the recorded parents: %w", err)
+	}
+	changed, err := mergeGit(ctx, parents.Repo, "diff", "--no-renames", "--name-only", strings.TrimSpace(base), parents.Incoming, "--", path)
+	if err != nil {
+		return false, fmt.Errorf("cannot compare incoming QA path %s with the merge base: %w", path, err)
+	}
+	return strings.TrimSpace(changed) == "", nil
+}
+
+// foldedSuccessor finds the registration of an incoming QA test that QA folded into another file: its original file is
+// gone from the working tree, and the manifest registers the same test name, bare or class-qualified, in a file that exists.
+func foldedSuccessor(repo string, qa QATests, incoming QATest) (QATest, bool) {
+	if _, err := os.Lstat(filepath.Join(repo, incoming.File)); !errors.Is(err, fs.ErrNotExist) {
+		return QATest{}, false
+	}
+	for _, q := range slices.Concat(qa.Tests, qa.SupplementaryTests) {
+		if SameFile(q.File, incoming.File) || (q.Name != incoming.Name && !strings.HasSuffix(q.Name, fmt.Sprintf(".%s", incoming.Name))) {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(repo, q.File)); err == nil {
+			return q, true
+		}
+	}
+	return QATest{}, false
+}
+
+// MergeImport is the QA ownership that one authenticated work-merge receipt froze as imported from its merged commit.
+type MergeImport struct {
+	Incoming string
+	Files    []string
+	Tests    []QATest
+}
+
+// MergeImports lists the incoming QA ownership of every work-merge receipt of the run that belongs to repo and
+// authenticates with the repo's private merge key; any other receipt grants nothing.
+func MergeImports(ctx context.Context, base, repo string) ([]MergeImport, error) {
+	entries, err := os.ReadDir(filepath.Join(RunFolder(base), "work-merge"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("cannot list merge receipts: %w", err)
+	}
+	resolved, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		return nil, fmt.Errorf("cannot resolve merge repo: %w", err)
+	}
+	gitDir, err := mergeGit(ctx, resolved, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return nil, err
+	}
+	key, err := mergeWorkKey(strings.TrimSpace(gitDir), false)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var imports []MergeImport
+	for _, entry := range entries {
+		token, ok := strings.CutSuffix(entry.Name(), ".json")
+		decoded, decodeErr := hex.DecodeString(token)
+		if !ok || decodeErr != nil || len(decoded) != sha256.Size || !entry.Type().IsRegular() {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(RunFolder(base), "work-merge", entry.Name()))
+		if err != nil {
+			return nil, fmt.Errorf("cannot read merge receipt: %w", err)
+		}
+		mac := hmac.New(sha256.New, key)
+		mac.Write(body)
+		var receipt mergeReceipt
+		if !hmac.Equal(mac.Sum(nil), decoded) || json.Unmarshal(body, &receipt) != nil || receipt.IncomingQA == nil ||
+			receipt.Parents.Repo != resolved || receipt.Parents.GitDir != strings.TrimSpace(gitDir) {
+			continue
+		}
+		imports = append(imports, MergeImport{Incoming: receipt.Parents.Incoming, Files: receipt.IncomingQA.Files, Tests: receipt.IncomingQA.Tests})
+	}
+	return imports, nil
 }
 
 func incomingMergeQA(ctx context.Context, d MergeWorkData, parents mergeParents) (*incomingMergeOwnership, error) {

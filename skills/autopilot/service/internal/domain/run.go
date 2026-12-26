@@ -30,6 +30,9 @@ const (
 	LoopPR     Loop = "pr"
 	// LoopResume counts the owner resumes of a blocked run; it is never reset.
 	LoopResume Loop = "resume"
+	// LoopOwner marks owner feedback that reached the run after its last loop-back: the next loop-back is the
+	// owner's fix round and does not count against the loop cap.
+	LoopOwner Loop = "owner"
 )
 
 type Run struct {

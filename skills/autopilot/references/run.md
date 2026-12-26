@@ -603,6 +603,8 @@ The service counts the loops: `qa` → `implementing` is the gate loop, `review`
 from `review` to `implementing` to catch up with `origin/<default_branch>` after every
 changed repo has a verified `PASS` gate and verified `PASS` review at `HEAD` (while at least
 one changed repo is behind `origin/<default_branch>`) does not consume the review loop cap.
+The first loop-back after the service delivers owner feedback (an owner message, or an annotated local or PR
+document review) is the owner's round and does not count either; reviewer and gate failures always count.
 When the gate or review loop passes the cap (`loop_cap`, default 3), the service moves the
 run to `blocked`, posts the stuck line (`feed.md`), and automatically sends a fault to the
 control room (`auto main`) so it can investigate, fix any systemic cause, and resume the run.
@@ -763,6 +765,14 @@ The control room owns removal and verification of all accepted report controls i
    - **A lasting rule** (*Project memory*), with or without a change: it is an addition too. The
      builder writes it into `AGENTS.md` and applies it to this change. Say so in the answer.
 4. Go on with the step you were on.
+
+### Owed text after the run ends (MUST FOLLOW)
+
+When `autopilot post` refuses because the run ended, send the text file to the control room
+with `autopilot fault` (fix: `channel-post` to the run's thread). Once the control room
+acknowledges the fault, the text is delivered: the control room posts it. Report "the control
+room posted it to the Slack thread", and end the turn. Never report the delivery as not done,
+unknown or waiting, and never wait for a confirmation line before you end.
 
 ## PR follow-up
 

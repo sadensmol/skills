@@ -485,6 +485,36 @@ func (s *GateTestSuite) TestManualOnlyCheckpointUsesCurrentHeadWithoutATestsComm
 	s.Contains(strings.Join(verdict.Manual, "\n"), "Reject publication before review or a stopped preview")
 }
 
+func (s *GateTestSuite) TestManualOnlyCheckpointCoexistsWithMergeImportedSupplementaryOwnership() {
+	// fails when ownership that a work-merge receipt imported from the merged base counts as new automated evidence
+	const imported, own = "tests/imported-helper.stub", "tests/own-helper.stub"
+	baseline := s.manualOnlySetup()
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
+	s.Require().NoError(err)
+	branch := s.git(s.checkout, "rev-parse", "--abbrev-ref", "HEAD")
+	s.git(s.checkout, "checkout", "--quiet", "-b", "upstream", baseline)
+	incoming := s.commit("merged sibling QA helper", map[string]string{imported: "proven upstream helper\n"})
+	s.git(s.checkout, "update-ref", "refs/remotes/origin/main", incoming)
+	s.git(s.checkout, "checkout", "--quiet", branch)
+	s.commit("article content", map[string]string{"content/article.md": "English article\n"})
+	s.git(s.checkout, "merge", "--no-commit", "--no-ff", "origin/main")
+	manifest := filepath.Join(s.base, "incoming-qa-tests.json")
+	s.Require().NoError(os.WriteFile(manifest, []byte(fmt.Sprintf(`{"supplementary_files":[%q]}`, imported)), 0o600))
+	_, err = engine.MergeWork(s.Ctx, engine.MergeWorkData{Repo: s.checkout, Base: s.base, SHA: s.git(s.checkout, "rev-parse", "HEAD"), Incoming: "origin/main", IncomingSHA: incoming, IncomingQATests: manifest})
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(fmt.Sprintf(`{"supplementary_files":[%q]}`, imported)), 0o600))
+	head := s.commit("merge origin/main", nil)
+
+	verdict := s.runGate(head)
+
+	s.Equal(domain.CheckNotApplicable, checkOf(verdict, gate.CheckRedGreen).Status, checkOf(verdict, gate.CheckRedGreen).Detail)
+	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(fmt.Sprintf(`{"supplementary_files":[%q,%q]}`, imported, own)), 0o600))
+	head = s.commit("own new helper", map[string]string{own: "new evidence of this run\n"})
+	verdict = s.runGate(head)
+	s.Equal(domain.CheckFail, checkOf(verdict, gate.CheckRedGreen).Status)
+	s.Contains(checkOf(verdict, gate.CheckRedGreen).Detail, "new automated evidence needs its own proof")
+}
+
 func (s *GateTestSuite) TestManualOnlyCheckpointRefreshesDuringPlanningWithoutATestsCommit() {
 	baseline := s.manualOnlySetup()
 	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, baseline)
@@ -1988,7 +2018,7 @@ func (s *GateTestSuite) TestManualOnlyCheckpointCLIClaimsNoAutomatedRedProof() {
 }
 
 func (s *GateTestSuite) TestManualOnlyCheckpointIsNotAZeroTestCatchAll() {
-	for _, invalid := range []string{"pending", "retained", "missing red file", "missing human cases", "supplementary files"} {
+	for _, invalid := range []string{"pending", "missing red file", "missing human cases", "supplementary files"} {
 		s.proofScenarioParallel(invalid, func(s *GateTestSuite) {
 			baseline := s.manualOnlySetup()
 			var c engine.Criteria
@@ -1998,12 +2028,6 @@ func (s *GateTestSuite) TestManualOnlyCheckpointIsNotAZeroTestCatchAll() {
 				c.Criteria[0].Manual = ""
 				c.Criteria[0].ManualCases = nil
 				c.Criteria[0].Pending = "Required implementation is not present"
-			case "retained":
-				c.Criteria[0].Tests = []engine.TestRef{
-					{ID: "R1", Proof: "retained", Level: engine.LevelUnit, Kind: engine.KindHappy, File: oldTestFile, JUnitName: "acme.core.TestOld"},
-					{ID: "R2", Proof: "retained", Level: engine.LevelUnit, Kind: engine.KindEdge, File: oldTestFile, JUnitName: "acme.core.TestOld2"},
-				}
-				s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(`{"files":[],"supplementary_files":["tests/old_test.stub"]}`), 0o600))
 			case "missing red file":
 				c.Criteria[0].Tests = []engine.TestRef{
 					{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: "tests/missing.stub", JUnitName: "acme.future.TestHappy"},
@@ -3648,6 +3672,32 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseBothSidesDoNotBuildPreser
 	s.Empty(s.git(s.checkout, "for-each-ref", "--format=%(refname)", "refs/autopilot/red-base/"))
 }
 
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeValidatesTheCompositionWithQATestFiles() {
+	// fails when the composed base is validated without QA's red-proof files, which replace its only broken file
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	s.commit("existing test", map[string]string{addTestFile: "acme.add TestAdd pass\n"})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
+	s.commit("contract stubs", map[string]string{addTestFile: "acme.add TestAdd pass\ndeclare Poses short\n"})
+	s.provenRed(nil)
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	s.commit("main moves on", map[string]string{addTestFile: "acme.add TestAdd pass\ndeclare Poses long\n"})
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
+	head := s.git(s.checkout, "rev-parse", "HEAD")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+
+	red, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+	s.Require().NoError(err)
+	s.Equal(head, red.TestsSHA)
+	s.Equal([]string{testAdd, testAddNeg}, red.TestIDs)
+	s.Contains(s.git(s.checkout, "show", red.BaseSHA+":"+addTestFile), "declare Poses long")
+	s.Empty(s.git(s.checkout, "status", "--porcelain"))
+}
+
 func (s *GateTestSuite) TestRed_ReProofAfterAMergeRefusesUnbuiltAdaptationsWithoutReplacingProof() {
 	s.commit("contract stubs", map[string]string{"src/core.txt": "core\ndeclare Repos []string\n"})
 	s.provenRed(nil)
@@ -3712,6 +3762,84 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeOfMainMustBeRedOnTheMergedMain
 	}}}})
 
 	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, reworked)
+
+	s.Require().ErrorIs(err, gate.ErrNotRed)
+	s.Contains(err.Error(), testAdd+" passes")
+	repos, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Equal(s.qaSHA, repos[0].RedTestsSHA)
+}
+
+const qaTestsUnbuiltWithMainAPI = "acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative needs-unbuilt-with:src/add.txt:src/main-api.txt\n"
+
+// mergeMainAPI merges a main commit with files whose src/main-api.txt the contract stubs do not implement, so QA's
+// tests do not build on main plus the contract; it returns the original red base and the merge.
+func (s *GateTestSuite) mergeMainAPI(files map[string]string) (string, string) {
+	original := s.git(s.checkout, "rev-parse", s.qaSHA+"^1")
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	files["src/main-api.txt"] = "api\n"
+	s.commit("main extends the api", files)
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	return original, s.git(s.checkout, "rev-parse", "HEAD")
+}
+
+// fails when QA's tests that do not build on the merged red base refuse red instead of keeping the original red base
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseTestsDoNotBuildOnTheMergedBaseKeepsTheOriginalBase() {
+	s.commit("contract stubs", map[string]string{"src/contract.txt": "stub\n"})
+	s.commitQA(qaTestsUnbuiltWithMainAPI, nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	s.commitImpl(nil)
+	original, head := s.mergeMainAPI(map[string]string{})
+
+	red, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+	s.Require().NoError(err)
+	s.Equal(original, red.BaseSHA)
+	s.Equal(head, red.TestsSHA)
+	s.Equal([]string{testAdd, testAddNeg}, red.TestIDs)
+	s.Require().Len(red.ReProofs, 1)
+	s.Contains(red.ReProofs[0], fmt.Sprintf("red re-proven at %s on base %s", head, original))
+	verdict := s.runGate(head)
+	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckRedGreen).Status, checkOf(verdict, gate.CheckRedGreen).Detail)
+}
+
+// fails when the retained baseline does not follow the merged main while the red set stays on the original red base
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseTestsDoNotBuildOnTheMergedBaseRenewsTheRetainedBaselineOnMain() {
+	s.mixedProofSetup()
+	s.commit("contract stubs", map[string]string{"src/contract.txt": "stub\n"})
+	s.commitQA(qaTestsUnbuiltWithMainAPI, nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	s.commitImpl(nil)
+	original, head := s.mergeMainAPI(map[string]string{oldTestFile: "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n\n"})
+	main := s.git(s.checkout, "rev-parse", "main")
+
+	proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+	s.Require().NoError(err)
+	s.Equal(original, proof.BaseSHA)
+	encoded, err := json.Marshal(proof.CriteriaTests)
+	s.Require().NoError(err)
+	s.Contains(string(encoded), fmt.Sprintf(`"baseline_sha":%q`, main))
+	s.requireOnlyFailing(s.runGate(head), gate.CheckCriteria, "pending")
+}
+
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseTestsDoNotBuildOnTheMergedBaseRefusesAPassingTest() {
+	s.commit("contract stubs", map[string]string{"src/contract.txt": "stub\n"})
+	s.commitQA(qaTestsUnbuiltWithMainAPI, nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	s.commitImpl(nil)
+	s.mergeMainAPI(map[string]string{})
+	weakened := s.commit("qa weakens a test", map[string]string{
+		addTestFile: "acme.add TestAdd pass\nacme.add TestAddRejectsNegative needs-unbuilt-with:src/add.txt:src/main-api.txt\n",
+	})
+
+	_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, weakened)
 
 	s.Require().ErrorIs(err, gate.ErrNotRed)
 	s.Contains(err.Error(), testAdd+" passes")

@@ -319,7 +319,8 @@ The image holds only what needs root or a system service; every step of the owne
 - `autopilot-disk` (root, through sudo) — open, close and report the encrypted disk.
 - `autopilot-lock` — close every session that works on the disk, stop the box's Docker, close the disk.
 - `autopilot-watch` (a systemd user service, installed by `box-session.sh`) — the watchdog of `auto main`, the
-  supervisor and the service (`control-room.md` → *Watchdog*).
+  supervisor and the service (`control-room.md` → *Watchdog*). Once a day it also starts `sadensmol-cleanup`'s
+  `cleanup.sh daily`: agent data older than 30 days, harness caches and Docker build cache older than 7 days.
 - `autopilot-oom-guard` (root, a system service) — **out of memory, the kernel ends a task, never a control
   room (MUST FOLLOW).** It keeps every `auto main` harness (`claude /autopilot`; `autopilot opencode --prompt /autopilot`,
   its OpenCode terminal and private server; `agy … -i /autopilot`)

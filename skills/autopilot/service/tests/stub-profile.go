@@ -35,7 +35,10 @@ import (
 //   - .stub/sleep makes the test run wait until its context ends;
 //   - a file that holds two lines "declare <name> …" of one name does not compile: the run reports no testcase;
 //   - a testcase rule builds-with:<path> passes when path exists, else the run does not report that testcase, as
-//     a test package that needs an API the checkout lacks.
+//     a test package that needs an API the checkout lacks;
+//   - a testcase rule needs-unbuilt-with:<path>:<api> passes when path exists, else the run does not report that
+//     testcase when api exists, else it is an assertion failure, as a test package whose stub does not implement an
+//     api that the checkout added.
 type StubProfile struct {
 	mu            sync.Mutex
 	compareRefs   []string
@@ -239,6 +242,13 @@ func stubCases(repo string, again bool) ([]stubJUnitCase, error) {
 				continue
 			}
 			rule := fields[2]
+			if rest, ok := strings.CutPrefix(rule, "needs-unbuilt-with:"); ok {
+				need, api, _ := strings.Cut(rest, ":")
+				if !stubExists(repo, need) && stubExists(repo, api) {
+					continue
+				}
+				rule = fmt.Sprintf("needs:%s", need)
+			}
 			if need, ok := strings.CutPrefix(rule, "builds-with:"); ok {
 				if !stubExists(repo, need) {
 					continue
