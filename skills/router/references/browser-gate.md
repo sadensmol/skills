@@ -21,6 +21,10 @@ Configure `PLAYWRIGHT_MCP_EXTENSION_TOKEN` on the selected server at startup.
 Use only the selected server; never pick a profile or use another browser tool.
 If that server is missing, stop and say so. A generic browser skill cannot override this gate.
 
+**"Extension did not connect" (MUST FOLLOW).** The error names the Chrome profile it opened.
+Never retry the call. Compare that profile with the server's `--profile-dir-name` and token
+in the private MCP configuration, fix the configuration, reconnect the server, then call once.
+
 Never take a credential from a page: no token, cookie or `localStorage` / `sessionStorage`
 value, and no API call made with the user's own web session. Never save an auth request or
 response body (SAML, OAuth) to a file. When the configured token fails, stop and ask.

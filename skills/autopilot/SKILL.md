@@ -125,32 +125,11 @@ Tracked proofs keep their admission through cleanup and result storage.
 Model-only planning stays active in every project and reserves no QA memory.
 Use this order for admission, resource pauses, recovery, and every control-room choice of the next task.
 
-## Resolve dependencies and complete handoffs (MUST FOLLOW)
+## Control-room rules (MUST FOLLOW)
 
-Check every active session at each ten-minute stuck check and after completion, checkpoint, dependency, resource, or restart events.
-Follow each blocked task to its first actionable prerequisite. Record its cause, responsible actor, and exact release condition.
-Repair technical blockers through the control room; preserve real approval, proof, dependency, and resource guards.
-When a release condition clears, release the next eligible task through native admission in the same handling turn.
-A safe checkpoint must not leave both the yielding worker and its successor waiting for another reminder.
-Verify the same worker starts its saved step. A sent message or accepted queue entry is not that proof.
-If admission refuses, resolve its exact cause and next retry event; never leave a cleared dependency as an indefinite wait.
-Keep the fault open until actual continuation or a newly verified external wait explains it.
-Do not invent a read-only restriction from earlier assistant messages; follow current harness instructions and actual permission errors.
-
-## Ten-minute stuck check (MUST FOLLOW)
-
-Keep one native background reminder active beside the inbox waiter throughout control-room work.
-Every ten minutes, its completion wakes this session with `AUTOPILOT_CONTROL_ROOM_HEARTBEAT`.
-Restart the reminder first. Then look for a stuck run or a cleared handoff, and recover it.
-When nothing is stuck, end the turn with no other work: each wake-up costs the whole context.
-Never add a faster timer. The service watches every run each minute without the model.
-Follow `references/control-room.md` → *Ten-minute stuck check* in Claude Code, OpenCode and Antigravity.
-
-## Clean the context after each request (MUST FOLLOW)
-
-A request, fault or stuck check that is finished leaves nothing in this session for the next one.
-End the turn when the work is done, so the session goes idle. The service then compacts it
-(`references/control-room.md` → *A small session*). Do long work (a fix, an investigation) in a subagent.
+The control room follows `references/control-room.md` → *Dependency resolution and handoff closure*,
+*Ten-minute stuck check* and *A small session*, in Claude Code, OpenCode and Antigravity. It reads
+that file at start, so a run session does not carry them.
 
 ## Pick the mode
 
@@ -220,8 +199,9 @@ missing item and the path that must hold it. Never ask for a path, never guess a
 and never use a value from another workspace.
 
 1. **agterm.** `AGTERM_ENABLED=1` and `AGTERM_SESSION_ID` must be set, and `agtermctl`
-   must be on `PATH`. Else stop: autopilot needs agterm. Load `sadensmol-agterm` for every
-   `agtermctl` call (it says how to pass the socket).
+   must be on `PATH`. Else stop: autopilot needs agterm. Load `sadensmol-agterm` before any
+   `agtermctl` call except `tree --json`, `session overlay open` and `session close`. For those, put options
+   after the subcommand and pass `--socket "$AGTERM_SOCKET"` when it is set (never as `${…:+…}`).
 2. **Workspace name.** Read the name of the agterm workspace whose id is
    `$AGTERM_WORKSPACE_ID` from `agtermctl tree --json`. Call it `<workspace>`. No name →
    stop.

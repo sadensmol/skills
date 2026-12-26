@@ -46,7 +46,8 @@ the capability is absent.
 Inside agterm (`AGTERM_ENABLED=1`), a question longer than 3 lines (with its context) is a
 **question page**: a local HTML page that explains the question and takes the answer. It never
 goes to the agterm ask dialog (`agtermctl ask`), the harness's question tool or chat text. A
-short question still uses the harness tool. So does a guard skip: a hook looks for that call.
+walk of decisions (retro step 7, and every question with options to weigh) is always pages, also
+for a short question. Any other short question still uses the harness tool. So does a guard skip: a hook looks for that call.
 
 The page holds these parts, in this order:
 

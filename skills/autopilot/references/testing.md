@@ -541,7 +541,8 @@ cover. QA's tests of that repo go in that folder.
 A repo with no `dir` override can hold a second project with its own marker file in a subfolder,
 such as Go tests at the root and a web app with its own `package.json` in `web/`. The red proof,
 the gate and `criteria check` test the folder of QA's test files: the nearest folder above them
-that holds a marker file. A change whose QA tests sit in `web/` runs the `web/` profile, with
+that holds a marker file. A changed test file in another test folder fails `tests-pass`: the gate
+cannot run it. A change whose QA tests sit in `web/` runs the `web/` profile, with
 its JUnit names and its coverage: `diff-coverage` reads the changed files from that folder, as its coverage report
 names them. QA's tests of one run go in one test folder of a repo; test
 files in two folders are refused. Split such work into one issue per folder.

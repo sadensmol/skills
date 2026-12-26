@@ -294,6 +294,36 @@ func TestDirFor(repo string, overrides map[string]string, files []string) (strin
 	return "", fmt.Errorf("the QA test files sit in %d test folders (%s): one run tests one folder of a repo, so split the work", len(dirs), strings.Join(dirs, ", "))
 }
 
+// UnrunTestFiles are the changed test files, relative to repo, whose test folder (TestDirFor) is not dir: a gate
+// that tests dir never runs them, so it must not pass them by.
+func UnrunTestFiles(repo string, overrides map[string]string, dir string, changed []string) []string {
+	var unrun []string
+	for _, f := range changed {
+		rel, ok := repoPath(repo, f)
+		if !ok || !IsTestFile(rel) {
+			continue
+		}
+		if d, err := TestDirFor(repo, overrides, []string{rel}); err == nil && d != dir {
+			unrun = append(unrun, rel)
+		}
+	}
+	sort.Strings(unrun)
+	return unrun
+}
+
+// IsTestFile tells a test file of any profile by its slash path: Go `_test.go`, Python `test_*.py` and `*_test.py`,
+// and the Node test names.
+func IsTestFile(rel string) bool {
+	base := path.Base(rel)
+	switch {
+	case strings.HasSuffix(base, "_test.go"):
+		return true
+	case path.Ext(base) == ".py":
+		return strings.HasPrefix(base, "test_") || strings.HasSuffix(base, "_test.py")
+	}
+	return isNodeTestFile(rel)
+}
+
 // markerDir walks up from rel, a slash folder of repo, to the first folder that holds a profile marker; the repo
 // itself when none does. A folder that does not exist in this tree is skipped.
 func markerDir(repo, rel string) string {

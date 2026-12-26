@@ -232,6 +232,8 @@ every command below on the box:
   `projects/<project>.json` into the box's `.workspace/projects/` (mode 600), and copy it again
   after every later change to it.
 - Clone the repo into the box's workspace folder.
+- Make no token for the box. A push that the box cannot do (a `.github/workflows/` change)
+  goes to the host as a host request, and the host pushes it over SSH (`sadensmol-autopilot` → `remote.md`).
 - Any text in the project file that a run reads (a `manual` deploy, a `check`) names no path
   of one machine only. A `check` runs on the box.
 

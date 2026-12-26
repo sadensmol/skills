@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """PreToolUse front door: the Bash and file guards in one Python process per tool call.
 
-secret-scan.py, secret-output-guard.py, test-wrapper-guard.py, guard-approval.py and
-autopilot-ask-guard.py (the question tool in an autopilot run worktree) each keep
+secret-scan.py, secret-output-guard.py, test-wrapper-guard.py, guard-approval.py,
+autopilot-ask-guard.py (the question tool in an autopilot run worktree) and gh-scope-guard.py
+(a widened gh OAuth login) each keep
 their rule and stay runnable on their own (their tests, the git pre-commit hook, the OpenCode
 plugins). This file imports them and asks each `pretooluse_reason(payload)` in turn, so a call
-starts one interpreter instead of five. A call that any guard refuses exits 2 with every
+starts one interpreter instead of six. A call that any guard refuses exits 2 with every
 refusal on stderr, as the separate hooks did. A guard that is missing or raises allows the
 call: no guard may break normal work. The Antigravity hook calls `reasons()` in its own
 process.
@@ -21,7 +22,8 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-GUARDS = ("secret-scan", "secret-output-guard", "test-wrapper-guard", "guard-approval", "autopilot-ask-guard")
+GUARDS = ("secret-scan", "secret-output-guard", "test-wrapper-guard", "guard-approval", "autopilot-ask-guard",
+          "gh-scope-guard")
 
 
 def load(name: str):

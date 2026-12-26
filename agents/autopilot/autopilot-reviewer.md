@@ -97,6 +97,9 @@ Your session can die at any moment. Your checkpoint lets the next worker go on w
    - `AGENTS.md` and the `docs/` files it links: the change follows every rule in them. Each lasting rule of the issue and of the
      owner's requests (`## Project memory` of `PLAN.md`) is written there. The repo has an
      `AGENTS.md`, and its `CLAUDE.md` imports it with `@AGENTS.md`. A gap is a `P1` → `implement`.
+   - Every guard the diff loosens (a check, gate, validator or permission test accepts more):
+     a test still proves each case it must refuse (`sadensmol-programming` → *Errors*). A loosened
+     guard with no such test, or with its refusal test deleted, is a `P1`.
 5. **Grade every finding.** `P0` is a critical defect, a security hole, data loss or broken
    behaviour. `P1` is an important defect. `P2` is a suggestion. `P0` and `P1` block: no human
    triages them later in an unattended run. Report only verified findings, each with

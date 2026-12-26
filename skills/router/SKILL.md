@@ -127,6 +127,8 @@ Full text of each: `references/rules.md`.
   `sadensmol-learn` edit in the same reply; edit only after the user says apply.
 - **Task fresh start:** a prompt that says the context `was cleared on purpose` gets NO routing
   pass from any router; load only what it names, others when a step needs them.
+- **Autopilot run worktree:** a cwd with a `.autopilot-runs` part gets NO routing pass from any
+  router; load only the skills that `sadensmol-autopilot` and its `run.md` name.
 - NEVER invoke `superpowers:test-driven-development` for new logic: TDD is for bug fixes only.
 - **Skill edits (MUST FOLLOW):** load `sadensmol` before creating or editing ANY skill in any
   namespace, a hook, a shared name or a routing rule (router edits or a missed load: also

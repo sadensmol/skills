@@ -121,6 +121,9 @@ a competent reader would have without it.
 - **Two errors must never meet in one return (MUST FOLLOW).** Exit early on the failing
   path; never weld one error's text into another.
 - **Catch only what you handle.** No errors for non-exceptional control flow.
+- **A guard fails closed (MUST FOLLOW).** A check, gate, validator or permission test refuses
+  unknown or malformed input. A change that loosens a guard keeps, or adds, a test that proves
+  each case it must still refuse. Never delete that test to make the change pass.
 
 ## Logging
 

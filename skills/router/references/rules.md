@@ -31,6 +31,12 @@ A prompt from a `task fresh` restart says the context `was cleared on purpose`
 one). It gets NO routing pass, from any router: load only the skills it names, and any other
 skill only when a step of its work needs it. The next user message routes as usual.
 
+## Autopilot run worktree
+
+A session whose cwd has a `.autopilot-runs` part is an autopilot run. It gets NO routing pass
+from any router, on any prompt: `sadensmol-autopilot` → `run.md` names every skill the run loads
+and when. The per-prompt hooks print that line instead of the router directive.
+
 ## TDD
 
 NEVER invoke `superpowers:test-driven-development` for new logic. TDD is for bug fixes only

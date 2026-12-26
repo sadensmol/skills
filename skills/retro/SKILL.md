@@ -46,12 +46,13 @@ current session runs in another one.
 
 | Where | Claude Code | OpenCode | Antigravity |
 |---|---|---|---|
-| This machine | the transcripts in `~/.claude/projects/*/*.jsonl` whose records have a `cwd` inside the base directory | `sqlite3 -readonly "$(opencode debug paths db)" "<query>"` on the `session_v2` table: root sessions (`parent_id` null) whose `directory` is the base directory or inside it and whose `time_updated` (milliseconds) is in the window; read each with `opencode session export <id>` | `sqlite3 -readonly ~/.gemini/antigravity-cli/conversation_summaries.db "<query>"` on the `conversation_summaries` table: root conversations (`parent_conversation_id` empty) whose `workspace_uris` holds a `file://` URI of the base directory or a folder inside it and whose `last_modified_time` (UTC) is in the window; read each from `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` (one JSON per step: `type` `USER_INPUT` / `PLANNER_RESPONSE` / tool steps, `content`, `tool_calls`, `created_at`) |
+| This machine | the transcripts in `~/.claude/projects/*/*.jsonl` whose records have a `cwd` inside the base directory | `python3 -I scripts/opencode-sessions.py --base <base> --since <window start>` lists the root sessions inside the base with a message in the window; `--dump <id>` reads each, read-only from the database. Never `opencode session export`: it starts the OpenCode service, which resumes old sessions | `sqlite3 "file:$HOME/.gemini/antigravity-cli/conversation_summaries.db?mode=ro&immutable=1" "<query>"` (`-readonly` cannot open it) on the `conversation_summaries` table: root conversations (`parent_conversation_id` empty) whose `workspace_uris` holds a `file://` URI of the base directory or a folder inside it and whose `last_modified_time` (UTC) is in the window; read each from `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` (one JSON per step: `type` `USER_INPUT` / `PLANNER_RESPONSE` / tool steps, `content`, `tool_calls`, `created_at`) |
 | The autopilot box | the same, over `ssh <box_alias>`, inside `box_folder` | the same, over `ssh <box_alias>`, inside `box_folder` | the same, over `ssh <box_alias>`, inside `box_folder` |
 
 - The box row applies when `<base>/.workspace/autopilot/remote.yaml` exists (`box_alias`, `box_folder`). Match
   `box_folder` and its real path (`readlink -f`): the sessions there record either one.
 - Never use `opencode session list` to find sessions: it shows one project only and stops at 100.
+- On the box, copy `opencode-sessions.py` there and run it with `python3 -I`; it needs no OpenCode server.
 - A subagent session (Claude Code `isSidechain`, OpenCode `parent_id`, Antigravity
   `parent_conversation_id`) belongs to its root session.
 - Keep the session identifier, machine, project context, timestamps, and complete message order.
@@ -207,12 +208,17 @@ Right after the report, decide each `needs user decision` item with the user, on
 Never hand over the list and stop. Order: secrets and safety first, then rule conflicts, then
 the rest by cost.
 
-For each item, ask one question (the harness `ask-user` capability). It holds:
+For each item, open one question page (MUST FOLLOW): `harness/README.md` → *ask-user inside
+agterm*, whatever the length of the question. Never ask a decision with the harness question
+tool, `agtermctl ask` or chat text. Only outside agterm, or when the page cannot open (say why in
+one line), use the harness `ask-user` capability. The page holds:
 
-- The problem in plain words, and one short quote from the transcript as evidence.
+- The problem in plain words, with the numbers and one real example from the transcripts.
+- How it looks: today, and after each answer.
 - What changes on each answer: the file and the new text, or the action.
-- The options, the recommended one first: `apply <the concrete fix>`, then any real
-  alternative, `fix a different target`, and `skip`. Give a recommendation; never a bare menu.
+- The options as buttons, the recommended one first: `apply <the concrete fix>`, then any real
+  alternative, `fix a different target`, and `skip`, plus a text box. Give a recommendation;
+  never a bare menu.
 
 Do every part of the chosen action yourself (`instructions/AGENTS.md` → no hand-off), validate
 it, and update that row's *What changed* in the report page: the same page, updated in place,

@@ -23,8 +23,8 @@ What they do, the same jobs the Claude Code plugin and the pair settings do ther
   staged finding (secret-scan.py), a command that prints secret-bearing config
   (secret-output-guard.py), `go test` outside run-check.py in a task worktree
   (test-wrapper-guard.py), and a secret-scan bypass or a red-check merge with no
-  `ask_question` answer this turn (guard-approval.py), and `ask_question` inside an
-  autopilot run worktree (autopilot-ask-guard.py);
+  `ask_question` answer this turn (guard-approval.py), `ask_question` inside an
+  autopilot run worktree (autopilot-ask-guard.py), and a widened gh OAuth login (gh-scope-guard.py);
 - session file: when the launcher set AGY_SESSION_FILE, keep the main conversation id in
   it, because `agy` cannot be started with a chosen id;
 - pair mode: when PAIR_BASE and PAIR_ROLE are set, run `pair.py user-prompt | guard |
@@ -81,6 +81,11 @@ QUOTE_RULE = (
     "QUOTE THE QUESTION (HARD RULE, instructions/AGENTS.md): start your chat reply with a quote "
     'of the user message it answers: > <their words, verbatim; shorten a long one with "…">.'
 )
+RUN_LINE = "AUTOPILOT RUN: no routing pass in a run worktree (sadensmol-router → Rules → Autopilot run worktree). Load only the skills that sadensmol-autopilot and its run.md name."
+HEARTBEAT_RULE = (
+    "AUTOPILOT HEARTBEAT: this turn is the timer of the control room, not a user message: write no quote. Restart the timer and do the stuck check; when nothing is stuck or cleared, end the turn with no chat text."
+)
+HEARTBEAT = re.compile(r"AUTOPILOT_CONTROL_ROOM_HEARTBEAT|autopilot heartbeat|stuck-check reminder")
 TIMEOUT = 20
 # a copy of AGY_BRIEF_SEP in skills/task/scripts/pair.py: its agy launcher puts the standing
 # instructions after this line of the first prompt
@@ -548,8 +553,15 @@ def on_pre_invocation(p: dict) -> dict:
     texts, cwd = [], p.get("cwd")
     if p.get("invocationNum", 0) == 0 and is_main(p) and new_user_turn(p):
         prompt = p.get("lastUserInput") or ""
-        texts.append(router_reminder() if not FRESH.match(prompt) and router_in_context(p) else router_text(prompt))
-        workspace = None if FRESH.match(prompt) else session_workspace(cwd or "")
+        if "/.autopilot-runs/" in (cwd or "").rstrip("/") + "/":
+            seen = segment_state(p, RUN_LINE[:40])[1]
+            texts.append(RUN_LINE + ("" if seen else "\n" + runtime_block()) + "\n" + QUOTE_RULE)
+        else:
+            texts.append(router_reminder() if not FRESH.match(prompt) and router_in_context(p) else router_text(prompt))
+        if HEARTBEAT.search(prompt) and "task-notification" in prompt:
+            texts[-1] = texts[-1].replace(QUOTE_RULE, HEARTBEAT_RULE)
+        in_run = "/.autopilot-runs/" in (cwd or "").rstrip("/") + "/"
+        workspace = None if FRESH.match(prompt) or in_run else session_workspace(cwd or "")
         if workspace:
             ws, reason = workspace
             texts.append(workspace_reminder(ws, reason) if router_in_context(p, ws)
