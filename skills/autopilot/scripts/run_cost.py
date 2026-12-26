@@ -50,6 +50,10 @@ BUCKETS = (
     ("30-60m", 3600),
     (">60m", None),
 )
+WINDOW_EDGES = (1, 2, 3, 4, 5, 6, 10, 20, 30, 40, 50, 60, 75, 90, 120, 180, 360, 720, 1440)
+HIT_SHARE = 0.5
+WINDOW_HITS = 0.75
+WINDOW_MIN_CALLS = 3
 ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 ARM_RE = re.compile(r"^- continuation: (cache-aware|always)\b", re.MULTILINE)
 SECTION_RE = re.compile(r"^### (.+?)\s*$", re.MULTILINE)
@@ -694,19 +698,64 @@ def bucket(gap: float) -> str:
     return next(name for name, limit in BUCKETS if limit is None or gap < limit)
 
 
-def cmd_cache(bases: Sequence[str]) -> int:
-    shares: dict[tuple[str, str, str], list[float]] = {}
+def idle_calls(bases: Sequence[str]) -> list[tuple[str, str, float, float]]:
+    """(harness, model, idle seconds before the call, hit share) of every subagent call after its first."""
+    found = []
     for base in bases:
         for worker in run_workers(Path(base).resolve()):
             calls = sorted(worker.calls, key=lambda c: c.start)
             for prev, cur in itertools.pairwise(calls):
                 idle = max((cur.start - prev.end).total_seconds(), 0.0)
-                shares.setdefault((worker.harness, cur.model, bucket(idle)), []).append(cur.hit_share)
+                found.append((worker.harness, cur.model, idle, cur.hit_share))
+    return found
+
+
+def window_seconds(rows: Sequence[tuple[int, int, list[float]]]) -> int:
+    """The end of the last gap bucket before the first one in which fewer than WINDOW_HITS of the calls
+    still hit. A bucket with fewer than WINDOW_MIN_CALLS calls neither ends nor cuts the window."""
+    end = 0
+    for _low, high, shares in rows:
+        if len(shares) < WINDOW_MIN_CALLS:
+            continue
+        if sum(share > HIT_SHARE for share in shares) < WINDOW_HITS * len(shares):
+            return end
+        end = high * 60
+    return end
+
+
+def print_windows(found: Sequence[tuple[str, str, float, float]]) -> None:
+    shares: dict[tuple[str, str], dict[int, list[float]]] = {}
+    for harness, model, idle, share in found:
+        minutes = idle / 60
+        if minutes >= WINDOW_EDGES[0]:
+            low = max(edge for edge in WINDOW_EDGES if edge <= minutes)
+            shares.setdefault((harness, model), {}).setdefault(low, []).append(share)
+    for (harness, model), by_low in sorted(shares.items()):
+        rows = []
+        for low in sorted(by_low):
+            later = [edge for edge in WINDOW_EDGES if edge > low]
+            high = later[0] if later else low
+            label = f"{low}-{high}m" if later else f">{low}m"
+            hits = sum(share > HIT_SHARE for share in by_low[low])
+            print(
+                f"gap {harness} {model} {label} {len(by_low[low])} calls {hits * 100 / len(by_low[low]):.0f}% hit"
+            )
+            rows.append((low, high, by_low[low]))
+        print(f"window {harness} {model} ttl {window_seconds(rows)}s")
+
+
+def cmd_cache(bases: Sequence[str], windows: bool) -> int:
+    found = idle_calls(bases)
+    shares: dict[tuple[str, str, str], list[float]] = {}
+    for harness, model, idle, share in found:
+        shares.setdefault((harness, model, bucket(idle)), []).append(share)
     order = [name for name, _ in BUCKETS]
     print("harness model gap calls median-hit-share")
     for harness, model, gap in sorted(shares, key=lambda k: (k[0], k[1], order.index(k[2]))):
-        found = shares[(harness, model, gap)]
-        print(f"{harness} {model} {gap} {len(found)} {statistics.median(found) * 100:.1f}%")
+        found_shares = shares[(harness, model, gap)]
+        print(f"{harness} {model} {gap} {len(found_shares)} {statistics.median(found_shares) * 100:.1f}%")
+    if windows:
+        print_windows(found)
     return 0
 
 
@@ -731,6 +780,11 @@ def parser() -> argparse.ArgumentParser:
 
     cache = commands.add_parser("cache", help="the cache hit share by idle gap")
     cache.add_argument("bases", nargs="+", metavar="RUN_BASE")
+    cache.add_argument(
+        "--windows",
+        action="store_true",
+        help="add the share of calls that still hit per finer gap, and the window of each model",
+    )
     return root
 
 
@@ -743,7 +797,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_runs(args.bases, args.json)
         if args.command == "ab":
             return cmd_ab(args.bases, args.json)
-        return cmd_cache(args.bases)
+        return cmd_cache(args.bases, args.windows)
     except RecordError as exc:
         print(f"run_cost.py: {exc}", file=sys.stderr)
         return 1

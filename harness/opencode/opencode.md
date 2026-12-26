@@ -160,7 +160,7 @@ Run `python3 <autopilot skill>/scripts/run_cost.py warm --harness opencode --wor
 `warm <id> idle <n>s window <m>s` or `cold <id> …` from the child's last model call and the
 measured window in `harness/prompt-cache.json`; a child with no record or no window is `cold`.
 The window depends on the provider of the child's model: `openai` 2340 seconds (its cache fades
-slowly, not at a fixed time), `google-ai-plan` 2940 seconds; any other provider is not measured
+slowly, not at a fixed time), `google-ai-plan` 1740 seconds; any other provider is not measured
 and counts as cold. Warm → `subagent` with the child's `sessionID`; cold → `subagent` with the
 same `agent` and no `sessionID` starts a fresh child on the parent's provider.
 
