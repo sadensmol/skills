@@ -138,3 +138,75 @@ func (s *DocumentReviewTestSuite) TestPRApprovalOfANewerHeadNeedsAMatchingReadab
 		})
 	}
 }
+
+func (s *DocumentReviewTestSuite) TestRestartTellsTheRunToStartAgainWhenItCannotVerifyAnOpenLocalReview() {
+	// an open review the service cannot verify after a restart must not leave the run waiting with no new link
+	for _, unverified := range []string{"a review with no opened record of the service", "a review whose page copy changed"} {
+		s.Run(unverified, func() {
+			child := s.childSuite()
+			defer child.TearDownTest()
+			checkout, head, _ := child.localDraft(false)
+			var old domain.DocumentReview
+			if unverified == "a review with no opened record of the service" {
+				old = child.forgeLocalReview(checkout, head, "open")
+			} else {
+				child.reviews = child.newLinkedReviews()
+				stopFirst := child.runService(child.reviews)
+				old = child.startLocalReview(head)
+				stopFirst()
+				stored := child.localState()
+				child.Require().Equal("open", stored.Decision)
+				child.Require().NoError(os.Chmod(stored.Documents[0].Snapshot, 0o600))
+				child.Require().NoError(os.WriteFile(stored.Documents[0].Snapshot, []byte("# A replaced copy\n\nText the service never opened.\n"), 0o600))
+			}
+			before := child.inboxText()
+			child.reviews = child.newLinkedReviews()
+			stop := child.runService(child.reviews)
+			defer stop()
+
+			restartLine := fmt.Sprintf("Document review of %s/%s at %s was interrupted by a service restart", statusRunKey, prRepo, head)
+			child.Require().Eventually(func() bool {
+				return strings.Count(strings.TrimPrefix(child.inboxText(), before), restartLine) == 1
+			}, 15*time.Second, 50*time.Millisecond, "the run learns that it must start the review again")
+			posts := len(child.slack.Posts())
+			record := child.startLocalReview(head)
+			child.NotEqual(old.ID, record.ID, "the unverified review is never reopened")
+			child.Equal("open", record.Decision)
+			child.Len(child.reviewCards(posts, record.ID), 1, "the new review posts one link")
+			child.Require().Error(child.reviews.RequireLocal(child.Ctx, statusRunKey, prRepo, head))
+		})
+	}
+}
+
+func (s *DocumentReviewTestSuite) TestThreadReplyOlderThanTheOpenedReviewIsRefusedWhateverThePageCopyTimeSays() {
+	// a reply sent before the service opened the review must not approve it, even when the store backdates its page copy
+	for _, backdate := range []string{"the page copy is backdated", "the store points at an older copy"} {
+		s.Run(backdate, func() {
+			child := s.childSuite()
+			defer child.TearDownTest()
+			_, head, _ := child.localDraft(false)
+			reply := child.threadReply(statusThreadTS, `"user":"UOWNER"`, time.Now().Add(-time.Minute))
+			record := child.startLocalReview(head)
+			long := time.Now().Add(-time.Hour)
+			stored := child.localState()
+			if backdate == "the page copy is backdated" {
+				child.Require().NoError(os.Chtimes(stored.Documents[0].Snapshot, long, long))
+			} else {
+				body, err := os.ReadFile(stored.Documents[0].Snapshot)
+				child.Require().NoError(err)
+				older := filepath.Join(child.T().TempDir(), "older-copy.md")
+				child.Require().NoError(os.WriteFile(older, body, 0o600))
+				child.Require().NoError(os.Chtimes(older, long, long))
+				stored.Documents[0].Snapshot = older
+				child.storeReview(stored)
+			}
+
+			_, err := child.reviews.ApproveLocalInThread(child.Ctx, statusRunKey, usecase.ThreadApprovalData{Repo: prRepo, SHA: head, MessageTS: reply})
+
+			child.Error(err, "a reply older than the opened review is refused")
+			child.NotEqual("approved", child.localState().Decision)
+			child.noApprovalEvent(record.ID)
+			child.Require().Error(child.reviews.RequireLocal(child.Ctx, statusRunKey, prRepo, head))
+		})
+	}
+}
