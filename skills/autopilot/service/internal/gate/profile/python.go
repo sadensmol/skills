@@ -48,6 +48,8 @@ func pythonProfile(dir string) Profile {
 		},
 		test:        fmt.Sprintf("%s --with pytest-cov==%s pytest -n 4 --junitxml={junit} --cov=. --cov-report=xml:{coverage}", pytest, pytestCovVersion),
 		count:       fmt.Sprintf("%s pytest -n 4 --junitxml={junit}", pytest),
+		// no bytecode and no cache folder, so the check leaves the candidate tree as it found it
+		compile:     fmt.Sprintf("PYTHONDONTWRITEBYTECODE=1 %s pytest --collect-only -q -p no:cacheprovider", pytest),
 		rawCoverage: "coverage.xml",
 		mutateCommand: func(ctx context.Context, d Dirs, files []string) (string, error) {
 			if d.Base == "" {

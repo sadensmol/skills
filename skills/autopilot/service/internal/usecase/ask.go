@@ -51,6 +51,7 @@ type IAskSlack interface {
 type IAskRuns interface {
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
 	FindByRequest(ctx context.Context, channelID, requestTS string) (domain.Run, error)
+	MarkOwnerRound(ctx context.Context, key domain.IssueKey, now time.Time) error
 }
 
 // IAskStore is the part of the ask store that asks use.
@@ -312,6 +313,9 @@ func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error 
 	ask, err := a.d.Asks.FindOpen(ctx, run.IssueKey)
 	if errors.Is(err, domain.ErrNotFound) {
 		line := fmt.Sprintf(ownerMessageLine, run.IssueKey, strings.Join(strings.Fields(text), " "), fmt.Sprintf("%s%s%s%s", spokenNote(m), languageNote(m), reviewNote, attached))
+		if err := a.d.Runs.MarkOwnerRound(ctx, run.IssueKey, a.d.Now()); err != nil {
+			return err
+		}
 		if err := a.d.Waker.Deliver(ctx, run.IssueKey, line); err != nil {
 			return fmt.Errorf("cannot send the owner's message to run %s: %w", run.IssueKey, err)
 		}

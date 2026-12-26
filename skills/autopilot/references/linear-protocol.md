@@ -35,7 +35,8 @@ Never set these phases:
 ## Loops and the cap
 
 The service counts each loop when the phase goes back: `qa` → `implementing` (gate),
-`review` → `implementing` or `qa` (review), `pr` → `implementing` (PR, not capped). When
+`review` → `implementing` or `qa` (review), `pr` → `implementing` (PR, not capped). The first
+loop-back after owner feedback (owner message, annotated document review) does not count. When
 the gate or review loop passes `loop_cap` (default 3), the run moves to `blocked`. Then
 every status move is refused until the owner runs `resume` from the control room. A run
 never resumes itself (`run.md` → *Loop-backs*).

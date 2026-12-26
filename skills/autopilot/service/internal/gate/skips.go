@@ -19,6 +19,14 @@ import (
 
 var hunkHeader = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@`)
 
+// networkAddress matches a host IP or localhost with a port, such as a random httptest server address in a subtest name.
+var networkAddress = regexp.MustCompile(`(?:\d{1,3}(?:\.\d{1,3}){3}|\[[0-9A-Fa-f:.]+\]|localhost):\d+`)
+
+// normalizeTestID replaces each network address with a port by one placeholder, so names stay equal across runs.
+func normalizeTestID(id string) string {
+	return networkAddress.ReplaceAllString(id, "<addr>")
+}
+
 // testCountCheck is check (f): no new skip marker exists, and a lower test count than the merge base is allowed only
 // when every removed base test is listed with a reason in run/deleted-tests.json.
 func (r *gateRun) testCountCheck(ctx context.Context, det Detected, compare string, head junitResults) domain.CheckResult {
@@ -56,7 +64,7 @@ func (r *gateRun) testCountCheck(ctx context.Context, det Detected, compare stri
 		case delErr == nil:
 			listed := make(map[string]bool, len(deleted.Deletions))
 			for _, item := range deleted.Deletions {
-				listed[item.JUnitName] = true
+				listed[normalizeTestID(item.JUnitName)] = true
 			}
 			var unlisted []string
 			for _, id := range removed {
@@ -86,15 +94,26 @@ func (r *gateRun) testCountCheck(ctx context.Context, det Detected, compare stri
 		Detail: fmt.Sprintf("%d tests on the head, %d on %s at the merge base %s, no new skip marker", head.ran, baseResults.ran, r.d.DefaultBranch, mergeBase)}
 }
 
+// removedTests compares the active test counts by normalized name, so each base test needs its own head match.
 func removedTests(base, head junitResults) []string {
+	baseCounts := normalizedCounts(base.activeCounts)
+	headCounts := normalizedCounts(head.activeCounts)
 	var removed []string
-	for id, baseCount := range base.activeCounts {
-		if baseCount > head.activeCounts[id] {
+	for id, baseCount := range baseCounts {
+		if baseCount > headCounts[id] {
 			removed = append(removed, id)
 		}
 	}
 	slices.Sort(removed)
 	return removed
+}
+
+func normalizedCounts(counts map[string]int) map[string]int {
+	normalized := make(map[string]int, len(counts))
+	for id, count := range counts {
+		normalized[normalizeTestID(id)] += count
+	}
+	return normalized
 }
 
 // baseTestResults runs the tests of the base commit; a default branch with no test profile has no tests.

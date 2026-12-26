@@ -10,6 +10,7 @@ set -uo pipefail
 root="${AUTOPILOT_WATCH_ROOT:-$HOME/workspaces}"
 socket="${AUTOPILOT_WATCH_SOCKET:-$HOME/.local/state/agterm/agterm.sock}"
 tick="${AUTOPILOT_WATCH_TICK:-30}"
+cleanup="${AUTOPILOT_WATCH_CLEANUP:-$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../../cleanup/scripts/cleanup.sh}"
 need_session=3 need_supervisor=3 need_ping=10 start_grace=20
 export PATH="$HOME/.local/bin:/usr/local/bin:/usr/local/go/bin:/usr/bin:/bin"
 declare -A misses grace
@@ -152,11 +153,23 @@ check() { # <dir>
   fi
 }
 
+# clean_daily: once a day, the box deletes old agent data, harness caches and Docker build cache
+# (sadensmol-cleanup `daily`, its own unit, so a look never waits for it). Only the box does this.
+clean_daily() {
+  local stamp="${XDG_STATE_HOME:-$HOME/.local/state}/sadensmol-cleanup/last"
+  [ -f "$cleanup" ] || return 0
+  [ -n "$(find "$stamp" -mmin -1440 2>/dev/null)" ] && return 0
+  mkdir -p "$(dirname "$stamp")" && touch "$stamp"
+  log "the daily cleanup starts"
+  systemd-run --user --quiet --collect --unit "autopilot-cleanup-$(date +%s)" /bin/bash "$cleanup" daily
+}
+
 look() {
   local dir
   # a closed disk, or one that closes now, has nothing to watch
   [ "${AUTOPILOT_WATCH_ROOT:-}" ] || mountpoint -q /secure || return
   pgrep -f autopilot-lock >/dev/null && return
+  clean_daily
   tree="$(timeout 10 agtermctl tree --json 2>/dev/null)" || return
   jq -e '.result.tree.workspaces' <<<"$tree" >/dev/null 2>&1 || return
   for dir in "$root"/*/; do check "$(realpath "$dir")"; done

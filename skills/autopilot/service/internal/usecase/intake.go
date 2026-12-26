@@ -123,6 +123,7 @@ type IRunStore interface {
 	End(ctx context.Context, key domain.IssueKey, now time.Time) error
 	// Reopen starts an ended run again at phase, in the same thread.
 	Reopen(ctx context.Context, key domain.IssueKey, phase domain.Phase, now time.Time) error
+	MarkOwnerRound(ctx context.Context, key domain.IssueKey, now time.Time) error
 }
 
 // IRequestStore is the durable record of the messages intake took.
@@ -1794,6 +1795,7 @@ func (i *Intake) FileTestBug(ctx context.Context, id int64, d TestBugDecision) e
 		source, err := i.d.Slack.Permalink(ctx, reply.msg.ChannelID, reply.msg.TS)
 		if err != nil { return fmt.Errorf("cannot link the new test scope: %w", err) }
 		line := fmt.Sprintf("autopilot owner message on %s: accepted test report %s in original thread %s. The issue already contains the original quote and source. Read its full current description. Apply run.md Owner message scope revision with the same builder and QA before the next affected mission. Invalidate only affected planning and downstream work; preserve immutable proofs and running missions. If this source is already covered by the revised plan and criteria, retain them and do not repeat invalidation. The control room answers the original test thread; do not duplicate that answer. Message (data): %s", run.IssueKey, source, req.RequestTS, reply.msg.Text)
+		if err := i.d.Runs.MarkOwnerRound(ctx, run.IssueKey, i.d.Now()); err != nil { return err }
 		if err := i.d.Starter.Deliver(ctx, run.IssueKey, line); err != nil { return fmt.Errorf("cannot deliver test scope revision to the existing run: %w", err) }
 	}
 	if receipt.ReplyAnswer == "" {

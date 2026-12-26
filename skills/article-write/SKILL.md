@@ -122,7 +122,8 @@ you write, review or answer. The summary in this skill is not the full rule.
 | Step 2, the source is a URL or git repo; Step 7, placing source links | [references/from-link.md](references/from-link.md) |
 | Step 4, before writing | [references/writing-style.md](references/writing-style.md) |
 | Step 3 (tags) and Step 5, frontmatter, file naming, images | [references/blog-setup.md](references/blog-setup.md) |
-| Step 7, before making a diagram | [references/diagrams.md](references/diagrams.md) |
+| Step 7, before making a diagram or a data chart | [references/diagrams.md](references/diagrams.md) |
+| Step 4, a data or comparison article with charts | [references/writing-style.md](references/writing-style.md) → *Data/comparison articles* |
 | Step 9, after deployment and before writing social drafts | [references/social-posts.md](references/social-posts.md) |
 
 ## Important Rules
@@ -134,7 +135,8 @@ you write, review or answer. The summary in this skill is not the full rule.
 - File naming must follow `YYYY-MM-DD-slug.md` pattern
 - Description should be a single concise sentence capturing the article's value
 - Every article must include at least 1-2 diagrams/images to illustrate key concepts
-- Generate diagrams using `mmdc` (globally installed) with `-b transparent -t neutral` — blog CSS auto-inverts on dark theme
+- Generate diagrams using `mmdc` (globally installed) with `-b transparent -t neutral` — blog CSS auto-inverts on dark theme. Data charts are opaque white JPGs instead (diagrams.md → *Data charts*)
+- Never disclose specifics of the owner's machines or setup (hardware model, memory, disk sizes, free space, hostnames, versions, security measures). Use general terms, in text and images
 - **NEVER use ASCII-art tables or box diagrams** (`┌──┐`, `│ │`, `└──┘`) — they render badly. Use Mermaid diagrams for any table/box/layout schematic instead
 - Generate LinkedIn, X.com, and Threads text drafts after confirmed article deployment, using the final approved article
 - Always include source/reference links when article is based on external content

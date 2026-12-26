@@ -2,7 +2,9 @@ package gate
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -64,6 +66,31 @@ func manualCriteriaOnly(c engine.Criteria, qa engine.QATests) bool {
 	return true
 }
 
+// withoutMergeImports drops the supplementary ownership that an authenticated work-merge receipt imported from a
+// merged commit the head contains: it is the merged base's proven evidence, not new automated evidence of the run.
+func withoutMergeImports(ctx context.Context, base, checkout, sha string, qa engine.QATests) (engine.QATests, error) {
+	imports, err := engine.MergeImports(ctx, base, checkout)
+	if err != nil {
+		return qa, fmt.Errorf("cannot read merge-imported QA ownership: %w", err)
+	}
+	for _, in := range imports {
+		if _, err := git(ctx, checkout, "merge-base", "--is-ancestor", "--end-of-options", in.Incoming, sha); err != nil {
+			var exit *exec.ExitError
+			if errors.As(err, &exit) && exit.ExitCode() == 1 {
+				continue
+			}
+			return qa, fmt.Errorf("cannot check the merged commit %s: %w", in.Incoming, err)
+		}
+		qa.SupplementaryFiles = slices.DeleteFunc(slices.Clone(qa.SupplementaryFiles), func(f string) bool {
+			return slices.ContainsFunc(in.Files, func(i string) bool { return engine.SameFile(i, f) })
+		})
+		qa.SupplementaryTests = slices.DeleteFunc(slices.Clone(qa.SupplementaryTests), func(t engine.QATest) bool {
+			return slices.ContainsFunc(in.Tests, func(i engine.QATest) bool { return engine.SameQATest(i, t) })
+		})
+	}
+	return qa, nil
+}
+
 type retainedData struct {
 	checkout string
 	sha string
@@ -75,7 +102,9 @@ type retainedData struct {
 	out string
 }
 
-func (g *Gate) proveRetained(ctx context.Context, trees *scratch, d retainedData) error {
+// proveRetained verifies every retained test on its untouched baseline; it returns the profile that the baseline runs detected.
+func (g *Gate) proveRetained(ctx context.Context, trees *scratch, d retainedData) (Detected, error) {
+	var det Detected
 	groups := map[string][]domain.CriterionTest{}
 	var bases []string
 	for i := range d.tests {
@@ -91,29 +120,29 @@ func (g *Gate) proveRetained(ctx context.Context, trees *scratch, d retainedData
 			}
 		}
 		if t.BaselineSHA == "" {
-			return fmt.Errorf("%w: retained test %s has no stored baseline", ErrRefused, t.ID)
+			return Detected{}, fmt.Errorf("%w: retained test %s has no stored baseline", ErrRefused, t.ID)
 		}
 		if _, err := redBase(ctx, d.checkout, d.sha, t.BaselineSHA); err != nil {
-			return err
+			return Detected{}, err
 		}
 		tracked, err := trackedFiles(ctx, d.checkout, t.BaselineSHA)
 		if err != nil {
-			return err
+			return Detected{}, err
 		}
 		if _, ok := trackedPath(tracked, t.File); !ok {
-			return fmt.Errorf("%w: retained test file %s does not exist on baseline %s", ErrRefused, t.File, t.BaselineSHA)
+			return Detected{}, fmt.Errorf("%w: retained test file %s does not exist on baseline %s", ErrRefused, t.File, t.BaselineSHA)
 		}
 		if t.OwnedTest != "" {
 			if err := verifyOwnedTestUnchanged(ctx, d.checkout, t.BaselineSHA, d.sha, t.File, t.OwnedTest); err != nil {
-				return fmt.Errorf("%w: retained test %s in %s must remain unchanged from baseline %s: %v; changed behavior needs red proof", ErrRefused, t.OwnedTest, t.File, t.BaselineSHA, err)
+				return Detected{}, fmt.Errorf("%w: retained test %s in %s must remain unchanged from baseline %s: %v; changed behavior needs red proof", ErrRefused, t.OwnedTest, t.File, t.BaselineSHA, err)
 			}
 		} else {
 			changed, err := changedQAFiles(ctx, d.checkout, t.BaselineSHA, d.sha, []string{t.File})
 			if err != nil {
-				return err
+				return Detected{}, err
 			}
 			if len(changed) > 0 {
-				return fmt.Errorf("%w: retained test file %s must remain unchanged from baseline %s; changed behavior needs red proof", ErrRefused, t.File, t.BaselineSHA)
+				return Detected{}, fmt.Errorf("%w: retained test file %s must remain unchanged from baseline %s; changed behavior needs red proof", ErrRefused, t.File, t.BaselineSHA)
 			}
 		}
 		if _, seen := groups[t.BaselineSHA]; !seen {
@@ -125,7 +154,7 @@ func (g *Gate) proveRetained(ctx context.Context, trees *scratch, d retainedData
 		name := fmt.Sprintf("retained-%d", i)
 		dir, err := trees.add(ctx, name, base)
 		if err != nil {
-			return err
+			return Detected{}, err
 		}
 		var files []string
 		for _, t := range groups[base] {
@@ -133,20 +162,21 @@ func (g *Gate) proveRetained(ctx context.Context, trees *scratch, d retainedData
 		}
 		dirs, err := testDirs(dir, filepath.Join(d.out, name), d.overrides, files)
 		if err != nil {
-			return err
+			return Detected{}, err
 		}
-		_, _, results, err := g.testRun(ctx, dirs, d.overrides)
+		baseDet, _, results, err := g.testRun(ctx, dirs, d.overrides)
 		if err != nil {
-			return err
+			return Detected{}, err
 		}
 		for _, t := range groups[base] {
 			outcome, ok := results.outcomeOf(t.JUnitName)
 			if !ok || outcome != outcomePassed {
-				return fmt.Errorf("%w: retained test %s (%s) is not passing in the untouched baseline %s (outcome %s, present %t)", ErrRefused, t.ID, t.JUnitName, base, outcome, ok)
+				return Detected{}, fmt.Errorf("%w: retained test %s (%s) is not passing in the untouched baseline %s (outcome %s, present %t)", ErrRefused, t.ID, t.JUnitName, base, outcome, ok)
 			}
 		}
+		det = baseDet
 	}
-	return nil
+	return det, nil
 }
 
 func (r *gateRun) retainedHeadProblems(ctx context.Context) []string {

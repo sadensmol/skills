@@ -41,11 +41,17 @@ type IDocumentReviewSlack interface {
 	Reply(ctx context.Context, channelID, threadTS, ts string) (slackpost.Message, error)
 }
 
+// IDocumentReviewRuns is the part of the run store that document reviews use.
+type IDocumentReviewRuns interface {
+	ITestRuns
+	MarkOwnerRound(ctx context.Context, key domain.IssueKey, now time.Time) error
+}
+
 type DocumentReviewsData struct {
 	Dir string
 	Workspace string
 	Registry config.Registry
-	Runs ITestRuns
+	Runs IDocumentReviewRuns
 	Slots ITestSlots
 	GH IDocumentReviewGit
 	Slack IDocumentReviewSlack
@@ -94,9 +100,21 @@ type liveDocumentReview struct {
 // reviewInterrupted is the decision of a review that ended with the service before the owner decided.
 const reviewInterrupted = "interrupted"
 
-// relaunchable reports whether an unchanged review must start again: the service ended it before the owner decided.
+// reviewFailed is the decision of a review that failed in the service or after the owner's approval.
+const reviewFailed = "failed"
+
+// the feedback of a review that failed before the owner could open it
+const (
+	reviewTunnelFailed = "could not open the local review tunnel"
+	reviewStartFailed = "Plannotator did not start; see the review process log"
+	reviewImagesFailed = "review images did not pass endpoint verification"
+)
+
+// relaunchable reports whether an unchanged review must start again: the service ended or failed it before the owner decided.
 func (r *DocumentReviews) relaunchable(current domain.DocumentReview) bool {
-	return current.Decision == reviewInterrupted && r.live[current.ID] == nil
+	if r.live[current.ID] != nil || current.ChatApproval != "" { return false }
+	failedStart := current.Decision == reviewFailed && slices.Contains([]string{reviewTunnelFailed, reviewStartFailed, reviewImagesFailed}, current.Feedback)
+	return current.Decision == reviewInterrupted || failedStart
 }
 
 type DocumentReviews struct {
@@ -234,7 +252,7 @@ func (r *DocumentReviews) launch(ctx context.Context, d documentReviewLaunch) (d
 	if err != nil {
 		cancel()
 		if d.relaunch { return domain.DocumentReview{}, fmt.Errorf("cannot open the review link again: %w", err) }
-		record.Decision, record.Feedback = "failed", "could not open the local review tunnel"
+		record.Decision, record.Feedback = reviewFailed, reviewTunnelFailed
 		if saveErr := r.store.Save(record, false); saveErr != nil { log.Error().Err(saveErr).Msg("cannot preserve the failed document review") }
 		return domain.DocumentReview{}, fmt.Errorf("cannot open the review tunnel: %w", err)
 	}
@@ -246,7 +264,7 @@ func (r *DocumentReviews) launch(ctx context.Context, d documentReviewLaunch) (d
 	if err := r.startSession(live); err != nil {
 		cancel()
 		if d.relaunch { return domain.DocumentReview{}, err }
-		record.Decision, record.Feedback = "failed", "Plannotator did not start; see the review process log"
+		record.Decision, record.Feedback = reviewFailed, reviewStartFailed
 		if saveErr := r.store.Save(record, false); saveErr != nil { log.Error().Err(saveErr).Msg("cannot preserve the failed document review") }
 		return domain.DocumentReview{}, err
 	}
@@ -256,7 +274,7 @@ func (r *DocumentReviews) launch(ctx context.Context, d documentReviewLaunch) (d
 		cancel()
 		<-live.ended
 		if d.relaunch { return domain.DocumentReview{}, err }
-		record.Decision, record.Feedback = "failed", "review images did not pass endpoint verification"
+		record.Decision, record.Feedback = reviewFailed, reviewImagesFailed
 		if saveErr := r.store.Save(record, false); saveErr != nil { log.Error().Err(saveErr).Msg("cannot preserve image verification failure") }
 		return domain.DocumentReview{}, err
 	}
@@ -442,7 +460,7 @@ func (r *DocumentReviews) sessionEnded(live *liveDocumentReview, exit error) boo
 		record.Decision, record.Feedback = reviewInterrupted, "the service restarted before the owner decided; preserved drafts remain in the review folder"
 	}
 	if record.Decision == "approved" && exit != nil {
-		record.Decision, record.Feedback = "failed", "Plannotator approval did not exit successfully"
+		record.Decision, record.Feedback = reviewFailed, "Plannotator approval did not exit successfully"
 	}
 	if record.Decision == "approved" {
 		for _, doc := range append(append([]domain.ReviewedDocument{}, record.Documents...), record.Assets...) {
@@ -663,6 +681,11 @@ func (r *DocumentReviews) Deliver(ctx context.Context) error {
 			line = fmt.Sprintf("Local review feedback on %s: %s", record.IssueKey, line)
 		} else if record.Decision == "annotated" {
 			line = fmt.Sprintf("PR feedback on %s: run the follow-up loop; %s", record.PRURL, line)
+		}
+		if record.Decision == "annotated" {
+			if err := r.d.Runs.MarkOwnerRound(ctx, record.IssueKey, time.Now()); err != nil {
+				return err
+			}
 		}
 		if err := r.d.Waker.Deliver(ctx, record.IssueKey, line); err != nil {
 			return fmt.Errorf("cannot deliver document review feedback to the same run: %w", err)

@@ -63,6 +63,7 @@ merge, and freezes the incoming paths in the authenticated receipt.
 The parent captures the baseline before **any** QA mission, including metadata-only work.
 QA then registers incoming tests and helpers and resolves files under that same baseline.
 Every incoming whole-file or per-test entry must enter final ownership, even if unchanged.
+An incoming path that upstream left unchanged since the merge base, and that is absent at the recorded HEAD and in the merged tree, is exempt: the merge does not bring it back.
 New whole-file imports go under `supplementary_files` and new per-test imports go under
 `supplementary_tests`; existing entries cannot be dropped or moved between lists. The
 check uses the receipt's frozen incoming list, not a later edit of the source manifest.
@@ -79,6 +80,7 @@ This changes no red-proof or gate rule: corrected proof files still need a red r
 The existing CLI commands stay the same. An all-manual table with all four QA ownership lists (`files`, `supplementary_files`, `tests`, `supplementary_tests`) empty uses `autopilot red` on the current HEAD as an explicit manual-only acceptance checkpoint.
 It needs no tests commit and claims no automated red proof. Keep all human obligations and existing regression/build checks.
 It cannot replace a stored automated or pending proof. New automated evidence needs its own proof in QA.
+Supplementary entries that an authenticated work-merge receipt froze as incoming from a merged commit of the head are the base's evidence, not new evidence: they keep the gate's manual-only checkpoint valid; any other entry still breaks it.
 `criteria check` validates the planning table;
 it does not prove tests or declare a pending integration complete. Legacy test refs with
 no `proof` field still require assertion-red proof. Do not drop or rename criteria or tests.
@@ -591,7 +593,8 @@ it as the first parent of the commit you pass. An all-manual run uses the checkp
    build on neither base (they use the merged API that the original base lacks), every test
    that builds must still be red there, and the rework must keep every test of the proof and
    add no red test: then the tests that do not build keep the stored proof, and the PR body
-   lists that. A new red test needs a base that builds.
+   lists that. A new red test needs a base that builds. Retained refs still renew their baseline
+   on the merged default branch commit then, with the same retained checks.
 7. **Neutral contract adaptation.** The service refuses with `overlapping baseline replacements
    …; a neutral contract adaptation is required` when the merged default branch and the contract
    stubs replace the same lines (for example both add a schema field with the same number). The
@@ -606,7 +609,8 @@ it as the first parent of the commit you pass. An all-manual run uses the checkp
    - Make the head use the same adapted contract, then run `red` again on the tests commit.
    The service takes only the conflicted files from the adaptation; every other file comes from
    the automatic merge. The composed base must still build, and every red test must still fail by
-   assertion there. A ref whose parents do not match the current merge is not used: the refusal says so.
+   assertion there. The service type-checks the composed base with QA's red-proof files applied, so a
+   compile error only in a file that QA's version replaces does not refuse it. A ref whose parents do not match the current merge is not used: the refusal says so.
 
 ## QA verify verdicts
 
@@ -645,7 +649,7 @@ line per red re-proof. The checks:
 | `criteria` | the table is valid and QA-owned (whole-file or per-test), every red/retained reference passed, retained files/tests match their verified baseline, manual cases remain visible, and no required integration or new proof is pending |
 | `diff-coverage` | the changed code lines are covered at least to the floor (default 80%, manual-QA 50%, overrides capped at 80%). Test files and tool config files (`*.config.*`, such as `vite.config.ts`) are no code lines |
 | `mutation` | never blocks the gate: `n/a` by default and in manual-QA repos (mutation tools are not probed); when `profile_overrides.critical_modules` is configured, runs only on matching changed files and reports score, timeout, or tool error as non-blocking `diagnostic` |
-| `test-count` | no new skip marker exists, and a lower test count than the merge base is allowed when every removed base test is listed with a non-empty reason in `<base>/run/deleted-tests.json` (`{"deletions":[{"junit_name":"...","reason":"..."}]}`). The merge base runs without coverage (Go, Python with four workers, Node). No cached baseline or QA report substitutes for this run |
+| `test-count` | no new skip marker exists, and a lower test count than the merge base is allowed when every removed base test is listed with a non-empty reason in `<base>/run/deleted-tests.json` (`{"deletions":[{"junit_name":"...","reason":"..."}]}`). The check replaces each address with a port, such as `127.0.0.1:41111`, `[::1]:41111` or `localhost:41111`, by one placeholder in base, head and deletion names before it matches them. The merge base runs without coverage (Go, Python with four workers, Node). No cached baseline or QA report substitutes for this run |
 
 A check is `pass`, `fail`, `n/a` (nothing to measure), `diagnostic` (informational, non-blocking) or `could-not-run`.
 

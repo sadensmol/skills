@@ -2392,6 +2392,44 @@ func (s *ResourceTestSuite) TestProjectCompletionBarrierRevokesUnusedGrantAndSur
 	s.Equal(domain.PauseLane, s.pauses()[oldRunKey])
 }
 
+func (s *ResourceTestSuite) TestProjectCompletionBarrierPausesAPlanningRedProofUntilTheHigherProjectEnds() {
+	// a red proof refused by the project barrier exited 1, so no resume came for the lane wait.
+	s.setPhase(oldRunKey, "planning")
+	s.setProduct(newRunKey, "gadgets")
+	s.setPhase(newRunKey, "pr")
+	s.projects.set(widgetsRepo, domain.MemoryQA, lightQA)
+	status := usecase.NewStatus(usecase.StatusData{
+		Registry: testRegistry(), Projects: s.projects, Runs: s.runs, Asks: s.asks, Guard: s.guard,
+		Linear: linear.NewClient(s.linear.URL(), "k", nil), Slack: slackpost.NewPoster(s.slack.API()),
+		LoopCap: 3, Waker: s.waker, Now: s.Clock.Now,
+	})
+	reds := 0
+	red := socket.InitialProofStage(status, s.runs, socket.QALane(s.watch, s.steps, s.runs, s.guard, s.Clock.Now,
+		func(context.Context, socket.Request) socket.Response { reds++; return socket.Response{} }))
+	control := new(CLISuite)
+	control.SetT(s.T())
+	control.SetupTest()
+	defer control.TearDownTest()
+	mux := socket.NewMux()
+	mux.Register(socket.VerbRed, red)
+	control.start(mux)
+	env := map[string]string{"AUTOPILOT_SOCKET": control.sockPath}
+
+	code, _, errOut := control.cliRun(env, control.workspace, "red", string(oldRunKey), "--repo", widgetsRepo, "--sha", "abc123")
+	s.Equal(cli.ExitPaused, code, errOut)
+	s.Contains(errOut, "End the turn now")
+	s.Equal(0, reds)
+	s.Equal(domain.PauseLane, s.pauses()[oldRunKey])
+
+	s.Require().NoError(s.runs.End(s.Ctx, newRunKey, s.Clock.Now()))
+	s.tick(calmDevice)
+	s.Equal(domain.PauseNone, s.pauses()[oldRunKey])
+	s.Contains(strings.Join(s.waker.lines, "\n"), fmt.Sprintf("%s: autopilot resumed %s", oldRunKey, oldRunKey))
+	code, _, errOut = control.cliRun(env, control.workspace, "red", string(oldRunKey), "--repo", widgetsRepo, "--sha", "abc123")
+	s.Equal(cli.ExitOK, code, errOut)
+	s.Equal(1, reds)
+}
+
 func (s *ResourceTestSuite) TestProjectCompletionBarrierGuardsStatusAndOwnerResumeAcrossHarnesses() {
 	// transitions and owner resumes must not bypass the barrier or consume a resume attempt.
 	for _, harness := range []string{"claude", "opencode", "antigravity"} {

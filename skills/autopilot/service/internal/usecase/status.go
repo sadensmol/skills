@@ -40,6 +40,7 @@ type IStatusRuns interface {
 	IncLoop(ctx context.Context, key domain.IssueKey, loop domain.Loop, now time.Time) (int, error)
 	Loops(ctx context.Context, key domain.IssueKey) (map[domain.Loop]int, error)
 	ResetLoops(ctx context.Context, key domain.IssueKey, loops ...domain.Loop) error
+	TakeOwnerRound(ctx context.Context, key domain.IssueKey) (bool, error)
 }
 
 // IOpenAsks tells whether a run waits on an ask.
@@ -134,6 +135,16 @@ func (s *Status) Move(ctx context.Context, key domain.IssueKey, phase string) er
 	loop, capped := closedLoop(string(run.Phase), phase)
 	if string(run.Phase) == "review" && phase == "implementing" && s.isVerifiedCatchUpMerge(ctx, run) {
 		loop, capped = "", false
+	}
+	if loop != "" {
+		// owner feedback is no failed loop: the loop-back that answers it does not count against the cap
+		owner, err := s.d.Runs.TakeOwnerRound(ctx, key)
+		if err != nil {
+			return err
+		}
+		if owner && capped {
+			loop, capped = "", false
+		}
 	}
 	count := 0
 	if loop != "" {
