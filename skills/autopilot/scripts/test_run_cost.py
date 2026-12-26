@@ -710,6 +710,25 @@ class CacheReportTest(RecordsCase):
         self.assert_bucket(found, ("claude-code", CLAUDE_MODEL, "5-10m"), 1, 95.0)
         self.assertNotIn(("claude-code", CLAUDE_MODEL, "<1m"), found)
 
+    def test_cache_window_ends_before_the_first_gap_with_too_few_hits(self) -> None:
+        base = self.records.run_base("TECH-234")
+        start = NOW - timedelta(days=1)
+        hit = {"input": 100, "cache_read": 900}
+        cold = {"input": 100, "cache_write": 900}
+        gaps = [(150, hit)] * 3 + [(210, cold)] * 2 + [(270, hit)] * 3 + [(330, cold)] * 3 + [(1500, hit)] * 3
+        session = "5e5a0000-0000-4000-8000-000000000034"
+        for n, (gap, tokens) in enumerate(gaps):
+            at = start + timedelta(hours=n)
+            self.records.claude_worker(base, session, f"w{n:016d}", BUILDER, [
+                Call(at=at, input=1_000, cache_write=1_000), Call(at=at + timedelta(seconds=gap), **tokens)])
+
+        code, out = run_cli("cache", "--windows", str(base))
+
+        self.assertEqual(code, 0)
+        lines = out.splitlines()
+        self.assertIn(f"gap claude-code {CLAUDE_MODEL} 5-6m 3 calls 0% hit", lines)
+        self.assertIn(f"window claude-code {CLAUDE_MODEL} ttl 300s", lines)
+
 
 if __name__ == "__main__":
     unittest.main()
