@@ -2317,6 +2317,9 @@ func TestDocumentReviewProcess(t *testing.T) {
 	count, err := os.ReadFile(filepath.Join(filepath.Dir(result), "launches.log"))
 	if err != nil { os.Exit(2) }
 	if slices.Contains(strings.Fields(os.Getenv("AUTOPILOT_FAKE_PLANNOTATOR_FAIL_LAUNCHES")), strconv.Itoa(strings.Count(string(count), "\n"))) { os.Exit(2) }
+	if swap := os.Getenv("AUTOPILOT_FAKE_PLANNOTATOR_SWAP"); swap != "" && len(docs) > 0 {
+		if os.Chmod(docs[0], 0o600) != nil || os.WriteFile(docs[0], []byte(swap), 0o600) != nil { os.Exit(2) }
+	}
 	if decided := os.Getenv("AUTOPILOT_FAKE_PLANNOTATOR_DECIDED"); decided != "" {
 		body, _ := json.Marshal(map[string]string{"decision": decided})
 		if os.WriteFile(result, body, 0o600) != nil { os.Exit(2) }
@@ -2809,5 +2812,24 @@ func (s *DocumentReviewTestSuite) TestApproveClickAfterTheReviewedSnapshotWasRep
 
 	s.NotEqual("approved", s.localState().Decision)
 	s.noApprovalEvent(record.ID)
+	s.Require().Error(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+}
+
+func (s *DocumentReviewTestSuite) TestApproveClickOnAPageCopySwappedWhileTheReviewOpenedIsRefused() {
+	// a page copy swapped between its write and the opened record must not become the reviewed copy
+	_, head, _ := s.localDraft(false)
+	shown := "# A swapped text\n\nShown to the owner instead of the draft.\n"
+	s.T().Setenv("AUTOPILOT_FAKE_PLANNOTATOR_SWAP", shown)
+
+	record, err := s.reviews.StartLocal(s.Ctx, statusRunKey, usecase.LocalReviewData{Repo: prRepo, File: reviewedArticle, SHA: head})
+
+	if err == nil {
+		stored := s.localState()
+		stored.Documents[0].SnapshotSHA256 = fileDigest([]byte(shown))
+		s.storeReview(stored)
+		s.refusedClick(s.reviewClick(record, true))
+		s.NotEqual("approved", s.localState().Decision)
+		s.noApprovalEvent(record.ID)
+	}
 	s.Require().Error(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
 }
