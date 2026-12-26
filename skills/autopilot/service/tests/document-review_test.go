@@ -2761,3 +2761,53 @@ func (s *DocumentReviewTestSuite) TestUnchangedPRDraftWithAStoreOnlyApprovalOpen
 	s.Len(s.slack.Posts(), posts+1)
 	s.Require().Error(s.approval(s.reviewGit.head))
 }
+
+func (s *DocumentReviewTestSuite) TestPRApprovalWithAnEquivalentHeadAddedInTheStoreIsRefusedAtMerge() {
+	// an approved PR review must not cover a newer head whose documents the owner never reviewed
+	_, err := s.reviews.Start(s.Ctx, statusRunKey, prRepo)
+	s.Require().NoError(err)
+	s.decide("approved", "")
+	_, err = s.tester.StopCurrent(s.Ctx)
+	s.Require().NoError(err)
+	originBytes, err := exec.Command("git", "-C", filepath.Join(s.fixture.workspace, prRepo), "remote", "get-url", "origin").Output()
+	s.Require().NoError(err)
+	origin := strings.TrimSpace(string(originBytes))
+	s.fixture.git(origin, "switch", "-q", "pr")
+	s.Require().NoError(os.WriteFile(filepath.Join(origin, reviewedArticle), []byte("# A changed draft\n\nText the owner never reviewed.\n"), 0o600))
+	s.fixture.git(origin, "add", reviewedArticle)
+	s.fixture.git(origin, "commit", "-q", "-m", "unreviewed article change")
+	s.fixture.git(origin, "update-ref", "refs/pull/7/head", "pr")
+	s.fixture.git(origin, "switch", "-q", "main")
+	head, err := exec.Command("git", "-C", origin, "rev-parse", "refs/pull/7/head").Output()
+	s.Require().NoError(err)
+	s.reviewGit.head = strings.TrimSpace(string(head))
+	s.fixture.click(s.tester)
+	s.tester.Wait()
+	stored := s.localState()
+	stored.EquivalentHeads = append(stored.EquivalentHeads, s.reviewGit.head)
+	s.storeReview(stored)
+	click := controllerslack.MergeClick{IssueKey: string(statusRunKey), PRURL: prURL, ChannelID: statusChannelID}
+
+	err = s.prMerger(s.reviews).Merge(s.Ctx, click)
+
+	s.Error(err)
+	s.Empty(s.reviewGit.merges)
+}
+
+func (s *DocumentReviewTestSuite) TestApproveClickAfterTheReviewedSnapshotWasReplacedInTheStoreIsRefused() {
+	// the owner's click must not approve a page copy that differs from the copy the service opened
+	_, head, _ := s.localDraft(false)
+	record := s.startLocalReview(head)
+	shown := []byte("# A different text\n\nShown to the owner instead of the draft.\n")
+	stored := s.localState()
+	s.Require().NoError(os.Chmod(stored.Documents[0].Snapshot, 0o600))
+	s.Require().NoError(os.WriteFile(stored.Documents[0].Snapshot, shown, 0o600))
+	stored.Documents[0].SnapshotSHA256 = fileDigest(shown)
+	s.storeReview(stored)
+
+	s.refusedClick(s.reviewClick(record, true))
+
+	s.NotEqual("approved", s.localState().Decision)
+	s.noApprovalEvent(record.ID)
+	s.Require().Error(s.reviews.RequireLocal(s.Ctx, statusRunKey, prRepo, head))
+}

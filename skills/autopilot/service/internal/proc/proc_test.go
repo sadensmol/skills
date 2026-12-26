@@ -486,3 +486,26 @@ func TestWorksInStopsAtTheHarnessSessionOfEachHarness(t *testing.T) {
 		})
 	}
 }
+
+func TestWorksInSeesARunSessionThroughAProcessNamedLikeAHarness(t *testing.T) {
+	// a run agent must not escape the check by starting a copy named like a harness outside its worktree
+	for _, harness := range []string{"claude", "opencode", "agy"} {
+		t.Run(harness, func(t *testing.T) {
+			t.Parallel()
+			runs, worktree := runWorktree(t)
+			outside := t.TempDir()
+			session := harnessProgram(t, harness)
+			impostor := harnessProgram(t, harness)
+			caller := startEchoingPID(t, worktree, session, "-c", `(cd "$1" && exec "$2" -c "$3"); exit $?`, "session", outside, impostor, "sh -c 'echo $$; exec sleep 60'; exit $?")
+
+			works, err := proc.New().WorksIn(t.Context(), caller, runs)
+
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !works {
+				t.Errorf("the %s session works in %s; a process named %s below it must not hide caller %d", harness, worktree, harness, caller)
+			}
+		})
+	}
+}
