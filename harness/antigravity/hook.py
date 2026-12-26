@@ -489,12 +489,16 @@ def headless() -> bool:
     in every mode; only the agy process that runs this hook tells, by a print flag before its
     first-prompt flag or `acp` as its first word that is no flag. `ps` loses the quoting of
     an argument, and the `-i "<text>"` of pair.py's launch line comes last, so the scan stops
-    there."""
+    there. Linux reads the arguments from /proc, because a slim system has no `ps`."""
     try:
-        args = subprocess.run(["ps", "-o", "args=", "-p", str(os.getppid())], capture_output=True,
-                              text=True, timeout=BUDGET_TIMEOUT, check=False).stdout.split()
-    except (OSError, subprocess.SubprocessError):
-        return False
+        cmdline = Path(f"/proc/{os.getppid()}/cmdline").read_bytes().decode(errors="replace")
+        args = cmdline.rstrip("\0").split("\0")
+    except OSError:
+        try:
+            args = subprocess.run(["ps", "-o", "args=", "-p", str(os.getppid())], capture_output=True,
+                                  text=True, timeout=BUDGET_TIMEOUT, check=False).stdout.split()
+        except (OSError, subprocess.SubprocessError):
+            return False
     if next((arg for arg in args[1:] if not arg.startswith("-")), None) == ACP:
         return True
     for arg in args[1:]:
