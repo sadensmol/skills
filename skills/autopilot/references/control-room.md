@@ -223,9 +223,11 @@ messages. Keep that watcher enabled in every harness. Do not depend on an owner 
 status. At startup, after a service upgrade, and after a stall alert, audit all active runs:
 
 The scan runs each minute. Ten minutes without meaningful progress triggers a native inbox
-nudge. Two attempts, five minutes apart, precede control-room escalation. Unchanged native
-shell records trigger a read-only liveness audit after thirty minutes; they never justify
-killing a command. Unresolved faults receive reminders at least thirty minutes apart;
+nudge. Two attempts, five minutes apart, precede control-room escalation. A live command under
+the run's worktree whose CPU time grew by at least one CPU-second per minute since the last scan
+is meaningful progress in every harness; the session program and the inbox waiter never count.
+Unchanged native shell records of commands whose CPU time does not grow trigger a read-only
+liveness audit after thirty minutes; they never justify killing a command. Unresolved faults receive reminders at least thirty minutes apart;
 failed delivery retries use the recovery cooldown. A `blocked` run with no open ask, no open
 Linear blocker, and resumes below the cap also re-escalates to the control room every thirty
 minutes until investigated and resumed or canceled. Separately, the service polls served Linear
