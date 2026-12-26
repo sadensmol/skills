@@ -185,7 +185,7 @@ func (r *DocumentReviews) Start(ctx context.Context, key domain.IssueKey, name s
 			return doc.Path == source.path && doc.SHA256 == source.digest
 		})
 	}
-	if unchanged && !r.relaunchable(current) {
+	if unchanged && !r.relaunchable(current) && r.known(ctx, current) {
 		if current.SHA != slot.SHA && !slices.Contains(current.EquivalentHeads, slot.SHA) {
 			current.EquivalentHeads = append(current.EquivalentHeads, slot.SHA)
 			current.StatusReported = false
@@ -267,6 +267,15 @@ func (r *DocumentReviews) launch(ctx context.Context, d documentReviewLaunch) (d
 		cancel()
 		<-live.ended
 		return domain.DocumentReview{}, err
+	}
+	if !d.relaunch {
+		if err := r.recordOpened(ctx, record); err != nil {
+			cancel()
+			<-live.ended
+			record.Decision, record.Feedback = "failed", "the service could not record that it opened this review"
+			if saveErr := r.store.Save(record, false); saveErr != nil { log.Error().Err(saveErr).Msg("cannot preserve the unrecorded document review") }
+			return domain.DocumentReview{}, fmt.Errorf("cannot record the opened review: %w", err)
+		}
 	}
 	live.record = record
 	r.live[record.ID] = live
@@ -461,6 +470,13 @@ func (r *DocumentReviews) sessionEnded(live *liveDocumentReview, exit error) boo
 		record.Decision, record.Feedback = live.record.Decision, live.record.Feedback
 	}
 	pageDecision := record.Local && record.ChatApproval == "" && (record.Decision == "approved" || record.Decision == "annotated")
+	if record.Decision == "approved" && record.ChatApproval == "" {
+		if err := r.recordApproval(context.WithoutCancel(r.d.Background), record, domain.ApprovedOnPage, fmt.Sprintf("%x", sha256.Sum256(result))); err != nil {
+			log.Error().Err(err).Msgf("cannot record the page approval of review %s", record.ID)
+			record.Decision, record.Feedback = "failed", "the service could not record the page approval; request a new review"
+			pageDecision = false
+		}
+	}
 	if pageDecision {
 		record.DecidedIn, record.DecidedAt = "page", time.Now().UTC()
 	}
@@ -738,6 +754,9 @@ func (r *DocumentReviews) Require(ctx context.Context, run domain.Run, repo doma
 	}
 	if current.Decision != "approved" || current.SHA != head && !slices.Contains(current.EquivalentHeads, head) || current.PRURL != repo.PRURL || len(current.Documents) != len(files) {
 		return errors.New("document review approval does not cover this exact PR head; request a new review before merge")
+	}
+	if err := r.recorded(ctx, current, domain.ReviewApproved); err != nil {
+		return fmt.Errorf("document review approval is not recorded by the service; request a new review before merge: %w", err)
 	}
 	for _, file := range files {
 		if !slices.ContainsFunc(current.Documents, func(doc domain.ReviewedDocument) bool { return doc.Path == file }) {

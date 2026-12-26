@@ -234,6 +234,9 @@ func (s *Server) serveConn(ctx context.Context, conn net.Conn) {
 	// a waiting verb ends when the client goes away
 	reqCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if pid, ok := peerPID(conn); ok {
+		reqCtx = withPeerPID(reqCtx, pid)
+	}
 	go watchClose(conn, cancel)
 	log.Debug().Ctx(ctx).Msgf("socket verb %s", req.Verb)
 	write(conn, s.handle(reqCtx, req))

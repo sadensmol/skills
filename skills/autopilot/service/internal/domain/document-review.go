@@ -1,6 +1,12 @@
 package domain
 
-import "time"
+import (
+	"crypto/sha256"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
 
 type NativeReviewAdoption struct {
 	BindingFile string `json:"binding_file"`
@@ -87,5 +93,15 @@ type DocumentReviewEvent struct {
 
 // ContentSHA256 is one digest of every reviewed document and image, by path and hash.
 func (r DocumentReview) ContentSHA256() string {
-	return ""
+	var lines []string
+	for _, doc := range append(append([]ReviewedDocument{}, r.Documents...), r.Assets...) {
+		lines = append(lines, fmt.Sprintf("%s\x00%s\n", doc.Path, doc.SHA256))
+	}
+	slices.Sort(lines)
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(lines, ""))))
+}
+
+// Matches reports whether the event is about this review at its commit and content.
+func (e DocumentReviewEvent) Matches(r DocumentReview) bool {
+	return e.ReviewID == r.ID && e.IssueKey == r.IssueKey && e.Repo == r.Repo && e.SHA == r.SHA && e.ContentSHA256 == r.ContentSHA256()
 }

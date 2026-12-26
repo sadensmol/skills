@@ -106,6 +106,9 @@ func (r *DocumentReviews) approveInThread(ctx context.Context, key domain.IssueK
 	if message.UserID == "" || message.BotID != "" {
 		return domain.DocumentReview{}, nil, errors.New("a thread approval must come from a person, not a bot")
 	}
+	if err := r.recordApproval(ctx, current, domain.ApprovedInThread, d.MessageTS); err != nil {
+		return domain.DocumentReview{}, nil, fmt.Errorf("cannot record the thread approval: %w", err)
+	}
 	live := r.live[current.ID]
 	if live != nil {
 		if err := live.session.SaveDraft(ctx); err != nil {

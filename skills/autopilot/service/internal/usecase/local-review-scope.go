@@ -121,6 +121,9 @@ func (r *DocumentReviews) requireLocalScope(ctx context.Context, d localReviewSc
 	if record.IssueKey != d.Run.IssueKey || record.Repo != d.Repo.Name || !record.Local || record.Decision != "approved" || len(record.Documents) == 0 || record.SHA != d.Head && !slices.Contains(record.EquivalentHeads, d.Head) {
 		return errors.New("the current local draft has no owner approval; do not push or register a PR")
 	}
+	if err := r.recorded(ctx, record, domain.ReviewApproved); err != nil {
+		return fmt.Errorf("the current local draft has no owner approval recorded by the service; do not push or register a PR: %w", err)
+	}
 	approvedDiff, err := git.New().ReviewDiff(ctx, git.ReviewDiffData{Dir: d.Checkout, Head: d.Head, Base: record.SHA})
 	if err != nil {
 		return fmt.Errorf("cannot verify approved review ancestry: %w", err)

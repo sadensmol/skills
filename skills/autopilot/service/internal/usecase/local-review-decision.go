@@ -21,6 +21,7 @@ const (
 	linkReplacedState    = "Link replaced: use the newest review link"
 	outdatedState        = "This version is outdated; use the newest review link"
 	draftChangedState    = "The draft changed after this link; wait for the new review link"
+	unrecordedState      = "The service did not open this version; wait for the new review link"
 	runEndedState        = "Run ended; review closed"
 	changesRequestedLine = "Changes requested. Write what to change in this thread; the run reworks the draft from your reply and the saved page comments."
 )
@@ -134,6 +135,12 @@ func (r *DocumentReviews) recordClick(ctx context.Context, run domain.Run, c con
 	if c.Approve && r.draftChanged(ctx, record) {
 		return record, draftChangedState, nil, nil
 	}
+	if c.Approve {
+		if err := r.recordApproval(ctx, record, domain.ApprovedByButton, c.UserID); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot record the Approve click of %s on review %s", c.UserID, record.ID)
+			return record, unrecordedState, nil, nil
+		}
+	}
 	live := r.live[record.ID]
 	if live != nil {
 		if err := live.session.SaveDraft(ctx); err != nil {
@@ -203,7 +210,7 @@ func (r *DocumentReviews) Prompt(ctx context.Context, run domain.Run, replyTS st
 		if err != nil {
 			return posted, err
 		}
-		if !record.AwaitsDecision() || slices.Contains(record.PromptedReplies, replyTS) {
+		if !record.AwaitsDecision() || slices.Contains(record.PromptedReplies, replyTS) || r.recorded(ctx, record, domain.ReviewOpened) != nil {
 			continue
 		}
 		ts, err := r.d.Slack.ReviewCard(ctx, run.ChannelID, run.ThreadTS, slackpost.ReviewCard{
@@ -324,6 +331,10 @@ func (r *DocumentReviews) relaunch(ctx context.Context, run domain.Run, record d
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.live[record.ID] != nil || time.Now().Before(r.retryAt[record.ID]) {
+		return
+	}
+	if err := r.recorded(ctx, record, domain.ReviewOpened); err != nil {
+		log.Debug().Err(err).Msgf("review %s is not opened again: the service did not open it", record.ID)
 		return
 	}
 	project, err := runProject(r.d.Registry, run)
