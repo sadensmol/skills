@@ -118,6 +118,16 @@ pending agent's result, and never poll for it.
 
 `TaskStop`.
 
+## warm-subagent
+
+Run `python3 <autopilot skill>/scripts/run_cost.py warm --harness claude-code --worker <agentId>`. It prints
+`warm <id> idle <n>s window <m>s` or `cold <id> …` from the child's last model call and the
+measured window in `harness/prompt-cache.json`; a child with no record or no window is `cold`.
+Subagents use the 5-minute prompt cache: the measured window is 240 seconds. Warm → `SendMessage`
+continues the child; cold → a new `Agent` call with the same `subagent_type` starts a fresh one.
+A 1-hour subagent cache (`CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL`) makes every write 1.6 times
+dearer and saved less on the measured runs, so it stays off.
+
 ## write-file
 
 A native file write is the `Write` tool, or `Edit` on a file that exists. A file written by

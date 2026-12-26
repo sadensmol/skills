@@ -41,3 +41,4 @@
 - Keep a local review page open until a decision, a draft change or the run end; a closed tab never dismisses it, and a broken link is reposted once with its buttons.
 - Slack is the main channel of the Autopilot service; Telegram is a secondary text and voice channel, and adding to it never changes Slack behaviour.
 - Accept Telegram messages only from allow-listed sender ids in chats that a project maps in the workspace registry; ignore every other message without a reply.
+- Continue an Autopilot role worker only while its prompt cache is warm (the measured window of its harness); otherwise start a fresh worker of the same role from its checkpoint, last report and `PLAN.md`, in Claude Code, OpenCode and Antigravity.
