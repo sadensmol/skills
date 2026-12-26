@@ -13,6 +13,10 @@ import (
 var ownerVerbs = []string{socket.VerbRequestTestRetry, socket.VerbMerge, socket.VerbLocalReviewAdopt, socket.VerbLocalReviewApprove, socket.VerbLocalReviewStop, socket.VerbLocalReview, socket.VerbLocalReviewStatus, socket.VerbManualPolicyRefresh, socket.VerbPostDeploy, socket.VerbPostDeployDone, socket.VerbPRReview, socket.VerbPRReviewStatus, socket.VerbResume, socket.VerbCancel, socket.VerbFix, socket.VerbTestAnswer, socket.VerbTestBug,
 	socket.VerbCardsReconcile, socket.VerbBugCorrect, socket.VerbRequestAnswer, socket.VerbRequestTest, socket.VerbRequestIssue, socket.VerbRequestIssues, socket.VerbRequestReopen, socket.VerbChannelHistory, socket.VerbStart, socket.VerbPriority, socket.VerbRelate, socket.VerbIssueNew, socket.VerbProjectPriority, socket.VerbRestart, socket.VerbTell, socket.VerbPRTest, socket.VerbTestStop}
 
+func IsOwnerVerb(name string) bool {
+	return false
+}
+
 // refuseInRunWorktree stops an owner verb in the worktree of a run. It is a guard against a mistake, not against a
 // caller outside the worktree; the service also bounds the resumes of one run.
 func refuseInRunWorktree(env Env, verb string) error {
