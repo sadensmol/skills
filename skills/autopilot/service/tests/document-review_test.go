@@ -712,7 +712,7 @@ func (s *DocumentReviewTestSuite) TestThreadApprovalRefusesWhatTheOwnerDidNotApp
 		{"commit other than the checkout head", "must equal the current local HEAD", func(c *DocumentReviewTestSuite, _, _ string) (string, string) {
 			return strings.Repeat("a", 40), c.threadReply(statusThreadTS, `"user":"UOWNER"`, time.Now().Add(time.Second))
 		}},
-		{"review snapshot that is gone", "cannot read when the local review opened", func(c *DocumentReviewTestSuite, _, head string) (string, string) {
+		{"review snapshot that is gone", "cannot read the page copy", func(c *DocumentReviewTestSuite, _, head string) (string, string) {
 			state, err := c.reviews.State(statusRunKey, prRepo)
 			c.Require().NoError(err)
 			c.Require().NoError(os.Remove(state.Documents[0].Snapshot))

@@ -333,12 +333,17 @@ func (r *DocumentReviews) relaunch(ctx context.Context, run domain.Run, record d
 	if r.live[record.ID] != nil || time.Now().Before(r.retryAt[record.ID]) {
 		return
 	}
-	if err := r.recorded(ctx, record, domain.ReviewOpened); err != nil {
-		log.Debug().Err(err).Msgf("review %s is not opened again: the service did not open it", record.ID)
-		return
+	err := r.recorded(ctx, record, domain.ReviewOpened)
+	if err == nil {
+		err = r.snapshotsIntact(ctx, record)
 	}
-	if err := r.snapshotsIntact(ctx, record); err != nil {
-		log.Warn().Err(err).Msgf("review %s is not opened again", record.ID)
+	if err != nil {
+		// the run waits for a decision, so it learns that the review must start again for the same commit
+		log.Info().Err(err).Msgf("review %s is not opened again; the run starts a new review", record.ID)
+		record.Decision, record.Feedback, record.Delivered = reviewInterrupted, "the service cannot verify that it opened this review; start a new review of the same commit", false
+		if err := r.keep(record); err != nil {
+			log.Warn().Err(err).Msgf("cannot mark review %s interrupted; the service tries again", record.ID)
+		}
 		return
 	}
 	project, err := runProject(r.d.Registry, run)

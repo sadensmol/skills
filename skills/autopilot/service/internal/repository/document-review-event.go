@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/sadensmol/autopilot/internal/domain"
 )
@@ -23,7 +24,7 @@ func NewDocumentReviewEvent(db *sql.DB) *DocumentReviewEvent {
 // A review has one opened and one approved event, and one equivalent-head event per commit.
 func (e *DocumentReviewEvent) Add(ctx context.Context, event domain.DocumentReviewEvent) error {
 	result, err := e.db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO document_review_event (%s) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`, documentReviewEventColumns),
-		event.ReviewID, event.Kind, event.IssueKey, event.Repo, event.SHA, event.ContentSHA256, event.SnapshotSHA256, event.Source, event.Evidence, formatTime(event.CreatedAt))
+		event.ReviewID, event.Kind, event.IssueKey, event.Repo, event.SHA, event.ContentSHA256, event.SnapshotSHA256, event.Source, event.Evidence, event.CreatedAt.UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return fmt.Errorf("cannot record document review event %s of %s: %w", event.Kind, event.ReviewID, err)
 	}
