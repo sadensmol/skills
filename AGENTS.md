@@ -42,3 +42,4 @@
 - Slack is the main channel of the Autopilot service; Telegram is a secondary text and voice channel, and adding to it never changes Slack behaviour.
 - Accept Telegram messages only from allow-listed sender ids in chats that a project maps in the workspace registry; ignore every other message without a reply.
 - Continue an Autopilot role worker only while its prompt cache is warm (the measured window of its harness); otherwise start a fresh worker of the same role from its checkpoint, last report and `PLAN.md`, in Claude Code, OpenCode and Antigravity.
+- Every GitHub token is a fine-grained personal access token for only the named repositories, with minimum permissions; never a classic token or a widened `gh` OAuth scope.
