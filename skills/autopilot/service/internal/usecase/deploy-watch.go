@@ -63,6 +63,8 @@ type IDeployTests interface {
 }
 
 type DeployWatchData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	Registry config.Registry
 	// Interval is the pause between two polls of the pending deploys.
 	Interval time.Duration
@@ -331,6 +333,7 @@ func (w *DeployWatch) live(ctx context.Context, p domain.PendingDeploy, project 
 		if err := w.d.Slack.LiveCard(ctx, run.ChannelID, card); err != nil {
 			return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 		}
+		broadcast(ctx, w.d.Channels, run.Product, card.Text)
 	}
 	if err := w.d.Runs.SetPhase(ctx, run.IssueKey, donePhase, w.d.Now()); err != nil {
 		return fmt.Errorf("cannot set phase of run %s: %w", run.IssueKey, err)
@@ -372,6 +375,7 @@ func (w *DeployWatch) stuck(ctx context.Context, p domain.PendingDeploy, repo co
 	if err := w.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, line); err != nil {
 		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 	}
+	broadcast(ctx, w.d.Channels, run.Product, line)
 	if err := w.store(ctx, p, domain.DeployFaulted); err != nil {
 		return err
 	}

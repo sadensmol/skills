@@ -28,7 +28,16 @@
 - Run work on the Google provider through the Antigravity CLI (`agy`) by default; keep OpenCode's Google provider in place, but never as the default.
 - Follow `sadensmol-tests` in the Autopilot gate and agents: allow lower test counts with named deletions while blocking new skips, cap diff-coverage at 80% (50% for manual-QA), report mutation as a non-blocking diagnostic on configured critical modules, and track QA ownership per test inside feature test files.
 - Re-escalate blocked Autopilot runs with no open ask or Linear blocker while resumes remain below the cap, and auto-start unblocked Backlog and Todo Linear issues of served projects in scheduling order.
+- Use only the official WhatsApp Business Cloud API for WhatsApp channels; never automate a normal WhatsApp account.
+- Keep Slack the main Autopilot channel; store each project's other channels in its local workspace registry.
+- Send general run events to every channel of the project; send each answer only to the channel where the owner asked.
+- Reuse the shared voice transcription and speech service for chat voice input and output.
+- Keep channel behavior shared across Claude Code, OpenCode, and Antigravity.
 - Treat a test thread's Fix command as approval for every report in that thread; close all report controls, update its existing task, and invalidate affected planning and downstream work before continuation.
 - The Mac owns Autopilot remote row restoration; every `autopilot remote` start must restore and verify live run rows and companions before reporting success.
 - Keep every Autopilot run safe to close at any moment: each mission records a checkpoint per finished sub-step and a restart resumes from it, and red proofs and gates survive their session and answer the next request at the same SHA.
 - Autopilot is fully autonomous: no run or control-room session asks the owner to choose, approve or push; only a critical business-logic question goes through `autopilot ask`, and a hook refuses the harness question tool inside run worktrees in every harness.
+- Record a local review approval only from a person for the exact reviewed commit and digests: an Approve click (the Slack button or the review page), or the owner's explicit approval reply in the run thread that the control room records with the owner-only `local-review-approve` verb after the service verifies it; never infer approval from a reaction or a vague reply, and never let a run session record it.
+- Keep a local review page open until a decision, a draft change or the run end; a closed tab never dismisses it, and a broken link is reposted once with its buttons.
+- Slack is the main channel of the Autopilot service; Telegram is a secondary text and voice channel, and adding to it never changes Slack behaviour.
+- Accept Telegram messages only from allow-listed sender ids in chats that a project maps in the workspace registry; ignore every other message without a reply.

@@ -132,9 +132,13 @@ func (s *PRTestTestSuite) newTester(registry config.Registry) *usecase.PRTest {
 	return s.newTesterIn("acme", registry)
 }
 
-// newTesterIn is the tester of the service of a workspace; every tester of a suite shares the device slot.
+// newTesterIn is the tester of the service of a workspace; every tester of a suite shares the device slot. The test
+// ends only after its started tests finish, so a failed start that still stops its checkout cannot race the removal of
+// the temp folders.
 func (s *PRTestTestSuite) newTesterIn(workspace string, registry config.Registry) *usecase.PRTest {
-	return usecase.NewPRTest(s.testerData(workspace, registry))
+	tester := usecase.NewPRTest(s.testerData(workspace, registry))
+	s.T().Cleanup(tester.Wait)
+	return tester
 }
 
 func (s *PRTestTestSuite) testerData(workspace string, registry config.Registry) usecase.PRTestData {
@@ -557,6 +561,10 @@ func (s *PRTestTestSuite) TestTest_LowMemoryRefusesTheStart() {
 	s.Equal(usecase.TestFailed, state.Phase)
 	s.Contains(state.Detail, "1024 MiB of memory is free")
 	s.NoFileExists(filepath.Join(s.checkout(), "started"))
+	// the failed phase shows before the stop commands end in the workspace; the thread line comes after them
+	s.Require().Eventually(func() bool {
+		return strings.Contains(s.lastPost(), "The test of "+prRepo+" could not start yet")
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func (s *PRTestTestSuite) TestTest_ClickOfARepoWithoutATestIsIgnored() {

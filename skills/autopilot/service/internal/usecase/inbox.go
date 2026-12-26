@@ -46,11 +46,17 @@ func (r *waitRoom) notify() {
 	r.changed = make(chan struct{})
 }
 
-// enter records a waiter of the target and returns the channel that the next line closes.
-func (r *waitRoom) enter(target string) <-chan struct{} {
+// enter records a waiter of the target until it leaves.
+func (r *waitRoom) enter(target string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.waiting[target]++
+}
+
+// next returns the channel that the next line closes.
+func (r *waitRoom) next() <-chan struct{} {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return r.changed
 }
 
@@ -70,24 +76,24 @@ func (r *waitRoom) attached(target string) bool {
 }
 
 // take calls try until it finds a line, and waits for the next line between two calls, until the context ends. The
-// waiter is recorded before each try, so a line that arrives during the try still wakes it.
+// waiter stays recorded from its first try to its return, so it never looks detached between two tries, and it
+// takes the channel of the next line before each try, so a line that arrives during the try still wakes it.
 func take[T any](ctx context.Context, r *waitRoom, target string, try func() (T, bool, error)) (T, error) {
+	r.enter(target)
+	defer r.leave(target)
 	for {
-		changed := r.enter(target)
+		changed := r.next()
 		value, found, err := try()
 		if err != nil || found {
-			r.leave(target)
 			return value, err
 		}
 		select {
 		case <-ctx.Done():
-			r.leave(target)
 			var none T
 			return none, ctx.Err()
 		case <-changed:
 		case <-time.After(inboxRecheck):
 		}
-		r.leave(target)
 	}
 }
 

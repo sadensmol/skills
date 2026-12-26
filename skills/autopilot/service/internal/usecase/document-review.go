@@ -33,8 +33,11 @@ type IDocumentReviewGit interface {
 	SetDocumentReviewStatus(ctx context.Context, prURL, sha, state string) error
 }
 
+// IDocumentReviewSlack posts review links, removes their buttons and reads a person's reply in a run thread.
 type IDocumentReviewSlack interface {
-	IStatusSlack
+	Thread(ctx context.Context, channelID, threadTS, text string) error
+	ReviewCard(ctx context.Context, channelID, threadTS string, c slackpost.ReviewCard) (string, error)
+	CloseCard(ctx context.Context, location slackpost.CardLocation, state string) error
 	Reply(ctx context.Context, channelID, threadTS, ts string) (slackpost.Message, error)
 }
 
@@ -50,15 +53,42 @@ type DocumentReviewsData struct {
 	Bin string
 	Background context.Context
 	OpenTunnel func(context.Context, string) (string, error)
+	// OpenLink, when set, opens local review links in place of OpenTunnel, so a link that stops working is seen.
+	OpenLink func(context.Context, string) (ReviewLink, error)
 }
+
+// ReviewLink is a public review link; Closed is closed when the link stops working.
+type ReviewLink struct {
+	URL string
+	Closed <-chan struct{}
+}
+
+// reviewEnd is why the service ends a live review page; the empty value means the page ended by itself.
+type reviewEnd string
+
+const (
+	endStop reviewEnd = "stop"
+	endShutdown reviewEnd = "shutdown"
+	endDecided reviewEnd = "decided"
+	endRunEnded reviewEnd = "run ended"
+)
+
+// relaunchPause is how long the service waits before it opens a local review again after a failed reopen.
+const relaunchPause = 30 * time.Second
 
 type liveDocumentReview struct {
 	record domain.DocumentReview
 	session *plannotator.Session
+	// ended gets the exit of the session.
+	ended chan error
+	// cancel ends the link and the page; stopSession ends only the page.
 	cancel context.CancelFunc
+	stopSession context.CancelFunc
+	reviewCtx context.Context
+	link ReviewLink
+	start plannotator.StartData
 	done chan struct{}
-	// interrupted marks a review that the service shutdown closed, not the owner
-	interrupted bool
+	end reviewEnd
 }
 
 // reviewInterrupted is the decision of a review that ended with the service before the owner decided.
@@ -74,10 +104,12 @@ type DocumentReviews struct {
 	store *repository.DocumentReview
 	mu sync.Mutex
 	live map[string]*liveDocumentReview
+	// retryAt holds, by review id, when a local review whose reopen failed may be opened again.
+	retryAt map[string]time.Time
 }
 
 func NewDocumentReviews(d DocumentReviewsData) *DocumentReviews {
-	return &DocumentReviews{d: d, store: repository.NewDocumentReview(d.Dir), live: map[string]*liveDocumentReview{}}
+	return &DocumentReviews{d: d, store: repository.NewDocumentReview(d.Dir), live: map[string]*liveDocumentReview{}, retryAt: map[string]time.Time{}}
 }
 
 func (r *DocumentReviews) Enabled(run domain.Run, name string) bool {
@@ -185,56 +217,125 @@ type documentReviewLaunch struct {
 	repo config.Repo
 	record domain.DocumentReview
 	documents []string
+	// relaunch opens a review again whose link stopped working: its messages are replaced by a new one.
+	relaunch bool
 }
 
 func (r *DocumentReviews) launch(ctx context.Context, d documentReviewLaunch) (domain.DocumentReview, error) {
 	run, repo, record, documents := d.run, d.repo, d.record, d.documents
-	if err := r.store.Save(record, true); err != nil {
+	if err := r.store.Save(record, !d.relaunch); err != nil {
 		return domain.DocumentReview{}, err
 	}
 	if !record.Local {
 		if err := r.d.GH.SetDocumentReviewStatus(ctx, record.PRURL, record.SHA, "pending"); err != nil { return domain.DocumentReview{}, err }
 	}
 	reviewCtx, cancel := context.WithCancel(r.d.Background)
-	url, err := r.d.OpenTunnel(reviewCtx, fmt.Sprintf("http://127.0.0.1:%d", repo.Review.Port))
+	link, err := r.openLink(reviewCtx, record.Local, repo.Review.Port)
 	if err != nil {
 		cancel()
+		if d.relaunch { return domain.DocumentReview{}, fmt.Errorf("cannot open the review link again: %w", err) }
 		record.Decision, record.Feedback = "failed", "could not open the local review tunnel"
 		if saveErr := r.store.Save(record, false); saveErr != nil { log.Error().Err(saveErr).Msg("cannot preserve the failed document review") }
 		return domain.DocumentReview{}, fmt.Errorf("cannot open the review tunnel: %w", err)
 	}
-	session, err := plannotator.Start(reviewCtx, plannotator.StartData{
-		Bin: r.d.Bin, Dir: record.Dir, Documents: documents, Port: repo.Review.Port, URL: url,
+	start := plannotator.StartData{
+		Bin: r.d.Bin, Dir: record.Dir, Documents: documents, Port: repo.Review.Port, URL: link.URL,
 		Title: fmt.Sprintf("%s / %s / %s", record.IssueKey, record.Repo, record.SHA),
-	})
-	if err != nil {
+	}
+	live := &liveDocumentReview{record: record, cancel: cancel, reviewCtx: reviewCtx, link: link, start: start, done: make(chan struct{})}
+	if err := r.startSession(live); err != nil {
 		cancel()
+		if d.relaunch { return domain.DocumentReview{}, err }
 		record.Decision, record.Feedback = "failed", "Plannotator did not start; see the review process log"
 		if saveErr := r.store.Save(record, false); saveErr != nil { log.Error().Err(saveErr).Msg("cannot preserve the failed document review") }
 		return domain.DocumentReview{}, err
 	}
 	var images []string
 	for _, asset := range record.Assets { images = append(images, asset.Snapshot) }
-	if err := session.VerifyAssets(ctx, images); err != nil {
+	if err := live.session.VerifyAssets(ctx, images); err != nil {
 		cancel()
-		session.Wait()
+		<-live.ended
+		if d.relaunch { return domain.DocumentReview{}, err }
 		record.Decision, record.Feedback = "failed", "review images did not pass endpoint verification"
 		if saveErr := r.store.Save(record, false); saveErr != nil { log.Error().Err(saveErr).Msg("cannot preserve image verification failure") }
 		return domain.DocumentReview{}, err
 	}
-	record.Decision, record.URL = "open", url
+	record.Decision, record.URL = "open", link.URL
 	if err := r.store.Save(record, false); err != nil {
 		cancel()
-		session.Wait()
+		<-live.ended
 		return domain.DocumentReview{}, err
 	}
-	live := &liveDocumentReview{record: record, session: session, cancel: cancel, done: make(chan struct{})}
+	live.record = record
 	r.live[record.ID] = live
-	go r.finish(live)
-	if err := r.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, fmt.Sprintf("Review the draft at %s\nReviewed commit: %s\nApprove only when this version is ready. Comments return to this run.", url, record.SHA)); err != nil {
+	go r.supervise(live)
+	if !record.Local {
+		if err := r.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, fmt.Sprintf("Review the draft at %s\nReviewed commit: %s\nApprove only when this version is ready. Comments return to this run.", link.URL, record.SHA)); err != nil {
+			return record, fmt.Errorf("review started, but its Slack link could not be posted: %w", err)
+		}
+		return record, nil
+	}
+	return r.postLink(ctx, run, record)
+}
+
+// postLink posts the review link with its buttons; the messages of an earlier link of the review lose theirs.
+func (r *DocumentReviews) postLink(ctx context.Context, run domain.Run, record domain.DocumentReview) (domain.DocumentReview, error) {
+	ts, err := r.d.Slack.ReviewCard(ctx, run.ChannelID, run.ThreadTS, slackpost.ReviewCard{
+		IssueKey: string(record.IssueKey), ReviewID: record.ID,
+		Text: fmt.Sprintf("Review the draft at %s\nReviewed commit: %s\nApprove or Request changes with the buttons below; a text reply never approves.", record.URL, record.SHA),
+	})
+	if err != nil {
 		return record, fmt.Errorf("review started, but its Slack link could not be posted: %w", err)
 	}
+	replaced := record.Messages
+	record.Messages = []string{ts}
+	for _, old := range replaced {
+		if err := r.d.Slack.CloseCard(ctx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: old}, linkReplacedState); err != nil {
+			log.Warn().Err(err).Msgf("cannot remove the buttons of the replaced review link %s of %s", old, record.IssueKey)
+			record.Messages = append(record.Messages, old)
+		}
+	}
+	if err := r.keep(record); err != nil {
+		return record, err
+	}
 	return record, nil
+}
+
+func (r *DocumentReviews) openLink(ctx context.Context, local bool, port int) (ReviewLink, error) {
+	origin := fmt.Sprintf("http://127.0.0.1:%d", port)
+	if local && r.d.OpenLink != nil {
+		return r.d.OpenLink(ctx, origin)
+	}
+	url, err := r.d.OpenTunnel(ctx, origin)
+	return ReviewLink{URL: url}, err
+}
+
+// startSession starts the review page of live on its link; the caller holds the lock.
+func (r *DocumentReviews) startSession(live *liveDocumentReview) error {
+	if err := os.Remove(filepath.Join(live.record.Dir, "result.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("cannot clear the previous review result: %w", err)
+	}
+	sessionCtx, stopSession := context.WithCancel(live.reviewCtx)
+	session, err := plannotator.Start(sessionCtx, live.start)
+	if err != nil {
+		stopSession()
+		return err
+	}
+	ended := make(chan error, 1)
+	go func() { ended <- session.Wait() }()
+	live.session, live.stopSession, live.ended = session, stopSession, ended
+	return nil
+}
+
+// keep saves a review and the copy of its live page; the caller holds the lock.
+func (r *DocumentReviews) keep(record domain.DocumentReview) error {
+	if err := r.store.Save(record, false); err != nil {
+		return err
+	}
+	if live := r.live[record.ID]; live != nil {
+		live.record = record
+	}
+	return nil
 }
 
 func (r *DocumentReviews) target(ctx context.Context, key domain.IssueKey, name string) (domain.Run, config.Repo, string, error) {
@@ -292,26 +393,55 @@ func (r *DocumentReviews) State(key domain.IssueKey, repo string) (domain.Docume
 	return r.store.Current(key, repo)
 }
 
-func (r *DocumentReviews) finish(live *liveDocumentReview) {
-	err := live.session.Wait()
-	r.mu.Lock()
-	defer r.mu.Unlock()
+// supervise follows a live review page until it ends for good: a page that ends with no decision of its own opens
+// again behind the same link, and a link that stops working is replaced.
+func (r *DocumentReviews) supervise(live *liveDocumentReview) {
 	defer close(live.done)
-	live.cancel()
-	record := live.record
-	result, readErr := os.ReadFile(filepath.Join(record.Dir, "result.json"))
-	var outcome struct { Decision string `json:"decision"`; Feedback string `json:"feedback"` }
-	record.Decision, record.Feedback = "dismissed", "review ended without explicit approval; preserved drafts remain in the review folder"
-	if readErr == nil && json.Unmarshal(result, &outcome) == nil {
-		switch outcome.Decision {
-		case "approved", "annotated", "dismissed":
-			record.Decision, record.Feedback = outcome.Decision, outcome.Feedback
+	for {
+		r.mu.Lock()
+		ended, closed := live.ended, live.link.Closed
+		r.mu.Unlock()
+		select {
+		case err := <-ended:
+			if !r.sessionEnded(live, err) {
+				return
+			}
+		case <-closed:
+			r.mu.Lock()
+			live.stopSession()
+			r.mu.Unlock()
+			<-ended
+			if !r.replaceLink(live) {
+				return
+			}
 		}
 	}
-	if record.Decision == "dismissed" && live.interrupted && readErr != nil {
+}
+
+// sessionEnded handles the end of the page of live; it is true when the page runs again.
+func (r *DocumentReviews) sessionEnded(live *liveDocumentReview, exit error) bool {
+	r.mu.Lock()
+	record := live.record
+	if live.end == endDecided || live.end == endRunEnded || live.end == endShutdown && record.Local {
+		r.forget(live)
+		r.mu.Unlock()
+		return false
+	}
+	result, readErr := os.ReadFile(filepath.Join(record.Dir, "result.json"))
+	var outcome struct { Decision string `json:"decision"`; Feedback string `json:"feedback"`; ClosedBy string `json:"closedBy"` }
+	decided := readErr == nil && json.Unmarshal(result, &outcome) == nil && slices.Contains([]string{"approved", "annotated", "dismissed"}, outcome.Decision) && outcome.ClosedBy != "tab"
+	if record.Local && live.end == "" && !decided {
+		r.mu.Unlock()
+		return r.restartPage(live)
+	}
+	record.Decision, record.Feedback = "dismissed", noDecisionFeedback
+	if decided {
+		record.Decision, record.Feedback = outcome.Decision, outcome.Feedback
+	}
+	if record.Decision == "dismissed" && live.end == endShutdown && readErr != nil {
 		record.Decision, record.Feedback = reviewInterrupted, "the service restarted before the owner decided; preserved drafts remain in the review folder"
 	}
-	if record.Decision == "approved" && err != nil {
+	if record.Decision == "approved" && exit != nil {
 		record.Decision, record.Feedback = "failed", "Plannotator approval did not exit successfully"
 	}
 	if record.Decision == "approved" {
@@ -328,10 +458,106 @@ func (r *DocumentReviews) finish(live *liveDocumentReview) {
 		// the owner's approval in the run thread binds the same draft, so closing the page never undoes it
 		record.Decision, record.Feedback = live.record.Decision, live.record.Feedback
 	}
-	if err := r.store.Save(record, false); err != nil {
+	pageDecision := record.Local && record.ChatApproval == "" && (record.Decision == "approved" || record.Decision == "annotated")
+	if pageDecision {
+		record.DecidedIn, record.DecidedAt = "page", time.Now().UTC()
+	}
+	if err := r.keep(record); err != nil {
 		log.Error().Err(err).Msg("cannot preserve the document review outcome")
 	}
-	delete(r.live, record.ID)
+	r.forget(live)
+	r.mu.Unlock()
+	if pageDecision {
+		ctx, cancel := context.WithTimeout(r.d.Background, time.Minute)
+		defer cancel()
+		if err := r.closeButtons(ctx, record); err != nil {
+			log.Warn().Err(err).Msgf("the review buttons of %s stay until the next retry", record.IssueKey)
+		}
+	}
+	return false
+}
+
+// restartPage starts the page of live again behind the same link, with its saved drafts; after three failed starts
+// the link is replaced. It is true when the page runs again.
+func (r *DocumentReviews) restartPage(live *liveDocumentReview) bool {
+	for attempt, pause := range []time.Duration{0, time.Second, 5 * time.Second} {
+		select {
+		case <-live.reviewCtx.Done():
+		case <-time.After(pause):
+		}
+		r.mu.Lock()
+		if live.end != "" || live.reviewCtx.Err() != nil {
+			r.settle(live)
+			r.mu.Unlock()
+			return false
+		}
+		err := r.startSession(live)
+		r.mu.Unlock()
+		if err == nil {
+			return true
+		}
+		log.Warn().Err(err).Msgf("cannot open the review page of %s again (attempt %d)", live.record.IssueKey, attempt+1)
+	}
+	return r.replaceLink(live)
+}
+
+// replaceLink opens a new link and page for live, after its link stopped working, and posts the new link once.
+// It is true when the review runs on the new link.
+func (r *DocumentReviews) replaceLink(live *liveDocumentReview) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	live.cancel()
+	if live.end != "" {
+		r.settle(live)
+		return false
+	}
+	record := live.record
+	ctx, cancel := context.WithTimeout(r.d.Background, 2*time.Minute)
+	defer cancel()
+	run, err := r.d.Runs.FindByKey(ctx, record.IssueKey)
+	if err == nil && run.EndedAt.IsZero() {
+		live.reviewCtx, live.cancel = context.WithCancel(r.d.Background)
+		live.link, err = r.openLink(live.reviewCtx, record.Local, live.start.Port)
+		if err == nil {
+			live.start.URL = live.link.URL
+			err = r.startSession(live)
+		}
+		if err == nil {
+			record.URL = live.link.URL
+			if _, err := r.postLink(ctx, run, record); err != nil {
+				log.Warn().Err(err).Msgf("the new review link of %s is open, but its post failed", record.IssueKey)
+			}
+			return true
+		}
+	}
+	log.Warn().Err(err).Msgf("cannot replace the review link of %s; the service tries again", record.IssueKey)
+	r.retryAt[record.ID] = time.Now().Add(relaunchPause)
+	r.forget(live)
+	return false
+}
+
+// noDecisionFeedback is the feedback of a review page that ended with no decision of a person.
+const noDecisionFeedback = "review ended without explicit approval; preserved drafts remain in the review folder"
+
+// settle ends live while its page is not running: a stopped review records that it ended with no decision, as a
+// stopped page does; the caller holds the lock.
+func (r *DocumentReviews) settle(live *liveDocumentReview) {
+	if live.end == endStop {
+		record := live.record
+		record.Decision, record.Feedback = "dismissed", noDecisionFeedback
+		if err := r.keep(record); err != nil {
+			log.Error().Err(err).Msg("cannot preserve the end of the stopped document review")
+		}
+	}
+	r.forget(live)
+}
+
+// forget ends the link of live and drops it from the live reviews; the caller holds the lock.
+func (r *DocumentReviews) forget(live *liveDocumentReview) {
+	live.cancel()
+	if r.live[live.record.ID] == live {
+		delete(r.live, live.record.ID)
+	}
 }
 
 func (r *DocumentReviews) Stop(ctx context.Context, key domain.IssueKey, repo string) error {
@@ -344,6 +570,9 @@ func (r *DocumentReviews) Stop(ctx context.Context, key domain.IssueKey, repo st
 		if err := live.session.SaveDraft(ctx); err != nil {
 			r.mu.Unlock()
 			return err
+		}
+		if live.end == "" {
+			live.end = endStop
 		}
 		live.cancel()
 		closing = append(closing, live)
@@ -375,6 +604,9 @@ func (r *DocumentReviews) Deliver(ctx context.Context) error {
 			continue
 		}
 		if record.Decision == "starting" || record.Decision == "open" {
+			if record.Local {
+				continue
+			}
 			record.Decision = reviewInterrupted
 			body, err := os.ReadFile(filepath.Join(record.Dir, "result.json"))
 			var outcome struct { Decision string `json:"decision"`; Feedback string `json:"feedback"` }
@@ -520,7 +752,7 @@ func (r *DocumentReviews) Run(ctx context.Context) {
 		r.mu.Lock()
 		var keys []domain.DocumentReview
 		for _, live := range r.live {
-			live.interrupted = true
+			if live.end == "" { live.end = endShutdown }
 			keys = append(keys, live.record)
 		}
 		r.mu.Unlock()
@@ -531,6 +763,7 @@ func (r *DocumentReviews) Run(ctx context.Context) {
 		}
 	}()
 	for {
+		r.maintain(ctx)
 		if err := r.Deliver(ctx); err != nil && ctx.Err() == nil { log.Warn().Err(err).Msg("document review feedback remains pending") }
 		select {
 		case <-ctx.Done(): return

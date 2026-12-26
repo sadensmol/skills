@@ -28,10 +28,10 @@ func TestOpen_ReturnsThePublicURLOfTheQuickTunnel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	url, err := tunnel.Open(ctx, bin, "http://127.0.0.1:18001", 5*time.Second)
+	opened, err := tunnel.Open(ctx, bin, "http://127.0.0.1:18001", 5*time.Second)
 
 	require.NoError(t, err)
-	require.Equal(t, "https://brave-fox-12.trycloudflare.com", url)
+	require.Equal(t, "https://brave-fox-12.trycloudflare.com", opened.URL)
 	argv, err := os.ReadFile(filepath.Join(dir, "argv.log"))
 	require.NoError(t, err)
 	require.Equal(t, "tunnel --no-autoupdate --url http://127.0.0.1:18001", strings.TrimSpace(string(argv)))

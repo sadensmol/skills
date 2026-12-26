@@ -156,6 +156,20 @@ func (h *Handler) BlockActions(ctx context.Context, cb slack.InteractionCallback
 					log.Ctx(workCtx).Error().Err(err).Msgf("cannot stop the test of %s from the status board", click.Repo)
 				}
 			})
+		case slackpost.LocalReviewApproveAction, slackpost.LocalReviewChangesAction:
+			key, reviewID, ok := strings.Cut(action.Value, " ")
+			if !ok || reviewID == "" || h.reviewer == nil {
+				continue
+			}
+			click := ReviewClick{IssueKey: key, ReviewID: reviewID, UserID: cb.User.ID, ChannelID: cb.Channel.ID, MessageTS: cb.Message.Timestamp,
+				Approve: action.ActionID == slackpost.LocalReviewApproveAction}
+			h.pending.Go(func() {
+				workCtx, cancel := context.WithTimeout(h.background, workTimeout)
+				defer cancel()
+				if err := h.reviewer.Decide(workCtx, click); err != nil {
+					log.Ctx(workCtx).Error().Err(err).Msgf("cannot record the review click of %s on %s", click.UserID, click.IssueKey)
+				}
+			})
 		case slackpost.StopMainTestAction:
 			threadTS, repo, ok := strings.Cut(action.Value, " ")
 			if !ok {

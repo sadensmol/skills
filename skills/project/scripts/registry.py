@@ -5,8 +5,9 @@
                            Linear workspaces, the Linear statuses and default label, and the
                            owner's timezone (key `timezone`, an IANA name; optional)
   projects/<project>.json  one file per project: slack_channel, linear_team, linear_project,
-                           repos (each with how it deploys), and any project-only settings,
-                           tokens and secrets
+                           telegram_chat_id (optional: the text of the id of its Telegram chat),
+                           whatsapp (optional: {"group_id": "<WhatsApp group id>"}), repos (each
+                           with how it deploys), and any project-only settings, tokens and secrets
 
 Loaded, the project files appear as the list `products` (the autopilot schema's word, kept
 by the subcommands). Only the keys above are ever printed; a project's other keys (tokens,
@@ -33,6 +34,7 @@ The workspace folder is SADENSMOL_DIR when set, else the first folder that holds
 import argparse
 import json
 import os
+import re
 import sys
 import tempfile
 
@@ -146,6 +148,7 @@ def problems(reg):
     if not products:
         out.append(f"no project file in {projects_dir()}")
     seen = set()
+    groups = set()
     for i, p in enumerate(products):
         for key in ("slack_channel", "linear_team"):
             if not p.get(key):
@@ -153,6 +156,7 @@ def problems(reg):
         if p.get("slack_channel") in seen:
             out.append(f"products[{i}]: channel {p.get('slack_channel')} is listed twice")
         seen.add(p.get("slack_channel"))
+        out.extend(whatsapp_problems(i, p.get("whatsapp"), groups))
         if p.get("priority") is not None and p.get("priority") not in PROJECT_PRIORITIES:
             out.append(f"key products[{i}].priority must be one of {', '.join(PROJECT_PRIORITIES)}")
         for key in AUTO_KEYS:
@@ -170,6 +174,17 @@ def problems(reg):
                 mb = r.get(key)
                 if mb is not None and (isinstance(mb, bool) or not isinstance(mb, int) or mb < 1):
                     out.append(f"key products[{i}].repos[{j}].{key} must be a whole number of at least 1")
+    chats = {}
+    for i, p in enumerate(products):
+        chat = p.get("telegram_chat_id")
+        if chat is None:
+            continue
+        if not valid_telegram_chat(chat):
+            out.append(f"key products[{i}].telegram_chat_id must be the text of a whole number other than zero, such as \"-1001234567890\"")
+            continue
+        if int(chat) in chats:
+            out.append(f"key products[{i}].telegram_chat_id {chat} is also in products[{chats[int(chat)]}]: a chat maps to one project")
+        chats.setdefault(int(chat), i)
     for i, p in enumerate(products):
         shared = sum(1 for q in products if q.get("linear_team") == p.get("linear_team")) > 1
         if shared and not p.get("linear_project"):
@@ -180,6 +195,25 @@ def problems(reg):
 # PROJECT_PRIORITIES order the projects when the device is short of memory; a project without the key is normal.
 PROJECT_PRIORITIES = ("highest", "high", "normal", "low")
 AUTO_KEYS = ("auto_merge", "auto_fix", "auto_test")
+
+
+def valid_telegram_chat(chat):
+    # the service reads a 64-bit id, as Telegram gives it
+    return isinstance(chat, str) and re.fullmatch(r"-?[0-9]+", chat) is not None and int(chat) != 0 and -2**63 <= int(chat) < 2**63
+
+
+def whatsapp_problems(i, whatsapp, groups):
+    if whatsapp is None:
+        return []
+    if not isinstance(whatsapp, dict):
+        return [f"key products[{i}].whatsapp must be an object"]
+    group = whatsapp.get("group_id")
+    if not isinstance(group, str) or not group:
+        return [f"key products[{i}].whatsapp.group_id is missing"]
+    if group in groups:
+        return [f"products[{i}]: whatsapp group {group} is listed twice"]
+    groups.add(group)
+    return []
 
 
 def deploy_problems(where, deploy):

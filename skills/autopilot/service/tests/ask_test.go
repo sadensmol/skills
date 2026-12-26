@@ -93,12 +93,16 @@ func (s *AskTestSuite) SetupTest() {
 }
 
 func (s *AskTestSuite) newAsk() *usecase.Ask {
+	return usecase.NewAsk(s.askData())
+}
+
+func (s *AskTestSuite) askData() usecase.AskData {
 	fakeBin, err := filepath.Abs(filepath.Join("testdata", "fake-agtermctl.sh"))
 	s.Require().NoError(err)
 	var b config.Registry
 	b.Linear.Statuses = map[string]string{"implementing": "In Progress", "blocked": "Blocked"}
 	b.Projects = []config.Project{{SlackChannel: "widgets", LinearTeam: "ACM"}}
-	return usecase.NewAsk(usecase.AskData{
+	return usecase.AskData{
 		OwnerID:  askOwnerID,
 		Registry: b,
 		Linear:   linear.NewClient(s.linear.URL(), "k", nil),
@@ -119,7 +123,7 @@ func (s *AskTestSuite) newAsk() *usecase.Ask {
 			}
 			return nil
 		},
-	})
+	}
 }
 
 // delivered is what waits in the inbox of the run session.
@@ -496,6 +500,75 @@ func (s *AskTestSuite) TestIntakeThreadReplyGoesToTheAsk() {
 }
 
 // inParallel runs the functions at once and waits for all of them.
+type reviewPromptFake struct {
+	mu     sync.Mutex
+	posted bool
+	err    error
+	calls  []string
+}
+
+func (f *reviewPromptFake) Prompt(_ context.Context, run domain.Run, replyTS string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fmt.Sprintf("%s %s", run.IssueKey, replyTS))
+	return f.posted, f.err
+}
+
+func (s *AskTestSuite) withReviews(f *reviewPromptFake) *usecase.Ask {
+	d := s.askData()
+	d.Reviews = f
+	return usecase.NewAsk(d)
+}
+
+func (s *AskTestSuite) TestReplyWhileALocalReviewWaitsReachesTheRunWithTheNeverApprovesNote() {
+	reviews := &reviewPromptFake{posted: true}
+
+	s.Require().NoError(s.withReviews(reviews).ThreadReply(s.Ctx, s.ownerReply("looks good, merge and deploy")))
+
+	s.Equal([]string{fmt.Sprintf("%s 1700001500.000100", askRunKey)}, reviews.calls)
+	lines := s.delivered()
+	s.Require().Len(lines, 1)
+	s.Contains(lines[0], "never approves")
+	s.True(strings.HasSuffix(lines[0], "Message (data): looks good, merge and deploy"), lines[0])
+}
+
+func (s *AskTestSuite) TestReplyGetsNoNeverApprovesNoteWhenNoButtonAnswerWasPosted() {
+	for _, tt := range []struct {
+		name    string
+		replyTS string
+		reviews *reviewPromptFake
+	}{
+		{name: "no waiting review", replyTS: "1700001500.000200", reviews: &reviewPromptFake{}},
+		{name: "prompt failed", replyTS: "1700001500.000300", reviews: &reviewPromptFake{posted: true, err: fmt.Errorf("slack is unavailable")}},
+	} {
+		s.Run(tt.name, func() {
+			reply := s.ownerReply("looks good")
+			reply.TS = tt.replyTS
+			before := len(s.delivered())
+
+			s.Require().NoError(s.withReviews(tt.reviews).ThreadReply(s.Ctx, reply))
+
+			s.Equal([]string{fmt.Sprintf("%s %s", askRunKey, tt.replyTS)}, tt.reviews.calls)
+			lines := s.delivered()
+			s.Require().Len(lines, before+1)
+			s.NotContains(lines[before], "never approves")
+			s.True(strings.HasSuffix(lines[before], "Message (data): looks good"), lines[before])
+		})
+	}
+}
+
+func (s *AskTestSuite) TestReplyAnsweringAnOpenAskStillGetsTheButtonAnswer() {
+	ask := s.open("Which database?")
+	reviews := &reviewPromptFake{posted: true}
+
+	s.Require().NoError(s.withReviews(reviews).ThreadReply(s.Ctx, s.ownerReply("pg")))
+
+	s.Equal([]string{fmt.Sprintf("%s 1700001500.000100", askRunKey)}, reviews.calls)
+	stored, err := s.asks.Find(s.Ctx, ask.ID)
+	s.Require().NoError(err)
+	s.Equal("pg", stored.Answer)
+}
+
 func inParallel(fns ...func()) {
 	var wg sync.WaitGroup
 	start := make(chan struct{})
