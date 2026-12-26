@@ -892,6 +892,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Asks:           repository.NewAsk(db),
 		Inbox:          runInbox,
 		Control:        controlQueue,
+		Processes:      proc.New(),
 		Progress:       nativeActivity().RunProgress,
 		Waiting: func(run domain.Run) (bool, error) {
 			product, ok := served[run.ChannelID]

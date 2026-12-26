@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -792,6 +793,78 @@ func (s *CLISuite) TestCancelFromARunFolderIsRefusedWithoutCallingService() {
 	code, _, errOut := s.cliRun(env, "/ws", "cancel", "ACM-7")
 	s.Equal(0, code, errOut)
 	s.Equal(socket.Request{Verb: socket.VerbCancel, Key: "ACM-7"}, rec.last())
+}
+
+const whatsAppGroupRefusal = "only the owner runs whatsapp-group, from the control room"
+
+func (s *CLISuite) TestWhatsAppGroupFromARunWorktreeIsRefusedWithoutCallingService() {
+	rec := new(recorder)
+	mux := socket.NewMux()
+	for _, v := range socket.Verbs {
+		mux.Register(v, rec.Handle)
+	}
+	s.start(mux)
+	env := map[string]string{"AUTOPILOT_SOCKET": s.sockPath}
+
+	baseCode, _, baseErr := s.cliRun(env, "/ws/.autopilot-runs/ACM-7", "whatsapp-group", "acme")
+	repoCode, _, repoErr := s.cliRun(env, "/ws/.autopilot-runs/ACM-7/acme-api", "whatsapp-group", "acme")
+
+	s.Equal(1, baseCode, baseErr)
+	s.Contains(baseErr, whatsAppGroupRefusal)
+	s.Equal(1, repoCode, repoErr)
+	s.Contains(repoErr, whatsAppGroupRefusal)
+	s.Empty(rec.reqs)
+	code, _, errOut := s.cliRun(env, "/ws", "whatsapp-group", "acme")
+	s.Equal(0, code, errOut)
+	s.Require().Len(rec.reqs, 1)
+	s.Equal(socket.Request{Verb: socket.VerbWhatsAppGroup, Key: "acme"}, rec.last())
+}
+
+func (s *CLISuite) TestWhatsAppGroupWithAHashFromADeepRunWorktreeFolderIsRefusedWithoutCallingService() {
+	rec := new(recorder)
+	mux := socket.NewMux()
+	for _, v := range socket.Verbs {
+		mux.Register(v, rec.Handle)
+	}
+	s.start(mux)
+	env := map[string]string{"AUTOPILOT_SOCKET": s.sockPath}
+
+	code, _, errOut := s.cliRun(env, "/ws/.autopilot-runs/ACM-7/acme-api/internal/controller", "whatsapp-group", "#acme")
+
+	s.Equal(1, code, errOut)
+	s.Contains(errOut, whatsAppGroupRefusal)
+	s.Empty(rec.reqs)
+	code, _, errOut = s.cliRun(env, "/ws/.autopilot-runs-old/acme-api", "whatsapp-group", "#acme")
+	s.Equal(0, code, "a folder that only starts like the runs folder is no run worktree: %s", errOut)
+	s.Require().Len(rec.reqs, 1)
+	s.Equal(socket.Request{Verb: socket.VerbWhatsAppGroup, Key: "acme"}, rec.last())
+}
+
+func (s *CLISuite) TestWhatsAppGroupFromARunWorktreeIsRefusedEvenWithTheServiceDown() {
+	env := map[string]string{"AUTOPILOT_SOCKET": filepath.Join(s.workspace, "none.sock")}
+
+	code, out, errOut := s.cliRun(env, "/ws/.autopilot-runs/ACM-7/acme-api", "whatsapp-group", "acme")
+
+	s.Equal(cli.ExitError, code, errOut)
+	s.Contains(errOut, whatsAppGroupRefusal)
+	s.NotContains(errOut, "service not running")
+	s.Empty(out)
+}
+
+func TestEveryVerbIsAnOwnerOrARunVerb(t *testing.T) {
+	runVerbs := []string{
+		"proof-migration-state", "proof-migration-reserve", "proof-migration-accept", "proof-migration-review",
+		"fixture-replace", "fixture-prepare", "fixture-review", "fixture-accept", "local-review-check",
+		"ping", "post", "status", "ask", "ask-wait", "red", "gate", "comment", "subtask", "pr", "manual", "rework",
+		"runs", "finish", "issue", "inbox", "fault",
+	}
+	for _, v := range socket.Verbs {
+		owner := cli.IsOwnerVerb(v)
+		run := slices.Contains(runVerbs, v)
+		if owner == run {
+			t.Errorf("verb %q must be exactly one of owner or run: owner=%t run=%t", v, owner, run)
+		}
+	}
 }
 
 func (s *CLISuite) TestBadArgumentsExit2WithoutCallingService() {

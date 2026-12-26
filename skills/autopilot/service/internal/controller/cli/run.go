@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"time"
 
 	"github.com/sadensmol/autopilot/internal/controller/socket"
@@ -47,7 +46,7 @@ func Run(args []string, env Env, stdout, stderr io.Writer) int {
 		return ExitUsage
 	}
 	// the control room's inbox is the owner's: a run takes only its own lines
-	if slices.Contains(ownerVerbs, args[0]) || (req.Verb == socket.VerbInbox && req.Key == "") {
+	if IsOwnerVerb(args[0]) || (req.Verb == socket.VerbInbox && req.Key == "") {
 		if err := refuseInRunWorktree(env, args[0]); err != nil {
 			fmt.Fprintf(stderr, "autopilot %s: %v\n", args[0], err)
 			return ExitError

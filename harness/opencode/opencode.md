@@ -154,6 +154,16 @@ interrupt the child with `shell`: `opencode api POST /api/session/<child session
 (add `-H "x-opencode-directory:<dir>"` outside the server's folder). Do not promise a stop when
 neither is available.
 
+## warm-subagent
+
+Run `python3 <autopilot skill>/scripts/run_cost.py warm --harness opencode --worker <child sessionID>`. It prints
+`warm <id> idle <n>s window <m>s` or `cold <id> …` from the child's last model call and the
+measured window in `harness/prompt-cache.json`; a child with no record or no window is `cold`.
+The window depends on the provider of the child's model: `openai` 2340 seconds (its cache fades
+slowly, not at a fixed time), `google-ai-plan` 1740 seconds; any other provider is not measured
+and counts as cold. Warm → `subagent` with the child's `sessionID`; cold → `subagent` with the
+same `agent` and no `sessionID` starts a fresh child on the parent's provider.
+
 ## write-file
 
 A native file write is `write` or `edit`, or one `patch` operation that adds exactly that file,
