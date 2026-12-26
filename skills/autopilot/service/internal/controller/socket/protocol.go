@@ -82,6 +82,8 @@ const (
 	VerbFault = "fault"
 	// VerbTell hands the control room's line to a run session.
 	VerbTell = "tell"
+	// VerbHostWait records that a run waits for a host request the control room sent for it.
+	VerbHostWait = "host-wait"
 	// VerbWhatsAppGroup creates the WhatsApp group of a project and prints its id and invite link.
 	VerbWhatsAppGroup = "whatsapp-group"
 )
@@ -100,7 +102,7 @@ var Verbs = []string{
 	VerbPing, VerbPost, VerbStatus, VerbAsk, VerbAskWait, VerbRed, VerbGate,
 	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFinish, VerbFix,
 	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbRequestIssues, VerbRequestReopen, VerbIssue, VerbStart, VerbPriority, VerbRelate, VerbIssueNew, VerbProjectPriority, VerbRestart,
-	VerbInbox, VerbFault, VerbTell, VerbChannelHistory, VerbPRTest, VerbTestStop, VerbPRReview, VerbPRReviewStatus, VerbPostDeploy, VerbPostDeployDone,
+	VerbInbox, VerbFault, VerbTell, VerbHostWait, VerbChannelHistory, VerbPRTest, VerbTestStop, VerbPRReview, VerbPRReviewStatus, VerbPostDeploy, VerbPostDeployDone,
 	VerbWhatsAppGroup,
 }
 

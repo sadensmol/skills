@@ -1019,6 +1019,329 @@ func TestStallWatch_BlockedRunWithoutAskOrBlockerReEscalates(t *testing.T) {
 	})
 }
 
+const stallHostRequest = "run ACM-9: add the Linear app to the project channel; needs the browser"
+
+// stallHostWaits is a fake host-wait store with at most one open wait, keyed like the real one.
+type stallHostWaits struct {
+	mu        sync.Mutex
+	wait      domain.HostWait
+	open      bool
+	escalated []domain.HostWait
+	ended     []domain.IssueKey
+}
+
+func (h *stallHostWaits) record(request string, at time.Time) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.wait = domain.HostWait{IssueKey: stallKey, Request: request, CreatedAt: at}
+	h.open = true
+}
+
+func (h *stallHostWaits) close() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.open = false
+}
+
+func (h *stallHostWaits) escalations() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.escalated)
+}
+
+func (h *stallHostWaits) endedKeys() []domain.IssueKey {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]domain.IssueKey(nil), h.ended...)
+}
+
+func (h *stallHostWaits) FindOpen(_ context.Context, key domain.IssueKey) (domain.HostWait, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.open || key != h.wait.IssueKey {
+		return domain.HostWait{}, fmt.Errorf("host wait of run %s: %w", key, domain.ErrNotFound)
+	}
+	return h.wait, nil
+}
+
+func (h *stallHostWaits) Escalate(_ context.Context, wait domain.HostWait, now time.Time) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.escalated = append(h.escalated, wait)
+	if h.open && wait.IssueKey == h.wait.IssueKey && wait.CreatedAt.Equal(h.wait.CreatedAt) {
+		h.wait.EscalatedAt = now
+	}
+	return nil
+}
+
+func (h *stallHostWaits) End(_ context.Context, key domain.IssueKey) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.ended = append(h.ended, key)
+	if key == h.wait.IssueKey {
+		h.open = false
+	}
+	return nil
+}
+
+func (f *stallFixture) hostWaits() *stallHostWaits {
+	waits := &stallHostWaits{}
+	f.data.HostWaits = waits
+	f.watch = usecase.NewStallWatch(f.data)
+	return waits
+}
+
+func TestStallWatch_AnOpenHostWaitIsAValidWait(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	waits := f.hostWaits()
+	waits.record(stallHostRequest, f.now)
+	f.look(0)
+
+	for range 5 {
+		f.look(stallQuiet)
+	}
+
+	require.Empty(t, f.fakes.nudged)
+	require.Empty(t, f.fakes.faults)
+}
+
+func TestStallWatch_AHostWaitHoldsNudgesUntilItsDayLimit(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	waits := f.hostWaits()
+	waits.record(stallHostRequest, f.now)
+	f.look(0)
+
+	for range 143 {
+		f.look(stallQuiet)
+	}
+
+	require.Empty(t, f.fakes.nudged, "a host wait younger than 24 hours is a valid wait")
+	require.Len(t, f.fakes.faults, 1, "only the one host-wait escalation reaches the control room")
+	require.Contains(t, f.fakes.faults[0], stallHostRequest)
+	require.Empty(t, waits.endedKeys())
+}
+
+func TestStallWatch_AHostWaitRecordedAfterAFaultStopsItsReminders(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	waits := f.hostWaits()
+	f.look(0)
+	f.look(stallQuiet)
+	f.look(5 * time.Minute)
+	f.look(5 * time.Minute)
+	require.Len(t, f.fakes.faults, 1)
+	require.Len(t, f.fakes.nudged, 2)
+
+	f.now = f.now.Add(30 * time.Minute)
+	waits.record(stallHostRequest, f.now)
+	f.look(0)
+	f.look(50 * time.Minute)
+	require.Len(t, f.fakes.faults, 1, "a host wait must stop the due fault reminder")
+	require.Len(t, f.fakes.nudged, 2)
+
+	waits.close()
+	f.look(0)
+	f.look(stallQuiet - time.Second)
+	require.Len(t, f.fakes.nudged, 2)
+	f.look(time.Second)
+	require.Len(t, f.fakes.nudged, 3)
+	require.Contains(t, f.fakes.lines[2], "health check 1")
+	require.Len(t, f.fakes.faults, 1)
+}
+
+func TestStallWatch_AClosedHostWaitLeavesTheRunToTheNormalNudge(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	waits := f.hostWaits()
+	waits.record(stallHostRequest, f.now)
+	f.look(0)
+	f.look(30 * time.Minute)
+	require.Empty(t, f.fakes.nudged)
+
+	waits.close()
+	f.look(0)
+	f.look(stallQuiet - time.Second)
+	require.Empty(t, f.fakes.nudged)
+	f.look(time.Second)
+
+	require.Equal(t, []domain.IssueKey{stallKey}, f.fakes.nudged)
+	require.Contains(t, f.fakes.lines[0], "health check 1")
+	require.Empty(t, f.fakes.faults)
+}
+
+func TestStallWatch_AHostWaitOpenForAnHourSendsOneControlRoomLine(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	waits := f.hostWaits()
+	waits.record(stallHostRequest, f.now)
+	f.look(0)
+	f.look(time.Hour - time.Minute)
+	require.Empty(t, f.fakes.faults)
+
+	f.look(time.Minute)
+	require.Len(t, f.fakes.faults, 1)
+	line := f.fakes.faults[0]
+	require.Contains(t, line, string(stallKey))
+	require.Contains(t, line, stallHostRequest)
+	require.Contains(t, line, "1h0m")
+	require.Contains(t, line, fmt.Sprintf("autopilot tell %s", stallKey))
+	require.Equal(t, 1, waits.escalations())
+
+	for range 6 {
+		f.look(stallQuiet)
+	}
+	f.watch = usecase.NewStallWatch(f.data)
+	for range 6 {
+		f.look(stallQuiet)
+	}
+
+	require.Len(t, f.fakes.faults, 1, "the escalation is sent once, also after a service restart")
+	require.Empty(t, f.fakes.nudged)
+}
+
+func TestStallWatch_AFailedHostWaitEscalationIsSentAgainOnTheNextScan(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	waits := f.hostWaits()
+	waits.record(stallHostRequest, f.now)
+	f.look(0)
+	f.fakes.faultErr = errors.New("control room unavailable")
+
+	f.look(time.Hour)
+	require.Len(t, f.fakes.faults, 1)
+	require.Zero(t, waits.escalations(), "a line that did not go out is no escalation")
+
+	f.fakes.faultErr = nil
+	f.look(time.Minute)
+	require.Len(t, f.fakes.faults, 2)
+	require.Equal(t, 1, waits.escalations())
+	f.look(stallQuiet)
+	f.look(stallQuiet)
+	require.Len(t, f.fakes.faults, 2)
+	require.Empty(t, f.fakes.nudged)
+}
+
+func TestStallWatch_ANewHostRequestRestartsItsAgeAndItsOneEscalation(t *testing.T) {
+	t.Parallel()
+	const second = "run ACM-9: sign in to the tracker in the host browser"
+	f := newStallFixture(t)
+	waits := f.hostWaits()
+	waits.record(stallHostRequest, f.now)
+	f.look(0)
+	f.look(time.Hour)
+	require.Len(t, f.fakes.faults, 1)
+	f.look(30 * time.Minute)
+
+	waits.record(second, f.now)
+	f.look(time.Hour - time.Minute)
+	require.Len(t, f.fakes.faults, 1, "the new request starts a new hour")
+	f.look(time.Minute)
+
+	require.Len(t, f.fakes.faults, 2)
+	require.Contains(t, f.fakes.faults[1], second)
+	require.Empty(t, f.fakes.nudged)
+}
+
+func TestStallWatch_AHostWaitEndsAtItsDayLimitAndTheRunIsWatchedAsUsual(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	waits := f.hostWaits()
+	waits.record(stallHostRequest, f.now)
+	f.look(0)
+	f.look(24*time.Hour - time.Minute)
+	require.Empty(t, f.fakes.nudged)
+	require.Empty(t, waits.endedKeys())
+
+	f.look(time.Minute)
+	require.Equal(t, []domain.IssueKey{stallKey}, waits.endedKeys())
+	f.look(stallQuiet - time.Second)
+	require.Empty(t, f.fakes.nudged)
+	f.look(time.Second)
+
+	require.Equal(t, []domain.IssueKey{stallKey}, f.fakes.nudged)
+	require.Contains(t, f.fakes.lines[0], "health check 1")
+}
+
+func TestStallWatch_AHostWaitEscalatesAndEndsAlsoWhileAnotherWaitApplies(t *testing.T) {
+	// fails when the host-wait check runs after the other waits, so a paused run keeps a stale host wait forever
+	t.Parallel()
+	f := newStallFixture(t)
+	waits := f.hostWaits()
+	f.fakes.runs[0].Pause = domain.PauseLane
+	waits.record(stallHostRequest, f.now)
+	f.look(0)
+
+	f.look(time.Hour)
+	require.Len(t, f.fakes.faults, 1)
+	require.Contains(t, f.fakes.faults[0], stallHostRequest)
+	f.look(23 * time.Hour)
+
+	require.Equal(t, []domain.IssueKey{stallKey}, waits.endedKeys())
+	require.Empty(t, f.fakes.nudged)
+}
+
+type failingHostWaits struct {
+	wait    domain.HostWait
+	findErr error
+	endErr  error
+}
+
+func (h failingHostWaits) FindOpen(context.Context, domain.IssueKey) (domain.HostWait, error) {
+	return h.wait, h.findErr
+}
+func (failingHostWaits) Escalate(context.Context, domain.HostWait, time.Time) error { return nil }
+func (h failingHostWaits) End(context.Context, domain.IssueKey) error               { return h.endErr }
+
+func TestStallWatch_AnUnreadableHostWaitIsAFailedCheckNotAWait(t *testing.T) {
+	// fails when a broken host-wait store counts as a valid wait and hides a stalled run
+	t.Parallel()
+	f := newStallFixture(t)
+	f.data.HostWaits = failingHostWaits{findErr: errors.New("database is locked")}
+	f.watch = usecase.NewStallWatch(f.data)
+	f.look(0)
+
+	f.look(stallQuiet)
+
+	require.Len(t, f.fakes.faults, 1)
+	require.Contains(t, f.fakes.faults[0], "health checks keep failing")
+}
+
+func TestStallWatch_AHostWaitThatCannotEndAtItsLimitIsAFailedCheck(t *testing.T) {
+	// fails when a host wait that the store cannot end still counts as a wait and hides the run after 24 hours
+	t.Parallel()
+	f := newStallFixture(t)
+	f.data.HostWaits = failingHostWaits{
+		wait:   domain.HostWait{IssueKey: stallKey, Request: stallHostRequest, CreatedAt: f.now.Add(-25 * time.Hour), EscalatedAt: f.now.Add(-24 * time.Hour)},
+		endErr: errors.New("database is locked"),
+	}
+	f.watch = usecase.NewStallWatch(f.data)
+	f.look(0)
+
+	f.look(stallQuiet)
+
+	require.Len(t, f.fakes.faults, 1)
+	require.Contains(t, f.fakes.faults[0], "health checks keep failing")
+	require.Empty(t, f.fakes.nudged)
+}
+
+func TestStallWatch_AnEndedRunGetsNoHostWaitLine(t *testing.T) {
+	// fails when the host wait that an ended run leaves in the store still sends its escalation line
+	t.Parallel()
+	f := newStallFixture(t)
+	waits := f.hostWaits()
+	f.fakes.runs[0].EndedAt = f.now
+	waits.record(stallHostRequest, f.now.Add(-2*time.Hour))
+	f.look(0)
+
+	f.look(time.Hour)
+
+	require.Empty(t, f.fakes.faults)
+	require.Zero(t, waits.escalations())
+	require.Empty(t, f.fakes.nudged)
+}
+
 const (
 	stallCommand    = 1 << 30
 	stallOtherKey   domain.IssueKey = "ACM-10"
