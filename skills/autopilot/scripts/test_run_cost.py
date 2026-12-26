@@ -361,6 +361,12 @@ class WarmCheckTest(RecordsCase):
                           "--now", "yesterday noon")
         self.assertEqual(code, 2)
 
+    def test_warm_rejects_a_worker_id_that_is_a_pattern_or_a_path(self) -> None:
+        self.claude_worker_idle("a70b6a78a69f3ebda", 10)
+        for worker in ("*", "a70b6a78a69f3ebd?", "../a70b6a78a69f3ebda"):
+            code, out = run_cli("warm", "--harness", "claude-code", "--worker", worker, "--now", iso(NOW))
+            self.assertEqual((code, out), (2, ""), worker)
+
 
 class RunReportTest(RecordsCase):
     def test_runs_prices_each_role_of_a_claude_code_run(self) -> None:
@@ -448,6 +454,23 @@ class RunReportTest(RecordsCase):
         self.assert_usd(run["roles"][QA]["spend"], usd(model, *qa))
         self.assert_usd(run["roles"][REVIEWER]["spend"], usd(model, *reviewer))
         self.assertEqual(run["roles"][BUILDER]["workers"], 2)
+
+    def test_runs_keeps_opencode_sessions_of_a_run_with_a_longer_key_out(self) -> None:
+        base = self.records.run_base("TECH-24", "always")
+        longer = self.records.run_base("TECH-240", "always")
+        start = NOW - timedelta(hours=2)
+        own = [Call(at=start, took=10, output=20_000)]
+        self.records.opencode_session("ses_m24", base, "main")
+        self.records.opencode_session("ses_b24", base / "skills", BUILDER, parent="ses_m24")
+        self.records.opencode_calls("ses_b24", own)
+        self.records.opencode_session("ses_m240", longer, "main")
+        self.records.opencode_session("ses_b240", longer, BUILDER, parent="ses_m240")
+        self.records.opencode_calls("ses_b240", [Call(at=start, took=10, output=900_000)])
+
+        roles = self.runs_json(base)[0]["roles"]
+
+        self.assert_usd(roles[BUILDER]["spend"], usd(f"{OPENCODE_PROVIDER}/{OPENCODE_MODEL}", *own))
+        self.assertEqual(roles[BUILDER]["workers"], 1)
 
     def test_runs_prices_each_role_of_an_antigravity_run(self) -> None:
         base = self.records.run_base("TECH-215", "cache-aware")
