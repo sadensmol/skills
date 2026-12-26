@@ -1,6 +1,6 @@
 ---
 name: sadensmol-github
-description: "GitHub with the gh CLI: repositories, reading files and docs, pull requests, issues, releases and release notes, stacked PRs (--base chain, rebase --update-refs, bottom-up merge). Use also BEFORE gh repo create or gh repo rename, to pick the repo name and its public or private visibility."
+description: "GitHub with the gh CLI: repositories, reading files and docs, pull requests, issues, releases and release notes, stacked PRs (--base chain, rebase --update-refs, bottom-up merge), access tokens (fine-grained PAT, permissions, workflow scope, push refused). Use also BEFORE gh repo create or gh repo rename, and BEFORE creating or granting any GitHub token."
 ---
 
 # GitHub Integration
@@ -65,6 +65,36 @@ The PR assignee is the person who works on the PR: the operator (`@me`), always.
 should look at it goes in `--reviewer`. A user's "assign the PR / the task to X" is
 `--reviewer X` (plus the tracker assignee), never `--assignee X` and never removing `@me`.
 No instruction overrides this.
+
+## Access tokens (MUST FOLLOW)
+
+Every GitHub token you create or grant is a fine-grained personal access token with the
+minimum it needs. No other kind.
+
+- **Never** create a classic token, and never widen an OAuth login (`gh auth refresh -s …`,
+  `gh auth login --scopes …`): those scopes reach every repository of the account.
+- **Repositories:** *Only select repositories*, and only the ones the job names.
+- **Permissions:** only what the job needs, read-only unless it writes. Push → *Contents:
+  Read and write*. A change under `.github/workflows/` → also *Workflows: Read and write*.
+  Open or edit a PR → *Pull requests: Read and write*. *Metadata: Read-only* comes by itself.
+- **Expiry:** the default 30 days, unless the user names another.
+- **Name and description** say which machine uses it and for what.
+
+Create it at `github.com/settings/personal-access-tokens/new` in the user's browser. GitHub
+shows the token once:
+
+1. Click its copy button. Never read the token, and never snapshot or screenshot that page.
+2. Pipe it to its target unseen: `pbpaste | ssh <host> 'umask 077; cat > ~/.config/git/<repo>.token'`,
+   then clear the clipboard. Check it only by prefix (`github_pat_`) and length.
+3. Delete each browser snapshot file that holds it (`grep -l github_pat_`).
+4. Limit its use to that repo, and leave the `gh` login as it is. Under the global git key
+   `credential.https://github.com/<owner>/<repo>.git.helper`, add an empty value first (it
+   clears the inherited `gh` helper for that URL only). Then add a shell helper (`!f() …; f`)
+   that answers only `get`: it prints `username=x-access-token` and, as the password line,
+   the content of the token file.
+
+5. Verify with `git ls-remote origin` in that repo. To check which token git picks, print only
+   the kind (`github_pat_` or `gho_`), never a character after the prefix.
 
 ## Reading files
 

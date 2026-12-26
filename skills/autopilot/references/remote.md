@@ -304,6 +304,12 @@ wait for it (`autopilot host-wait <KEY> "<request>"`). The service then counts t
 `autopilot tell <KEY>` closes the wait. When the record fails, the script prints the command to run again; run it.
 A run session's own request records no wait: the run goes on with other work.
 
+**GitHub access is a fine-grained token (MUST FOLLOW).** A request for more GitHub access
+names the exact repository and the minimum permissions (for example *Contents* and
+*Workflows: Read and write* to push a workflow change). It never asks to widen the box's `gh`
+login (`gh auth refresh -s …`). The parent creates the token and installs it for that one
+repository, as `sadensmol-github` → *Access tokens* says.
+
 **On the host.** The Mac's agterm hook (`on notify … host-request.sh --event`, which `remote` installs) asks the
 owner in a dialog on the parent session. Anything in the box can send the notification, so only the owner's
 **Deliver** passes it on; the hook then types it into the parent session when that session is idle. The parent
