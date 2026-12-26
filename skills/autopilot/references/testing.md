@@ -132,7 +132,8 @@ Move promoted files into red inputs only through QA, outside an active merge han
 On a normal re-proof, retained refs keep their verified baseline. After an actual default
 branch merge, the service may advance that baseline only after verifying the same existing
 test identities green and files unchanged on the newly built merged base. Local changes
-cannot move the baseline. Evidence appears under `run/red/<repo>/retained-<n>/`; the red
+cannot move the baseline. A retained per-test ref keeps its per-test identity when a merge import also lists its
+file in `supplementary_files`. Evidence appears under `run/red/<repo>/retained-<n>/`; the red
 reply lists retained baselines separately. Keep those distinctions in the run log and PR.
 Adding retained criterion refs after the first proof also requires `autopilot red` in QA
 to verify and store their baselines; ownership registration alone is not criterion proof.

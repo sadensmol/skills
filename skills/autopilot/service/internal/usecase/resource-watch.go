@@ -431,7 +431,18 @@ func (w *ResourceWatch) resume(ctx context.Context, key domain.IssueKey, why str
 		return nil
 	}
 	if err := w.d.Waker.Deliver(ctx, key, fmt.Sprintf(resumedLine, key)); err != nil {
-		return fmt.Errorf("run %s goes on, but cannot wake its session %s: %w", key, run.SessionID, err)
+		// a lost wake must keep the wait, so a later tick wakes the idle session again
+		retry, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		pause := run.Pause
+		if pause.Frozen() { pause = domain.PauseStep }
+		if restoreErr := w.d.Runs.SetPause(retry, key, pause, nil, w.d.Now()); restoreErr != nil {
+			return fmt.Errorf("cannot retain the failed wake of run %s: %w", key, restoreErr)
+		}
+		if restoreErr := w.d.Runs.SetPauseHit(retry, key, w.d.Now()); restoreErr != nil {
+			return fmt.Errorf("cannot record the failed wake of run %s: %w", key, restoreErr)
+		}
+		return fmt.Errorf("run %s cannot wake its session %s and keeps its %s wait: %w", key, run.SessionID, pause, err)
 	}
 	return nil
 }

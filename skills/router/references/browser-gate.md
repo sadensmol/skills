@@ -46,3 +46,20 @@ the end, or list every control in the dialog, also the ones below the fold. A di
 fill it, then go on. Example: a create-from-manifest dialog keeps *Next* disabled until you
 pick the workspace, and that picker sits under the long manifest editor. Never report
 "blocked" or ask the user after reading only the visible part of a form.
+
+## Profile sites: plan first (MUST FOLLOW)
+
+Any task that changes something on LinkedIn or Upwork starts with a plan, never with a click:
+every change it makes (the field or setting, the old value, the new value, who sees it). Show
+the plan on a question page (`harness/README.md` → *ask-user inside agterm*), wait for the
+owner's approval, then do only the approved changes. A changed plan is approved again. Reading
+the account and measuring need no plan.
+
+## A change other people can see needs the owner's word (MUST FOLLOW)
+
+On an account of the owner, change what other people can see only when the owner named that exact
+change: a status or visibility switch (such as *Open to Work*), public profile text, a post, a
+connection request, a shared setting. A broad request ("make my profile more attractive") names
+none of them. Prepare the change, then ask on a question page (`harness/README.md` → *ask-user
+inside agterm*) and do only what the owner approves. Private settings that only the owner sees
+need no question.

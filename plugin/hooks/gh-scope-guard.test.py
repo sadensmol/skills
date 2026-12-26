@@ -31,6 +31,12 @@ REFUSED = [
     "gh auth refresh -sworkflow",
     "cd x && gh auth refresh -s workflow",
     "ssh box 'gh auth refresh -h github.com -s workflow' 2>&1",
+    "/usr/local/bin/gh auth refresh -s workflow",
+    "gh auth \\\n  refresh -s workflow",
+    "gh auth refresh --scope workflow",
+    "gh auth refresh -h github.com -ts workflow",
+    "sh -c 'gh auth login --scopes=repo,workflow'",
+    "ssh box \"sh -c 'gh auth refresh -s workflow'\"",
 ]
 ALLOWED = [
     "gh auth status",
@@ -40,6 +46,8 @@ ALLOWED = [
     "gh auth status; git push -s",
     "echo done",
     "sed -e 's#// never widen (`gh auth refresh -s`)#x#' a.js",
+    "gh auth login --hostname github.com --git-protocol ssh --web",
+    "gh auth refresh -h github.com; ls -s",
 ]
 
 for command in REFUSED:

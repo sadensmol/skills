@@ -62,6 +62,23 @@ def reasons(payload: dict, harness: str = "claude-code") -> list[str]:
     return found
 
 
+def refusal(payload: dict, harness: str = "claude-code") -> str | None:
+    """The joined refusals for this payload, marked when the same command was refused before
+    (guard-repeat.py), or None."""
+    found = reasons(payload, harness)
+    if not found:
+        return None
+    text = "\n\n".join(found)
+    command = str((payload.get("tool_input") or {}).get("command") or "")
+    repeat = load("guard-repeat")
+    if repeat is not None and command:
+        try:
+            text = repeat.note(command, text)
+        except Exception:  # noqa: BLE001 — never lose the refusal
+            pass
+    return text
+
+
 def main() -> int:
     try:
         payload = json.load(sys.stdin)
@@ -69,10 +86,10 @@ def main() -> int:
         return 0
     if not isinstance(payload, dict):
         return 0
-    found = reasons(payload)
-    if not found:
+    text = refusal(payload)
+    if not text:
         return 0
-    sys.stderr.write("\n\n".join(found) + "\n")
+    sys.stderr.write(text + "\n")
     return 2
 
 

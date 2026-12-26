@@ -19,6 +19,10 @@ that the browser gate of `sadensmol-router` selects.
 
 ## Hard rules (MUST FOLLOW)
 
+0. **Plan first, then act.** Before any change on the account, write a plan of every change
+   (field, old value, new value, who sees it) and get the user's approval on a question page
+   (`sadensmol-router` → `references/browser-gate.md` → *Profile sites: plan first*). Reading
+   and measuring need no plan.
 1. **Spend nothing.** Paid features stay off unless the user names that feature. Before you
    recommend a toggle, open its dialog and read the cost. It is often in Connects, not money.
 

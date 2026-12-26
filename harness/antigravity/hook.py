@@ -589,10 +589,10 @@ def on_pre_tool(p: dict) -> dict:
         # the plugin's Bash and file guards, in this process (plugin/hooks/pretool-guards.py)
         guards = load_plugin_hook("pretool-guards")
         if guards is not None:
-            found = guards.reasons({**tool_payload(p), "cwd": cwd or "",
+            found = guards.refusal({**tool_payload(p), "cwd": cwd or "",
                                     "transcript_path": p.get("transcriptPath") or ""}, "antigravity")
             if found:
-                return {"decision": "deny", "reason": "\n\n".join(found)}
+                return {"decision": "deny", "reason": found}
     env = pair_env()
     if env and env[1] == "writer" and name in FILE_TOOLS:
         reason = block_of(*pair("edit-guard", claude_payload(p, "PreToolUse", **tool_payload(p)), cwd))

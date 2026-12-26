@@ -18,7 +18,9 @@ On any error the guard allows the call: it must never break normal work.
 from __future__ import annotations
 
 import json
+import os
 import re
+import shlex
 import sys
 
 WIDEN = re.compile(r"(?:^|[\s;&|('\"])gh\s+auth\s+(?:refresh|login)\b[^;&|\n]*?\s(?:-s\S*|--scopes?\b)")
@@ -28,8 +30,42 @@ REASON = ("⛔ guard: never widen a gh OAuth login (`gh auth refresh -s …`, `g
           "(sadensmol-github → Access tokens).")
 
 
+SEPARATORS = {";", "&", "|", "&&", "||", ";;", "(", ")", "|&"}
+
+
+def widens(tokens: list[str]) -> bool:
+    """A `gh auth refresh|login` in these words, with a scope flag before the next separator."""
+    for i, tok in enumerate(tokens):
+        if os.path.basename(tok) != "gh" or tokens[i + 1:i + 2] != ["auth"] or \
+                tokens[i + 2:i + 3] not in (["refresh"], ["login"]):
+            continue
+        for arg in tokens[i + 3:]:
+            if arg in SEPARATORS:
+                break
+            if arg in ("--scope", "--scopes") or arg.startswith(("--scope=", "--scopes=")):
+                return True
+            if arg.startswith("-") and not arg.startswith("--") and "s" in arg[1:].split("=")[0]:
+                return True
+    return False
+
+
+def tokenized(command: str, depth: int = 0) -> bool:
+    """The shell's view of the command: line continuations removed, quotes undone, any absolute path to gh,
+    and a quoted inner command (`ssh host '…'`, `sh -c '…'`) checked the same way."""
+    text = command.replace("\\\n", "").replace("\n", " ; ")
+    try:
+        lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if widens(tokens):
+        return True
+    return depth < 3 and any(" " in t and "gh" in t and tokenized(t, depth + 1) for t in tokens)
+
+
 def finding(command: str) -> str | None:
-    return REASON if WIDEN.search(command) else None
+    return REASON if WIDEN.search(command) or tokenized(command) else None
 
 
 def pretooluse_reason(payload: dict) -> str | None:

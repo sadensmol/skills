@@ -836,3 +836,77 @@ func TestGateRun_TestCountNormalizesNetworkAddressesInTestNames(t *testing.T) {
 		})
 	}
 }
+
+// TECH-184: after a default branch merge, QA must import the merged file whole into supplementary_files; that made
+// the retained per-test ref resolve as a whole-file ref and the re-proof refused it as "dropped or changed"
+func TestGateRed_RetainedPerTestChangedUpstreamRenewsAfterMergeImport(t *testing.T) {
+	const redFile = "tests/new_test.stub"
+	const retainedFile = "tests/retained_test.stub"
+
+	setup := func(t *testing.T) (*gateTestEnv, gate.RedResult, string) {
+		t.Helper()
+		env := newGateTestEnv(t, map[string]string{retainedFile: "acme.core TestRetained pass\n"}, nil)
+		env.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
+			{ID: "AC1", Text: "new behavior", Tests: []engine.TestRef{
+				{ID: "T-red", Level: engine.LevelUnit, Kind: engine.KindHappy, File: redFile, JUnitName: "acme.core.TestNew"},
+			}},
+			{ID: "AC2", Text: "existing behavior retained", Tests: []engine.TestRef{
+				{ID: "T-ret", Level: engine.LevelUnit, Kind: engine.KindHappy, File: retainedFile, JUnitName: "acme.core.TestRetained", Proof: "retained"},
+			}},
+		}})
+		env.writeManifest(engine.QATests{
+			Files:              []string{redFile},
+			SupplementaryTests: []engine.QATest{{File: retainedFile, Name: "TestRetained"}},
+		})
+		qaSHA := env.commit("qa red test", map[string]string{redFile: "acme.core TestNew needs:src/new.txt\n"})
+		first, err := env.g.Red(context.Background(), gate.RedData{
+			Checkout: env.checkout, SHA: qaSHA, DefaultBranch: "main", RunBase: env.base, Out: filepath.Join(env.base, "red-1"),
+		})
+		require.NoError(t, err)
+		env.commit("impl", map[string]string{"src/new.txt": "new\n"})
+
+		runGateGit(t, env.checkout, "checkout", "--quiet", "main")
+		env.commit("upstream changes the retained test body for its new code", map[string]string{
+			retainedFile:   "acme.core TestRetained needs:src/main.txt\n",
+			"src/main.txt": "main\n",
+		})
+		runGateGit(t, env.checkout, "push", "--quiet", "origin", "main")
+		runGateGit(t, env.checkout, "checkout", "--quiet", "feature/test")
+		runGateGit(t, env.checkout, "merge", "--quiet", "--no-edit", "origin/main")
+		env.writeManifest(engine.QATests{
+			Files:              []string{redFile},
+			SupplementaryFiles: []string{retainedFile},
+			SupplementaryTests: []engine.QATest{{File: retainedFile, Name: "TestRetained"}},
+		})
+		return env, first, runGateGit(t, env.checkout, "rev-parse", "HEAD")
+	}
+
+	t.Run("upstream change renews the retained baseline and keeps the per-test identity", func(t *testing.T) {
+		env, first, mergeSHA := setup(t)
+
+		second, err := env.g.Red(context.Background(), gate.RedData{
+			Checkout: env.checkout, SHA: mergeSHA, Previous: first.Proof, DefaultBranch: "main", RunBase: env.base, Out: filepath.Join(env.base, "red-2"),
+		})
+
+		require.NoError(t, err)
+		var retained domain.CriterionTest
+		for _, ct := range second.Proof.CriteriaTests {
+			if ct.ID == "T-ret" {
+				retained = ct
+			}
+		}
+		assert.Equal(t, "TestRetained", retained.OwnedTest)
+		assert.NotEqual(t, env.mainSHA, retained.BaselineSHA)
+	})
+
+	t.Run("a run change of the retained test after the merge returns ErrRefused", func(t *testing.T) {
+		env, first, _ := setup(t)
+		edited := env.commit("run edits the retained test", map[string]string{retainedFile: "acme.core TestRetained pass\n"})
+
+		_, err := env.g.Red(context.Background(), gate.RedData{
+			Checkout: env.checkout, SHA: edited, Previous: first.Proof, DefaultBranch: "main", RunBase: env.base, Out: filepath.Join(env.base, "red-2"),
+		})
+
+		require.ErrorIs(t, err, gate.ErrRefused)
+	})
+}

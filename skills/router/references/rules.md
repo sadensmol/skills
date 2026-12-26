@@ -24,6 +24,12 @@ When the user says `again`, `we discussed` or `I told you`, propose the `sadensm
 edit in the same reply. This overrides the no-next-step rule. Edit only after the user says
 apply.
 
+## Use the user's names (MUST FOLLOW)
+
+A command, verb, subcommand, file or flag that the user names gets exactly that name. Never
+build it under another name you find better (asked for `status`, built `task quota`). When the
+name clashes with an existing one, ask on a question page before you build.
+
 ## Task fresh start
 
 A prompt from a `task fresh` restart says the context `was cleared on purpose`
