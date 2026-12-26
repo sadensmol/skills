@@ -248,6 +248,18 @@ func (r *gateRun) run(ctx context.Context) {
 		r.abort(ctx, err)
 		return
 	}
+	changed, err := changedFiles(ctx, head, compare, r.sha)
+	if err != nil {
+		r.abort(ctx, err)
+		return
+	}
+	if unrun := profile.UnrunTestFiles(head, r.d.Overrides, headDirs.Repo, changed); len(unrun) > 0 {
+		detail := fmt.Sprintf("changed test files sit outside the test folder %s, so this gate cannot run them: %s; move them into that folder, or split the work into one issue per test folder",
+			filepath.ToSlash(r.testRel), strings.Join(unrun, ", "))
+		r.checks.set(domain.CheckResult{Name: CheckTestsPass, Status: domain.CheckFail, Detail: detail})
+		r.checks.fillRest(domain.CheckFail, "not run: tests-pass failed")
+		return
+	}
 	det, run, results, err := r.gate.testRun(ctx, headDirs, r.d.Overrides)
 	if err != nil {
 		r.abort(ctx, err)

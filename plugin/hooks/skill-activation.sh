@@ -29,6 +29,12 @@ input=""
 QUOTE_RULE='QUOTE THE QUESTION (HARD RULE, instructions/AGENTS.md): start your chat reply with a quote of the user message it answers: > <their words, verbatim; shorten a long one with "…">.'
 FRESH=""
 printf '%s' "$input" | grep -qE '"prompt"[[:space:]]*:[[:space:]]*"[A-Za-z ]+: your context was cleared on purpose' && FRESH=1
+# the autopilot control room's ten-minute timer wakes the session with a task notification:
+# that turn answers no one, so it gets no quote rule (retro 2026-12-26: 473 visible no-change replies)
+if printf '%s' "$input" | grep -q 'task-notification' \
+   && printf '%s' "$input" | grep -qE 'AUTOPILOT_CONTROL_ROOM_HEARTBEAT|autopilot heartbeat|stuck-check reminder'; then
+  QUOTE_RULE='AUTOPILOT HEARTBEAT: this turn is the timer of the control room, not a user message: write no quote. Restart the timer and do the stuck check; when nothing is stuck or cleared, end the turn with no chat text.'
+fi
 
 for candidate in \
   "${CLAUDE_PLUGIN_ROOT}/../skills/router/SKILL.md" \
@@ -43,8 +49,22 @@ done
 
 [ -n "$ROUTER" ] && RUNTIME="$(cd "$(dirname "$ROUTER")/../../harness" 2>/dev/null && pwd -P)/claude-code.md"
 RUNTIME_LINE=""
+HELPER="$(dirname "$0")/skill-loaded.py"
 if [ -n "${RUNTIME:-}" ] && [ -f "$RUNTIME" ]; then
   RUNTIME_LINE="Runtime contract: read $RUNTIME once per context, before a step that names one of its capabilities."
+  # read since the last compaction: the line costs every prompt and says nothing new
+  if [ -f "$HELPER" ] && command -v python3 >/dev/null 2>&1 \
+     && printf '%s' "$input" | python3 -I "$HELPER" --read "$RUNTIME" >/dev/null 2>&1; then
+    RUNTIME_LINE=""
+  fi
+fi
+
+# an autopilot run worktree gets no routing pass: run.md names every skill it loads
+if printf '%s' "$input" | grep -qE '"cwd"[[:space:]]*:[[:space:]]*"[^"]*/\.autopilot-runs(/|")'; then
+  printf '%s\n' 'AUTOPILOT RUN: no routing pass in a run worktree (sadensmol-router → Rules → Autopilot run worktree). Load only the skills that sadensmol-autopilot and its run.md name.'
+  [ -n "$RUNTIME_LINE" ] && printf '\n%s\n' "$RUNTIME_LINE"
+  printf '\n%s\n' "$QUOTE_RULE"
+  exit 0
 fi
 
 if [ -n "$FRESH" ]; then
@@ -55,7 +75,6 @@ if [ -n "$FRESH" ]; then
 fi
 
 state=2
-HELPER="$(dirname "$0")/skill-loaded.py"
 if [ -f "$HELPER" ] && command -v python3 >/dev/null 2>&1; then
   printf '%s' "$input" | python3 -I "$HELPER" sadensmol-router sadensmol:router >/dev/null 2>&1
   state=$?

@@ -166,6 +166,10 @@ grep -q "WORKSPACE: the acme-router rules are in context" "$T/msg" && ! grep -q 
 printf '%s\n' '{"type":"CHECKPOINT","step_index":2,"content":"summary"}' >> "$T/wtr.jsonl"
 turn w3 "$T/x/acme/y" "$T/wtr.jsonl" | HN pre-invocation > "$T/h"; msg
 grep -q "name: acme-router" "$T/msg" && ok "…and in full again after a compaction" || bad "workspace router after checkpoint"
+turn w6 "$T/x/acme/.autopilot-runs/ABC-1" | HN pre-invocation > "$T/h"; msg
+grep -q "AUTOPILOT RUN: no routing pass" "$T/msg" && ! grep -q "name: $NS-router" "$T/msg" && ! grep -q "name: acme-router" "$T/msg" \
+  && grep -q "Runtime: Antigravity" "$T/msg" && grep -q "QUOTE THE QUESTION" "$T/msg" \
+  && ok "a run worktree gets no router, only the run line, runtime file and quote rule" || bad "run worktree router" "$(head -c 300 "$T/msg")"
 turn w4 "$T/x/other" | HN pre-invocation > "$T/h"; msg
 grep -q "acme" "$T/msg" && bad "an unrouted cwd gets no workspace router" || ok "an unrouted cwd gets no workspace router"
 turn w5 "$T/x/acme/y" | AGTERM_WORKSPACE_ID=W1 STUB_WS=other PATH="$T/stub:$PATH" H pre-invocation > "$T/h"; msg

@@ -132,7 +132,8 @@ Move promoted files into red inputs only through QA, outside an active merge han
 On a normal re-proof, retained refs keep their verified baseline. After an actual default
 branch merge, the service may advance that baseline only after verifying the same existing
 test identities green and files unchanged on the newly built merged base. Local changes
-cannot move the baseline. Evidence appears under `run/red/<repo>/retained-<n>/`; the red
+cannot move the baseline. A retained per-test ref keeps its per-test identity when a merge import also lists its
+file in `supplementary_files`. Evidence appears under `run/red/<repo>/retained-<n>/`; the red
 reply lists retained baselines separately. Keep those distinctions in the run log and PR.
 Adding retained criterion refs after the first proof also requires `autopilot red` in QA
 to verify and store their baselines; ownership registration alone is not criterion proof.
@@ -541,7 +542,8 @@ cover. QA's tests of that repo go in that folder.
 A repo with no `dir` override can hold a second project with its own marker file in a subfolder,
 such as Go tests at the root and a web app with its own `package.json` in `web/`. The red proof,
 the gate and `criteria check` test the folder of QA's test files: the nearest folder above them
-that holds a marker file. A change whose QA tests sit in `web/` runs the `web/` profile, with
+that holds a marker file. A changed test file in another test folder fails `tests-pass`: the gate
+cannot run it. A change whose QA tests sit in `web/` runs the `web/` profile, with
 its JUnit names and its coverage: `diff-coverage` reads the changed files from that folder, as its coverage report
 names them. QA's tests of one run go in one test folder of a repo; test
 files in two folders are refused. Split such work into one issue per folder.

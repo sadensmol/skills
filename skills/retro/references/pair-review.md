@@ -39,7 +39,9 @@ server restarts in the window. Zero pairs is a result to state, not a finding.
 | `noisy` | P2 findings above 2 per landed file | nits that cost the writer attention; the severity gate |
 | `restarts` | 2+ reviewer restarts | OpenCode health, a crash loop, budget stops |
 
-Also count from the forced OpenCode server restarts: any is an incident. Each restart
+Also count from the forced OpenCode server restarts of this workspace: any is an incident. The log is
+shared by every workspace of the machine, so the script counts only restarts from folders inside the base
+and reports the others as *from other folders* or *unattributed*; those are not this retro's incidents. Each restart
 re-prompts every running OpenCode session and costs a turn. A known cause: a server plugin that
 runs a child synchronously while that child calls the server back.
 

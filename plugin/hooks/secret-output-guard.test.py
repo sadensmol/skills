@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import subprocess
+import tempfile
 import sys
 from pathlib import Path
 
@@ -142,9 +143,15 @@ want = "provider\nprovider.openai\nprovider.openai.apiKey\nprovider.openai.url\n
 checks.append((keys.stdout == want and "SECRET" not in keys.stdout + keys.stderr, True))
 bad = subprocess.run([sys.executable, "-I", ME, "--keys", "-"], input="plain text SECRET-3", capture_output=True, text=True)
 checks.append((bad.returncode == 1 and "SECRET" not in bad.stdout + bad.stderr, True))
-for i, (got, want) in enumerate(checks[-2:]):
+# a missing file names its existing .json/.jsonc sibling, with no traceback
+tmp = Path(tempfile.mkdtemp())
+(tmp / ("opencode." + "jsonc")).write_text(jsonc)
+miss = subprocess.run([sys.executable, "-I", ME, "--keys", str(tmp / ("opencode." + "json"))], capture_output=True, text=True)
+checks.append((miss.returncode == 1 and "Traceback" not in miss.stderr and "jsonc exists" in miss.stderr
+               and "SECRET" not in miss.stdout + miss.stderr, True))
+for i, (got, want) in enumerate(checks[-3:]):
     if got is not True:
-        print(f"FAIL --keys check {i}: {keys.stdout!r} {keys.stderr!r}")
+        print(f"FAIL --keys check {i}: {keys.stdout!r} {keys.stderr!r} {miss.stderr!r}")
         failed += 1
 
 total = len(REFUSED) + len(ALLOWED) + len(checks)

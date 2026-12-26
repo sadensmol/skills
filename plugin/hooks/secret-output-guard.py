@@ -269,7 +269,13 @@ def strip_jsonc(text: str) -> str:
 
 
 def print_keys(source: str) -> int:
-    text = sys.stdin.read() if source == "-" else Path(source).read_text()
+    try:
+        text = sys.stdin.read() if source == "-" else Path(source).read_text()
+    except OSError:
+        other = (source[:-1] if source.endswith(".jsonc") else source + "c") if source.endswith((".json", ".jsonc")) else ""
+        hint = f"; {other} exists" if other and Path(other).is_file() else ""
+        sys.stderr.write(f"cannot read {source}{hint}: no keys printed\n")
+        return 1
     try:
         data = json.loads(strip_jsonc(text))
     except ValueError:

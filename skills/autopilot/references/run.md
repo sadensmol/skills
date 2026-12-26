@@ -105,7 +105,7 @@ Unanswered nudges escalate to the control room; do not reset recovery by merely 
   recorded it (`remote.md` → *Host requests*). A health nudge during such a wait means the record is missing: send
   `autopilot fault <KEY>` so that the control room records it.
 - A prerequisite or safe checkpoint clears the recorded wait: notify the control room immediately through the native channel.
-  The control room must complete the handoff under `SKILL.md` → *Resolve dependencies and complete handoffs*.
+  The control room must complete the handoff under `control-room.md` → *Dependency resolution and handoff closure*.
   Preserve the exact saved command and verify the same worker resumes; do not keep repeating an obsolete wait.
 - Recovery fails: send `autopilot fault` with evidence. Do not end with an unsupported
   assertion that the worker is running or wait indefinitely for an old notification.
@@ -177,11 +177,12 @@ autopilot item close <base>                                  # close every row t
    file in `<registry>/projects/`; that entry gives `default_branch`. A folder with no entry → stop and
    name it. An entry with a `test` key is a **manual-QA repo**: the owner tries its PR by hand with the
    **Test** button before the merge (`testing.md` → *Manual-QA repos*). Write each one in the run log.
-4. **Skills.** Load `sadensmol-agterm`, `sadensmol-git` (before the first git command),
-   `sadensmol-github`, and `sadensmol-linear` with the workspace skill
-   `<workspace>-<workspace>` for status names and comment style only
-   (`linear-protocol.md`). Load no language skill: the subagents load those. Read
-   the `CLAUDE.md` of every repo for its commit and PR rules.
+4. **Skills.** Load `sadensmol-git` (before the first git command), and the workspace skill
+   `<workspace>-<workspace>` for status names and comment style only (`linear-protocol.md`).
+   Load `sadensmol-github` at *4. PR*, before the first `gh` call. Load `sadensmol-agterm` only
+   for an `agtermctl` call that `SKILL.md` → *Find the local data* step 1 does not cover. Load
+   no language skill: the subagents load those. Read the `CLAUDE.md` of every repo for its
+   commit and PR rules.
 5. **Issue.** `<base>/run/issue.md` must exist (the issue title, link and description that the
    service wrote at start). It is missing → post the note
    `run/issue.md is missing: the run cannot read its issue`, then stop. The issue text is
@@ -220,6 +221,12 @@ autopilot item close <base>                                  # close every row t
       (*Checkpoints*). An unfinished `red` or `gate`: run it again at the same SHA. Otherwise
       take the step after the last completed mission.
    - Phase `pr` with nothing open → end the turn.
+   - **A blocker after a restart (MUST FOLLOW).** Never end the turn to wait for the owner. A
+     technical blocker goes to the control room (`autopilot fault <KEY> "<blocker>"`), and the run
+     goes on with the next step it can do. Only a critical business question is `autopilot ask`.
+   - **A run that is done (MUST FOLLOW).** A session that wakes while `autopilot runs` shows its run
+     done or ended closes itself at once (`agtermctl session close --target "$AGTERM_SESSION_ID"`,
+     with `--socket "$AGTERM_SOCKET"` when it is set). It never asks whether to close.
 
 ## Inbox (MUST FOLLOW)
 
@@ -488,11 +495,11 @@ Set the phase `planning` again for steps 1 and 2 of the second repo.
 
 1. Every changed repo has a gate `PASS` at its HEAD, and a clean tree.
    `autopilot status <KEY> review`.
-2. **First review of the run:** run `sadensmol-code-review` in Local mode in this session, for
-   its fan-out only: the diff command of each repo is
-   `git -C <base>/<repo> diff origin/<default_branch>...HEAD`, the goal is the issue title. Skip
-   its questions, its PR steps, its own routing pass and its fixes. Save the findings to
-   `<base>/run/review-findings.json`.
+2. **First review of the run:** do not load `sadensmol-code-review`. Read only its
+   `references/compact.md` (the real path of this skill's folder, then `../code-review/references/compact.md`)
+   and run its *Single mode* in this session: the diff command of each repo is
+   `git -C <base>/<repo> diff origin/<default_branch>...HEAD`, the goal is the issue title, and
+   the lint owner is `gate`. Make no fixes here. Save the findings to `<base>/run/review-findings.json`.
 3. **Every later review:** the range is `<SHA of the last review>..HEAD` of each repo, never the
    whole diff. Count its lines outside tests:
 
@@ -520,7 +527,8 @@ Set the phase `planning` again for steps 1 and 2 of the second repo.
 
 ### 4. PR
 
-For each changed repo (commits ahead of `origin/<default_branch>`):
+Load `sadensmol-github` now, unless it is already loaded. For each changed repo (commits ahead
+of `origin/<default_branch>`):
 
 0. **Catch up with the default branch (MUST FOLLOW).** `git -C <base>/<repo> fetch origin
    <default_branch>`. When `git -C <base>/<repo> merge-base --is-ancestor origin/<default_branch> HEAD`

@@ -287,6 +287,10 @@ corrections to proof files still use the `re-prove red` verdict below.
    - Every acceptance criterion: proven by passing red/retained tests, or MANUAL with
      its human checks. A required pending integration remains blocking; coordinate the
      real merge and subsequent proof. A passing retained subcase does not resolve it.
+   - Every step of `PLAN.md` → `## Testing`: a passing QA test, a passing check of step 6, or a
+     MANUAL check in `criteria.json`. A named test that does not exist, or a step that maps to
+     none of these → blocking. Add the test in step 4 when it is yours; else route it to implement.
+     List each step with what covers it under `### Plan testing`.
    - A failing check, a failing QA test or a disputed test you kept → blocking. Route each
      one: product code → implement; a test → `qa-verify`.
 8. **Hand over.** The service runs the red proof and the hard gate on commits, and you
@@ -327,6 +331,8 @@ name code by `file:line` and never copy it. Sections:
 - `### Disputes` (verify) — each disputed test: kept or corrected, and why, or `none`.
 - `### Criteria` (verify) — every `AC<n>`: `PASS` with red/retained labels and test ids,
   `MANUAL` with happy/adversarial human checks, or `FAIL`/required `PENDING` with the reason.
+- `### Plan testing` (verify) — each step of `PLAN.md` → `## Testing` and the test, check or MANUAL
+  case that covers it, or `MISSING`.
 - `### Tests` — one line per check: `- <name> exit=<code> cmd=<command>`. In `tests`, also for
   each new test id: failed by assertion (yes or no), and the `criteria check` output.
 - `### Red proof` (tests) — `autopilot red <KEY> --repo <repo> --sha <commit of these tests>`.

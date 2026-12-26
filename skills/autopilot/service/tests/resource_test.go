@@ -4791,3 +4791,23 @@ func (s *ResourceTestSuite) TestAnEndedTestHandsItsParkedRunsToTheProjectBarrier
 		})
 	}
 }
+
+func (s *ResourceTestSuite) TestALaneWakeThatCannotReachTheSessionKeepsTheWaitForTheNextTick() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
+	s.Require().Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.Require().Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, oldRunKey, "review", s.Clock.Now()))
+	s.waker.err = errors.New("cannot write the inbox: no space left on device")
+
+	s.device.sample = calmDevice
+	s.Error(s.watch.Tick(s.Ctx))
+
+	run, err := s.runs.FindByKey(s.Ctx, newRunKey)
+	s.Require().NoError(err)
+	s.Equal(domain.PauseLane, run.Pause, "a lost wake must not leave an idle session that holds the QA lane")
+	s.True(run.PauseHit)
+	s.waker.err = nil
+	s.tick(calmDevice)
+	s.Equal([]string{"ACM-3: autopilot resumed ACM-3: continue the run"}, s.waker.lines)
+	s.Equal(domain.PauseNone, s.pauses()[newRunKey])
+}

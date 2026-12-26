@@ -18,7 +18,8 @@ Detect the working context and load the matching downstream skills BEFORE real w
   explicitly asks for that page; else answer in chat. Never reopen a closed page. Read
   `references/companion-page.md` before the first page.
 - **Browser gate.** Read `references/browser-gate.md` before the first browser tool call of a
-  task; use only the server it selects, else stop and say so.
+  task; use only the server it selects, else stop and say so. A LinkedIn or Upwork change: plan
+  first, owner approval, then act (`references/browser-gate.md` → *Profile sites: plan first*).
 - **Docker credentials.** In a workspace session, never use the default Docker keychain, never
   `docker login`, never push. Read `references/docker-credentials.md` before the first `docker`
   command or image-building test run.
@@ -121,12 +122,16 @@ not (no need to re-run Step 1):
 Full text of each: `references/rules.md`.
 
 - Skip skills already loaded; no match → no action; no narration; do not ask permission.
+- **Use the user's names (MUST FOLLOW):** a command, verb, file or flag gets the exact name the
+  user gave. Never rename it on your own; when that name clashes with an existing one, ask first.
 - **User message mid-turn → answer it NOW (MUST FOLLOW):** stop the old work at once; only the
   tool calls the answer needs; resume after, only if it still applies.
 - **Repeated correction** (`again`, `we discussed`, `I told you`) → propose the
   `sadensmol-learn` edit in the same reply; edit only after the user says apply.
 - **Task fresh start:** a prompt that says the context `was cleared on purpose` gets NO routing
   pass from any router; load only what it names, others when a step needs them.
+- **Autopilot run worktree:** a cwd with a `.autopilot-runs` part gets NO routing pass from any
+  router; load only the skills that `sadensmol-autopilot` and its `run.md` name.
 - NEVER invoke `superpowers:test-driven-development` for new logic: TDD is for bug fixes only.
 - **Skill edits (MUST FOLLOW):** load `sadensmol` before creating or editing ANY skill in any
   namespace, a hook, a shared name or a routing rule (router edits or a missed load: also

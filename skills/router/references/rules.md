@@ -24,12 +24,24 @@ When the user says `again`, `we discussed` or `I told you`, propose the `sadensm
 edit in the same reply. This overrides the no-next-step rule. Edit only after the user says
 apply.
 
+## Use the user's names (MUST FOLLOW)
+
+A command, verb, subcommand, file or flag that the user names gets exactly that name. Never
+build it under another name you find better (asked for `status`, built `task quota`). When the
+name clashes with an existing one, ask on a question page before you build.
+
 ## Task fresh start
 
 A prompt from a `task fresh` restart says the context `was cleared on purpose`
 (`Plan review:`, `Implementation:`, `Finish:`, `Fresh start:`, or a pair brief that ends in
 one). It gets NO routing pass, from any router: load only the skills it names, and any other
 skill only when a step of its work needs it. The next user message routes as usual.
+
+## Autopilot run worktree
+
+A session whose cwd has a `.autopilot-runs` part is an autopilot run. It gets NO routing pass
+from any router, on any prompt: `sadensmol-autopilot` → `run.md` names every skill the run loads
+and when. The per-prompt hooks print that line instead of the router directive.
 
 ## TDD
 

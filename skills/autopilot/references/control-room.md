@@ -187,7 +187,8 @@ thing it types is `/compact` (*A small session*).
 
 ## Ten-minute stuck check (MUST FOLLOW)
 
-On entry or restart, start this one-shot timer through the harness's native background-shell capability:
+On entry or restart, start this one-shot timer through the harness's native background-shell capability,
+with the job description `autopilot heartbeat` (the per-prompt hooks see that name and drop the quote rule):
 
 ```bash
 python3 -c 'import threading; threading.Event().wait(600); print("AUTOPILOT_CONTROL_ROOM_HEARTBEAT: restart the reminder, then recover any stuck run or cleared handoff.")'
@@ -202,7 +203,9 @@ When it fires, restart the timer at once. Then do one short check in this sessio
    or when it stays `blocked` with no open ask, no open Linear blocker, and resumes below the cap.
    Recover each stuck or unhandled `blocked` run with *Run health*, *Resume a blocked run*, and *Dependency resolution and handoff closure*.
 3. Release a handoff whose release condition cleared, and verify the same worker starts.
-4. Nothing is stuck or cleared: end the turn with no chat text. Do not read logs, reports or files for a healthy run.
+4. Nothing is stuck or cleared: end the turn with no chat text, and no quote: the timer is not a user message.
+   Each wake-up costs the whole context.
+   Do not read logs, reports or files for a healthy run.
    Write to the owner only what changed for them: a run recovered, blocked, finished, or stopped by quota.
 
 Never use a timer shorter than ten minutes. The service scans every run each minute without the model
@@ -285,7 +288,17 @@ When `autopilot quota reset: …` arrives after provider quota resets, recover a
 
 ### Dependency resolution and handoff closure (MUST FOLLOW)
 
-Apply `SKILL.md` → *Resolve dependencies and complete handoffs* to every active session, including valid waits.
+Check every active session at each ten-minute stuck check and after completion, checkpoint, dependency, resource, or restart events.
+Follow each blocked task to its first actionable prerequisite. Record its cause, responsible actor, and exact release condition.
+Repair technical blockers through the control room; preserve real approval, proof, dependency, and resource guards.
+When a release condition clears, release the next eligible task through native admission in the same handling turn.
+A safe checkpoint must not leave both the yielding worker and its successor waiting for another reminder.
+Verify the same worker starts its saved step. A sent message or accepted queue entry is not that proof.
+If admission refuses, resolve its exact cause and next retry event; never leave a cleared dependency as an indefinite wait.
+Keep the fault open until actual continuation or a newly verified external wait explains it.
+Do not invent a read-only restriction from earlier assistant messages; follow current harness instructions and actual permission errors.
+
+Apply these rules to every active session, including valid waits.
 For each dependency, inspect its prerequisite and identify the next available action, actor, and exact pending command.
 Track approval, implementation, proof, resource, and control-room waits separately; a phase label alone explains none of them.
 Read completion and checkpoint evidence before accepting a handoff as safe; preserve actual busy workers and tests.
@@ -334,6 +347,9 @@ blocked run*), then answer with what you changed. Never answer it with an explan
 
 A harness mode that blocks the next action (a read-only plan mode, a denied permission) is the
 owner's to change. In the first reply that hits it, ask the owner once for the exact switch.
+The owner reads Slack, not this session: post that ask also once to the run's thread
+(`autopilot channel-post <project> --thread <thread-ts> --file <text-file>`, *Deliver after a run ends*),
+in the owner's language, naming the blocked command and what it does.
 Answer no later wake line with the same refusal until the owner makes the change.
 
 Keep a repair worker's objective and report obligation when adding context or preferences.

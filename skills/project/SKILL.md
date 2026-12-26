@@ -37,6 +37,10 @@ the user knows (their own password, a 2FA code), a product decision, and a step 
 the user's payment or legal consent. Move every other token yourself, unseen
 (`sadensmol-slack` → *Set up a Slack app for a bot*, step 5). A step that failed is not done: fix it, or stop and name the blocker.
 
+The setup itself never moves into a ticket. A request that also asks for stories or tasks ("for
+now create the project and its stories") still gets the whole setup now; only feature work goes
+into tickets.
+
 ## Registry
 
 The workspace registry (`.workspace/settings.json` and `.workspace/projects/<project>.json`):
@@ -232,6 +236,8 @@ every command below on the box:
   `projects/<project>.json` into the box's `.workspace/projects/` (mode 600), and copy it again
   after every later change to it.
 - Clone the repo into the box's workspace folder.
+- Make no token for the box. A push that the box cannot do (a `.github/workflows/` change)
+  goes to the host as a host request, and the host pushes it over SSH (`sadensmol-autopilot` → `remote.md`).
 - Any text in the project file that a run reads (a `manual` deploy, a `check`) names no path
   of one machine only. A `check` runs on the box.
 
