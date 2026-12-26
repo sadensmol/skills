@@ -321,8 +321,10 @@ role, in the same mission (*One session, three subagents* picks its worker), the
 
 - **A report that lacks a part** → ask the same role for that part only. Never run a
   mission again for a missing section.
-- **Cap.** The same failure comes back 3 times from one subagent → never ask the owner. Find the root cause
-  yourself and give the subagent another way. Still no way → `autopilot fault`: the control room fixes it.
+- **Cap.** The same failure comes back 3 times from one role → never ask the owner. Count it per
+  role over all the role's workers of the run: a fresh worker never resets the count. Find the
+  root cause yourself and give the role another way. Still no way → `autopilot fault`: the
+  control room fixes it.
 - **`HEAD moved`** → `autopilot fault`. Never rewrite the history by yourself, and never ask the owner.
 - **`blocked: <question>`** → decide or ask (*Ask the owner*), then give the answer to the same
   role (*One session, three subagents* picks its worker).

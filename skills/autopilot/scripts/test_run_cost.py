@@ -495,6 +495,24 @@ class RunReportTest(RecordsCase):
         self.assert_usd(run["roles"][REVIEWER]["spend"], usd(AGY_MODEL, *reviewer))
         self.assertEqual(run["roles"][BUILDER]["workers"], 1)
 
+    def test_runs_prices_lost_cache_discount_of_an_antigravity_call_after_idle_gap(self) -> None:
+        base = self.records.run_base("TECH-216", "cache-aware")
+        parent = "c0ffee00-0000-4000-8000-000000000030"
+        child = "c0ffee00-0000-4000-8000-000000000031"
+        (base / "run" / "agy-session").write_text(f"{parent}\n", encoding="utf-8")
+        start = NOW - timedelta(hours=4)
+        cold = Call(at=start + timedelta(hours=2), input=200_000, output=1_000)
+        builder = [Call(at=start, input=180_000, output=1_000),
+                   Call(at=start + timedelta(seconds=30), input=5_000, cache_read=180_000, output=1_000),
+                   cold]
+        self.records.agy_conversation(parent, [Call(at=start, input=900_000, output=1_000)])
+        self.records.agy_child(parent, child, BUILDER)
+        self.records.agy_conversation(child, builder)
+
+        rate = price(AGY_MODEL)
+        self.assert_usd(self.runs_json(base)[0]["roles"][BUILDER]["rewrite"],
+                        cold.input * (rate["input"] - rate["cache_read"]) / PER_MTOK)
+
     def test_runs_counts_fix_rounds_and_rejections_from_reports(self) -> None:
         base = self.records.run_base("TECH-216", "always")
         report(base, "builder-1.md", builder_report("none"))

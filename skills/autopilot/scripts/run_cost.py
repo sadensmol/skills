@@ -94,6 +94,14 @@ class Usage:
         one_hour = price.get("cache_write_1h", price["cache_write"])
         return (self.cache_write * price["cache_write"] + self.cache_write_1h * one_hour) / PER_MTOK
 
+    def cold_usd(self, price: Mapping[str, float]) -> float:
+        """The extra cost of a call whose cache expired: the cache-write fee where the record has
+        written tokens, else the lost cache discount on the uncached input (OpenAI and Google bill
+        no write fee)."""
+        if self.cache_write or self.cache_write_1h:
+            return self.write_usd(price)
+        return self.input * (price["input"] - price["cache_read"]) / PER_MTOK
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Call:
@@ -496,13 +504,13 @@ def call_provider(harness: str, call: Call, prices: Prices) -> str:
 
 
 def rewrite_usd(worker: Worker, prices: Prices, windows: Windows) -> float:
-    """The cache-write cost of each call that follows a gap longer than the cache lives."""
+    """The extra cost of each call that follows a gap longer than the cache lives (`Usage.cold_usd`)."""
     total = 0.0
     calls = sorted(worker.calls, key=lambda c: c.start)
     for prev, cur in itertools.pairwise(calls):
         window = windows.window(worker.harness, call_provider(worker.harness, cur, prices))
         if window is not None and (cur.start - prev.end).total_seconds() > window.ttl_seconds:
-            total += cur.usage.write_usd(prices.price_for(cur.model))
+            total += cur.usage.cold_usd(prices.price_for(cur.model))
     return total
 
 
