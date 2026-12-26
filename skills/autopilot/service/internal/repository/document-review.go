@@ -77,7 +77,28 @@ func (s *DocumentReview) Save(r domain.DocumentReview, begin bool) error {
 	return nil
 }
 
+// Find reads the review with this id.
+func (s *DocumentReview) Find(id string) (domain.DocumentReview, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return readDocumentReview(filepath.Join(s.dir, id, "review.json"))
+}
+
 func (s *DocumentReview) Undelivered() ([]domain.DocumentReview, error) {
+	records, err := s.All()
+	if err != nil {
+		return nil, err
+	}
+	var undelivered []domain.DocumentReview
+	for _, r := range records {
+		if !r.Delivered || !r.StatusReported {
+			undelivered = append(undelivered, r)
+		}
+	}
+	return undelivered, nil
+}
+
+func (s *DocumentReview) All() ([]domain.DocumentReview, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entries, err := os.ReadDir(s.dir)
@@ -99,9 +120,7 @@ func (s *DocumentReview) Undelivered() ([]domain.DocumentReview, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !r.Delivered || !r.StatusReported {
-			records = append(records, r)
-		}
+		records = append(records, r)
 	}
 	return records, nil
 }

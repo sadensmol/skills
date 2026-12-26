@@ -51,6 +51,8 @@ type IPROpenSlack interface {
 }
 
 type PROpenData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	FixtureCheck func(context.Context, domain.IssueKey, string, string) error
 	// Registry names the repos a PR may belong to.
 	Registry config.Registry
@@ -175,6 +177,7 @@ func (p *PROpen) autoMerge(ctx context.Context, run domain.Run, ref gh.PRRef, no
 	if err := p.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, fmt.Sprintf("%s\n%s", note.text, autoMergeLine)); err != nil {
 		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 	}
+	broadcast(ctx, p.d.Channels, run.Product, fmt.Sprintf("%s\n%s", note.text, autoMergeLine))
 	if err := p.d.Runs.SetLastPostAt(ctx, run.IssueKey, p.d.Now()); err != nil {
 		return fmt.Errorf("cannot store the post time of run %s: %w", run.IssueKey, err)
 	}
@@ -192,6 +195,7 @@ func (p *PROpen) postCard(ctx context.Context, run domain.Run, ref gh.PRRef, tex
 	if err != nil {
 		return fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 	}
+	broadcast(ctx, p.d.Channels, run.Product, text)
 	// the card is posted: a second call would post it again, and without the stored card only its redraw is lost
 	if err := p.d.Runs.SetPRCard(ctx, run.IssueKey, ref.Repo, domain.PRCard{TS: ts, Text: card.Text}, p.d.Now()); err != nil {
 		log.Error().Ctx(ctx).Err(err).Msgf("cannot store the PR card of %s in run %s", ref.URL(), run.IssueKey)

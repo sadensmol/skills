@@ -49,3 +49,13 @@ func (g *Git) BaseState(ctx context.Context, dir, defaultBranch string) (BaseSta
 	}
 	return BaseState{Head: head, Ahead: aheadCount > 0, BaseIsAncestor: ancestor}, nil
 }
+
+// ChangesOutside lists the uncommitted changes of the checkout at dir, untracked files included, that lie outside the
+// folder excluded; it is empty when there are none.
+func (g *Git) ChangesOutside(ctx context.Context, dir, excluded string) (string, error) {
+	changes, err := g.run(ctx, dir, "status", "--porcelain", "--untracked-files=all", "--", ".", fmt.Sprintf(":(exclude)%s", excluded))
+	if err != nil {
+		return "", fmt.Errorf("cannot read the changes of %s: %w", dir, err)
+	}
+	return changes, nil
+}

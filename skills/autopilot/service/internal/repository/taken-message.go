@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"time"
 
@@ -10,7 +11,16 @@ import (
 
 // Keep records a message that is taken in; it is false when the message is recorded already.
 func (r *IntakeRequest) Keep(ctx context.Context, m domain.TakenMessage, now time.Time) (bool, error) {
-	result, err := r.db.ExecContext(ctx, `
+	return keepTaken(ctx, r.db, m, now)
+}
+
+// execer runs a statement on the store or inside a transaction.
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func keepTaken(ctx context.Context, db execer, m domain.TakenMessage, now time.Time) (bool, error) {
+	result, err := db.ExecContext(ctx, `
 INSERT INTO taken_message (channel_id, ts, thread_ts, taken_at) VALUES (?, ?, ?, ?) ON CONFLICT (channel_id, ts) DO NOTHING`,
 		m.ChannelID, m.TS, m.ThreadTS, formatTime(now))
 	if err != nil {

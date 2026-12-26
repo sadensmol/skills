@@ -3,6 +3,7 @@ package config_test
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -158,6 +159,221 @@ func TestLoadSettings_RepoPathsMustStayInsideTheWorkspaceFolder(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatalf("error = %v", err)
+			}
+		})
+	}
+}
+
+func TestLoadSettings_Telegram_ReadsTheTokenAndTheAllowList(t *testing.T) {
+	const (
+		telegramToken  = "qa-telegram-secret-token-5" // pragma: allowlist secret
+		telegramConfig = "telegram:\n  allowed_user_ids: [123456789, 987654321]\n"
+	)
+	on := newDir(t, validConfig+telegramConfig, validSecrets+"TELEGRAM_BOT_TOKEN="+telegramToken+"\n", 0o700, 0o600)
+	off := newDir(t, validConfig, validSecrets, 0o700, 0o600)
+
+	s, err := config.LoadSettings(on)
+	plain, plainErr := config.LoadSettings(off)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if s.TelegramBotToken != telegramToken {
+		t.Fatal("TELEGRAM_BOT_TOKEN is not read from secrets.env")
+	}
+	if ids := s.Telegram.AllowedUserIDs; len(ids) != 2 || ids[0] != 123456789 || ids[1] != 987654321 {
+		t.Fatalf("allowed_user_ids = %v", ids)
+	}
+	if !s.Telegram.Enabled() {
+		t.Fatal("Telegram is off with a token and an allow-list")
+	}
+	if plainErr != nil {
+		t.Fatalf("settings without telegram keys: %v", plainErr)
+	}
+	if plain.Telegram.Enabled() || plain.TelegramBotToken != "" {
+		t.Fatal("Telegram is on without telegram keys")
+	}
+}
+
+func TestLoadSettings_Telegram_RefusesAHalfOrInvalidSetupAndNamesTheKeyAndFile(t *testing.T) {
+	const (
+		telegramToken  = "qa-telegram-secret-token-5" // pragma: allowlist secret
+		telegramConfig = "telegram:\n  allowed_user_ids: [123456789, 987654321]\n"
+	)
+	withToken := validSecrets + "TELEGRAM_BOT_TOKEN=" + telegramToken + "\n"
+	tests := map[string]struct {
+		cfg, secrets      string
+		wantKey, wantFile string
+	}{
+		"allow_list_without_token": {cfg: validConfig + telegramConfig, secrets: validSecrets, wantKey: "TELEGRAM_BOT_TOKEN", wantFile: "secrets.env"},
+		"allow_list_empty_token":   {cfg: validConfig + telegramConfig, secrets: validSecrets + "TELEGRAM_BOT_TOKEN=\n", wantKey: "TELEGRAM_BOT_TOKEN", wantFile: "secrets.env"},
+		"token_without_allow_list": {cfg: validConfig, secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
+		"token_empty_allow_list":   {cfg: validConfig + "telegram:\n  allowed_user_ids: []\n", secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
+		"zero_user_id":             {cfg: validConfig + "telegram:\n  allowed_user_ids: [0]\n", secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
+		"negative_user_id":         {cfg: validConfig + "telegram:\n  allowed_user_ids: [123456789, -1001234567890]\n", secrets: withToken, wantKey: "telegram.allowed_user_ids", wantFile: "config.yaml"},
+		"convert_audio_without_in": {cfg: validConfig + telegramConfig + "  convert_audio: [/bin/sh, convert.sh, in.wav, \"{out}\"]\n", secrets: withToken,
+			wantKey: "telegram.convert_audio", wantFile: "config.yaml"},
+		"convert_audio_without_out": {cfg: validConfig + telegramConfig + "  convert_audio: [/bin/sh, convert.sh, \"{in}\", out.ogg]\n", secrets: withToken,
+			wantKey: "telegram.convert_audio", wantFile: "config.yaml"},
+		"convert_audio_unknown_program": {cfg: validConfig + telegramConfig + "  convert_audio: [no-such-converter-qa, \"{in}\", \"{out}\"]\n", secrets: withToken,
+			wantKey: "telegram.convert_audio", wantFile: "config.yaml"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := newDir(t, tc.cfg, tc.secrets, 0o700, 0o600)
+
+			_, err := config.LoadSettings(dir)
+
+			if err == nil || !strings.Contains(err.Error(), tc.wantKey) || !strings.Contains(err.Error(), tc.wantFile) {
+				t.Fatalf("error = %v, want it to name %q and %q", err, tc.wantKey, tc.wantFile)
+			}
+			for _, v := range append(secretValues, telegramToken) {
+				if strings.Contains(err.Error(), v) {
+					t.Fatalf("error leaks a value: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadSettings_Telegram_ConvertAudio_IsOptionalAndReadWhenSet(t *testing.T) {
+	const (
+		telegramToken  = "qa-telegram-secret-token-5" // pragma: allowlist secret
+		telegramVoice  = "voice:\n  transcribe: [/bin/sh, transcribe.sh, \"{in}\"]\n  speak: [/bin/sh, speak.sh, \"{out}\"]\n"
+		telegramConfig = "telegram:\n  allowed_user_ids: [123456789]\n"
+	)
+	tests := map[string]struct {
+		convert string
+		want    []string
+	}{
+		"not_set_with_voice_on": {},
+		"set": {
+			convert: "  convert_audio: [/bin/sh, convert.sh, \"{in}\", \"{out}\"]\n",
+			want:    []string{"/bin/sh", "convert.sh", "{in}", "{out}"},
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := newDir(t, validConfig+telegramVoice+telegramConfig+tc.convert, validSecrets+"TELEGRAM_BOT_TOKEN="+telegramToken+"\n", 0o700, 0o600)
+
+			s, err := config.LoadSettings(dir)
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v; a missing converter must not stop the service, and with it Slack", err)
+			}
+			if !slices.Equal(s.Telegram.ConvertAudio, tc.want) {
+				t.Fatalf("telegram.convert_audio = %q, want %q", s.Telegram.ConvertAudio, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadSettings_WhatsApp_ReadsTheBlockAndItsSecrets(t *testing.T) {
+	const whatsAppConfig = `owner:
+  slack_user_id: U0ABC
+  whatsapp_user_id: US.13491208655302741918
+service:
+  source_dir: /src/autopilot
+whatsapp:
+  phone_number_id: "106540352242922"
+  business_account_id: "102290129340398"
+  listen: 127.0.0.1:18002
+`
+	const whatsAppSecrets = validSecrets + "WHATSAPP_ACCESS_TOKEN=wa-secret-four\nWHATSAPP_APP_SECRET=wa-secret-five\nWHATSAPP_VERIFY_TOKEN=wa-secret-six\n" // pragma: allowlist secret
+	const whatsAppVoice = "voice:\n  transcribe: [/bin/sh, transcribe.sh, \"{in}\"]\n  speak: [/bin/sh, speak.sh, \"{out}\"]\n"
+	cfg := whatsAppVoice + whatsAppConfig + "  convert_audio: [/bin/sh, convert.sh, \"{in}\", \"{out}\"]\n" +
+		"  event_template: {name: project_run_update, language: en}\n"
+	dir := newDir(t, cfg, whatsAppSecrets, 0o700, 0o600)
+
+	s, err := config.LoadSettings(dir)
+
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	w := s.WhatsApp
+	if !w.Enabled() || w.PhoneNumberID != "106540352242922" || w.BusinessAccountID != "102290129340398" || w.Listen != "127.0.0.1:18002" {
+		t.Fatalf("whatsapp = %+v, enabled %v", w, w.Enabled())
+	}
+	if w.EventTemplate != (config.EventTemplate{Name: "project_run_update", Language: "en"}) || len(w.ConvertAudio) != 4 {
+		t.Fatalf("whatsapp = %+v", w)
+	}
+	if s.Owner.WhatsAppUserID != "US.13491208655302741918" {
+		t.Fatalf("owner whatsapp user = %q", s.Owner.WhatsAppUserID)
+	}
+	if s.WhatsAppAccessToken != "wa-secret-four" || s.WhatsAppAppSecret != "wa-secret-five" || s.WhatsAppVerifyToken != "wa-secret-six" {
+		t.Fatal("the WhatsApp secrets are not read")
+	}
+}
+
+func TestLoadSettings_WhatsApp_RefusesAMissingOrInvalidKey(t *testing.T) {
+	const whatsAppConfig = `owner:
+  slack_user_id: U0ABC
+  whatsapp_user_id: US.13491208655302741918
+service:
+  source_dir: /src/autopilot
+whatsapp:
+  phone_number_id: "106540352242922"
+  business_account_id: "102290129340398"
+  listen: 127.0.0.1:18002
+`
+	const whatsAppSecrets = validSecrets + "WHATSAPP_ACCESS_TOKEN=wa-secret-four\nWHATSAPP_APP_SECRET=wa-secret-five\nWHATSAPP_VERIFY_TOKEN=wa-secret-six\n" // pragma: allowlist secret
+	const whatsAppVoice = "voice:\n  transcribe: [/bin/sh, transcribe.sh, \"{in}\"]\n  speak: [/bin/sh, speak.sh, \"{out}\"]\n"
+	without := func(key string) string {
+		var kept []string
+		for _, line := range strings.Split(whatsAppConfig, "\n") {
+			if !strings.Contains(line, key+":") {
+				kept = append(kept, line)
+			}
+		}
+		return strings.Join(kept, "\n")
+	}
+	secretsWithout := func(key string) string {
+		var kept []string
+		for _, line := range strings.Split(whatsAppSecrets, "\n") {
+			if !strings.HasPrefix(line, key+"=") {
+				kept = append(kept, line)
+			}
+		}
+		return strings.Join(kept, "\n")
+	}
+	tests := map[string]struct {
+		cfg, secrets, wantErr string
+	}{
+		"no phone number id":          {cfg: without("phone_number_id"), wantErr: "whatsapp.phone_number_id"},
+		"no business account id":      {cfg: without("business_account_id"), wantErr: "whatsapp.business_account_id"},
+		"no listen":                   {cfg: without("listen"), wantErr: "whatsapp.listen"},
+		"no owner whatsapp user":      {cfg: without("whatsapp_user_id"), wantErr: "owner.whatsapp_user_id"},
+		"no access token":             {secrets: secretsWithout("WHATSAPP_ACCESS_TOKEN"), wantErr: "WHATSAPP_ACCESS_TOKEN"},
+		"no app secret":               {secrets: secretsWithout("WHATSAPP_APP_SECRET"), wantErr: "WHATSAPP_APP_SECRET"},
+		"no verify token":             {secrets: secretsWithout("WHATSAPP_VERIFY_TOKEN"), wantErr: "WHATSAPP_VERIFY_TOKEN"},
+		"template without language":   {cfg: whatsAppConfig + "  event_template: {name: project_run_update}\n", wantErr: "whatsapp.event_template"},
+		"template without name":       {cfg: whatsAppConfig + "  event_template: {language: en}\n", wantErr: "whatsapp.event_template"},
+		"voice without convert_audio": {cfg: whatsAppVoice + whatsAppConfig, wantErr: "whatsapp.convert_audio"},
+		"convert_audio without {in}":  {cfg: whatsAppVoice + whatsAppConfig + "  convert_audio: [/bin/sh, convert.sh, in.wav, \"{out}\"]\n", wantErr: "whatsapp.convert_audio"},
+		"convert_audio without {out}": {cfg: whatsAppVoice + whatsAppConfig + "  convert_audio: [/bin/sh, convert.sh, \"{in}\", out.ogg]\n", wantErr: "whatsapp.convert_audio"},
+		"convert_audio unknown program": {cfg: whatsAppVoice + whatsAppConfig + "  convert_audio: [no-such-converter-qa, \"{in}\", \"{out}\"]\n",
+			wantErr: "whatsapp.convert_audio"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			cfg, secrets := tc.cfg, tc.secrets
+			if cfg == "" {
+				cfg = whatsAppConfig
+			}
+			if secrets == "" {
+				secrets = whatsAppSecrets
+			}
+			dir := newDir(t, cfg, secrets, 0o700, 0o600)
+
+			_, err := config.LoadSettings(dir)
+
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want it to contain %q", err, tc.wantErr)
+			}
+			for _, v := range append(secretValues, "wa-secret-four", "wa-secret-five", "wa-secret-six") {
+				if strings.Contains(err.Error(), v) {
+					t.Fatalf("error leaks a value: %v", err)
+				}
 			}
 		})
 	}

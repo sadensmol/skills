@@ -75,6 +75,8 @@ type IPRAsks interface {
 }
 
 type PRWatchData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	Registry config.Registry
 	// Interval is the pause between two polls of the open PRs.
 	Interval time.Duration
@@ -198,6 +200,7 @@ func (w *PRWatch) pollPR(ctx context.Context, run domain.Run, repo domain.RunRep
 		if err := w.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, note); err != nil {
 			return "", fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 		}
+		broadcast(ctx, w.d.Channels, run.Product, note)
 		if err := w.d.Runs.SetLastPostAt(ctx, run.IssueKey, w.d.Now()); err != nil {
 			return "", fmt.Errorf("cannot store the post time of run %s: %w", run.IssueKey, err)
 		}
@@ -443,6 +446,8 @@ func (w *PRWatch) finishByHand(ctx context.Context, run domain.Run, repos []doma
 	}
 	if err := w.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, line); err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot post the done line of run %s", run.IssueKey)
+	} else {
+		broadcast(ctx, w.d.Channels, run.Product, line)
 	}
 	clearWorking(ctx, w.d.Slack, run)
 	if err := w.d.Slack.React(ctx, run.ChannelID, run.RequestTS, slackpost.ReactionDone); err != nil {

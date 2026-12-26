@@ -116,6 +116,19 @@ var specs = map[string]verbSpec{
 			return socket.Request{Verb: socket.VerbLocalReviewAdopt, Key: pos[0], Repo: flags["repo"][0], File: flags["binding"][0], Body: flags["result"][0], Text: flags["reason"][0], ExitCode: &code}, nil
 		},
 	},
+	socket.VerbLocalReviewApprove: {
+		usage:      "autopilot local-review-approve <KEY> --repo <repo> --sha <local HEAD> --message-ts <owner's Slack reply ts>",
+		valueFlags: []string{"repo", "sha", "message-ts"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 {
+				return socket.Request{}, errArgs
+			}
+			if err := required(flags, "repo", "sha", "message-ts"); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbLocalReviewApprove, Key: pos[0], Repo: flags["repo"][0], SHA: flags["sha"][0], ThreadTS: flags["message-ts"][0]}, nil
+		},
+	},
 	socket.VerbLocalReviewStatus: reviewSpec(socket.VerbLocalReviewStatus),
 	socket.VerbLocalReviewStop: reviewSpec(socket.VerbLocalReviewStop),
 	socket.VerbLocalReviewCheck: repoSHASpec(socket.VerbLocalReviewCheck),
@@ -454,6 +467,15 @@ var specs = map[string]verbSpec{
 				return socket.Request{}, err
 			}
 			return socket.Request{Verb: socket.VerbRelate, Key: pos[0], Text: pos[1], After: []string{pos[2]}}, nil
+		},
+	},
+	socket.VerbWhatsAppGroup: {
+		usage: "autopilot whatsapp-group <project>",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+				return socket.Request{}, errArgs
+			}
+			return socket.Request{Verb: socket.VerbWhatsAppGroup, Key: strings.TrimPrefix(pos[0], "#")}, nil
 		},
 	},
 	socket.VerbIssueNew: {
