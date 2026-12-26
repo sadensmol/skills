@@ -509,3 +509,51 @@ func TestWorksInSeesARunSessionThroughAProcessNamedLikeAHarness(t *testing.T) {
 		})
 	}
 }
+
+func TestWorksInFailsWhenItCannotReadTheCaller(t *testing.T) {
+	// a caller whose process chain cannot be read must never count as one outside the runs folder
+	cases := map[string]func(t *testing.T, worktree string) (context.Context, int){
+		"the process list cannot be read": func(t *testing.T, _ string) (context.Context, int) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			return ctx, os.Getpid()
+		},
+		"the caller is gone": func(t *testing.T, worktree string) (context.Context, int) {
+			gone := exec.Command("sh", "-c", "exit 0")
+			gone.Dir = worktree
+			if err := gone.Run(); err != nil {
+				t.Fatal(err)
+			}
+			return t.Context(), gone.Process.Pid
+		},
+		"the caller exited before its folder was read": func(t *testing.T, worktree string) (context.Context, int) {
+			exited := exec.Command("sh", "-c", "exit 0")
+			exited.Dir = worktree
+			if err := exited.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = exited.Wait() })
+			deadline := time.Now().Add(10 * time.Second)
+			for !strings.HasPrefix(state(t, exited.Process.Pid), "Z") {
+				if time.Now().After(deadline) {
+					t.Fatalf("process %d did not exit", exited.Process.Pid)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			return t.Context(), exited.Process.Pid
+		},
+	}
+	for name, caller := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			runs, worktree := runWorktree(t)
+			ctx, pid := caller(t, worktree)
+
+			works, err := proc.New().WorksIn(ctx, pid, runs)
+
+			if err == nil {
+				t.Errorf("WorksIn(%d) = %v with no error; a caller it cannot read must be refused", pid, works)
+			}
+		})
+	}
+}
