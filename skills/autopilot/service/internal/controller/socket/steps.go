@@ -165,6 +165,9 @@ func InitialProofStage(status IStatus, runs IProofRuns, next HandlerFunc) Handle
 			}
 		}
 		if err := status.Move(ctx, key, "qa"); err != nil {
+			if errors.Is(err, usecase.ErrLaneBusy) {
+				return laneWait(key, err)
+			}
 			return Response{Code: CodeError, Error: err.Error()}
 		}
 		resp := next(ctx, req)
@@ -208,9 +211,7 @@ func QALane(lane ILane, steps *Steps, runs IPausedRuns, lock IRunLock, now func(
 		}
 		release, err := lane.Enter(ctx, key)
 		if errors.Is(err, usecase.ErrLaneBusy) {
-			return Response{Code: CodePaused, Error: fmt.Sprintf(
-				"run %s waits: %v. End the turn now; the service sends `autopilot resumed %s: continue the run` when the lane is free",
-				key, err, key)}
+			return laneWait(key, err)
 		}
 		if err != nil {
 			return Response{Code: CodeError, Error: err.Error()}
@@ -236,4 +237,11 @@ func QALane(lane ILane, steps *Steps, runs IPausedRuns, lock IRunLock, now func(
 		}
 		return Response{Code: CodeError, Error: fmt.Sprintf("the %s of run %s was stopped for the QA lane, which is free again: run it again", req.Verb, key)}
 	}
+}
+
+// laneWait answers a step refused for the QA lane: the run is paused for the lane and the service resumes it.
+func laneWait(key domain.IssueKey, err error) Response {
+	return Response{Code: CodePaused, Error: fmt.Sprintf(
+		"run %s waits: %v. End the turn now; the service sends `autopilot resumed %s: continue the run` when the lane is free",
+		key, err, key)}
 }

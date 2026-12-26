@@ -20,11 +20,26 @@ All work runs in three subagents of this session (`spawn-subagent`, as a `backgr
 | qa | `autopilot-qa` | `tests`, `verify`; explicit fixture maintenance: `fixture-migrate`, `fixture-audit` |
 | reviewer | `autopilot-reviewer` | `review`; explicit fixture maintenance: `fixture-audit` |
 
-- **Start each one once and continue it for every later mission of the run**: a retry, a fix
-  round, the next repo, an owner request, PR feedback. It keeps its skills and its knowledge of
-  the code. Write its id in the run log.
-- Start a new one only when continuing it fails (its id is unknown after a restart of this
-  session, or the harness reports that it is gone). Its first mission then names the skills again.
+- **Continue a role only while its cache is warm (MUST FOLLOW).** A worker that sat idle past
+  its prompt cache writes its whole context into the cache again on its next turn, at about the
+  price of the context itself. The run's pilot arm (*Inputs and setup*, step 7) decides how a
+  role goes on after a finished mission: a retry, a fix round, the next repo, an owner request,
+  PR feedback.
+  - `always`: start each role once and continue it for every later mission of the run.
+  - `cache-aware`: before each new mission of a role, and before a follow-up of its finished
+    mission (a missing report part, `work check` lines, the answer to `blocked`), run the warm
+    check of the harness file (`warm-subagent`) on the role's last worker id. `warm …` →
+    continue that worker. `cold …` → start a fresh worker of the same role (*Fresh worker*).
+- **Keep the same worker, in both arms,** for recovery inside an unfinished mission (*Recover a
+  stalled mission*, *Recover after a quota reset*, an interrupted command) and for the explicit
+  fixture and proof-migration missions of `testing.md`, with the reviews it binds to them: their
+  checks bind to that worker.
+- Write every worker id in the run log. Start a new worker also when continuing fails (its id
+  is unknown after a restart of this session, or the harness reports that it is gone).
+- **Fresh worker.** Its mission names `Skills to load` (*Missions*) and a `Read first:` with
+  `<repo>/AGENTS.md`, `run/issue.md`, `PLAN.md`, the role's last report and its checkpoint, and
+  the inputs of the mission. A follow-up of a finished mission keeps that mission's report and
+  checkpoint file and adds `Resume from: <checkpoint file>`.
 - The three stay separate: the builder never writes QA's tests, and neither of them reviews.
 - One subagent works at a time. All of them share the worktree.
 - Explicit fixture acceptance keeps the same QA and reviewer roles. OpenCode continues them with the `sessionID` of the role (`testing.md`).
@@ -85,7 +100,10 @@ Unanswered nudges escalate to the control room; do not reset recovery by merely 
 - The worker still makes meaningful progress: keep its mission running and record that
   evidence. Do not poll it or send a concurrent continuation. Wait for its notification.
 - A real wait still applies: record the exact wait and next event. Never bypass an owner
-  approval, resource pause, dependency or running proof to satisfy a health check.
+  approval, resource pause, dependency, open host request or running proof to satisfy a health check.
+  A host request that the control room sent for the run is a valid wait for the service only when the control room
+  recorded it (`remote.md` → *Host requests*). A health nudge during such a wait means the record is missing: send
+  `autopilot fault <KEY>` so that the control room records it.
 - A prerequisite or safe checkpoint clears the recorded wait: notify the control room immediately through the native channel.
   The control room must complete the handoff under `SKILL.md` → *Resolve dependencies and complete handoffs*.
   Preserve the exact saved command and verify the same worker resumes; do not keep repeating an obsolete wait.
@@ -172,6 +190,10 @@ autopilot item close <base>                                  # close every row t
 6. **Seed.** When `<base>/run/qa-tests.json` does not exist, write `{"files":[]}` to it.
 7. **Run log.** Append one line per finished step to `<base>/run/run-log.md`: the step,
    the repo, the mission, the subagent id, the commit SHA or the verdict. Read it first after a pause.
+   **Pilot arm.** When the run log has no `continuation:` line, append one before the first
+   mission: an even issue number → `- continuation: cache-aware (pilot arm by issue number <n>: even)`,
+   an odd one → `- continuation: always (pilot arm by issue number <n>: odd)`. A restarted session
+   reads that line and never picks again. `scripts/run_cost.py ab <runs folder>/*/` compares the arms.
 8. **Inbox waiter.** Start `autopilot inbox wait --run <KEY>` as a `run-background-shell` with no
    timeout (*Inbox*), before the first mission and in every restarted session.
 9. **A restarted run session.** The service starts the run session again in the same run
@@ -254,10 +276,10 @@ Issue key: <KEY>    Run base: <base>
 Repo: <repo> (<base>/<repo>), default branch <default_branch>, HEAD <SHA>
 Manual QA: <yes | no>                     (qa only)
 Write zone: <the repo's qa_zone>          (qa only)
-Report file: <base>/run/<name>-<n>.md     (<n> counts the missions of this subagent)
+Report file: <base>/run/<name>-<n>.md     (<n> counts the missions of this role, over all its workers)
 Checkpoint file: <base>/run/checkpoints/<name>-<n>.md
-Resume from: <the checkpoint file>        (only for a new worker after a lost one, *Checkpoints*)
-Skills to load: <list>                    (first mission of a subagent only)
+Resume from: <the checkpoint file>        (only for a new worker on an unfinished or finished mission, *Checkpoints*)
+Skills to load: <list>                    (first mission of each worker only)
 Read first: <paths: <repo>/AGENTS.md, run/issue.md, PLAN.md, earlier reports, gate output>
 Task: <one or two lines>
 Failures: <item id: the failure, with its source path or verbatim when it has none, one per line>
@@ -297,16 +319,18 @@ file in `qa-tests.json`: `tests` (preferred, per-test in feature test files) or 
 red-proof inputs, and `supplementary_tests` or `supplementary_files` for later regression tests,
 retained tests, and helpers (`testing.md` → *QA ownership*). Owned files and owned tests block
 builder edits while allowing builder edits to unrelated tests in shared feature test files; only
-`files` and the files of `tests` enter a red proof. On a failure, continue the same subagent
-with the printed lines, in the same mission, then check again.
+`files` and the files of `tests` enter a red proof. On a failure, give the printed lines to the same
+role, in the same mission (*One session, three subagents* picks its worker), then check again.
 
-- **A report that lacks a part** → ask the same subagent for that part only. Never run a
+- **A report that lacks a part** → ask the same role for that part only. Never run a
   mission again for a missing section.
-- **Cap.** The same failure comes back 3 times from one subagent → never ask the owner. Find the root cause
-  yourself and give the subagent another way. Still no way → `autopilot fault`: the control room fixes it.
+- **Cap.** The same failure comes back 3 times from one role → never ask the owner. Count it per
+  role over all the role's workers of the run: a fresh worker never resets the count. Find the
+  root cause yourself and give the role another way. Still no way → `autopilot fault`: the
+  control room fixes it.
 - **`HEAD moved`** → `autopilot fault`. Never rewrite the history by yourself, and never ask the owner.
-- **`blocked: <question>`** → decide or ask (*Ask the owner*), then continue the same subagent
-  with the answer.
+- **`blocked: <question>`** → decide or ask (*Ask the owner*), then give the answer to the same
+  role (*One session, three subagents* picks its worker).
 
 ### Merge handoff: builder, then QA
 
@@ -564,7 +588,7 @@ Then:
 ## Fix rounds
 
 A fix round answers a loop-back: a gate `FAIL`, a blocking QA item, a blocking review finding
-or PR feedback. It is at most two missions per repo, sent to the same subagents:
+or PR feedback. It is at most two missions per repo, sent to the same roles:
 
 1. Open one item per failure (*Rows*). builder, mission `fix`, with every failure of the
    `implement` route and its item id. Commit. Skip it when there is none.
@@ -581,6 +605,8 @@ The service counts the loops: `qa` → `implementing` is the gate loop, `review`
 from `review` to `implementing` to catch up with `origin/<default_branch>` after every
 changed repo has a verified `PASS` gate and verified `PASS` review at `HEAD` (while at least
 one changed repo is behind `origin/<default_branch>`) does not consume the review loop cap.
+The first loop-back after the service delivers owner feedback (an owner message, or an annotated local or PR
+document review) is the owner's round and does not count either; reviewer and gate failures always count.
 When the gate or review loop passes the cap (`loop_cap`, default 3), the service moves the
 run to `blocked`, posts the stuck line (`feed.md`), and automatically sends a fault to the
 control room (`auto main`) so it can investigate, fix any systemic cause, and resume the run.
@@ -741,6 +767,14 @@ The control room owns removal and verification of all accepted report controls i
    - **A lasting rule** (*Project memory*), with or without a change: it is an addition too. The
      builder writes it into `AGENTS.md` and applies it to this change. Say so in the answer.
 4. Go on with the step you were on.
+
+### Owed text after the run ends (MUST FOLLOW)
+
+When `autopilot post` refuses because the run ended, send the text file to the control room
+with `autopilot fault` (fix: `channel-post` to the run's thread). Once the control room
+acknowledges the fault, the text is delivered: the control room posts it. Report "the control
+room posted it to the Slack thread", and end the turn. Never report the delivery as not done,
+unknown or waiting, and never wait for a confirmation line before you end.
 
 ## PR follow-up
 

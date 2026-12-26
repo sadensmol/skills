@@ -11,6 +11,8 @@ import (
 
 	"github.com/slack-go/slack"
 
+	controllertelegram "github.com/sadensmol/autopilot/internal/controller/telegram"
+	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/voice"
 )
 
@@ -223,4 +225,43 @@ func (s *AskTestSuite) TestVoice_RunPostCallerGoneDuringFailingSpeech_TheFailure
 	s.Contains(lower(texts[1]), "voice answer failed")
 	s.Contains(texts[1], "voice is missing")
 	s.Empty(s.slack.Uploads())
+}
+
+// a stop during the transcription of a Telegram voice note left its row claimed, so the note was lost without a word
+func (s *TelegramTestSuite) TestVoice_StopDuringTheTranscriptionOfAVoiceNote_TheNextStartAsksForItAgainOnce() {
+	started := filepath.Join(s.T().TempDir(), "started")
+	script := filepath.Join(s.T().TempDir(), "slow-transcribe.sh")
+	s.Require().NoError(os.WriteFile(script, []byte(fmt.Sprintf("printf started > %q\n/bin/sleep 10\n", started)), 0o600))
+	s.withVoice(voice.New(voice.Commands{
+		Transcribe: []string{"/bin/sh", script, "{in}"},
+		Speak:      []string{"/bin/sh", s.voiceScript("speak.sh"), "{out}"},
+	}), s.toOgg())
+	s.tg.AddFile(tgVoiceFile, tgVoicePath, []byte("add a dark mode"))
+	ctx, stop := context.WithCancel(s.Ctx)
+	done := make(chan error, 1)
+	go func() {
+		done <- s.intake.TelegramRequest(ctx, controllertelegram.Message{
+			Chat: domain.TelegramChat(tgWidgetsChat), ID: tgMessageID, UserID: tgOwner, VoiceFileID: tgVoiceFile, VoiceMimeType: "audio/ogg",
+		})
+	}()
+	s.Eventually(func() bool { _, err := os.Stat(started); return err == nil }, tgWait, 10*time.Millisecond, "the transcription never started")
+
+	stop()
+	select {
+	case <-done:
+	case <-time.After(tgWait):
+		s.FailNow("the voice note work did not end after the stop")
+	}
+	s.Clock.Advance(5 * time.Minute)
+	s.build()
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+
+	sent := s.tg.Sent()
+	s.Require().Len(sent, 1, "the owner is asked once to send the voice note again")
+	s.Equal(tgMessageID, sent[0].ReplyTo)
+	s.Contains(sent[0].Text, tgSendAgain)
+	s.Empty(s.requestLines())
+	s.build()
+	s.Require().NoError(s.intake.RecoverRequests(s.Ctx))
+	s.Len(s.tg.Sent(), 1, "a second restart asks no more")
 }

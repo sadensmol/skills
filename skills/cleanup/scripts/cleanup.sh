@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 # Finds Claude Code, Claude Desktop, Codex chat, OpenCode and Antigravity data, and Docker images,
-# older than N days, and deletes exactly what a reviewed manifest lists — no file
-# outside those tools' folders.
+# older than N days, harness caches and Docker build cache older than C days, and deletes
+# exactly what a reviewed manifest lists — no file outside those tools' folders.
 #
-#   usage: cleanup.sh scan   [--days N] --out MANIFEST   list old items, write the manifest, print the table
+#   usage: cleanup.sh scan   [--days N] [--cache-days C] --out MANIFEST   list old items, write the manifest
 #          cleanup.sh table  --manifest MANIFEST          print the table of a (filtered) manifest
 #          cleanup.sh delete --manifest MANIFEST          delete what the manifest lists
+#          cleanup.sh daily                               scan with the defaults and delete it all (autopilot box only)
+#
+# Defaults: N=30, C=7.
 #
 # Scan never deletes. Delete re-checks every manifest line: the target must sit
 # inside one of the ROOTS below, must not be protected, and must still be older
@@ -17,11 +20,15 @@
 # caches, deleted only while the app is closed), `opencode-session` (a session
 # id, deleted through the OpenCode CLI so the database cascades it),
 # `agy-conversation` (an Antigravity conversation id, deleted through `agy
-# conversations clean` so its index forgets it too) or `docker-image` (an image id in the current Docker context, removed without force).
+# conversations clean` so its index forgets it too), `docker-image` (an image id in the current Docker context,
+# removed without force), `cache` (a path like `path`, judged by the cache age C) or
+# `docker-build-cache` (one line `until=<C*24>h`: build cache no image shares, unused for C days).
 set -uo pipefail
 shopt -s nullglob
 
 DAYS=30
+CACHE_DAYS=7
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/sadensmol-cleanup"
 CC="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 if [ "$(uname -s)" = Darwin ]; then
   CC_CACHE="$HOME/Library/Caches/claude-cli-nodejs"
@@ -48,7 +55,8 @@ APP_CACHES=("Cache" "Code Cache" "GPUCache" "DawnGraphiteCache" "DawnWebGPUCache
 die() { echo "cleanup: $*" >&2; exit 2; }
 
 # fresh <path>: true when the path, or anything under it, changed within DAYS.
-fresh() { [ -n "$(find "$1" -mtime "-$DAYS" -print -quit 2>/dev/null)" ]; }
+# fresh <path> <age>: the same with another age in days.
+fresh() { [ -n "$(find "$1" -mtime "-${2:-$DAYS}" -print -quit 2>/dev/null)" ]; }
 
 desktop_running() { pgrep -x Claude >/dev/null 2>&1 || pgrep -f claude-desktop >/dev/null 2>&1; }
 # The background server always runs, so a process check says nothing. A terminal
@@ -64,18 +72,20 @@ note() { printf '%s\n' "$1" >> "$NOTES"; }
 add()  { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$CAND"; }    # add <kind> <category> <path>
 
 # old_entries <category> <dir> [glob...]: direct children of dir (matching a glob,
-# default all) with nothing under them changed within DAYS.
+# default all) with nothing under them changed within DAYS. KIND=cache judges by CACHE_DAYS.
 old_entries() {
-  local cat="$1" dir="$2" g p; shift 2
+  local cat="$1" dir="$2" g p kind="${KIND:-path}" age="$DAYS"; shift 2
+  [ "$kind" = cache ] && age="$CACHE_DAYS"
   [ -d "$dir" ] || return 0
   [ $# -gt 0 ] || set -- '*'
   for g in "$@"; do
     for p in "$dir"/$g; do
       p="${p%/}"                                               # a '*/' glob selects folders only
-      fresh "$p" || add path "$cat" "$p"
+      fresh "$p" "$age" || add "$kind" "$cat" "$p"
     done
   done
 }
+cache_entries() { KIND=cache old_entries "$@"; }               # old_entries by the cache age
 
 scan_claude_code() {
   [ -d "$CC" ] || return 0
@@ -94,14 +104,17 @@ scan_claude_code() {
   done
   old_entries "Claude Code|file history" "$CC/file-history"
   old_entries "Claude Code|jobs" "$CC/jobs" '*/'               # pins.json beside them is state
-  for d in todos plans shell-snapshots session-env session-state sessions paste-cache debug telemetry statsig cache backups; do
+  for d in todos plans session-env session-state sessions backups; do
     old_entries "Claude Code|$d" "$CC/$d"
+  done
+  for d in shell-snapshots paste-cache debug telemetry statsig cache; do
+    cache_entries "Claude Code|$d" "$CC/$d"
   done
   old_entries "Claude Code|security state + rotated logs" "$CC/security" 'security_warnings_state_*' 'log.txt.*'
   old_entries "Claude Code|config backups" "$CC" '*.bak' '*.bak[.-]*' '*.backup*'
-  old_entries "Claude Code|temp files" "$CC" '*.tmp'
-  old_entries "Claude Code|temp files" "$CC/plugins" '*.tmp'
-  old_entries "Claude Code|MCP log cache" "$CC_CACHE"
+  cache_entries "Claude Code|temp files" "$CC" '*.tmp'
+  cache_entries "Claude Code|temp files" "$CC/plugins" '*.tmp'
+  cache_entries "Claude Code|MCP log cache" "$CC_CACHE"
 
   # Plugin versions no install record points at. The newest version of each
   # plugin stays even then, and without the record nothing is touched.
@@ -136,7 +149,7 @@ scan_desktop() {
   fi
   for c in "${APP_CACHES[@]}"; do
     [ -d "$DESKTOP/$c" ] || continue
-    find "$DESKTOP/$c" -type f ! -mtime "-$DAYS" 2>/dev/null |
+    find "$DESKTOP/$c" -type f ! -mtime "-$CACHE_DAYS" 2>/dev/null |
       while IFS= read -r p; do add app-cache "Claude Desktop|browser caches" "$p"; done
   done
 }
@@ -210,15 +223,35 @@ scan_docker() {
          { printf "docker-image\tDocker|unused images\t%d\t%s\n", size[$1], $1 }' "$t/sizes" "$t/old" >> "$ROWS"
   fi
   rm -rf "$t"
+  scan_docker_build_cache
+}
+
+# Build cache that no image shares, not in use, last used more than CACHE_DAYS ago: what
+# `docker builder prune --filter until=` frees. Shared entries are image layers and stay.
+docker_build_cache_kb() {
+  local c=$(( $(date +%s) - CACHE_DAYS * 86400 )) cut
+  cut="$(date -u -r "$c" +%Y-%m-%dT%H:%M:%S 2>/dev/null || date -u -d "@$c" +%Y-%m-%dT%H:%M:%S)"
+  docker system df -v --format '{{range .BuildCache}}{{.Size}} {{.Shared}} {{.InUse}} {{.LastUsedAt}}
+{{end}}' 2>/dev/null | awk -v c="$cut" '
+    function kb(s,   n, u) { n = s + 0; u = s; sub(/^[0-9.]+/, "", u)
+      return n * (u == "TB" ? 1e12 : u == "GB" ? 1e9 : u == "MB" ? 1e6 : u ~ /^[kK]B$/ ? 1e3 : 1) / 1024 }
+    $2 == "false" && $3 == "false" { t = $5 ~ /^[0-9][0-9]:/ ? $4 "T" $5 : $4
+      if (substr(t, 1, 19) < c) { sum += kb($1); n++ } }
+    END { printf "%d %d\n", sum, n }'
+}
+scan_docker_build_cache() {
+  local kb n; read -r kb n <<<"$(docker_build_cache_kb)"
+  [ "${n:-0}" -gt 0 ] && printf 'docker-build-cache\tDocker|build cache\t%d\tuntil=%dh\n' "$kb" "$((CACHE_DAYS * 24))" >> "$ROWS"
+  return 0
 }
 
 scan_opencode() {
   scan_opencode_sessions
   old_entries "OpenCode|snapshots" "$OC_DATA/snapshot"
-  old_entries "OpenCode|tool output" "$OC_DATA/tool-output"
-  old_entries "OpenCode|logs" "$OC_DATA/log"
+  cache_entries "OpenCode|tool output" "$OC_DATA/tool-output"
+  cache_entries "OpenCode|logs" "$OC_DATA/log"
   old_entries "OpenCode|config backups" "$OC_CONFIG" '*.bak' '*.bak[.-]*' '*.pre-*' '*.orig'
-  old_entries "OpenCode|stale locks" "$OC_STATE/locks"
+  cache_entries "OpenCode|stale locks" "$OC_STATE/locks"
 }
 
 # A conversation is conversations/<id>.db plus its brain/<id>/ folder (transcript,
@@ -239,8 +272,8 @@ scan_antigravity() {
     [ -f "$AGY_DATA/conversations/$id.db" ] && fresh "$AGY_DATA/conversations/$id.db" && continue
     fresh "$p" || add path "Antigravity|conversation folders" "$p"
   done
-  old_entries "Antigravity|logs" "$AGY_DATA/log"
-  old_entries "Antigravity|crash reports" "$AGY_DATA/crashes"
+  cache_entries "Antigravity|logs" "$AGY_DATA/log"
+  cache_entries "Antigravity|crash reports" "$AGY_DATA/crashes"
 }
 
 # The Where column is the deepest folder that holds every item of a row.
@@ -260,7 +293,7 @@ print_table() {
     }
     function tilde(p) { return index(p, home "/") == 1 ? "~" substr(p, length(home) + 1) : p }
     /^#/ { next }
-    { d = $1 == "opencode-session" ? db : $1 == "agy-conversation" ? agy : $1 == "docker-image" ? "docker context " ctx : parent($4)
+    { d = $1 == "opencode-session" ? db : $1 == "agy-conversation" ? agy : $1 ~ /^docker-/ ? "docker context " ctx : parent($4)
       if (!($2 in n)) { order[++k] = $2; where[$2] = d } else where[$2] = common(where[$2], d)
       n[$2]++; kb[$2] += $3; tn++; tk += $3 }
     END {
@@ -277,12 +310,14 @@ cmd_scan() {
   while [ $# -gt 0 ]; do
     case "$1" in
       --days) DAYS="${2:-}"; shift 2 ;;
+      --cache-days) CACHE_DAYS="${2:-}"; shift 2 ;;
       --out)  out="${2:-}"; shift 2 ;;
       *) die "unknown argument: $1" ;;
     esac
   done
   [ -n "$out" ] || die "scan needs --out MANIFEST"
   case "$DAYS" in ''|*[!0-9]*|0) die "--days must be a positive whole number" ;; esac
+  case "$CACHE_DAYS" in ''|*[!0-9]*|0) die "--cache-days must be a positive whole number" ;; esac
   local tmp; tmp="$(mktemp -d)"
   CAND="$tmp/cand"; ROWS="$tmp/rows"; NOTES="$tmp/notes"; : > "$CAND"; : > "$ROWS"; : > "$NOTES"
 
@@ -294,11 +329,11 @@ cmd_scan() {
   awk -F'\t' 'NR == FNR { kb[$2] = $1; next } { print $1 "\t" $2 "\t" ($3 in kb ? kb[$3] : 0) "\t" $3 }' \
     "$tmp/sizes" "$CAND" >> "$ROWS"
   {
-    printf '# cleanup manifest\n# days=%s\n# created=%s\n' "$DAYS" "$(date '+%Y-%m-%d %H:%M:%S %z')"
+    printf '# cleanup manifest\n# days=%s\n# cache-days=%s\n# created=%s\n' "$DAYS" "$CACHE_DAYS" "$(date '+%Y-%m-%d %H:%M:%S %z')"
     sort -s -t$'\t' -k2,2 "$ROWS"
   } > "$out"
 
-  echo "Older than $DAYS days:"; echo
+  echo "Older than $DAYS days (caches and build cache: $CACHE_DAYS days):"; echo
   print_table "$out"
   [ -s "$NOTES" ] && { echo; cat "$NOTES"; }
   echo; echo "Manifest: $out"
@@ -337,6 +372,8 @@ cmd_delete() {
   local manifest="$2" kind cat kb target root res ran_oc=0 app_up=0 cutoff
   DAYS="$(sed -n 's/^# days=//p' "$manifest" | head -1)"
   case "$DAYS" in ''|*[!0-9]*|0) die "the manifest has no valid '# days=' header" ;; esac
+  CACHE_DAYS="$(sed -n 's/^# cache-days=//p' "$manifest" | head -1)"
+  case "$CACHE_DAYS" in ''|*[!0-9]*|0) CACHE_DAYS="$DAYS" ;; esac      # an older manifest: one age
   cutoff=$(( ($(date +%s) - DAYS * 86400) * 1000 ))
   desktop_running && app_up=1
   local tmp dk=0; tmp="$(mktemp -d)"; : > "$tmp/res"
@@ -350,12 +387,13 @@ cmd_delete() {
     case "$kind" in '#'*|'') continue ;; esac
     res=deleted
     case "$kind" in
-      path|app-cache)
+      path|app-cache|cache)
+        local age="$DAYS"; [ "$kind" = path ] || age="$CACHE_DAYS"
         if ! root="$(inside_root "$target")"; then res="skipped: outside the allowed folders"
         elif protected "$target" "$root"; then res="skipped: protected"
         elif [ ! -e "$target" ] && [ ! -L "$target" ]; then res="skipped: already gone"
         elif [ "$kind" = app-cache ] && [ "$app_up" = 1 ]; then res="skipped: Claude Desktop is running"
-        elif fresh "$target"; then res="skipped: changed since the scan"
+        elif fresh "$target" "$age"; then res="skipped: changed since the scan"
         elif ! rm -rf -- "$target"; then res=failed
         fi ;;
       opencode-session)
@@ -386,6 +424,18 @@ cmd_delete() {
           local tags; tags="$(docker image inspect --format '{{range .RepoTags}}{{.}} {{end}}' "$target")"
           docker image rm ${tags:-$target} </dev/null >/dev/null 2>&1
           docker image inspect "$target" >/dev/null 2>&1 && res=failed
+        fi ;;
+      docker-build-cache)
+        local before after
+        if [ "$target" != "until=$((CACHE_DAYS * 24))h" ]; then res="skipped: not the build cache line"
+        elif ! docker_up; then res="skipped: Docker is not reachable"
+        else
+          read -r before _ <<<"$(docker_build_cache_kb)"
+          if docker builder prune -f --filter "$target" </dev/null >/dev/null 2>&1; then
+            read -r after _ <<<"$(docker_build_cache_kb)"
+            kb=$(( ${before:-0} - ${after:-0} )); [ "$kb" -ge 0 ] || kb=0
+          else res=failed
+          fi
         fi ;;
       *) res="skipped: unknown kind" ;;
     esac
@@ -428,9 +478,19 @@ cmd_delete() {
   rm -rf "$tmp"
 }
 
+# The daily job of the autopilot box: its watchdog runs it, and the owner approved it
+# once, so it deletes the whole scan without a question. Every rule of `delete` holds.
+cmd_daily() {
+  mkdir -p "$STATE" && chmod 700 "$STATE"
+  local m="$STATE/manifest.tsv" log="$STATE/daily.log"
+  { echo "=== $(date '+%Y-%m-%d %H:%M:%S %z')"; cmd_scan --out "$m"; echo; cmd_delete --manifest "$m"; } >> "$log" 2>&1
+  tail -n 2000 "$log" > "$log.tmp" && mv "$log.tmp" "$log"
+}
+
 case "${1:-}" in
   scan)   shift; cmd_scan "$@" ;;
+  daily)  cmd_daily ;;
   table)  shift; cmd_table "$@" ;;
   delete) shift; cmd_delete "$@" ;;
-  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

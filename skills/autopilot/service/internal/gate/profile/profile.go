@@ -175,6 +175,9 @@ type Profile struct {
 	// count runs the tests with the JUnit report but no coverage, for a run that only counts them, such as the
 	// merge base of test-count, which may not have the coverage tool yet. Empty means test.
 	count string
+	// compile imports the complete project, tests included, without running a test: the baseline build check of a
+	// language with no separate compiler.
+	compile string
 	// rawCoverage is the file the test command writes, relative to Dirs.Out.
 	rawCoverage string
 	// convert turns {coverage} into {coverage_report} when the raw format is not one diff-cover reads.
@@ -242,15 +245,18 @@ func TestDir(repo string, overrides map[string]string) (string, error) {
 	return filepath.Join(repo, sub), nil
 }
 
-// TestDirFor is the test folder of a change whose QA test files are files, relative to repo. The dir override wins.
-// Without it, each file belongs to the nearest folder above it that holds a profile marker, so a repo with Go
-// tests at its root and a web app with its own package.json in a subfolder tests a change in the folder of its QA
-// tests. Files in two such folders are an error: one run tests one folder of a repo. No file, or no marker above
-// one, keeps the repo itself.
+// TestDirFor is the test folder of a change whose QA test files are files, relative to repo. Each file belongs to
+// the nearest folder above it that holds a profile marker, so a repo with Go tests at its root and a web app with
+// its own package.json in a subfolder tests a change in the folder of its QA tests. The dir override is the
+// default folder: it takes every file inside it, and every file with no marker folder above it. Files in two
+// folders are an error: one run tests one folder of a repo. No file keeps the default folder.
 func TestDirFor(repo string, overrides map[string]string, files []string) (string, error) {
-	if _, ok := overrides[overrideDir]; ok || len(files) == 0 {
-		return TestDir(repo, overrides)
+	fallback, err := TestDir(repo, overrides)
+	if err != nil || len(files) == 0 {
+		return fallback, err
 	}
+	sub, hasSub := overrides[overrideDir]
+	sub = filepath.ToSlash(filepath.Clean(sub))
 	found := map[string]bool{}
 	var dirs []string
 	for _, f := range files {
@@ -258,7 +264,16 @@ func TestDirFor(repo string, overrides map[string]string, files []string) (strin
 		if !ok {
 			continue
 		}
-		dir := markerDir(repo, path.Dir(rel))
+		var dir string
+		switch {
+		case hasSub && (rel == sub || strings.HasPrefix(rel, fmt.Sprintf("%s/", sub))):
+			dir = fallback
+		default:
+			dir = markerDir(repo, path.Dir(rel))
+			if dir == repo {
+				dir = fallback
+			}
+		}
 		if !found[dir] {
 			found[dir] = true
 			dirs = append(dirs, dir)
@@ -266,7 +281,7 @@ func TestDirFor(repo string, overrides map[string]string, files []string) (strin
 	}
 	switch len(dirs) {
 	case 0:
-		return repo, nil
+		return fallback, nil
 	case 1:
 		return dirs[0], nil
 	}
@@ -403,6 +418,8 @@ func (p Profile) Validate(ctx context.Context, d Dirs) error {
 			return fmt.Errorf("cannot prepare baseline compiler: %w", err)
 		}
 		command = "npx --no-install tsc --noEmit --incremental false"
+	case LanguagePython:
+		command = p.compile
 	default:
 		return fmt.Errorf("%w: no complete native baseline compiler for %s", ErrCouldNotRun, p.Language)
 	}

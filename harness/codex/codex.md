@@ -104,6 +104,11 @@ a loop and do not duplicate its work meanwhile.
 
 `interrupt_agent`.
 
+## warm-subagent
+
+Absent: Autopilot does not run on Codex, so nothing measures or checks a
+Codex child's prompt cache.
+
 ## write-file
 
 A native file write is one `apply_patch` operation. A file written by the shell is no native

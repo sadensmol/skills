@@ -40,6 +40,7 @@ type IStatusRuns interface {
 	IncLoop(ctx context.Context, key domain.IssueKey, loop domain.Loop, now time.Time) (int, error)
 	Loops(ctx context.Context, key domain.IssueKey) (map[domain.Loop]int, error)
 	ResetLoops(ctx context.Context, key domain.IssueKey, loops ...domain.Loop) error
+	TakeOwnerRound(ctx context.Context, key domain.IssueKey) (bool, error)
 }
 
 // IOpenAsks tells whether a run waits on an ask.
@@ -54,6 +55,8 @@ type IRunGuard interface {
 }
 
 type StatusData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	Registry config.Registry
 	Projects IControlProjects
 	// LoopCap is the count of gate or review loops a run may pass; the next loop blocks the run.
@@ -124,6 +127,7 @@ func (s *Status) Move(ctx context.Context, key domain.IssueKey, phase string) er
 		if err := s.postLine(ctx, run, line); err != nil {
 			return err
 		}
+		broadcast(ctx, s.d.Channels, run.Product, line)
 	}
 	if err := s.d.Runs.SetPhase(ctx, key, domain.Phase(phase), s.d.Now()); err != nil {
 		return fmt.Errorf("cannot set phase of run %s: %w", key, err)
@@ -131,6 +135,16 @@ func (s *Status) Move(ctx context.Context, key domain.IssueKey, phase string) er
 	loop, capped := closedLoop(string(run.Phase), phase)
 	if string(run.Phase) == "review" && phase == "implementing" && s.isVerifiedCatchUpMerge(ctx, run) {
 		loop, capped = "", false
+	}
+	if loop != "" {
+		// owner feedback is no failed loop: the loop-back that answers it does not count against the cap
+		owner, err := s.d.Runs.TakeOwnerRound(ctx, key)
+		if err != nil {
+			return err
+		}
+		if owner && capped {
+			loop, capped = "", false
+		}
 	}
 	count := 0
 	if loop != "" {
@@ -194,7 +208,11 @@ func (s *Status) block(ctx context.Context, d blockData) error {
 	}
 	line := fmt.Sprintf("⛔ %s is stuck: the %s loop ran %d times, the cap is %d. Resume it from the control room when it is fixed.",
 		d.run.IssueKey, d.loop, d.count, s.d.LoopCap)
-	return s.postLine(ctx, d.run, line)
+	if err := s.postLine(ctx, d.run, line); err != nil {
+		return err
+	}
+	broadcast(ctx, s.d.Channels, d.run.Product, line)
+	return nil
 }
 
 func (s *Status) isVerifiedCatchUpMerge(ctx context.Context, run domain.Run) bool {

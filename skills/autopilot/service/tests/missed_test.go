@@ -210,3 +210,39 @@ func TestMissed_OneConnectionCatchesUpOnce(t *testing.T) {
 
 	require.Len(t, f.intake.top, 1)
 }
+
+// fails when a live connection that Slack stopped feeding keeps the heard record moving and nobody dials again
+func TestMissed_AMessageThatALiveConnectionMissedIsTakenInAndTheConnectionIsDialedAgain(t *testing.T) {
+	f := newMissedFixture(t)
+	f.heardAgo(time.Minute)
+	require.NoError(t, f.connect())
+	f.now = f.now.Add(3 * time.Minute)
+	f.history(f.plain(2*time.Minute, "test ivms777", ""))
+
+	require.NoError(t, f.missed.Look(t.Context()))
+
+	require.Len(t, f.intake.top, 1)
+	select {
+	case <-f.missed.Deaf():
+	default:
+		t.Fatal("the deaf connection is not dialed again")
+	}
+}
+
+func TestMissed_ALiveConnectionThatHeardEverythingIsKept(t *testing.T) {
+	f := newMissedFixture(t)
+	f.heardAgo(time.Minute)
+	require.NoError(t, f.connect())
+	f.now = f.now.Add(3 * time.Minute)
+	f.history(f.plain(2*time.Minute, "heard live but not taken in", ""))
+	f.missed.Heard(missedChannel, f.ts(2*time.Minute))
+
+	require.NoError(t, f.missed.Look(t.Context()))
+
+	require.Empty(t, f.intake.top)
+	select {
+	case <-f.missed.Deaf():
+		t.Fatal("a connection that heard everything is dialed again")
+	default:
+	}
+}

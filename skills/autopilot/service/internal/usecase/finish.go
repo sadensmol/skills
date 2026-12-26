@@ -33,6 +33,8 @@ type IFinishRuns interface {
 }
 
 type FinisherData struct {
+	// Channels copies the general run events to the project's other channels; nil means Slack only.
+	Channels IBroadcast
 	Registry config.Registry
 	Linear   ICancelLinear
 	Slack    ICancelSlack
@@ -174,9 +176,11 @@ func (f *Finisher) endLocked(ctx context.Context, run domain.Run) (linear.Issue,
 	if err := (linearMirror{linear: f.d.Linear, registry: f.d.Registry}).setDone(ctx, run); err != nil {
 		return linear.Issue{}, false, err
 	}
-	if err := f.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, fmt.Sprintf("✅ %s done.", run.IssueKey)); err != nil {
+	line := fmt.Sprintf("✅ %s done.", run.IssueKey)
+	if err := f.d.Slack.Thread(ctx, run.ChannelID, run.ThreadTS, line); err != nil {
 		return linear.Issue{}, false, fmt.Errorf("cannot post to the thread of run %s: %w", run.IssueKey, err)
 	}
+	broadcast(ctx, f.d.Channels, run.Product, line)
 	if err := f.d.Runs.SetLastPostAt(ctx, run.IssueKey, f.d.Now()); err != nil {
 		return linear.Issue{}, false, fmt.Errorf("cannot store the post time of run %s: %w", run.IssueKey, err)
 	}

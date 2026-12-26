@@ -2,6 +2,7 @@
 
 - Classify every completed-thread reply by intent before changing an issue or run; questions, status requests, and reminders never automatically create bugs or reopen work.
 - Monitor every active Autopilot run and its worker progress; ping stalled coordinators, confirm recovery, and escalate failed recovery without disturbing valid waits or running proofs.
+- Count a live command under a run's worktree whose CPU time keeps growing as run progress in every harness, never the session program or its inbox waiter; keep the thirty-minute read-only liveness audit for commands whose CPU time does not grow.
 - Apply local document approval to verified changed protected content and its assets; unrelated page maintenance needs no article approval, and unknown scope must fail closed.
 - Limit every Autopilot owner-test session to one hour from its original start; stop expired tests automatically and release resources through the normal guarded lifecycle.
 - Owner test requests take priority over development and QA execution; defer local execution as needed, keep model-only planning active, start and verify the requested test first, and keep technical recovery with the control room.
@@ -27,10 +28,19 @@
 - Run work on the Google provider through the Antigravity CLI (`agy`) by default; keep OpenCode's Google provider in place, but never as the default.
 - Follow `sadensmol-tests` in the Autopilot gate and agents: allow lower test counts with named deletions while blocking new skips, cap diff-coverage at 80% (50% for manual-QA), report mutation as a non-blocking diagnostic on configured critical modules, and track QA ownership per test inside feature test files.
 - Re-escalate blocked Autopilot runs with no open ask or Linear blocker while resumes remain below the cap, and auto-start unblocked Backlog and Todo Linear issues of served projects in scheduling order.
+- Use only the official WhatsApp Business Cloud API for WhatsApp channels; never automate a normal WhatsApp account.
+- Keep Slack the main Autopilot channel; store each project's other channels in its local workspace registry.
+- Send general run events to every channel of the project; send each answer only to the channel where the owner asked.
+- Reuse the shared voice transcription and speech service for chat voice input and output.
+- Keep channel behavior shared across Claude Code, OpenCode, and Antigravity.
 - Treat a test thread's Fix command as approval for every report in that thread; close all report controls, update its existing task, and invalidate affected planning and downstream work before continuation.
 - The Mac owns Autopilot remote row restoration; every `autopilot remote` start must restore and verify live run rows and companions before reporting success.
 - Keep every Autopilot run safe to close at any moment: each mission records a checkpoint per finished sub-step and a restart resumes from it, and red proofs and gates survive their session and answer the next request at the same SHA.
 - Autopilot is fully autonomous: no run or control-room session asks the owner to choose, approve or push; only a critical business-logic question goes through `autopilot ask`, and a hook refuses the harness question tool inside run worktrees in every harness.
 - Record a local review approval only from a person for the exact reviewed commit and digests: an Approve click (the Slack button or the review page), or the owner's explicit approval reply in the run thread that the control room records with the owner-only `local-review-approve` verb after the service verifies it; never infer approval from a reaction or a vague reply, and never let a run session record it.
 - Keep a local review page open until a decision, a draft change or the run end; a closed tab never dismisses it, and a broken link is reposted once with its buttons.
+- Slack is the main channel of the Autopilot service; Telegram is a secondary text and voice channel, and adding to it never changes Slack behaviour.
+- Accept Telegram messages only from allow-listed sender ids in chats that a project maps in the workspace registry; ignore every other message without a reply.
+- Continue an Autopilot role worker only while its prompt cache is warm (the measured window of its harness); otherwise start a fresh worker of the same role from its checkpoint, last report and `PLAN.md`, in Claude Code, OpenCode and Antigravity.
+- Every GitHub token is a fine-grained personal access token for only the named repositories, with minimum permissions; never a classic token or a widened `gh` OAuth scope.
 - Only a verified owner action records a document-review approval: the service refuses approval verbs from run worktree processes and accepts a stored approval only when its own record of the owner action matches, in every harness.

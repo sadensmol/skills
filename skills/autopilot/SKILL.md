@@ -56,8 +56,10 @@ Follow `references/remote.md` → *Mac-owned restoration* in every harness.
 **Keep the workflow explicit.** Autopilot starts from `/autopilot` or a service-issued
 run mission. It never starts merely because a task works autonomously or uses permission
 bypass flags. A run is one session per Slack thread. Its work runs in three subagents of that
-session (`autopilot-builder`, `autopilot-qa`, `autopilot-reviewer`), each started once and
-continued for the whole run (`references/run.md`). The rows under the run session, one per
+session (`autopilot-builder`, `autopilot-qa`, `autopilot-reviewer`). A role is continued while its
+worker's prompt cache is warm; in a `cache-aware` run a cold role goes on in a fresh worker of the same
+role, from its checkpoint, last report and `PLAN.md` (`references/run.md` → *One session, three
+subagents*). The rows under the run session, one per
 problem or fix, are viewers with no agent behind them. Never use the task planner.
 
 **Monitor progress, not just session existence (MUST FOLLOW).** The control room owns the
@@ -236,9 +238,10 @@ and never use a value from another workspace.
 4. **Workspace registry.** `<registry>` = `<workspace folder>/.workspace`. It holds
    `settings.json` (the workspace data: Linear workspace, statuses, default label) and one
    `projects/<project>.json` file for each project (its Slack channel, Linear team, optional
-   Linear project and repos). `<registry>/settings.json` is missing, or `<registry>/projects/` holds no `.json`
+   Linear project, optional Telegram chat and repos). `<registry>/settings.json` is missing, or `<registry>/projects/` holds no `.json`
    file → stop and name the path. Autopilot knows no project by itself. The service reads
-   the registry from the settings folder and serves the Slack channel of each project file.
+   the registry from the settings folder and serves the Slack channel of each project file,
+   and its Telegram chat as a second text and voice channel when Telegram is set up (`service/docs/setup.md` → 4b).
    To add a project, add its project file (`sadensmol-project` does it), then restart the
    service. A project file can hold tokens: read only the keys that a step names, and never
    print a value.

@@ -111,6 +111,36 @@ func TestValidateGoProject(t *testing.T) {
 	}
 }
 
+// a merge re-proof of a Python repo refused: no baseline compiler for python
+func TestValidatePythonProjectImportsEveryTestWithoutTouchingTheTree(t *testing.T) {
+	for _, broken := range []bool{false, true} {
+		t.Run(fmt.Sprintf("collection fails=%t", broken), func(t *testing.T) {
+			repo := repoWith(t, "pyproject.toml")
+			p, err := profile.Detect(repo, nil)
+			require.NoError(t, err)
+			exit := 0
+			if broken {
+				exit = 2
+			}
+			fakePathWithSystem(t, map[string]string{
+				"uv": fmt.Sprintf("printf '%%s %%s\\n' \"$PYTHONDONTWRITEBYTECODE\" \"$*\"; exit %d", exit),
+			})
+			d := dirs(t, repo)
+
+			err = p.Validate(context.Background(), d)
+
+			if broken {
+				require.ErrorIs(t, err, profile.ErrCouldNotRun)
+			} else {
+				require.NoError(t, err)
+			}
+			body, readErr := os.ReadFile(filepath.Join(d.Out, "compile.log"))
+			require.NoError(t, readErr)
+			assert.Equal(t, "1 run --with pytest==9.2.0 --with pytest-xdist==3.8.0 pytest --collect-only -q -p no:cacheprovider\n", string(body))
+		})
+	}
+}
+
 func TestValidateTypeScriptProjectUsesNativeCompiler(t *testing.T) {
 	for _, failure := range []string{"", "missing configuration", "compiler fails"} {
 		t.Run(failure, func(t *testing.T) {
@@ -1333,14 +1363,36 @@ func TestTestDirFor_QAFilesInTwoTestFoldersAreRefused(t *testing.T) {
 	assert.Contains(t, err.Error(), "2 test folders (., web)")
 }
 
-func TestTestDirFor_TheDirOverrideWins(t *testing.T) {
-	repo := repoWith(t, "service/go.mod")
-	writeFile(t, filepath.Join(repo, "web", "package.json"), vitestPackage)
+// red ran the Go tests of the dir override while QA's Python tests sat in their own pyproject.toml folder
+func TestTestDirFor_TheDirOverrideCoversOnlyQAFilesWithoutAnotherMarkerFolder(t *testing.T) {
+	repo := repoWith(t, "service/go.mod", "scripts/pyproject.toml", "service/web/package.json")
+	tests := map[string]struct {
+		files []string
+		want  string
+	}{
+		"no file":                                 {want: "service"},
+		"a file in the dir":                       {files: []string{"service/internal/x/x_test.go"}, want: "service"},
+		"a file under a marker inside the dir":    {files: []string{"service/web/src/a.test.ts"}, want: "service"},
+		"a file in another marker folder":         {files: []string{"scripts/test_cost.py"}, want: "scripts"},
+		"a file outside every marker folder":      {files: []string{"docs/check.sh"}, want: "service"},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir, err := profile.TestDirFor(repo, map[string]string{"dir": "service"}, tc.files)
 
-	dir, err := profile.TestDirFor(repo, map[string]string{"dir": "service"}, []string{"web/src/a.test.ts"})
+			require.NoError(t, err)
+			assert.Equal(t, filepath.Join(repo, tc.want), dir)
+		})
+	}
+}
 
-	require.NoError(t, err)
-	assert.Equal(t, filepath.Join(repo, "service"), dir)
+func TestTestDirFor_QAFilesInTheDirAndAnotherMarkerFolderAreRefused(t *testing.T) {
+	repo := repoWith(t, "service/go.mod", "scripts/pyproject.toml")
+
+	_, err := profile.TestDirFor(repo, map[string]string{"dir": "service"}, []string{"service/x_test.go", "scripts/test_cost.py"})
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "2 test folders (scripts, service)")
 }
 
 func TestMutation_GoSamplesTheChangedFilesWhenTheDiffHasTooManyMutants(t *testing.T) {

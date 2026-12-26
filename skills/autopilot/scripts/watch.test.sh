@@ -8,7 +8,7 @@ eq() { if [ "$1" = "$2" ]; then echo "ok   $3"; else echo "FAIL $3: got '$1', wa
 
 s="$t/ws/acme/.workspace/autopilot"; mkdir -p "$s"; touch "$s/config.yaml"; echo claude > "$s/harness"
 echo '{"agterm_workspace":"acme"}' > "$t/ws/acme/.workspace/settings.json"
-AUTOPILOT_WATCH_ROOT="$t/ws"; . "$here/watch.sh" source
+AUTOPILOT_WATCH_ROOT="$t/ws" AUTOPILOT_WATCH_CLEANUP="$t/none"; XDG_STATE_HOME="$t/state"; . "$here/watch.sh" source
 calls="$t/calls"; : > "$calls"
 ping=0 tree_sessions='{"id":"S1","name":"auto main"}' process=""
 agtermctl() { if [ "$1" = tree ]; then echo "{\"result\":{\"tree\":{\"workspaces\":[{\"name\":\"acme\",\"sessions\":[$tree_sessions]}]}}}"; else echo "agtermctl $*" >> "$calls"; fi; }
@@ -23,6 +23,12 @@ count() { grep -c "$1" "$calls"; }
 reset() { : > "$calls"; misses=() grace=(); rm -f "$s/stopped" "$s/supervise.pid"; }
 
 looks 12; eq "$(wc -l < "$calls" | tr -d ' ')" 0 "a healthy autopilot is left alone"
+
+touch "$t/cleanup.sh"; cleanup="$t/cleanup.sh"; looks 3
+eq "$(count "systemd-run .*autopilot-cleanup-.* $t/cleanup.sh daily")" 1 "the daily cleanup starts once a day"
+touch -d '25 hours ago' "$t/state/sadensmol-cleanup/last"; looks 1
+eq "$(count 'autopilot-cleanup-')" 2 "the cleanup starts again after a day"
+cleanup="$t/none"
 
 reset; tree_sessions=""; looks 2; eq "$(count 'session new')" 0 "a short absence of auto main is not a fault"
 looks 1; eq "$(count 'session new')" 1 "a missing auto main is started"

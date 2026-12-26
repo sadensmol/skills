@@ -17,18 +17,19 @@ import (
 
 // fakeOpenCode is an `opencode` that acts as `serve --stdio`: it records its arguments and password, prints its
 // address, and ends when its stdin closes. As the terminal it records its arguments and the pid of its server,
-// then waits for the file "release".
+// then waits for the file "release". Each record appears whole, so a reader never sees it half written.
 const fakeOpenCode = `#!/bin/sh
+record() { cat > "$FAKE_DIR/$1.tmp" && mv "$FAKE_DIR/$1.tmp" "$FAKE_DIR/$1"; }
 if [ "$1" = serve ]; then
-  printf '%s\n' "$@" > "$FAKE_DIR/server-args"
-  printf '%s' "$OPENCODE_PASSWORD" > "$FAKE_DIR/server-password"
+  printf '%s\n' "$@" | record server-args
+  printf '%s' "$OPENCODE_PASSWORD" | record server-password
   [ -n "$FAKE_SILENT" ] && { echo 'error: no provider is signed in' >&2; exit 3; }
   echo '{"url":"http://127.0.0.1:4096"}'
   cat > /dev/null
-  echo ended > "$FAKE_DIR/server-ended"
+  echo ended | record server-ended
   exit "${FAKE_EXIT:-0}"
 fi
-printf '%s\n' "$@" > "$FAKE_DIR/terminal-args.tmp" && mv "$FAKE_DIR/terminal-args.tmp" "$FAKE_DIR/terminal-args"
+printf '%s\n' "$@" | record terminal-args
 while [ ! -e "$FAKE_DIR/release" ]; do sleep 0.05; done
 `
 

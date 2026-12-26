@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"time"
 
 	"github.com/sadensmol/autopilot/internal/controller/socket"
@@ -37,7 +36,7 @@ func IsVerb(name string) bool {
 // Run sends one verb to the service and returns the exit code.
 func Run(args []string, env Env, stdout, stderr io.Writer) int {
 	if len(args) == 0 || !IsVerb(args[0]) {
-		fmt.Fprintln(stderr, "usage: autopilot ping | post | status | ask | red | gate | comment | subtask | pr | cards-reconcile | rework | pr-test | test-stop | pr-review | pr-review-status | post-deploy | post-deploy-done | manual | runs | cancel | resume | finish | merge-fix | test-answer | test-bug | request-answer | request-test | request-issue | request-issues | request-reopen | channel-history | issue | start | priority | restart | inbox | fault | tell")
+		fmt.Fprintln(stderr, "usage: autopilot ping | post | status | ask | red | gate | comment | subtask | pr | cards-reconcile | rework | pr-test | test-stop | pr-review | pr-review-status | post-deploy | post-deploy-done | manual | runs | cancel | resume | finish | merge-fix | test-answer | test-bug | request-answer | request-test | request-issue | request-issues | request-reopen | channel-history | issue | start | priority | restart | inbox | fault | tell | host-wait")
 		return ExitUsage
 	}
 	spec := specs[args[0]]
@@ -47,7 +46,7 @@ func Run(args []string, env Env, stdout, stderr io.Writer) int {
 		return ExitUsage
 	}
 	// the control room's inbox is the owner's: a run takes only its own lines
-	if slices.Contains(ownerVerbs, args[0]) || (req.Verb == socket.VerbInbox && req.Key == "") {
+	if IsOwnerVerb(args[0]) || (req.Verb == socket.VerbInbox && req.Key == "") {
 		if err := refuseInRunWorktree(env, args[0]); err != nil {
 			fmt.Fprintf(stderr, "autopilot %s: %v\n", args[0], err)
 			return ExitError

@@ -31,6 +31,7 @@ body. All three harnesses read that format, so the same folder serves all of the
 ├── harness/                          one runtime file per harness
 │   ├── README.md                     the capability contract skills refer to
 │   ├── model-prices.json             API price of each model, for the task budget
+│   ├── prompt-cache.json             measured prompt-cache window per harness, for the autopilot warm check
 │   ├── claude-code.md                injected by the plugin's hook
 │   ├── claude-code/
 │   │   ├── statusline.sh             status line: task mode, model, context %, effort, remote device use

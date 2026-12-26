@@ -29,6 +29,10 @@ type Message struct {
 	Files    []File
 	// Voice is true when Text holds the transcript of an audio file of the message.
 	Voice bool
+	// Quote is the text of the message that a Telegram message replies to; Slack messages have none.
+	Quote string
+	// QuoteAuthor names who wrote Quote, in words for the control room.
+	QuoteAuthor string
 }
 
 // File is a file attached to a message; URL needs the bot token and the files:read scope.
@@ -161,10 +165,13 @@ type IReviewer interface {
 	Decide(ctx context.Context, c ReviewClick) error
 }
 
-// IConnection hears when the connection to Slack comes and goes: no event arrives in between.
+// IConnection hears when the connection to Slack comes and goes: no event arrives in between. It hears each message
+// that arrives, and Deaf tells when a connection that looks live misses messages.
 type IConnection interface {
 	Connected()
 	Lost()
+	Heard(channelID, ts string)
+	Deaf() <-chan struct{}
 }
 
 type HandlerData struct {
@@ -228,6 +235,14 @@ func (h *Handler) lost() {
 	}
 }
 
+// deaf is nil without a connection, so it never fires.
+func (h *Handler) deaf() <-chan struct{} {
+	if h.connection == nil {
+		return nil
+	}
+	return h.connection.Deaf()
+}
+
 func (h *Handler) served(channelID string) bool {
 	return slices.Contains(h.channelIDs, channelID)
 }
@@ -236,6 +251,9 @@ func (h *Handler) served(channelID string) bool {
 // access to the channel can write there.
 func (h *Handler) Message(ctx context.Context, e *slackevents.MessageEvent) {
 	log.Ctx(ctx).Debug().Msgf("slack message %s in %s from %s, subtype %q, served %t", e.TimeStamp, e.Channel, e.User, e.SubType, h.served(e.Channel))
+	if h.connection != nil {
+		h.connection.Heard(e.Channel, e.TimeStamp)
+	}
 	// other subtypes mark an edit, a delete, a join or a channel change; none of them is a request
 	if !slices.Contains(contentSubtypes, e.SubType) || e.BotID != "" || e.User == "" || !h.served(e.Channel) {
 		return

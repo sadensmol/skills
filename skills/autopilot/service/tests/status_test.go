@@ -299,6 +299,35 @@ func (s *StatusTestSuite) TestGateLoopPastCapBlocksTheRun() {
 	s.Equal([]string{"⛔ ACM-9 is stuck: the gate loop ran 3 times, the cap is 2. Resume it from the control room when it is fixed."}, s.texts())
 }
 
+func (s *StatusTestSuite) TestOwnerMessageReviewLoopsPastCapDoNotBlock() {
+	ask := s.newAsk()
+	uc := s.newStatus(ask, 3)
+
+	// owner fix rounds once blocked TECH-196 as a failed review loop
+	for i := 0; i < 4; i++ {
+		s.move(uc, "review")
+		s.Require().NoError(ask.ThreadReply(s.Ctx, controllerslack.Message{
+			ChannelID: statusChannelID, UserID: statusOwnerID, Text: "add a graph", TS: fmt.Sprintf("1700002100.00010%d", i), ThreadTS: statusThreadTS,
+		}))
+		s.move(uc, "implementing")
+	}
+
+	s.Equal(domain.Phase("implementing"), s.phase())
+}
+
+func (s *StatusTestSuite) TestReviewerLoopsPastCapBlockTheRun() {
+	uc := s.newStatus(s.newAsk(), 3)
+	for i := 0; i < 3; i++ {
+		s.move(uc, "review")
+		s.move(uc, "implementing")
+	}
+	s.move(uc, "review")
+
+	s.move(uc, "implementing")
+
+	s.Equal(domain.Phase("blocked"), s.phase())
+}
+
 func (s *StatusTestSuite) TestPRLoopHasNoCap() {
 	uc := s.newStatus(s.newAsk(), 1)
 	for i := 0; i < 3; i++ {

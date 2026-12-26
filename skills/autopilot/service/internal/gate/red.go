@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/rs/zerolog/log"
+
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/engine"
 	"github.com/sadensmol/autopilot/internal/gate/profile"
@@ -78,7 +80,8 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 			return domain.RedBase{}, nil, false, fmt.Errorf("%w: a re-proof keeps every stored proof identity and requirement:\n  - %s", ErrRefused, strings.Join(problems, "\n  - "))
 		}
 	}
-	if len(ids) == 0 {
+	retainedOnly := len(ids) == 0 && slices.ContainsFunc(tests, func(t domain.CriterionTest) bool { return t.Requirement == "" && t.Proof == "retained" })
+	if len(ids) == 0 && !retainedOnly {
 		if manualCriteriaOnly(criteria, qaFiles) {
 			if d.Previous.TestsSHA != "" && !d.Previous.ManualOnly() {
 				return domain.RedBase{}, nil, false, fmt.Errorf("%w: a manual-only checkpoint cannot replace a stored automated or pending proof", ErrRefused)
@@ -104,14 +107,15 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 	boxCtx, cancel := context.WithTimeout(ctx, g.d.Timeout)
 	defer cancel()
 	afterMerge := false
+	merged := ""
 	if d.Previous.TestsSHA != "" {
-		merged, err := mergedDefault(ctx, d.Checkout, sha, d.DefaultBranch, d.Previous.BaseSHA)
+		merged, err = mergedDefault(ctx, d.Checkout, sha, d.DefaultBranch, d.Previous.BaseSHA)
 		if err != nil {
 			return domain.RedBase{}, nil, false, err
 		}
 		if merged != "" {
 			afterMerge = true
-			if base, err = g.mergedBase(boxCtx, mergedBaseData{checkout: d.Checkout, merged: merged, previous: d.Previous.BaseSHA, files: transplantFiles, overrides: d.Overrides, out: fmt.Sprintf("%s-composition", d.Out)}); err != nil {
+			if base, err = g.mergedBase(boxCtx, mergedBaseData{checkout: d.Checkout, merged: merged, previous: d.Previous.BaseSHA, sha: sha, files: transplantFiles, overrides: d.Overrides, out: fmt.Sprintf("%s-composition", d.Out)}); err != nil {
 				return domain.RedBase{}, nil, false, err
 			}
 		} else if problems := droppedFromProof(d.Previous, wholeFiles, tests); len(problems) > 0 {
@@ -139,20 +143,54 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 		return domain.RedBase{}, nil, false, err
 	}
 	defer func() { trees.remove(ctx) }()
-	det, results, err := g.redRun(boxCtx, trees, redRunData{parent: parent, sha: sha, files: transplantFiles, overrides: d.Overrides, out: out})
-	switch {
-	case ctx.Err() != nil:
-		return domain.RedBase{}, nil, false, fmt.Errorf("red proof of %s stopped: %w", sha, ctx.Err())
-	case err != nil && boxCtx.Err() != nil:
-		return domain.RedBase{}, nil, false, fmt.Errorf("red proof of %s hit its time box of %s: %w", sha, g.d.Timeout, err)
-	case err != nil:
+	var det Detected
+	var results junitResults
+	var unbuiltOnMerged []string
+	if !retainedOnly {
+		det, results, err = g.redRun(boxCtx, trees, redRunData{parent: parent, sha: sha, files: transplantFiles, overrides: d.Overrides, out: out})
+		if err == nil && afterMerge && parent != d.Previous.BaseSHA {
+			unbuiltOnMerged = unbuilt(ids, results)
+		}
+		if len(unbuiltOnMerged) > 0 {
+			// QA's tests do not build on the merged red base, as stubs that lack a method the merged default branch
+			// added to an interface: the proof stays on the original red base
+			log.Warn().Ctx(ctx).Msgf("the red base %s of %s does not report the red tests %s: the proof runs on the original red base %s",
+				parent, sha, strings.Join(unbuiltOnMerged, ", "), d.Previous.BaseSHA)
+			// retained tests are existing tests: their baseline still renews on the merged default branch, which builds
+			// without the contract stubs
+			retainedParent = merged
+			if parent, err = redBase(ctx, d.Checkout, sha, d.Previous.BaseSHA); err != nil {
+				return domain.RedBase{}, nil, false, err
+			}
+			det, results, err = g.redRun(boxCtx, trees, redRunData{name: "red-original", parent: parent, sha: sha, files: transplantFiles, overrides: d.Overrides, out: filepath.Join(out, "original")})
+		}
+		switch {
+		case ctx.Err() != nil:
+			return domain.RedBase{}, nil, false, fmt.Errorf("red proof of %s stopped: %w", sha, ctx.Err())
+		case err != nil && boxCtx.Err() != nil:
+			return domain.RedBase{}, nil, false, fmt.Errorf("red proof of %s hit its time box of %s: %w", sha, g.d.Timeout, err)
+		case err != nil:
+			return domain.RedBase{}, nil, false, err
+		}
+	}
+	retainedDet, err := g.proveRetained(boxCtx, trees, retainedData{checkout: d.Checkout, sha: sha, parent: retainedParent, previousBase: d.Previous.BaseSHA, previous: d.Previous.CriteriaTests, tests: tests, overrides: d.Overrides, out: out})
+	if err != nil {
 		return domain.RedBase{}, nil, false, err
 	}
-	if err := g.proveRetained(boxCtx, trees, retainedData{checkout: d.Checkout, sha: sha, parent: retainedParent, previousBase: d.Previous.BaseSHA, previous: d.Previous.CriteriaTests, tests: tests, overrides: d.Overrides, out: out}); err != nil {
-		return domain.RedBase{}, nil, false, err
+	if retainedOnly {
+		det = retainedDet
 	}
 	if problems := engine.ValidateCriteria(criteria, det.Language); len(problems) > 0 {
 		return domain.RedBase{}, nil, false, fmt.Errorf("%w: run/criteria.json:\n  - %s", ErrRefused, strings.Join(problems, "\n  - "))
+	}
+	if missing := unbuilt(ids, results); len(missing) > 0 && len(notRed(ids, results)) == len(missing) &&
+		!slices.ContainsFunc(missing, func(id string) bool { return !slices.Contains(unbuiltOnMerged, id) }) &&
+		adaptsOnly(d.Previous, ids, wholeFiles, tests) {
+		// some test packages build on no red base: every test that builds is red again, the others only adapt to the
+		// merged API, add no red test and keep the stored proof; the gate proves them all green
+		log.Warn().Ctx(ctx).Msgf("%d red tests of %s build on no red base; they only adapt to the merged API, so the proof at %s is kept for them: %s",
+			len(missing), sha, d.Previous.TestsSHA, strings.Join(missing, ", "))
+		return domain.RedBase{BaseSHA: d.Previous.BaseSHA, TestsSHA: sha, TestIDs: ids, QAFiles: wholeFiles, CriteriaTests: tests}, changed, true, nil
 	}
 	if problems := notRed(ids, results); len(problems) > 0 {
 		return domain.RedBase{}, nil, false, fmt.Errorf("%w for %s on base %s:\n  - %s", ErrNotRed, sha, parent, strings.Join(problems, "\n  - "))
@@ -457,6 +495,10 @@ func (r *gateRun) redGreenCheck(ctx context.Context, results junitResults) domai
 		if err != nil {
 			check.Detail = err.Error()
 			return check
+		}
+		qa, err = withoutMergeImports(ctx, r.d.RunBase, checkout, sha, qa)
+		if err != nil {
+			return stepResult(ctx, CheckRedGreen, err)
 		}
 		if !manualCriteriaOnly(criteria, qa) {
 			check.Detail = "manual-only checkpoint requires explicit manual criteria and empty QA file lists; new automated evidence needs its own proof"

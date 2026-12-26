@@ -298,6 +298,18 @@ bash <this-skill-dir>/scripts/host-request.sh "<what is needed, for which repo o
 
 A run session's request names its run by itself. Never put a secret in it.
 
+**A host request for a run (MUST FOLLOW).** The control room sends a request on behalf of a run with
+`host-request.sh --run <KEY> "<what is needed, and why>"`. The script names the run in the text and records a host
+wait for it (`autopilot host-wait <KEY> "<request>"`). The service then counts the run's wait as valid. The next
+`autopilot tell <KEY>` closes the wait. When the record fails, the script prints the command to run again; run it.
+A run session's own request records no wait: the run goes on with other work.
+
+**GitHub access is a fine-grained token (MUST FOLLOW).** A request for more GitHub access
+names the exact repository and the minimum permissions (for example *Contents* and
+*Workflows: Read and write* to push a workflow change). It never asks to widen the box's `gh`
+login (`gh auth refresh -s …`). The parent creates the token and installs it for that one
+repository, as `sadensmol-github` → *Access tokens* says.
+
 **On the host.** The Mac's agterm hook (`on notify … host-request.sh --event`, which `remote` installs) asks the
 owner in a dialog on the parent session. Anything in the box can send the notification, so only the owner's
 **Deliver** passes it on; the hook then types it into the parent session when that session is idle. The parent
@@ -313,7 +325,8 @@ The image holds only what needs root or a system service; every step of the owne
 - `autopilot-disk` (root, through sudo) — open, close and report the encrypted disk.
 - `autopilot-lock` — close every session that works on the disk, stop the box's Docker, close the disk.
 - `autopilot-watch` (a systemd user service, installed by `box-session.sh`) — the watchdog of `auto main`, the
-  supervisor and the service (`control-room.md` → *Watchdog*).
+  supervisor and the service (`control-room.md` → *Watchdog*). Once a day it also starts `sadensmol-cleanup`'s
+  `cleanup.sh daily`: agent data older than 30 days, harness caches and Docker build cache older than 7 days.
 - `autopilot-oom-guard` (root, a system service) — **out of memory, the kernel ends a task, never a control
   room (MUST FOLLOW).** It keeps every `auto main` harness (`claude /autopilot`; `autopilot opencode --prompt /autopilot`,
   its OpenCode terminal and private server; `agy … -i /autopilot`)

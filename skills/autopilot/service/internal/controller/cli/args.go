@@ -245,6 +245,15 @@ var specs = map[string]verbSpec{
 			return socket.Request{Verb: socket.VerbTell, Key: pos[0], Text: pos[1]}, nil
 		},
 	},
+	socket.VerbHostWait: {
+		usage: `autopilot host-wait <KEY> "<what the host must do>"`,
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if err := exactly(2)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbHostWait, Key: pos[0], Text: pos[1]}, nil
+		},
+	},
 	socket.VerbPing: {
 		usage: "autopilot ping",
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
@@ -467,6 +476,15 @@ var specs = map[string]verbSpec{
 				return socket.Request{}, err
 			}
 			return socket.Request{Verb: socket.VerbRelate, Key: pos[0], Text: pos[1], After: []string{pos[2]}}, nil
+		},
+	},
+	socket.VerbWhatsAppGroup: {
+		usage: "autopilot whatsapp-group <project>",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+				return socket.Request{}, errArgs
+			}
+			return socket.Request{Verb: socket.VerbWhatsAppGroup, Key: strings.TrimPrefix(pos[0], "#")}, nil
 		},
 	},
 	socket.VerbIssueNew: {

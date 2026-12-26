@@ -108,7 +108,13 @@ func (b *Board) read(ctx context.Context, channelID string, product config.Proje
 	if err != nil {
 		return slackpost.Board{}, fmt.Errorf("cannot list the active runs: %w", err)
 	}
-	runs = slices.DeleteFunc(runs, func(r domain.Run) bool { return r.ChannelID != channelID })
+	// a status asked in another channel shows the runs of the project, which all live in its Slack channel
+	runs = slices.DeleteFunc(runs, func(r domain.Run) bool {
+		if domain.ChannelID(channelID).Kind() == domain.ChannelSlack {
+			return r.ChannelID != channelID
+		}
+		return r.Product != product.SlackChannel
+	})
 	board := slackpost.Board{Channel: product.SlackChannel}
 	if board.Test, err = b.runningTest(runs, product); err != nil {
 		return slackpost.Board{}, err

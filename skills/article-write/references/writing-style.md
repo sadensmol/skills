@@ -28,6 +28,21 @@
 5. Conclusion with honest assessment
 6. Resources section with links
 
+### Data/comparison articles (tools, models, providers, with charts)
+Write a social story, not a report: a hook, short sections, a personal voice.
+Use no markdown tables. Show every data set as a chart with a one-line description under it.
+Use less text and more charts. Chart rules: [diagrams.md](diagrams.md) → *Data charts*.
+Show what readers care about: what the budget or quota bought (useful work against waste, units per token), not dates or events.
+Compare like with like: one row per subject, as the owner frames it. Drop side trials completely; never split a subject into parts.
+Make the Summary strong. Open it with the ranking chart. Give places (1st, 2nd, 3rd), one reason each, and what each is best for.
+Put the ranking in the Summary, also when the post shows it earlier.
+Base each "good for X" claim on all the data: classify every unit by kind of work and by role.
+Measure quality and efficiency for each kind and role (finish rate, rework, rejections, stuck signals, cost per finished unit).
+Measure QA or reviewer strictness and quality only on runs where another provider built the code. Same-provider runs count the builder's own failures as QA strictness.
+Never infer a "good for" claim from totals or titles alone. Label a cell with fewer than about 5 samples as thin, and do not rank it.
+Trace every number in text and charts to one reproducible summary file.
+Make data collectors stream their input and stay within the memory limits of the host.
+
 ### Series articles (e.g. "Things I Hate in Go")
 1. Brief intro connecting to series theme
 2. The specific issue explained

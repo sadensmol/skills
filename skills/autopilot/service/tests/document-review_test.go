@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -90,6 +91,7 @@ type DocumentReviewTestSuite struct {
 	tunnelStopped chan struct{}
 	linkMu sync.Mutex
 	links []chan struct{}
+	tunnelErr error
 }
 
 func TestDocumentReviewTestSuite(t *testing.T) {
@@ -151,6 +153,7 @@ func (s *DocumentReviewTestSuite) reviewsData() usecase.DocumentReviewsData {
 		GH: s.reviewGit, Slack: slackpost.NewPoster(s.slack.API()), Waker: s.newWaker(), Bin: s.reviewBin, Background: s.Ctx,
 		Events: repository.NewDocumentReviewEvent(s.DB),
 		OpenTunnel: func(ctx context.Context, _ string) (string, error) {
+			if s.tunnelErr != nil { return "", s.tunnelErr }
 			stopped := make(chan struct{})
 			s.tunnelStopped = stopped
 			go func() { <-ctx.Done(); close(stopped) }()
@@ -822,6 +825,25 @@ func (s *DocumentReviewTestSuite) TestLocalPolicyMaintenancePRRegistersThroughBo
 	}
 }
 
+func (s *DocumentReviewTestSuite) TestAnnotatedLocalReviewRoundDoesNotCountAgainstTheLoopCap() {
+	_, head, _ := s.localDraft(false)
+	uc := s.newStatus(s.newAsk(), 1)
+	s.move(uc, "review")
+	s.move(uc, "implementing")
+	s.move(uc, "review")
+	_, err := s.reviews.StartLocal(s.Ctx, statusRunKey, usecase.LocalReviewData{Repo: prRepo, File: reviewedArticle, SHA: head})
+	s.Require().NoError(err)
+	s.decide("annotated", "Make the charts bigger.")
+	s.Require().NoError(s.reviews.Deliver(s.Ctx))
+
+	s.move(uc, "implementing")
+
+	s.Equal(domain.Phase("implementing"), s.phase())
+	s.move(uc, "review")
+	s.move(uc, "implementing")
+	s.Equal(domain.Phase("blocked"), s.phase())
+}
+
 func (s *DocumentReviewTestSuite) TestLocalPolicyPreventsLegacyReviewFromUpdatingGitHub() {
 	_, err := s.reviews.Start(s.Ctx, statusRunKey, prRepo)
 	s.Require().NoError(err)
@@ -910,6 +932,23 @@ func (s *DocumentReviewTestSuite) TestLocalStopPreservesUnsentCommentsWithoutATe
 	draft, err := os.ReadFile(filepath.Join(record.Dir, "draft.json"))
 	s.Require().NoError(err)
 	s.Contains(string(draft), "unsent owner comment")
+	state, err := s.reviews.State(statusRunKey, prRepo)
+	s.Require().NoError(err)
+	s.Equal(record.ID, state.ID)
+	s.Equal("dismissed", state.Decision)
+}
+
+// fails when Plannotator's 204 "no draft" answer makes the stop fail and keeps the review open.
+func (s *DocumentReviewTestSuite) TestLocalStopClosesAReviewWithoutADraft() {
+	_, head, _ := s.localDraft(false)
+	s.T().Setenv("AUTOPILOT_FAKE_PLANNOTATOR_NO_DRAFT", "1")
+	record, err := s.reviews.StartLocal(s.Ctx, statusRunKey, usecase.LocalReviewData{Repo: prRepo, File: reviewedArticle, SHA: head})
+	s.Require().NoError(err)
+
+	response := socket.NewLocalReviewStopHandler(s.reviews)(s.Ctx, socket.Request{Key: string(statusRunKey), Repo: prRepo})
+
+	s.Equal(socket.CodeOK, response.Code, response.Error)
+	s.NoFileExists(filepath.Join(record.Dir, "draft.json"))
 	state, err := s.reviews.State(statusRunKey, prRepo)
 	s.Require().NoError(err)
 	s.Equal(record.ID, state.ID)
@@ -1122,6 +1161,41 @@ func (s *DocumentReviewTestSuite) TestUnchangedClosedReviewDoesNotRelaunchOrLose
 	retained, err := os.ReadFile(filepath.Join(first.Dir, "draft.json"))
 	s.Require().NoError(err)
 	s.Equal(draft, retained)
+}
+
+// fails when a review whose start failed in the service blocks the unchanged draft forever.
+func (s *DocumentReviewTestSuite) TestUnchangedReviewWithAFailedTunnelStartsAgain() {
+	s.tunnelErr = errors.New("tunnel timeout")
+	_, err := s.reviews.Start(s.Ctx, statusRunKey, prRepo)
+	s.Require().Error(err)
+	failed, err := s.reviews.State(statusRunKey, prRepo)
+	s.Require().NoError(err)
+	s.Require().Equal("failed", failed.Decision)
+	posts := len(s.slack.Posts())
+	s.tunnelErr = nil
+
+	again, err := s.reviews.Start(s.Ctx, statusRunKey, prRepo)
+
+	s.Require().NoError(err)
+	s.NotEqual(failed.ID, again.ID)
+	s.Equal("open", again.Decision)
+	s.Equal(posts+1, len(s.slack.Posts()))
+}
+
+func (s *DocumentReviewTestSuite) TestUnchangedApprovedReviewIsReused() { s.ownerDecisionIsReused("approved") }
+
+func (s *DocumentReviewTestSuite) TestUnchangedAnnotatedReviewIsReused() { s.ownerDecisionIsReused("annotated") }
+
+func (s *DocumentReviewTestSuite) ownerDecisionIsReused(decision string) {
+	first, err := s.reviews.Start(s.Ctx, statusRunKey, prRepo)
+	s.Require().NoError(err)
+	s.decide(decision, "owner note")
+
+	again, err := s.reviews.Start(s.Ctx, statusRunKey, prRepo)
+
+	s.Require().NoError(err)
+	s.Equal(first.ID, again.ID)
+	s.Equal(decision, again.Decision)
 }
 
 func (s *DocumentReviewTestSuite) TestUnchangedDraftOnANewHeadKeepsItsReviewAndVerifiedApproval() {
@@ -2330,7 +2404,9 @@ func TestDocumentReviewProcess(t *testing.T) {
 	decisions := make(chan map[string]string, 1)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/plan", func(w http.ResponseWriter, _ *http.Request) { json.NewEncoder(w).Encode(map[string]any{"gate": true, "filePath": docs[0], "bundle": docs}) })
-	mux.HandleFunc("/api/draft", func(w http.ResponseWriter, _ *http.Request) { json.NewEncoder(w).Encode(map[string]any{"annotations": []map[string]string{{"text": "unsent owner comment"}}}) })
+	mux.HandleFunc("/api/draft", func(w http.ResponseWriter, _ *http.Request) {
+		if os.Getenv("AUTOPILOT_FAKE_PLANNOTATOR_NO_DRAFT") == "1" { w.WriteHeader(http.StatusNoContent); return }
+		json.NewEncoder(w).Encode(map[string]any{"annotations": []map[string]string{{"text": "unsent owner comment"}}}) })
 	mux.HandleFunc("/api/image", func(w http.ResponseWriter, req *http.Request) { http.ServeFile(w, req, req.URL.Query().Get("path")) })
 	for _, decision := range []string{"approve", "feedback", "exit", "tab-close"} {
 		mux.HandleFunc(fmt.Sprintf("/api/%s", decision), func(w http.ResponseWriter, req *http.Request) {

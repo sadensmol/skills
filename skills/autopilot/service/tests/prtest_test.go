@@ -551,6 +551,23 @@ func (s *PRTestTestSuite) TestTest_StartFreezesTheRunsAndUsesTheMemoryTheyFree()
 	s.Equal(1, s.priority.Calls())
 }
 
+// fails when a failed test shows as failed while its app is still being stopped.
+func (s *PRTestTestSuite) TestTest_AFailedTestShowsFailedOnlyAfterItsAppStopped() {
+	stops := filepath.Join(s.workspace, "stops.log")
+	test := s.appTest()
+	test.Start = "exit 3"
+	test.Stop = fmt.Sprintf("sleep 0.3; pwd >> %s", stops)
+	tester := s.newTester(s.registry(test))
+
+	s.click(tester)
+
+	s.Equal(usecase.TestFailed, s.settled(tester).Phase)
+	s.FileExists(stops)
+	_, held, err := testslot.New(s.slots).Current()
+	s.Require().NoError(err)
+	s.False(held)
+}
+
 func (s *PRTestTestSuite) TestTest_LowMemoryRefusesTheStart() {
 	s.free = 1 << 30
 	tester := s.newTester(s.registry(s.appTest()))
@@ -561,6 +578,10 @@ func (s *PRTestTestSuite) TestTest_LowMemoryRefusesTheStart() {
 	s.Equal(usecase.TestFailed, state.Phase)
 	s.Contains(state.Detail, "1024 MiB of memory is free")
 	s.NoFileExists(filepath.Join(s.checkout(), "started"))
+	// the failed phase shows before the stop commands end in the workspace; the thread line comes after them
+	s.Require().Eventually(func() bool {
+		return strings.Contains(s.lastPost(), "The test of "+prRepo+" could not start yet")
+	}, 5*time.Second, 10*time.Millisecond)
 }
 
 func (s *PRTestTestSuite) TestTest_ClickOfARepoWithoutATestIsIgnored() {

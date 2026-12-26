@@ -3,7 +3,9 @@ package plannotator
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -119,6 +121,10 @@ func (s *Session) get(ctx context.Context, path string) ([]byte, int, error) {
 	defer resp.Body.Close()
 	var body json.RawMessage
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		if errors.Is(err, io.EOF) {
+			// plannotator answers 204 with no body when nothing is saved
+			return nil, resp.StatusCode, nil
+		}
 		return nil, resp.StatusCode, err
 	}
 	return body, resp.StatusCode, nil
@@ -134,7 +140,7 @@ func (s *Session) SaveDraft(ctx context.Context) error {
 			return fmt.Errorf("cannot preserve the document review draft: %w", err)
 		}
 	}
-	if status != http.StatusOK {
+	if status != http.StatusOK || len(body) == 0 {
 		return nil
 	}
 	if err := os.WriteFile(filepath.Join(s.dir, "draft.json"), body, 0o600); err != nil {

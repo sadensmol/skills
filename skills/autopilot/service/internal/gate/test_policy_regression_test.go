@@ -495,6 +495,73 @@ func TestGateRed_RetainedPerTestAllowsSiblingEditAndRefusesOwnedEdit(t *testing.
 	})
 }
 
+// red refused a table whose automated refs were all retained, with no red ref
+func TestGateRed_RetainedOnlyTableStoresBaselineWithoutRedTests(t *testing.T) {
+	const sharedFile = "tests/shared_test.stub"
+	const missingFile = "tests/missing_test.stub"
+	manualCriterion := engine.Criterion{
+		ID:          "AC2",
+		Text:        "visual check",
+		Manual:      "inspect page",
+		ManualCases: []engine.ManualCase{{Kind: engine.KindHappy, Check: "page renders"}},
+	}
+
+	cases := []struct {
+		name    string
+		file    string
+		wantErr string
+	}{
+		{
+			name: "retained and manual criteria accepted",
+			file: sharedFile,
+		},
+		{
+			name:    "no red, retained or manual-only table refused",
+			file:    missingFile,
+			wantErr: "no criterion test of run/criteria.json is in a QA test file",
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newGateTestEnv(t, map[string]string{sharedFile: "acme.core TestRetained pass\n"}, nil)
+			env.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
+				{ID: "AC1", Text: "existing behavior retained", Tests: []engine.TestRef{
+					{ID: "T-ret", Level: engine.LevelUnit, Kind: engine.KindHappy, File: tt.file, JUnitName: "acme.core.TestRetained", Proof: "retained"},
+				}},
+				manualCriterion,
+			}})
+			env.writeManifest(engine.QATests{Files: []string{}, SupplementaryTests: []engine.QATest{{File: tt.file, Name: "TestRetained"}}})
+			headSHA := env.commit("product change", map[string]string{"src/product.txt": "v2\n"})
+
+			res, err := env.g.Red(context.Background(), gate.RedData{
+				Checkout:      env.checkout,
+				SHA:           headSHA,
+				DefaultBranch: "main",
+				RunBase:       env.base,
+				Out:           filepath.Join(env.base, "red-out"),
+			})
+
+			if tt.wantErr != "" {
+				require.ErrorIs(t, err, gate.ErrRefused)
+				assert.Contains(t, err.Error(), tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Empty(t, res.Proof.TestIDs)
+			assert.False(t, res.Proof.ManualOnly())
+			var retained domain.CriterionTest
+			for _, ct := range res.Proof.CriteriaTests {
+				if ct.ID == "T-ret" {
+					retained = ct
+				}
+			}
+			assert.Equal(t, env.mainSHA, retained.BaselineSHA)
+			assert.FileExists(t, filepath.Join(env.base, "red-out", "retained-0", "junit.xml"))
+		})
+	}
+}
+
 func TestGateRed_PerTestReProofTracksChangedFilesAndPreservesOwnedTest(t *testing.T) {
 	const sharedFile = "tests/shared_test.stub"
 	env := newGateTestEnv(t, map[string]string{
@@ -680,4 +747,92 @@ func TestGateRun_TestCountRejectsDynamicallySkippedBaseTest(t *testing.T) {
 		check := checkNamed(res.Checks, gate.CheckTestCount)
 		assert.Equal(t, domain.CheckPass, check.Status, check.Detail)
 	})
+}
+
+func TestGateRun_TestCountNormalizesNetworkAddressesInTestNames(t *testing.T) {
+	// fails when a random httptest port in a subtest name makes an unchanged base test look removed
+	const oldFile = "tests/old_test.stub"
+	const addFile = "tests/add_test.stub"
+	const baseTests = "acme.core TestOld pass\n" +
+		"acme.core TestOld2 pass\n" +
+		"acme.feed TestFeed/http://127.0.0.1:36825/same.xml pass\n" +
+		"acme.feed TestFeed/http://127.0.0.1:41111/same.xml pass\n" +
+		"acme.feed TestFeed/http://[::1]:43601/feed.xml pass\n" +
+		"acme.feed TestFeed/http://localhost:43601/feed.xml pass\n"
+	const oldListed = `{"junit_name":"acme.core.TestOld","reason":"duplicate"},{"junit_name":"acme.core.TestOld2","reason":"duplicate"}`
+
+	cases := []struct {
+		name       string
+		headTests  string
+		deletions  string
+		wantStatus domain.CheckStatus
+	}{
+		{
+			name: "only ports differ passes",
+			headTests: "acme.feed TestFeed/http://127.0.0.1:5001/same.xml pass\n" +
+				"acme.feed TestFeed/http://127.0.0.1:5002/same.xml pass\n" +
+				"acme.feed TestFeed/http://[::1]:5003/feed.xml pass\n" +
+				"acme.feed TestFeed/http://localhost:5003/feed.xml pass\n",
+			deletions:  oldListed,
+			wantStatus: domain.CheckPass,
+		},
+		{
+			name: "removing one of two same-normalized subtests is refused",
+			headTests: "acme.feed TestFeed/http://127.0.0.1:5001/same.xml pass\n" +
+				"acme.feed TestFeed/http://[::1]:5003/feed.xml pass\n" +
+				"acme.feed TestFeed/http://localhost:5003/feed.xml pass\n",
+			deletions:  oldListed,
+			wantStatus: domain.CheckFail,
+		},
+		{
+			name: "deletion entry with another port matches",
+			headTests: "acme.feed TestFeed/http://127.0.0.1:5001/same.xml pass\n" +
+				"acme.feed TestFeed/http://[::1]:5003/feed.xml pass\n" +
+				"acme.feed TestFeed/http://localhost:5003/feed.xml pass\n",
+			deletions:  oldListed + `,{"junit_name":"acme.feed.TestFeed/http://127.0.0.1:9999/same.xml","reason":"duplicate"}`,
+			wantStatus: domain.CheckPass,
+		},
+	}
+
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newGateTestEnv(t, map[string]string{oldFile: baseTests}, nil)
+			env.writeCriteria(engine.Criteria{
+				Criteria: []engine.Criterion{
+					{
+						ID:   "AC1",
+						Text: "adds feature",
+						Tests: []engine.TestRef{
+							{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addFile, JUnitName: "acme.add.TestAdd"},
+						},
+					},
+				},
+			})
+			env.writeManifest(engine.QATests{Files: []string{addFile}})
+			qaSHA := env.commit("qa", map[string]string{addFile: "acme.add TestAdd needs:src/add.txt\n"})
+			redRes, err := env.g.Red(context.Background(), gate.RedData{
+				Checkout:      env.checkout,
+				SHA:           qaSHA,
+				DefaultBranch: "main",
+				RunBase:       env.base,
+				Out:           filepath.Join(env.base, "red-out"),
+			})
+			require.NoError(t, err)
+			head := env.commit("impl", map[string]string{"src/add.txt": "add\n", oldFile: tt.headTests})
+			env.writeDeletedTests(fmt.Sprintf(`{"deletions":[%s]}`, tt.deletions))
+
+			res, err := env.g.Run(context.Background(), gate.RunData{
+				Checkout:      env.checkout,
+				SHA:           head,
+				RunBase:       env.base,
+				DefaultBranch: "main",
+				Red:           redRes.Proof,
+				Out:           filepath.Join(env.base, "gate-out"),
+			})
+
+			require.NoError(t, err)
+			check := checkNamed(res.Checks, gate.CheckTestCount)
+			assert.Equal(t, tt.wantStatus, check.Status, check.Detail)
+		})
+	}
 }

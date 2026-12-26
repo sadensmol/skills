@@ -53,6 +53,14 @@ flowchart TD
     style E fill:#e8a838,stroke:#b07c1a,color:#fff
 ```
 
+**Data charts** (bar, line and other plots of numbers):
+- Render each chart as an opaque JPG with a white background. Never use a transparent PNG chart: the dark-theme inversion makes it hard to read.
+- Draw at the blog column width, so the text shows at about 15 px or larger. Use thick lines and high-contrast colors.
+- Put the values on the bars or points. Put a one-line description under each chart in the post.
+- Make the chart script reproducible from the summary file (see [writing-style.md](writing-style.md) → *Data/comparison articles*).
+- Show no specifics of the owner's machines or setup in a chart (see SKILL.md → *Important Rules*).
+- Check each image in the review viewer the owner uses, not only in the site CSS: it must be centered and readable there.
+
 Diagram guidelines:
 - Save generated images to `/static/images/posts/<slug>-<descriptor>.png` (or `.jpg` for colored diagrams)
 - Reference in article as `![Descriptive alt text](/images/posts/<slug>-<descriptor>.png)`

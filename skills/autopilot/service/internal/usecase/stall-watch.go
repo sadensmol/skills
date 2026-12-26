@@ -30,6 +30,8 @@ const (
 	stallFaultReminder = 30 * time.Minute
 	stallReportLimit   = 1 << 20
 	stallBlockerTTL    = 5 * time.Minute
+	hostWaitEscalate   = time.Hour
+	hostWaitLimit      = 24 * time.Hour
 )
 
 type IStallRuns interface {
@@ -45,15 +47,32 @@ type IStallAsks interface {
 	FindOpen(ctx context.Context, key domain.IssueKey) (domain.Ask, error)
 }
 
+// IStallHostWaits reads and ends the host waits of the runs, and marks their one escalation.
+type IStallHostWaits interface {
+	FindOpen(ctx context.Context, key domain.IssueKey) (domain.HostWait, error)
+	Escalate(ctx context.Context, wait domain.HostWait, now time.Time) error
+	End(ctx context.Context, key domain.IssueKey) error
+}
+
+type IStallProcesses interface {
+	Execution(ctx context.Context, dir string) ([]int, error)
+	CPUTimes(ctx context.Context, pids []int) (map[int]time.Duration, error)
+}
+
 type StallWatchData struct {
 	Runs         IStallRuns
 	Steps        IStallSteps
 	Asks         IStallAsks
 	Inbox        IRunLines
 	Control      IControlRoom
+	Processes    IStallProcesses
 	Progress     func(context.Context, domain.Run) (transcript.Progress, error)
 	Waiting      func(domain.Run) (bool, error)
 	Blockers     func(context.Context, []string) (map[string][]linear.IssueRef, error)
+	HostWaits    IStallHostWaits
+	// HostWaitEscalate is the age of a host wait that sends its one control-room line; HostWaitLimit ends it.
+	HostWaitEscalate time.Duration
+	HostWaitLimit    time.Duration
 	BlockerTTL   time.Duration
 	Tick         time.Duration
 	Quiet        time.Duration
@@ -89,6 +108,8 @@ type stallState struct {
 	initialized bool
 	failedSince time.Time
 	failedAt    time.Time
+	cpu         map[int]time.Duration
+	sampled     time.Time
 }
 
 func NewStallWatch(d StallWatchData) *StallWatch {
@@ -103,6 +124,12 @@ func NewStallWatch(d StallWatchData) *StallWatch {
 	}
 	if d.BlockerTTL <= 0 {
 		d.BlockerTTL = stallBlockerTTL
+	}
+	if d.HostWaitEscalate <= 0 {
+		d.HostWaitEscalate = hostWaitEscalate
+	}
+	if d.HostWaitLimit <= 0 {
+		d.HostWaitLimit = hostWaitLimit
 	}
 	return &StallWatch{
 		d:        d,
@@ -327,13 +354,20 @@ func (w *StallWatch) failed(ctx context.Context, run domain.Run, last *stallStat
 }
 
 func (w *StallWatch) waits(ctx context.Context, run domain.Run, running []domain.IssueKey) (bool, error) {
-	if !run.EndedAt.IsZero() || run.Pause != domain.PauseNone || slices.Contains(running, run.IssueKey) {
+	if !run.EndedAt.IsZero() {
+		return true, nil
+	}
+	onHost, err := w.hostWaits(ctx, run)
+	if err != nil {
+		return false, err
+	}
+	if onHost || run.Pause != domain.PauseNone || slices.Contains(running, run.IssueKey) {
 		return true, nil
 	}
 	if run.Phase != blockedPhase && (run.SessionID == "" || run.WorktreeBase == "" || slices.Contains(idlePhases, run.Phase)) {
 		return true, nil
 	}
-	_, err := w.d.Asks.FindOpen(ctx, run.IssueKey)
+	_, err = w.d.Asks.FindOpen(ctx, run.IssueKey)
 	if err == nil {
 		return true, nil
 	}
@@ -344,6 +378,46 @@ func (w *StallWatch) waits(ctx context.Context, run domain.Run, running []domain
 		return w.d.Waiting(run)
 	}
 	return false, nil
+}
+
+// hostWaits reports whether the run waits for a host request the control room sent for it. It ends a wait at its
+// limit, and tells the control room once when the wait is open too long.
+func (w *StallWatch) hostWaits(ctx context.Context, run domain.Run) (bool, error) {
+	if w.d.HostWaits == nil {
+		return false, nil
+	}
+	wait, err := w.d.HostWaits.FindOpen(ctx, run.IssueKey)
+	if errors.Is(err, domain.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("cannot find the host wait of run %s: %w", run.IssueKey, err)
+	}
+	age := w.d.Now().Sub(wait.CreatedAt)
+	if age >= w.d.HostWaitLimit {
+		if err := w.d.HostWaits.End(ctx, run.IssueKey); err != nil {
+			return false, fmt.Errorf("cannot end the host wait of run %s: %w", run.IssueKey, err)
+		}
+		log.Info().Ctx(ctx).Msgf("run %s: its host request stayed open for %s, so it is no longer a valid wait", run.IssueKey, age.Round(time.Minute))
+		return false, nil
+	}
+	if age < w.d.HostWaitEscalate || !wait.EscalatedAt.IsZero() {
+		return true, nil
+	}
+	line := fmt.Sprintf(
+		"autopilot fault %s: the host request of this run has been open for %s (since %s): %s. Check that the owner delivered it on the Mac and the host session works on it, or send it again; tell the run with autopilot tell %s when it is done. The stall watch counts it as a wait for %s at most.",
+		run.IssueKey, age.Round(time.Minute), wait.CreatedAt.UTC().Format(time.RFC3339), wait.Request, run.IssueKey, w.d.HostWaitLimit,
+	)
+	if err := w.d.Control.Send(ctx, run.Product, line); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot escalate the open host request of run %s", run.IssueKey)
+		return true, nil
+	}
+	if err := w.d.HostWaits.Escalate(ctx, wait, w.d.Now()); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("run %s: the host request escalation went out, but it was not marked", run.IssueKey)
+		return true, nil
+	}
+	log.Warn().Ctx(ctx).Msgf("run %s: its host request stayed open for %s: queued a control-room fault", run.IssueKey, age.Round(time.Minute))
+	return true, nil
 }
 
 func (w *StallWatch) lookBlocked(ctx context.Context, run domain.Run, last *stallState, now time.Time) (bool, error) {
@@ -398,14 +472,15 @@ func (w *StallWatch) look(ctx context.Context, run domain.Run, last *stallState,
 			last.reports[path] = digest
 		}
 	}
+	grew := w.cpuGrew(ctx, run, last, now)
 	var progress transcript.Progress
 	if w.d.Progress != nil {
 		progress, err = w.d.Progress(ctx, run)
-		if err != nil && last.initialized && files == last.files && !reportChanged {
+		if err != nil && last.initialized && files == last.files && !reportChanged && !grew {
 			return fmt.Errorf("cannot read worker activity of run %s: %w", run.IssueKey, err)
 		}
 		if err != nil && last.initialized {
-			log.Warn().Ctx(ctx).Err(err).Msgf("run %s changed work files or completed reports but its native activity could not be read", run.IssueKey)
+			log.Warn().Ctx(ctx).Err(err).Msgf("run %s changed work files, completed reports or used cpu but its native activity could not be read", run.IssueKey)
 		}
 	}
 	if !last.initialized {
@@ -418,11 +493,11 @@ func (w *StallWatch) look(ctx context.Context, run domain.Run, last *stallState,
 		}
 		return nil
 	}
-	if files != last.files || reportChanged || progress.At.After(last.activity) {
+	if files != last.files || reportChanged || progress.At.After(last.activity) || grew {
 		if last.nudges > 0 {
 			log.Info().Ctx(ctx).Msgf("run %s recovered: meaningful work advanced after its health nudge", run.IssueKey)
 		}
-		*last = stallState{files: files, reports: last.reports, activity: progress.At, since: now, initialized: true}
+		*last = stallState{files: files, reports: last.reports, activity: progress.At, since: now, initialized: true, cpu: last.cpu, sampled: last.sampled}
 		return nil
 	}
 	if !last.escalatedAt.IsZero() && now.Sub(last.escalatedAt) < max(stallFaultReminder, w.d.Recovery) {
@@ -465,6 +540,33 @@ func (w *StallWatch) look(ctx context.Context, run domain.Run, last *stallState,
 	}
 	log.Warn().Ctx(ctx).Msgf("run %s stalled: queued health nudge %d, awaiting meaningful work", run.IssueKey, last.nudges)
 	return nil
+}
+
+func (w *StallWatch) cpuGrew(ctx context.Context, run domain.Run, last *stallState, now time.Time) bool {
+	if w.d.Processes == nil {
+		return false
+	}
+	previous, elapsed := last.cpu, now.Sub(last.sampled)
+	last.cpu, last.sampled = nil, now
+	pids, err := w.d.Processes.Execution(ctx, run.WorktreeBase)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot list the commands of run %s: its cpu time is not counted", run.IssueKey)
+		return false
+	}
+	times, err := w.d.Processes.CPUTimes(ctx, pids)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the cpu time of run %s: it is not counted", run.IssueKey)
+		return false
+	}
+	last.cpu = times
+	for pid, used := range times {
+		before, ok := previous[pid]
+		if growth := used - before; ok && growth > 0 && growth*60 >= elapsed {
+			log.Debug().Ctx(ctx).Msgf("run %s: process %d used %s of cpu in %s: counted as progress", run.IssueKey, pid, growth, elapsed.Round(time.Second))
+			return true
+		}
+	}
+	return false
 }
 
 func workFiles(ctx context.Context, base string) ([sha256.Size]byte, map[string][sha256.Size]byte, error) {

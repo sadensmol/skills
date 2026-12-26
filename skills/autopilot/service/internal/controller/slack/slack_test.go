@@ -527,7 +527,13 @@ func TestBlockActions_BoardClicksSplitTheValueAndKeepTheRow(t *testing.T) {
 }
 
 // connection records what Listen tells about the connection.
-type connection struct{ heard []string }
+type connection struct {
+	heard []string
+	deaf  chan struct{}
+}
+
+func (c *connection) Deaf() <-chan struct{} { return c.deaf }
+func (c *connection) Heard(string, string)  {}
 
 func (c *connection) Connected() { c.heard = append(c.heard, "connected") }
 func (c *connection) Lost()      { c.heard = append(c.heard, "lost") }
@@ -540,4 +546,21 @@ func TestListen_TellsWhenTheConnectionComesAndGoes(t *testing.T) {
 		socketmode.Event{Type: socketmode.EventTypeConnected}, socketmode.Event{Type: socketmode.EventTypeIncomingError})
 
 	require.Equal(t, []string{"connected", "lost", "connected", "lost"}, c.heard)
+}
+
+// fails when a connection that Slack stopped feeding is kept for hours
+func TestListen_ADeafConnectionIsDialedAgain(t *testing.T) {
+	c := &connection{deaf: make(chan struct{}, 1)}
+	h := controllerslack.NewHandler(context.Background(), controllerslack.HandlerData{Connection: c})
+	sock := tests.NewFakeSocket()
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- controllerslack.Listen(ctx, sock, sock.Events, h) }()
+	require.Eventually(t, func() bool { return sock.Runs() == 1 }, time.Second, time.Millisecond)
+
+	c.deaf <- struct{}{}
+
+	require.Eventually(t, func() bool { return sock.Runs() == 2 }, time.Second, time.Millisecond)
+	cancel()
+	require.NoError(t, <-done)
 }

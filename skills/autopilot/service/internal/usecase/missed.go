@@ -26,6 +26,9 @@ const (
 	missedSettle = 10 * time.Second
 	// missedWork bounds the handling of one message.
 	missedWork = 10 * time.Minute
+	// missedAudit is the pause between two checks that a live connection still hears every message: Slack can keep a
+	// connection open and send no events on it.
+	missedAudit = time.Minute
 )
 
 // IMissedSlack reads what people sent.
@@ -65,10 +68,33 @@ type Missed struct {
 	connectedAt time.Time
 	// caughtUp is true once the messages from before this connection are taken in.
 	caughtUp bool
+	// audited is when the last check of the live connection ended.
+	audited time.Time
+	// live holds when each message that arrived as an event arrived, by channel and ts.
+	live map[string]time.Time
+	deaf chan struct{}
 }
 
 func NewMissed(d MissedData) *Missed {
-	return &Missed{d: d}
+	return &Missed{d: d, live: map[string]time.Time{}, deaf: make(chan struct{}, 1)}
+}
+
+// Heard records a message that arrived as an event, so an audit never counts it as missed.
+func (m *Missed) Heard(channelID, ts string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := m.d.Now()
+	for key, at := range m.live {
+		if now.Sub(at) > missedWindow {
+			delete(m.live, key)
+		}
+	}
+	m.live[channelID+"|"+ts] = now
+}
+
+// Deaf tells when the live connection missed a message, so it is dialed again.
+func (m *Missed) Deaf() <-chan struct{} {
+	return m.deaf
 }
 
 func (m *Missed) Connected() {
@@ -99,37 +125,48 @@ func (m *Missed) Run(ctx context.Context) {
 	}
 }
 
-// Look takes in what a new connection missed, then records that the service listens. A failure moves nothing, so the
-// next look tries again.
+// Look takes in what a new connection missed, and each audit what a live connection missed; then it records that the
+// service heard everything until now. A failure moves nothing, so the next look tries again.
 func (m *Missed) Look(ctx context.Context) error {
 	m.mu.Lock()
-	connectedAt, caughtUp := m.connectedAt, m.caughtUp
+	connectedAt, caughtUp, audited := m.connectedAt, m.caughtUp, m.audited
 	m.mu.Unlock()
 	now := m.d.Now()
-	if connectedAt.IsZero() || now.Sub(connectedAt) < missedSettle {
+	if connectedAt.IsZero() || now.Sub(connectedAt) < missedSettle || (caughtUp && now.Sub(audited) < missedAudit) {
 		return nil
 	}
-	if !caughtUp {
-		heard, err := m.heard()
+	heard, err := m.heard()
+	if err != nil {
+		return err
+	}
+	// a first start ever has nothing to catch up with
+	if !heard.IsZero() {
+		since := heard.Add(-missedMargin)
+		if oldest := now.Add(-missedWindow); since.Before(oldest) {
+			since = oldest
+		}
+		// a live connection gets its newest messages as events still
+		until := now
+		if caughtUp {
+			until = now.Add(-missedSettle)
+		}
+		taken, err := m.take(ctx, since, until)
 		if err != nil {
 			return err
 		}
-		// a first start ever has nothing to catch up with
-		if !heard.IsZero() {
-			since := heard.Add(-missedMargin)
-			if oldest := now.Add(-missedWindow); since.Before(oldest) {
-				since = oldest
-			}
-			if err := m.take(ctx, since); err != nil {
-				return err
+		if caughtUp && taken > 0 {
+			log.Warn().Ctx(ctx).Msgf("the slack connection missed %d message(s): it is dialed again", taken)
+			select {
+			case m.deaf <- struct{}{}:
+			default:
 			}
 		}
-		m.mu.Lock()
-		if m.connectedAt.Equal(connectedAt) {
-			m.caughtUp = true
-		}
-		m.mu.Unlock()
 	}
+	m.mu.Lock()
+	if m.connectedAt.Equal(connectedAt) {
+		m.caughtUp, m.audited = true, now
+	}
+	m.mu.Unlock()
 	if err := os.WriteFile(m.d.File, []byte(now.UTC().Format(time.RFC3339)), 0o600); err != nil {
 		return fmt.Errorf("cannot record that the service listens to Slack: %w", err)
 	}
@@ -152,22 +189,32 @@ func (m *Missed) heard() (time.Time, error) {
 	return at, nil
 }
 
-func (m *Missed) take(ctx context.Context, since time.Time) error {
+// take takes in the unknown messages sent from since to until, and tells how many.
+func (m *Missed) take(ctx context.Context, since, until time.Time) (int, error) {
 	kept, err := m.d.Requests.Kept(ctx, since)
 	if err != nil {
-		return err
+		return 0, err
 	}
+	taken := 0
 	inWork := map[string]bool{}
 	for _, k := range kept {
 		inWork[k.ChannelID+"|"+k.TS] = true
 	}
+	m.mu.Lock()
+	for key := range m.live {
+		inWork[key] = true
+	}
+	m.mu.Unlock()
 	for _, channelID := range m.d.ChannelIDs {
 		sent, err := m.d.Slack.SentSince(ctx, channelID, since)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		for _, s := range sent {
 			if s.Seen || inWork[channelID+"|"+s.TS] {
+				continue
+			}
+			if at, err := slackTime(s.TS); err == nil && at.After(until) {
 				continue
 			}
 			if s.ThreadTS == "" {
@@ -176,16 +223,17 @@ func (m *Missed) take(ctx context.Context, since time.Time) error {
 					continue
 				}
 				if !errors.Is(err, domain.ErrNotFound) {
-					return fmt.Errorf("cannot find the request of message %s: %w", s.TS, err)
+					return 0, fmt.Errorf("cannot find the request of message %s: %w", s.TS, err)
 				}
 			}
+			taken++
 			log.Warn().Ctx(ctx).Msgf("message %s in %s arrived while the service did not listen: it is taken in now", s.TS, channelID)
 			if err := m.handle(ctx, channelID, s); err != nil {
 				log.Error().Ctx(ctx).Err(err).Msgf("cannot handle missed message %s in %s", s.TS, channelID)
 			}
 		}
 	}
-	return nil
+	return taken, nil
 }
 
 func (m *Missed) handle(ctx context.Context, channelID string, s slackpost.SentMessage) error {

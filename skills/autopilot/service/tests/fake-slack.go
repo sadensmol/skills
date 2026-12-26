@@ -356,6 +356,7 @@ type FakeSocket struct {
 
 	mu   sync.Mutex
 	acks []string
+	runs int
 	done chan struct{}
 }
 
@@ -365,6 +366,9 @@ func NewFakeSocket() *FakeSocket {
 
 // RunContext blocks like the real client until the context ends or Drop is called.
 func (f *FakeSocket) RunContext(ctx context.Context) error {
+	f.mu.Lock()
+	f.runs++
+	f.mu.Unlock()
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
@@ -383,6 +387,13 @@ func (f *FakeSocket) AckCtx(_ context.Context, envelopeID string, _ any) error {
 	defer f.mu.Unlock()
 	f.acks = append(f.acks, envelopeID)
 	return nil
+}
+
+// Runs is how many times the connection was dialed.
+func (f *FakeSocket) Runs() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.runs
 }
 
 func (f *FakeSocket) Acks() []string {

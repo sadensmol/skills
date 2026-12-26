@@ -181,7 +181,7 @@ func (r *Run) ListPaused(ctx context.Context) ([]domain.Run, error) {
 	return runs, nil
 }
 
-// Reopen starts an ended run again at phase: its session, card, pause, PRs, loops and verdicts are cleared, and
+// Reopen starts an ended run again at phase: its session, card, pause, PRs, loops, verdicts and host wait are cleared, and
 // its issue key, channel and thread stay.
 func (r *Run) Reopen(ctx context.Context, key domain.IssueKey, phase domain.Phase, now time.Time) error {
 	tx, err := r.db.BeginTx(ctx, nil)
@@ -205,7 +205,7 @@ WHERE issue_key = ?`, phase, formatTime(now), key)
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return fmt.Errorf("cannot reopen run %s: %w", key, domain.ErrNotFound)
 	}
-	for _, table := range []string{"run_repo", "run_loop", "verdict"} {
+	for _, table := range []string{"run_repo", "run_loop", "verdict", "host_wait"} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE issue_key = ?`, key); err != nil {
 			return fmt.Errorf("cannot clear %s of run %s: %w", table, key, err)
 		}
@@ -244,6 +244,27 @@ func (r *Run) ResetLoops(ctx context.Context, key domain.IssueKey, loops ...doma
 		}
 	}
 	return nil
+}
+
+// MarkOwnerRound records that owner feedback reached the run, so its next loop-back is an owner round.
+func (r *Run) MarkOwnerRound(ctx context.Context, key domain.IssueKey, now time.Time) error {
+	if _, err := r.IncLoop(ctx, key, domain.LoopOwner, now); err != nil {
+		return fmt.Errorf("cannot mark the owner round of run %s: %w", key, err)
+	}
+	return nil
+}
+
+// TakeOwnerRound clears the owner round mark of the run and tells whether it was set.
+func (r *Run) TakeOwnerRound(ctx context.Context, key domain.IssueKey) (bool, error) {
+	res, err := r.db.ExecContext(ctx, `DELETE FROM run_loop WHERE issue_key = ? AND loop = ?`, key, domain.LoopOwner)
+	if err != nil {
+		return false, fmt.Errorf("cannot take the owner round of run %s: %w", key, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("cannot take the owner round of run %s: %w", key, err)
+	}
+	return n > 0, nil
 }
 
 func (r *Run) Loops(ctx context.Context, key domain.IssueKey) (map[domain.Loop]int, error) {
