@@ -56,14 +56,17 @@ func (r *DocumentReviews) recordOpened(ctx context.Context, record domain.Docume
 	if r.d.Events == nil {
 		return errNoReviewEvents
 	}
-	snapshots, err := r.snapshotDigest(record)
+	snapshots, err := r.snapshotDigest(record, false)
 	if err != nil {
 		return err
 	}
-	return r.d.Events.Add(ctx, domain.DocumentReviewEvent{
+	if err := r.d.Events.Add(ctx, domain.DocumentReviewEvent{
 		ReviewID: record.ID, Kind: domain.ReviewOpened, IssueKey: record.IssueKey, Repo: record.Repo, SHA: record.SHA,
 		ContentSHA256: record.ContentSHA256(), SnapshotSHA256: snapshots, CreatedAt: time.Now().UTC(),
-	})
+	}); err != nil {
+		return err
+	}
+	return r.snapshotsIntact(ctx, record)
 }
 
 // snapshotPath is where the service keeps the page copy of a reviewed file, in its own review folder.
@@ -77,19 +80,27 @@ func (r *DocumentReviews) snapshotPath(record domain.DocumentReview, file string
 	return filepath.Join(r.d.Dir, record.ID, "documents", filepath.FromSlash(file)), nil
 }
 
-// snapshotDigest digests the page copies of a review as they are in the service's own review folder.
-func (r *DocumentReviews) snapshotDigest(record domain.DocumentReview) (string, error) {
+// snapshotDigest digests the page copies of a review: as they are in the service's own review folder when onDisk,
+// else as the service wrote them, which only a review it just created in memory knows.
+func (r *DocumentReviews) snapshotDigest(record domain.DocumentReview, onDisk bool) (string, error) {
 	var lines []string
 	for _, doc := range append(append([]domain.ReviewedDocument{}, record.Documents...), record.Assets...) {
-		snapshot, err := r.snapshotPath(record, doc.Path)
-		if err != nil {
-			return "", err
+		digest := doc.SHA256
+		if doc.SnapshotSHA256 != "" {
+			digest = doc.SnapshotSHA256
 		}
-		body, err := os.ReadFile(snapshot)
-		if err != nil {
-			return "", fmt.Errorf("cannot read the page copy of %s: %w", doc.Path, err)
+		if onDisk {
+			snapshot, err := r.snapshotPath(record, doc.Path)
+			if err != nil {
+				return "", err
+			}
+			body, err := os.ReadFile(snapshot)
+			if err != nil {
+				return "", fmt.Errorf("cannot read the page copy of %s: %w", doc.Path, err)
+			}
+			digest = fmt.Sprintf("%x", sha256.Sum256(body))
 		}
-		lines = append(lines, fmt.Sprintf("%s\x00%x\n", doc.Path, sha256.Sum256(body)))
+		lines = append(lines, fmt.Sprintf("%s\x00%s\n", doc.Path, digest))
 	}
 	slices.Sort(lines)
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(strings.Join(lines, "")))), nil
@@ -101,7 +112,7 @@ func (r *DocumentReviews) snapshotsIntact(ctx context.Context, record domain.Doc
 	if err != nil {
 		return fmt.Errorf("cannot read the opened record of review %s: %w", record.ID, err)
 	}
-	current, err := r.snapshotDigest(record)
+	current, err := r.snapshotDigest(record, true)
 	if err != nil {
 		return err
 	}
