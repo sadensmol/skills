@@ -1,0 +1,195 @@
+{
+  "version": 1,
+  "mode": "shadow",
+  "evaluator_timeout_ms": 15000,
+  "min_cache_saving_ratio": 0.2,
+  "quota_downgrade_pct": 15,
+  "quota_cache_ttl_seconds": 300,
+  "evaluators": {
+    "claude-code": {
+      "provider": "anthropic",
+      "model": "claude-haiku-5-5",
+      "cli_model": "haiku",
+      "effort": "low"
+    },
+    "opencode": {
+      "openai": {
+        "provider": "openai",
+        "model": "openai/gpt-6-luna",
+        "cli_model": "openai/gpt-6-luna#low",
+        "effort": "low"
+      },
+      "google-ai-plan": {
+        "provider": "google-ai-plan",
+        "model": "google-ai-plan/gemini-3.5-flash-lite",
+        "cli_model": "google-ai-plan/gemini-3.5-flash-lite#low",
+        "effort": "low"
+      }
+    },
+    "antigravity": {
+      "provider": "google",
+      "model": "gemini-4-hydrogen-low",
+      "cli_model": "gemini-4-hydrogen-low",
+      "effort": "low"
+    }
+  },
+  "models": {
+    "claude-haiku-5-5": {
+      "provider": "anthropic",
+      "traits": { "execute": 82, "summarize": 74, "code": 45, "plan": 30, "critique": 35 },
+      "efforts": ["low", "medium", "high"],
+      "opt_in_only": false,
+      "agy_alias": null
+    },
+    "claude-sonnet-5-5": {
+      "provider": "anthropic",
+      "traits": { "execute": 90, "summarize": 88, "code": 82, "plan": 75, "critique": 78 },
+      "efforts": ["low", "medium", "high"],
+      "opt_in_only": false,
+      "agy_alias": null
+    },
+    "claude-opus-5-5": {
+      "provider": "anthropic",
+      "traits": { "execute": 95, "summarize": 95, "code": 95, "plan": 95, "critique": 96 },
+      "efforts": ["low", "medium", "high"],
+      "opt_in_only": false,
+      "agy_alias": null
+    },
+    "claude-fable-5-2": {
+      "provider": "anthropic",
+      "traits": { "execute": 95, "summarize": 96, "code": 96, "plan": 98, "critique": 99 },
+      "efforts": ["low", "medium", "high"],
+      "opt_in_only": true,
+      "agy_alias": null
+    },
+    "openai/gpt-6-luna": {
+      "provider": "openai",
+      "traits": { "execute": 82, "summarize": 72, "code": 40, "plan": 25, "critique": 30 },
+      "efforts": ["low", "medium", "high"],
+      "opt_in_only": false,
+      "agy_alias": null
+    },
+    "openai/gpt-6.1-terra": {
+      "provider": "openai",
+      "traits": { "execute": 88, "summarize": 84, "code": 74, "plan": 65, "critique": 68 },
+      "efforts": ["low", "medium", "high"],
+      "opt_in_only": false,
+      "agy_alias": null
+    },
+    "openai/gpt-6.1-sol": {
+      "provider": "openai",
+      "traits": { "execute": 92, "summarize": 90, "code": 90, "plan": 82, "critique": 84 },
+      "efforts": ["low", "medium", "high"],
+      "opt_in_only": false,
+      "agy_alias": null
+    },
+    "openai/gpt-6.2-sol": {
+      "provider": "openai",
+      "traits": { "execute": 92, "summarize": 90, "code": 91, "plan": 83, "critique": 85 },
+      "efforts": ["low", "medium", "high"],
+      "opt_in_only": false,
+      "agy_alias": null
+    },
+    "openai/gpt-6.3-astra": {
+      "provider": "openai",
+      "traits": { "execute": 95, "summarize": 95, "code": 92, "plan": 96, "critique": 96 },
+      "efforts": ["low", "medium", "high"],
+      "opt_in_only": false,
+      "agy_alias": null
+    },
+    "google-ai-plan/gemini-3.5-flash-lite": {
+      "provider": "google-ai-plan",
+      "traits": { "execute": 82, "summarize": 74, "code": 40, "plan": 25, "critique": 30 },
+      "efforts": ["low", "medium", "high"],
+      "opt_in_only": false,
+      "agy_alias": "flash_lite",
+      "agy_slugs": {}
+    },
+    "google-ai-plan/gemini-4-hydrogen": {
+      "provider": "google-ai-plan",
+      "traits": { "execute": 88, "summarize": 86, "code": 78, "plan": 70, "critique": 74 },
+      "efforts": ["low", "medium", "high"],
+      "opt_in_only": false,
+      "agy_alias": "flash",
+      "agy_slugs": {
+        "low": "gemini-4-hydrogen-low",
+        "medium": "gemini-4-hydrogen-medium",
+        "high": "gemini-4-hydrogen-high"
+      }
+    },
+    "google-ai-plan/gemini-4-neon": {
+      "provider": "google-ai-plan",
+      "traits": { "execute": 92, "summarize": 91, "code": 91, "plan": 85, "critique": 88 },
+      "efforts": ["low", "medium", "high"],
+      "opt_in_only": false,
+      "agy_alias": "pro",
+      "agy_slugs": {
+        "low": "gemini-4-neon-low",
+        "medium": "gemini-4-neon-medium",
+        "high": "gemini-4-neon-high"
+      }
+    },
+    "google-ai-plan/gemini-4-carbon": {
+      "provider": "google-ai-plan",
+      "traits": { "execute": 94, "summarize": 93, "code": 92, "plan": 96, "critique": 96 },
+      "efforts": ["low", "medium", "high"],
+      "opt_in_only": false,
+      "agy_alias": "pro",
+      "agy_slugs": {
+        "low": "gemini-4-carbon-low",
+        "medium": "gemini-4-carbon-medium",
+        "high": "gemini-4-carbon-high"
+      }
+    }
+  },
+  "thresholds": {
+    "execute": { "low": 75, "medium": 80, "high": 88 },
+    "summarize": { "low": 70, "medium": 84, "high": 90 },
+    "code": { "low": 72, "medium": 88, "high": 92 },
+    "plan": { "low": 82, "medium": 94, "high": 95 },
+    "critique": { "low": 78, "medium": 88, "high": 95 }
+  },
+  "default_efforts": {
+    "execute": { "low": "low", "medium": "low", "high": "medium" },
+    "summarize": { "low": "low", "medium": "medium", "high": "high" },
+    "code": { "low": "low", "medium": "medium", "high": "high" },
+    "plan": { "low": "medium", "medium": "high", "high": "high" },
+    "critique": { "low": "medium", "medium": "medium", "high": "high" }
+  },
+  "constraints": {
+    "claude_pair_reviewer_floor": {
+      "model": "claude-opus-5-5",
+      "effort": "high"
+    },
+    "opencode_provider_lock": "parent",
+    "google_default_harness": "antigravity"
+  },
+  "opencode_providers": {
+    "openai": {
+      "providerID": "openai",
+      "inherit": true
+    },
+    "google": {
+      "providerID": "google-ai-plan",
+      "model": "google-ai-plan/gemini-4-neon#high",
+      "small_model": "google-ai-plan/gemini-3.5-flash-lite#low",
+      "agents": {
+        "main": "google-ai-plan/gemini-4-neon#high",
+        "planning": "google-ai-plan/gemini-4-carbon#high",
+        "plan": "google-ai-plan/gemini-4-carbon#high",
+        "task-planner": "google-ai-plan/gemini-4-carbon#high",
+        "runner": "google-ai-plan/gemini-3.5-flash-lite#low",
+        "review": "google-ai-plan/gemini-4-neon#high",
+        "security": "google-ai-plan/gemini-4-carbon#high",
+        "quality": "google-ai-plan/gemini-4-neon#high",
+        "implementation": "google-ai-plan/gemini-4-neon#high",
+        "testing": "google-ai-plan/gemini-4-neon#high",
+        "documentation": "google-ai-plan/gemini-4-hydrogen#high",
+        "simplification": "google-ai-plan/gemini-4-hydrogen#high",
+        "autopilot-builder": "google-ai-plan/gemini-4-neon#high",
+        "autopilot-qa": "google-ai-plan/gemini-4-neon#high",
+        "autopilot-reviewer": "google-ai-plan/gemini-4-carbon#high"
+      }
+    }
+  }
+}

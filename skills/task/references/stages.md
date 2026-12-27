@@ -65,9 +65,13 @@ has a `google-ai-plan` sign-in; without one it stops with the `opencode auth log
 google-ai-plan` hint and never falls back to OpenAI. It also checks that the OpenCode server
 lists the `provider-follow` plugin at the worktree; without it, it stops with one line that
 names `harness/opencode/install.sh`.
-The Google models come from `harness/opencode/provider-models.json`. OpenAI task sessions run
-the stage models of `pair.py`, and their subagents keep the user's config. A subagent of any
-OpenCode session runs on its parent's provider: the `provider-follow` server plugin picks its
-model from that table. Known limits: a single-agent Google session without a pair has no task
-overlay, so OpenCode titles it with the user's own `small_model`; a re-open that keeps the
-reviewer session refuses another `--provider`.
+The Google models come from `harness/opencode/provider-models.json`, which is generated from
+`harness/model-policy.json` (`harness/model_policy_sync.py --check`). Task launches and stage
+restarts consult `harness/model_eval.py` (baseline = the table above; default mode `shadow`
+logs decisions without altering live choices until promoted to `enforce`), keeping the Claude
+pair reviewer hard floor (`claude-opus-5-5`, effort `high`) and never auto-restarting an active
+main session mid-turn. OpenAI task sessions run the stage models of `pair.py`, and their
+subagents keep the user's config. A subagent of any OpenCode session runs on its parent's
+provider: the `provider-follow` server plugin picks its model from that table. Known limits: a
+single-agent Google session without a pair has no task overlay, so OpenCode titles it with the
+user's own `small_model`; a re-open that keeps the reviewer session refuses another `--provider`.

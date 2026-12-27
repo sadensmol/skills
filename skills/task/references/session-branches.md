@@ -3,14 +3,18 @@
 Read this when you spawn a session branch (pick its tier, write its brief, name it) or
 merge one back. The rule itself is `references/task-session.md` → *Session branches*.
 
-| Tier | What it does | Model |
-|---|---|---|
-| **runner** | runs commands and reports: tests, build, lint, CI / deploy / rollout watching, PR check and review polling, an e2e dispatch, re-running failed jobs on a listed retry condition | `cheap-subagent` |
-| **planner** | explores the repos and writes or revises `PLAN.md` (`references/plan.md`) | `planner-subagent` |
-| **fixer** | edits code: fixes failing tests, lint, CI or review findings, re-runs the targeted check until green | `main-subagent` |
-| **builder** | implements a new part of the task from `PLAN.md` | `main-subagent` |
-| **code review** | the review agents of the code-review gate (`task review`, `task finish`) | `main-subagent` |
-| **liaison** | settles one decision with the pair reviewer (`pair.md` → *Liaison*) | PLAN: `planner-subagent`; IMPL: `main-subagent` |
+| Tier | What it does | Capability | Model |
+|---|---|---|---|
+| **runner** | runs commands and reports: tests, build, lint, CI / deploy / rollout watching, PR check and review polling, an e2e dispatch, re-running failed jobs on a listed retry condition | `execute` | `cheap-subagent` |
+| **planner** | explores the repos and writes or revises `PLAN.md` (`references/plan.md`) | `plan` | `planner-subagent` |
+| **fixer** | edits code: fixes failing tests, lint, CI or review findings, re-runs the targeted check until green | `code` | `main-subagent` |
+| **builder** | implements a new part of the task from `PLAN.md` | `code` | `main-subagent` |
+| **code review** | the review agents of the code-review gate (`task review`, `task finish`) | `critique` / `summarize` | `main-subagent` |
+| **liaison** | settles one decision with the pair reviewer (`pair.md` → *Liaison*) | `plan` / `code` | PLAN: `planner-subagent`; IMPL: `main-subagent` |
+
+When dynamic routing is active (`harness/model_eval.py`), pass the tier's capability, risk,
+prior failures, and warm-worker state (`warm-subagent`); warm workers stay on their current
+model unless switching clearly beats the cache-rewrite cost.
 
 A runner never edits a file. Red for any reason other than a listed retry condition →
 it stops and reports. Main handles a small bounded fix within an accepted decision;

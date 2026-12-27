@@ -157,8 +157,22 @@ signin_provider() {
 # --- end of the OpenCode 2 helpers ---
 
 # --- Antigravity helpers (box-session.test.sh sources this block) ---
-# the model of an Antigravity control room (`agy models`)
+# the model of an Antigravity control room (`agy models`), resolved via harness/model_eval.py
+# with gemini-4-neon-high as the baseline and fallback
 agy_control_model=gemini-4-neon-high
+agy_resolve_control_model() {
+  local dir="$1" eval_py="${AUTOPILOT_MODEL_EVAL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." 2>/dev/null && pwd)/harness/model_eval.py}" picked=""
+  if [ -f "$eval_py" ] && command -v python3 >/dev/null 2>&1; then
+    picked="$(python3 -I "$eval_py" eval --no-log 2>/dev/null <<JSON | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("effective") or {}).get("agy_model") or "")' 2>/dev/null || true
+{"workspace_base":"$dir","caller":"autopilot.control-room","scope":"main","harness":"antigravity","provider":"google","capability":"code","complexity":"medium","risk":"medium","engine":"rules","baseline":{"model":"google-ai-plan/gemini-4-neon","effort":"high","agy_model":"$agy_control_model"}}
+JSON
+)"
+  fi
+  case "$picked" in
+    ""|*[!A-Za-z0-9._-]*) printf '%s' "$agy_control_model" ;;
+    *) printf '%s' "$picked" ;;
+  esac
+}
 # agy_bin: the agy binary; Google's installer puts it in ~/.local/bin
 agy_bin() { command -v agy 2>/dev/null || printf '%s' "$HOME/.local/bin/agy"; }
 # ensure_agy SCRIPT: SCRIPT (skills/antigravity/scripts/ensure-agy.sh of the skills repo) installs agy when it is
@@ -196,7 +210,9 @@ agy_line() {
   [ ! -f "$file" ] || id="$(head -n 1 "$file" | tr -d '[:space:]')"
   case "$id" in *[!A-Za-z0-9-]*) id="" ;; esac
   if [ -n "$id" ] && [ -f "$HOME/.gemini/antigravity-cli/conversations/$id.db" ]; then resume=" --conversation $id"; fi
-  printf '%s' "AUTOPILOT_HARNESS=antigravity AGY_SESSION_FILE=$file agy$resume --dangerously-skip-permissions --model $agy_control_model -i /autopilot"
+  local model
+  model="$(agy_resolve_control_model "$1")"
+  printf '%s' "AUTOPILOT_HARNESS=antigravity AGY_SESSION_FILE=$file agy$resume --dangerously-skip-permissions --model $model -i /autopilot"
 }
 # --- end of the Antigravity helpers ---
 

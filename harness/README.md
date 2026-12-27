@@ -30,9 +30,10 @@ the capability is absent.
 | `browser` | Act in the user's authenticated browser through the workspace server the workspace policy names: reuse its tabs, never another browser |
 | `run-background-shell` | Start a long-running command, keep working, collect it later |
 | `spawn-subagent` | Delegate one unit of work to a fresh context |
-| `cheap-subagent` | `spawn-subagent` on the harness's cheapest model that can still run commands and read their output |
-| `planner-subagent` | `spawn-subagent` on the harness's planning model, allowed to write the plan file |
-| `main-subagent` | `spawn-subagent` on the main session's model (the model of the task stage) at the IMPL stage's effort |
+| `cheap-subagent` | `spawn-subagent` on the harness's cheapest model that can still run commands and read their output (evaluated via `harness/model_eval.py` for `execute` capability when enabled) |
+| `planner-subagent` | `spawn-subagent` on the harness's planning model, allowed to write the plan file (evaluated via `harness/model_eval.py` for `plan` capability when enabled) |
+| `main-subagent` | `spawn-subagent` on the main session's model (the model of the task stage) at the IMPL stage's effort (evaluated via `harness/model_eval.py` for `code` / `critique` capability when enabled) |
+| `model-evaluator` | `python3 -I harness/model_eval.py eval --json`: invokes this harness's cheapest model (`harness/model-policy.json`), validates JSON, enforces hard guardrails (provider lock, pair floor, warm-cache break-even, `<= 15%` cached quota), and falls back to rules on failure; defaults to `shadow` mode and logs to `${XDG_STATE_HOME:-$HOME/.local/state}/model-eval/decisions.jsonl` |
 | `fan-out` | Run several subagents over independent inputs |
 | `background-subagent` | Delegate without blocking, and be told when it finishes |
 | `stop-subagent` | Abandon work already started |

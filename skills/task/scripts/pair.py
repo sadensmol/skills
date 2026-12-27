@@ -93,6 +93,48 @@ MODELS = {
 }
 # a Claude Code reviewer runs this in every stage (the user's decision)
 CLAUDE_REVIEWER_MODEL = {"model": "claude-opus-5-5", "effort": "high"}
+
+
+def _load_model_eval():
+    harness_dir = str(PAIR_PY.parents[3] / "harness")
+    if harness_dir not in sys.path:
+        sys.path.insert(0, harness_dir)
+    import model_eval
+    return model_eval
+
+
+def eval_stage_model(harness: str, provider: str, stage: str, role: str,
+                     baseline: dict, base: Path | None = None,
+                     session_id: str | None = None) -> dict:
+    """Resolve a stage launch model through harness/model_eval.py with baseline fallback."""
+    try:
+        mod = _load_model_eval()
+        engine = os.environ.get("MODEL_EVAL_ENGINE") or "rules"
+        base_str = str(base) if base is not None else ""
+        is_temp_base = base_str.startswith(("/tmp/", "/private/tmp/", "/var/folders/"))
+        write_ledger = bool(base_str) and (bool(os.environ.get("XDG_STATE_HOME")) or not is_temp_base)
+        capability = "critique" if role == "reviewer" else ("plan" if stage == "plan" else "code")
+        risk = "high" if role == "reviewer" else "medium"
+        complexity = "high" if stage == "plan" else "medium"
+        decision = mod.evaluate(
+            {
+                "workspace_base": base_str,
+                "session_id": session_id or "",
+                "caller": f"task.{role}",
+                "scope": "main",
+                "harness": harness,
+                "provider": provider,
+                "capability": capability,
+                "complexity": complexity,
+                "risk": risk,
+                "baseline": baseline,
+                "engine": engine,
+            },
+            write_ledger=write_ledger,
+        )
+        return decision["effective"]
+    except Exception:
+        return baseline
 # the OpenCode provider of a task: chosen when the pair or the session is created, and kept
 # by every later launch, stage change, reviewer and thread of the task
 PROVIDERS = ("openai", "google")
@@ -2007,8 +2049,10 @@ def stage_flags(base: Path, rec: dict, role: str, pair: bool) -> str:
         rec["claude_session"][role] = sid
     else:
         rec["claude_session"] = sid
-    model = CLAUDE_REVIEWER_MODEL if pair and role == "reviewer" else MODELS[stage]["claude"]
-    flags = f"{flag} --model {model['model']} --effort {model['effort']}"
+    baseline = CLAUDE_REVIEWER_MODEL if pair and role == "reviewer" else MODELS[stage]["claude"]
+    eff = eval_stage_model("claude-code", "anthropic", stage, role if pair else "writer",
+                           baseline, base=base, session_id=sid)
+    flags = f"{flag} --model {eff['model']} --effort {eff['effort']}"
     if rec.get("fresh"):
         flags = " ".join(filter(None, (flags, fresh_claude_flags(base, role, pair))))
     return flags
@@ -2107,7 +2151,19 @@ def agy_flags(base: Path, rec: dict, role: str, pair: bool) -> tuple[str, Path]:
         if conversation is None and pair and role == "writer":
             # a single session turned into the writer of a pair goes on with its conversation
             conversation = read_agy_session(agy_session_file(base, role, False))
-    flags = [f"--model {MODELS[stage]['antigravity']['model']}", "--dangerously-skip-permissions"]
+    baseline_slug = MODELS[stage]["antigravity"]["model"]
+    base_model, _, base_eff = baseline_slug.rpartition("-")
+    eff = eval_stage_model(
+        "antigravity",
+        "google",
+        stage,
+        role if pair else "writer",
+        {"model": f"google-ai-plan/{base_model}", "effort": base_eff, "agy_model": baseline_slug},
+        base=base,
+        session_id=conversation,
+    )
+    agy_model = eff.get("agy_model") or baseline_slug
+    flags = [f"--model {agy_model}", "--dangerously-skip-permissions"]
     if conversation and agy_conversation_exists(conversation):
         flags.append(f"--conversation {conversation}")
     return " ".join(flags), path
@@ -2380,16 +2436,23 @@ def opencode_model(provider: str, stage: str, role: str) -> dict:
     """The model of a role: the stage model of MODELS for an inheriting provider, else the
     table's model of the agent the role runs (the writer agent of the stage, or review)."""
     if provider == DEFAULT_PROVIDER:
-        # never the table: OpenAI stays exactly what MODELS says
-        return MODELS[stage]["opencode"]
-    entry = provider_table(provider)
-    if entry.get("inherit"):
-        return MODELS[stage]["opencode"]
-    agent = MODELS[stage]["writer_agent"] if role == "writer" else REVIEWER_AGENT
-    spec = (entry.get("agents") or {}).get(agent)
-    if not isinstance(spec, str):
-        raise PairError(f"the {provider} provider models name no model for the {agent} agent")
-    return split_model(spec)
+        baseline = MODELS[stage]["opencode"]
+        provider_id = OPENAI_PROVIDER_ID
+    else:
+        entry = provider_table(provider)
+        if entry.get("inherit"):
+            baseline = MODELS[stage]["opencode"]
+            provider_id = str(entry.get("providerID") or OPENAI_PROVIDER_ID)
+        else:
+            agent = MODELS[stage]["writer_agent"] if role == "writer" else REVIEWER_AGENT
+            spec = (entry.get("agents") or {}).get(agent)
+            if not isinstance(spec, str):
+                raise PairError(f"the {provider} provider models name no model for the {agent} agent")
+            baseline = split_model(spec)
+            provider_id = str(entry.get("providerID") or provider)
+    eff = eval_stage_model("opencode", provider_id, stage, role, baseline)
+    variant = eff.get("effort") if eff.get("model") != baseline.get("model") or baseline.get("variant") else baseline.get("variant")
+    return {"model": eff["model"], "variant": variant}
 
 
 def role_model(base: Path, role: str, harness: str) -> str:

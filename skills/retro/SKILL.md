@@ -133,6 +133,14 @@ never reviewed, pre-mortems, and forced OpenCode server restarts. Read
 `references/pair-review.md` and run its `scripts/pair-scores.py` over the window. Each
 confirmed flag joins the incidents of step 3. Its table goes into the report.
 
+### 3b. Task model evaluator check (MUST FOLLOW)
+
+Check how the task model evaluator (`harness/model_eval.py`) performed over the window: net
+savings after evaluator cost, fallback and override rates, latency, and cheap-pick retries or
+rejections across local and autopilot-box sessions. Read `references/model-eval-review.md` and
+run its `scripts/model-eval-scores.py` over the window. Each confirmed flag joins the incidents
+of step 3. Its table goes into the report.
+
 ### 4. Workspace retro steps (hook)
 
 When a `<workspace>-retro` skill exists for the workspace of *Scope*, load it and run its
@@ -193,8 +201,9 @@ proposes to change, from the skill-cost measurement.
 |---|---|---|---|---|
 
 Then add the pair reviewer table of step 3a (`pair-scores.py` output, with a `Verdict` column
-per pair: healthy, or the incident it became), and every table that a workspace retro skill
-asks for in step 4.
+per pair: healthy, or the incident it became), the task model evaluator table of step 3b
+(`model-eval-scores.py` output, with a `Verdict` column per harness/evaluator), and every table
+that a workspace retro skill asks for in step 4.
 
 Link each changed file or configuration path. Mark unresolved incidents as `needs user decision`.
 Include the workspace, the reviewed time window and separate Claude Code, OpenCode and Antigravity

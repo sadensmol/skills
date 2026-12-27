@@ -102,8 +102,11 @@ the child to it.
 ## cheap-subagent
 
 The `subagent` tool with `agent: "runner"`. The global config defines that agent on a small
-model at the `high` variant, with edits denied. If no `runner` agent exists, stop and report
-the missing agent.
+model at the `high` variant, with edits denied (or pass the pre-evaluated `provider/model#variant`
+from `harness/model_eval.py` for `capability: "execute"`). If no `runner` agent exists, stop and
+report the missing agent. The evaluator itself runs on the active provider's cheapest model
+(`openai/gpt-6-luna#low` or `google-ai-plan/gemini-3.5-flash-lite#low`) via `opencode run
+--format json --archived --standalone` outside server plugin hooks, with deterministic fallback.
 
 ## planner-subagent
 
