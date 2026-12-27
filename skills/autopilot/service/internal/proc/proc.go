@@ -84,6 +84,81 @@ func (s *System) Sample(ctx context.Context) (domain.Resources, error) {
 	return r, nil
 }
 
+// WorksIn reports whether pid, or one of its ancestors up to its first harness process (Claude Code, OpenCode,
+// Antigravity), has its working folder at dir or inside it. Above that process only harness processes count: a
+// terminal host above a session never does, and a copy named like a harness never hides the session above it. A pid
+// whose chain passes no harness process gives an error: its lineage is unknown.
+func (s *System) WorksIn(ctx context.Context, pid int, dir string) (bool, error) {
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
+	parents, err := parentsOf(ctx)
+	if err != nil {
+		return false, err
+	}
+	if _, found := parents[pid]; !found {
+		return false, fmt.Errorf("cannot find process %d", pid)
+	}
+	var chain []int
+	members := map[int]int{}
+	for p := pid; p > 1; p = parents[p] {
+		if _, seen := members[p]; seen {
+			break
+		}
+		members[p] = parents[p]
+		chain = append(chain, p)
+	}
+	cwds, err := cwdsOf(ctx, members)
+	if err != nil {
+		return false, err
+	}
+	if _, read := cwds[pid]; !read {
+		return false, fmt.Errorf("cannot read the working folder of process %d", pid)
+	}
+	inSession := false
+	for _, p := range chain {
+		harness := harnessProgram(ctx, p)
+		if inSession && !harness {
+			continue
+		}
+		cwd, read := cwds[p]
+		if !read && harness {
+			return false, fmt.Errorf("cannot read the working folder of harness process %d", p)
+		}
+		if read && (cwd == dir || strings.HasPrefix(cwd, dir+string(filepath.Separator))) {
+			return true, nil
+		}
+		inSession = inSession || harness
+	}
+	if !inSession {
+		return false, fmt.Errorf("process %d has no Claude Code, OpenCode or Antigravity session among its parents", pid)
+	}
+	return false, nil
+}
+
+// harnessProgram reports whether pid runs a harness session: Claude Code, OpenCode or Antigravity.
+func harnessProgram(ctx context.Context, pid int) bool {
+	var name string
+	if runtime.GOOS == "linux" {
+		comm, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+		if err != nil {
+			return false
+		}
+		name = strings.TrimSpace(string(comm))
+	} else {
+		out, err := exec.CommandContext(ctx, "ps", "-o", "comm=", "-p", strconv.Itoa(pid)).Output()
+		if err != nil {
+			return false
+		}
+		name = filepath.Base(strings.TrimSpace(string(out)))
+	}
+	switch name {
+	case "claude", "opencode", "agy":
+		return true
+	}
+	return false
+}
+
 // Under lists the processes whose working folder is dir or inside it, with all their descendants. The service
 // itself and its ancestors are never listed.
 func (s *System) Under(ctx context.Context, dir string) ([]int, error) {

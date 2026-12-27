@@ -255,7 +255,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	reviews := usecase.NewDocumentReviews(usecase.DocumentReviewsData{
 		Dir: filepath.Join(settingsDir, "document-reviews"), Workspace: registry.AgtermWorkspace,
 		Registry: registry, Runs: repository.NewRun(db), Slots: testSlots, GH: ghClient, Slack: poster,
-		Waker: starter, Bin: "plannotator", Background: reviewCtx,
+		Waker: starter, Bin: "plannotator", Background: reviewCtx, Events: repository.NewDocumentReviewEvent(db),
 		OpenTunnel: func(ctx context.Context, origin string) (string, error) {
 			quick, err := tunnel.Open(ctx, "cloudflared", origin, tunnelWait)
 			return quick.URL, err
@@ -430,8 +430,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbLocalReviewCheck, socket.NewLocalReviewHandler(reviews, true))
 	mux.Register(socket.VerbLocalReviewStatus, socket.NewDocumentReviewHandler(reviews, false))
 	mux.Register(socket.VerbLocalReviewStop, socket.NewLocalReviewStopHandler(reviews))
-	mux.Register(socket.VerbLocalReviewAdopt, socket.NewNativeReviewAdoptHandler(reviews))
-	mux.Register(socket.VerbLocalReviewApprove, socket.NewThreadReviewApproveHandler(reviews))
+	runFolders := filepath.Join(settings.WorkspaceFolder, domain.RunsFolder)
+	mux.Register(socket.VerbLocalReviewAdopt, socket.OutsideRunFolders(proc.New(), runFolders, socket.NewNativeReviewAdoptHandler(reviews)))
+	mux.Register(socket.VerbLocalReviewApprove, socket.OutsideRunFolders(proc.New(), runFolders, socket.NewThreadReviewApproveHandler(reviews)))
 	prTest := usecase.NewPRTest(usecase.PRTestData{
 		Channels:        router,
 		Cleanup:         testCleanup,

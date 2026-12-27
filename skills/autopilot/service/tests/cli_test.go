@@ -28,6 +28,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/gh"
+	"github.com/sadensmol/autopilot/internal/proc"
 	"github.com/sadensmol/autopilot/internal/repository"
 	"github.com/sadensmol/autopilot/internal/slackpost"
 	"github.com/sadensmol/autopilot/internal/usecase"
@@ -1419,4 +1420,169 @@ func TestHostRequestScript_AFailedNotificationRecordsNoHostWait(t *testing.T) {
 	if records := h.calls("autopilot"); len(records) != 0 {
 		t.Errorf("no host wait may be recorded for an unsent request, got %q", records)
 	}
+}
+
+const peerClient = `import os, socket, sys
+os.chdir(sys.argv[2])
+client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+client.connect(sys.argv[1])
+client.sendall(sys.argv[3].encode())
+answer = b""
+while True:
+    chunk = client.recv(65536)
+    if not chunk:
+        break
+    answer += chunk
+sys.stdout.write(answer.decode())
+`
+
+type peerCall struct {
+	Socket string
+	Harness string
+	Worktree string
+	ClientDir string
+	Request socket.Request
+}
+
+func callAsPeer(t *testing.T, c peerCall) socket.Response {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("the peer client needs python3: %v", err)
+	}
+	script := filepath.Join(t.TempDir(), "peer.py")
+	if err := os.WriteFile(script, []byte(peerClient), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(c.Request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(python, script, c.Socket, c.ClientDir, string(body))
+	if c.Harness != "" {
+		program := filepath.Join(t.TempDir(), c.Harness)
+		if out, err := exec.Command("cp", "/bin/sh", program).CombinedOutput(); err != nil {
+			t.Fatalf("cannot copy the harness helper: %v: %s", err, out)
+		}
+		cmd = exec.Command(program, "-c", `"$0" "$1" "$2" "$3" "$4"; exit $?`, python, script, c.Socket, c.ClientDir, string(body))
+	}
+	cmd.Dir = c.Worktree
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("the peer client failed: %v", err)
+	}
+	var answer socket.Response
+	if err := json.Unmarshal(out, &answer); err != nil {
+		t.Fatalf("cannot read the answer %q: %v", out, err)
+	}
+	return answer
+}
+
+type callerFolders struct {
+	mu sync.Mutex
+	works bool
+	err error
+	asked []string
+}
+
+func (c *callerFolders) WorksIn(_ context.Context, pid int, dir string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.asked = append(c.asked, fmt.Sprintf("%d %s", pid, dir))
+	return c.works, c.err
+}
+
+func (s *CLISuite) runWorktree() (string, string) {
+	runs := filepath.Join(s.workspace, domain.RunsFolder)
+	worktree := filepath.Join(runs, "ACM-7", "acme-api")
+	s.Require().NoError(os.MkdirAll(worktree, 0o700))
+	return runs, worktree
+}
+
+func (s *CLISuite) refusesRunWorktreeCallers(req socket.Request) {
+	rec := new(recorder)
+	runs, worktree := s.runWorktree()
+	mux := socket.NewMux()
+	mux.Register(req.Verb, socket.OutsideRunFolders(proc.New(), runs, rec.Handle))
+	s.start(mux)
+	for _, caller := range []struct {
+		name string
+		harness string
+		dir string
+	}{
+		{name: "a process in the worktree", dir: worktree},
+		{name: "a claude session child that left the worktree", harness: "claude", dir: "/"},
+		{name: "an opencode session child that left the worktree", harness: "opencode", dir: "/"},
+		{name: "an agy session child that left the worktree", harness: "agy", dir: "/"},
+	} {
+		s.Run(caller.name, func() {
+			answer := callAsPeer(s.T(), peerCall{Socket: s.sockPath, Harness: caller.harness, Worktree: worktree, ClientDir: caller.dir, Request: req})
+
+			s.Equal(socket.CodeError, answer.Code, answer.Output)
+		})
+	}
+	s.Empty(rec.reqs, "a refused request never reaches the approval handler")
+	answer := callAsPeer(s.T(), peerCall{Socket: s.sockPath, Worktree: s.workspace, ClientDir: s.workspace, Request: req})
+	s.Equal(socket.CodeOK, answer.Code, answer.Error)
+	s.Len(rec.reqs, 1, "the control room still reaches the approval handler")
+}
+
+func (s *CLISuite) TestRunWorktreeProcessCannotAdoptAnApproval() {
+	exit := 0
+	s.refusesRunWorktreeCallersButAdmitsTheControlRoom(socket.Request{Verb: socket.VerbLocalReviewAdopt, Key: "ACM-7", Repo: "acme-api", File: "binding.json", Body: "result.json", Text: "Owner approved the native review", ExitCode: &exit})
+}
+
+func (s *CLISuite) TestRunWorktreeProcessCannotApproveInTheThread() {
+	s.refusesRunWorktreeCallersButAdmitsTheControlRoom(socket.Request{Verb: socket.VerbLocalReviewApprove, Key: "ACM-7", Repo: "acme-api", SHA: strings.Repeat("a", 40), ThreadTS: "1700002100.000100"})
+}
+
+func (s *CLISuite) TestApprovalVerbsRefuseARequestWithNoPeerProcess() {
+	runs, _ := s.runWorktree()
+	exit := 0
+	for _, req := range []socket.Request{
+		{Verb: socket.VerbLocalReviewAdopt, Key: "ACM-7", Repo: "acme-api", File: "binding.json", Body: "result.json", Text: "Owner approved", ExitCode: &exit},
+		{Verb: socket.VerbLocalReviewApprove, Key: "ACM-7", Repo: "acme-api", SHA: strings.Repeat("a", 40), ThreadTS: "1700002100.000100"},
+	} {
+		rec := new(recorder)
+		callers := new(callerFolders)
+
+		answer := socket.OutsideRunFolders(callers, runs, rec.Handle)(s.Ctx, req)
+
+		s.Equal(socket.CodeError, answer.Code, "%s with no peer process: %s", req.Verb, answer.Output)
+		s.Empty(rec.reqs, req.Verb)
+	}
+}
+
+func (s *CLISuite) TestApprovalVerbsRefuseACallerWhoseProcessChainCannotBeRead() {
+	runs, _ := s.runWorktree()
+	rec := new(recorder)
+	callers := &callerFolders{err: errors.New("cannot list the processes")}
+	mux := socket.NewMux()
+	mux.Register(socket.VerbLocalReviewAdopt, socket.OutsideRunFolders(callers, runs, rec.Handle))
+	mux.Register(socket.VerbLocalReviewApprove, socket.OutsideRunFolders(callers, runs, rec.Handle))
+	s.start(mux)
+	for _, args := range [][]string{
+		{"local-review-adopt", "ACM-7", "--repo", "acme-api", "--binding", "binding.json", "--result", "result.json", "--exit-code", "0", "--reason", "Owner approved the native review"},
+		{"local-review-approve", "ACM-7", "--repo", "acme-api", "--sha", strings.Repeat("a", 40), "--message-ts", "1700002100.000100"},
+	} {
+		code, _, errOut := s.viaEnv(args...)
+
+		s.Equal(1, code, "%s: %s", args[0], errOut)
+	}
+	s.Empty(rec.reqs)
+}
+
+func (s *CLISuite) TestApprovalVerbGuardAsksAboutTheSocketPeerProcess() {
+	runs, _ := s.runWorktree()
+	rec := new(recorder)
+	callers := new(callerFolders)
+	mux := socket.NewMux()
+	mux.Register(socket.VerbLocalReviewApprove, socket.OutsideRunFolders(callers, runs, rec.Handle))
+	s.start(mux)
+
+	code, _, errOut := s.viaEnv("local-review-approve", "ACM-7", "--repo", "acme-api", "--sha", strings.Repeat("a", 40), "--message-ts", "1700002100.000100")
+
+	s.Require().Equal(0, code, errOut)
+	s.Len(rec.reqs, 1)
+	s.Equal([]string{fmt.Sprintf("%d %s", os.Getpid(), runs)}, callers.asked)
 }

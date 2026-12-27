@@ -43,3 +43,4 @@
 - Accept Telegram messages only from allow-listed sender ids in chats that a project maps in the workspace registry; ignore every other message without a reply.
 - Continue an Autopilot role worker only while its prompt cache is warm (the measured window of its harness); otherwise start a fresh worker of the same role from its checkpoint, last report and `PLAN.md`, in Claude Code, OpenCode and Antigravity.
 - Every GitHub token is a fine-grained personal access token for only the named repositories, with minimum permissions; never a classic token or a widened `gh` OAuth scope.
+- Only a verified owner action records a document-review approval: the service refuses approval verbs from run worktree processes and accepts a stored approval only when its own record of the owner action matches, in every harness.

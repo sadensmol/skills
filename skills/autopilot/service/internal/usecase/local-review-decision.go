@@ -21,6 +21,7 @@ const (
 	linkReplacedState    = "Link replaced: use the newest review link"
 	outdatedState        = "This version is outdated; use the newest review link"
 	draftChangedState    = "The draft changed after this link; wait for the new review link"
+	unrecordedState      = "The service did not open this version; wait for the new review link"
 	runEndedState        = "Run ended; review closed"
 	changesRequestedLine = "Changes requested. Write what to change in this thread; the run reworks the draft from your reply and the saved page comments."
 )
@@ -134,6 +135,12 @@ func (r *DocumentReviews) recordClick(ctx context.Context, run domain.Run, c con
 	if c.Approve && r.draftChanged(ctx, record) {
 		return record, draftChangedState, nil, nil
 	}
+	if c.Approve {
+		if err := r.recordApproval(ctx, record, domain.ApprovedByButton, c.UserID); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot record the Approve click of %s on review %s", c.UserID, record.ID)
+			return record, unrecordedState, nil, nil
+		}
+	}
 	live := r.live[record.ID]
 	if live != nil {
 		if err := live.session.SaveDraft(ctx); err != nil {
@@ -203,7 +210,7 @@ func (r *DocumentReviews) Prompt(ctx context.Context, run domain.Run, replyTS st
 		if err != nil {
 			return posted, err
 		}
-		if !record.AwaitsDecision() || slices.Contains(record.PromptedReplies, replyTS) {
+		if !record.AwaitsDecision() || slices.Contains(record.PromptedReplies, replyTS) || r.recorded(ctx, record, domain.ReviewOpened) != nil {
 			continue
 		}
 		ts, err := r.d.Slack.ReviewCard(ctx, run.ChannelID, run.ThreadTS, slackpost.ReviewCard{
@@ -326,6 +333,19 @@ func (r *DocumentReviews) relaunch(ctx context.Context, run domain.Run, record d
 	if r.live[record.ID] != nil || time.Now().Before(r.retryAt[record.ID]) {
 		return
 	}
+	err := r.recorded(ctx, record, domain.ReviewOpened)
+	if err == nil {
+		err = r.snapshotsIntact(ctx, record)
+	}
+	if err != nil {
+		// the run waits for a decision, so it learns that the review must start again for the same commit
+		log.Info().Err(err).Msgf("review %s is not opened again; the run starts a new review", record.ID)
+		record.Decision, record.Feedback, record.Delivered = reviewInterrupted, "the service cannot verify that it opened this review; start a new review of the same commit", false
+		if err := r.keep(record); err != nil {
+			log.Warn().Err(err).Msgf("cannot mark review %s interrupted; the service tries again", record.ID)
+		}
+		return
+	}
 	project, err := runProject(r.d.Registry, run)
 	if err != nil {
 		log.Warn().Err(err).Msgf("cannot open review %s again", record.ID)
@@ -338,7 +358,12 @@ func (r *DocumentReviews) relaunch(ctx context.Context, run domain.Run, record d
 	}
 	var documents []string
 	for _, doc := range record.Documents {
-		documents = append(documents, doc.Snapshot)
+		snapshot, err := r.snapshotPath(record, doc.Path)
+		if err != nil {
+			log.Warn().Err(err).Msgf("review %s is not opened again", record.ID)
+			return
+		}
+		documents = append(documents, snapshot)
 	}
 	if _, err := r.launch(ctx, documentReviewLaunch{run: run, repo: repo, record: record, documents: documents, relaunch: true}); err != nil {
 		log.Warn().Err(err).Msgf("cannot open review %s again; the service tries again", record.ID)

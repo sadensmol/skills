@@ -444,3 +444,195 @@ func TestCPUTimesLeaveOutAGoneProcess(t *testing.T) {
 		t.Fatalf("times = %v, want this process with at least %s", times, own)
 	}
 }
+
+func startEchoingPID(t *testing.T, dir, program string, args ...string) int {
+	t.Helper()
+	cmd := exec.Command(program, args...)
+	cmd.Dir = dir
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	output, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+			t.Logf("cannot kill the test process group: %v", err)
+		}
+		if err := cmd.Wait(); err != nil {
+			t.Logf("test process group ended: %v", err)
+		}
+	})
+	line, err := bufio.NewReader(output).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pid
+}
+
+func runWorktree(t *testing.T) (string, string) {
+	t.Helper()
+	runs := filepath.Join(t.TempDir(), ".autopilot-runs")
+	worktree := filepath.Join(runs, "ACM-7", "acme-api")
+	if err := os.MkdirAll(worktree, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return runs, worktree
+}
+
+func harnessProgram(t *testing.T, name string) string {
+	t.Helper()
+	program := filepath.Join(t.TempDir(), name)
+	if out, err := exec.Command("cp", "/bin/sh", program).CombinedOutput(); err != nil {
+		t.Fatalf("cannot copy the harness helper: %v: %s", err, out)
+	}
+	return program
+}
+
+func TestWorksInSeesAProcessInTheFolderButNotInASiblingFolder(t *testing.T) {
+	runs, worktree := runWorktree(t)
+	sibling := fmt.Sprintf("%s-old", runs)
+	if err := os.MkdirAll(sibling, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	inside := startEchoingPID(t, worktree, "sh", "-c", "echo $$; exec sleep 60")
+	beside := startEchoingPID(t, sibling, harnessProgram(t, "claude"), "-c", "sh -c 'echo $$; exec sleep 60'; exit $?")
+	sys := proc.New()
+
+	for _, dir := range []string{runs, worktree} {
+		works, err := sys.WorksIn(t.Context(), inside, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !works {
+			t.Errorf("process %d works in %s, but WorksIn(%s) = false", inside, worktree, dir)
+		}
+	}
+	works, err := sys.WorksIn(t.Context(), beside, runs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if works {
+		t.Errorf("the claude session child %d works in the sibling folder %s, but WorksIn(%s) = true", beside, sibling, runs)
+	}
+}
+
+func TestWorksInSeesAChildThatLeftTheFolder(t *testing.T) {
+	runs, worktree := runWorktree(t)
+	child := startEchoingPID(t, worktree, "sh", "-c", "sh -c 'cd / && echo $$ && exec sleep 60'; exit $?")
+
+	works, err := proc.New().WorksIn(t.Context(), child, runs)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !works {
+		t.Errorf("process %d left %s with cd, but its parent still works there: WorksIn = false", child, worktree)
+	}
+}
+
+func TestWorksInStopsAtTheHarnessSessionOfEachHarness(t *testing.T) {
+	for _, harness := range []string{"claude", "opencode", "agy"} {
+		t.Run(harness, func(t *testing.T) {
+			t.Parallel()
+			runs, worktree := runWorktree(t)
+			outside := t.TempDir()
+			program := harnessProgram(t, harness)
+			inSession := startEchoingPID(t, worktree, program, "-c", "sh -c 'cd / && echo $$ && exec sleep 60'; exit $?")
+			underHost := startEchoingPID(t, worktree, "sh", "-c", `(cd "$1" && exec "$2" -c "$3"); exit $?`, "host", outside, program, "sh -c 'echo $$; exec sleep 60'; exit $?")
+			sys := proc.New()
+
+			works, err := sys.WorksIn(t.Context(), inSession, runs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !works {
+				t.Errorf("the %s session works in %s, but its child %d that left it is not seen", harness, worktree, inSession)
+			}
+			works, err = sys.WorksIn(t.Context(), underHost, runs)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if works {
+				t.Errorf("the %s session works outside the runs folder; its host above the session must not count for %d", harness, underHost)
+			}
+		})
+	}
+}
+
+func TestWorksInSeesARunSessionThroughAProcessNamedLikeAHarness(t *testing.T) {
+	// a run agent must not escape the check by starting a copy named like a harness outside its worktree
+	for _, harness := range []string{"claude", "opencode", "agy"} {
+		t.Run(harness, func(t *testing.T) {
+			t.Parallel()
+			runs, worktree := runWorktree(t)
+			outside := t.TempDir()
+			session := harnessProgram(t, harness)
+			impostor := harnessProgram(t, harness)
+			caller := startEchoingPID(t, worktree, session, "-c", `(cd "$1" && exec "$2" -c "$3"); exit $?`, "session", outside, impostor, "sh -c 'echo $$; exec sleep 60'; exit $?")
+
+			works, err := proc.New().WorksIn(t.Context(), caller, runs)
+
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !works {
+				t.Errorf("the %s session works in %s; a process named %s below it must not hide caller %d", harness, worktree, harness, caller)
+			}
+		})
+	}
+}
+
+func TestWorksInFailsWhenItCannotReadTheCaller(t *testing.T) {
+	// a caller whose process chain cannot be read must never count as one outside the runs folder
+	cases := map[string]func(t *testing.T, worktree string) (context.Context, int){
+		"the process list cannot be read": func(t *testing.T, _ string) (context.Context, int) {
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			return ctx, os.Getpid()
+		},
+		"the caller is gone": func(t *testing.T, worktree string) (context.Context, int) {
+			gone := exec.Command("sh", "-c", "exit 0")
+			gone.Dir = worktree
+			if err := gone.Run(); err != nil {
+				t.Fatal(err)
+			}
+			return t.Context(), gone.Process.Pid
+		},
+		"the caller exited before its folder was read": func(t *testing.T, worktree string) (context.Context, int) {
+			exited := exec.Command("sh", "-c", "exit 0")
+			exited.Dir = worktree
+			if err := exited.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = exited.Wait() })
+			deadline := time.Now().Add(10 * time.Second)
+			for !strings.HasPrefix(state(t, exited.Process.Pid), "Z") {
+				if time.Now().After(deadline) {
+					t.Fatalf("process %d did not exit", exited.Process.Pid)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			return t.Context(), exited.Process.Pid
+		},
+	}
+	for name, caller := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			runs, worktree := runWorktree(t)
+			ctx, pid := caller(t, worktree)
+
+			works, err := proc.New().WorksIn(ctx, pid, runs)
+
+			if err == nil {
+				t.Errorf("WorksIn(%d) = %v with no error; a caller it cannot read must be refused", pid, works)
+			}
+		})
+	}
+}

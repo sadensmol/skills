@@ -552,7 +552,9 @@ of `origin/<default_branch>`):
    Apply returned feedback locally and repeat; never open pages automatically or treat dismissal as approval.
    The service posts the link with **Approve** and **Request changes** buttons. Only a person records a decision: a
    click, the page's own Approve, or the owner's explicit approval reply that the control room records with its owner
-   verb `local-review-approve`. This session never records an approval, and a thread text such as "looks good" never
+   verb `local-review-approve`. This session never records an approval: the service refuses the approval verbs from
+   any process of a run worktree, and it ignores an approval written into the review store, since only its own record
+   of the owner action counts. A thread text such as "looks good" never
    approves by itself: the service answers it with the same buttons. A closed tab never dismisses the review: the page opens
    again behind the same link, and a broken link is reposted once.
    The decision comes back as `Local review feedback on <KEY>: Document review <decision> …`. On `approved`, run
