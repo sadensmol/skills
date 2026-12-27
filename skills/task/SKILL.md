@@ -1,6 +1,6 @@
 ---
 name: sadensmol-task
-description: "Task/worktree flow: /task dispatches to the [workspace]-task skill and runs generic subcommands. Use for '/task' or 'task [sub]': new, plan, list, status, switch, pair, fresh, budget, changes, discuss, zed, code, console, review, reviewc, reviewd, reviewq, reviews, finish, cleanup, pull, help, multica; 'new task', 'create worktree', 'show changes', 'review decisions', 'delegate to Multica'."
+description: "Task/worktree flow: /task dispatches to [workspace]-task or runs generic subcommands. Use for '/task' or 'task [sub]': new, plan, list, status, switch, pair, fresh, budget, changes, discuss, zed, code, console, review, reviewc, reviewd, reviewq, reviews, reviewt, finish, cleanup, pull, help, multica; 'new task', 'create worktree', 'show changes', 'review decisions', 'delegate to Multica'."
 ---
 
 # Task (dispatcher)
@@ -93,6 +93,7 @@ You need the plugin namespace `<workspace>`, which gives `<workspace>-task`. In 
 | `reviewd` ("review decisions") | `sadensmol-review` → `references/decisions.md` |
 | `reviewq` ("review questions") | `sadensmol-review` → `references/questions.md` |
 | `reviews` ("review the plan steps") | `sadensmol-review` → `references/plan-steps.md` |
+| `reviewt` ("open the Linear board") | `references/reviewt.md` |
 | `status`, `status --all`, `list`, `switch` (incl. `--pair` / `--single`) | `references/status.md` |
 | `pair` | `references/pair-mode.md` → *`pair`* |
 | `fresh` | `references/fresh.md` |
