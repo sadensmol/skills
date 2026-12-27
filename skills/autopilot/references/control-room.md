@@ -824,7 +824,8 @@ session). The service verifies that the message is a person's own reply in the r
 opened, for the unchanged draft; it then ends the page, removes the buttons and sends the run its approval line.
 Never infer approval from a reaction or a vague reply, and never record one for the owner without such a reply.
 The service refuses `local-review-approve` and `local-review-adopt` when the calling process, or a parent up to its
-topmost Claude Code, OpenCode or Antigravity session, works in a run worktree, and when it cannot identify the caller. An
+topmost Claude Code, OpenCode or Antigravity session, works in a run worktree, when no such session is among its
+parents, and when it cannot identify the caller. An
 approval counts only when the service's own record of the owner action (page Approve, button click, verified thread
 reply or control-room adoption) matches the reviewed commit and content. The review store alone never approves: a
 stored approval without that record, also one from before the record existed, needs one new owner review of the draft.

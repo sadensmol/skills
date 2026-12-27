@@ -24,7 +24,7 @@ func PeerPID(ctx context.Context) (int, bool) {
 }
 
 // OutsideRunFolders refuses a request whose calling process, or an ancestor up to its harness session, works inside
-// runsFolder, and a request whose caller is unknown.
+// runsFolder, and a request whose caller or its harness session is unknown.
 func OutsideRunFolders(callers ICallerFolders, runsFolder string, next HandlerFunc) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {
 		pid, ok := PeerPID(ctx)

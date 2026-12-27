@@ -86,7 +86,8 @@ func (s *System) Sample(ctx context.Context) (domain.Resources, error) {
 
 // WorksIn reports whether pid, or one of its ancestors up to its first harness process (Claude Code, OpenCode,
 // Antigravity), has its working folder at dir or inside it. Above that process only harness processes count: a
-// terminal host above a session never does, and a copy named like a harness never hides the session above it.
+// terminal host above a session never does, and a copy named like a harness never hides the session above it. A pid
+// whose chain passes no harness process gives an error: its lineage is unknown.
 func (s *System) WorksIn(ctx context.Context, pid int, dir string) (bool, error) {
 	if real, err := filepath.EvalSymlinks(dir); err == nil {
 		dir = real
@@ -128,6 +129,9 @@ func (s *System) WorksIn(ctx context.Context, pid int, dir string) (bool, error)
 			return true, nil
 		}
 		inSession = inSession || harness
+	}
+	if !inSession {
+		return false, fmt.Errorf("process %d has no Claude Code, OpenCode or Antigravity session among its parents", pid)
 	}
 	return false, nil
 }
