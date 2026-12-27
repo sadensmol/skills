@@ -1529,11 +1529,11 @@ func (s *CLISuite) refusesRunWorktreeCallers(req socket.Request) {
 
 func (s *CLISuite) TestRunWorktreeProcessCannotAdoptAnApproval() {
 	exit := 0
-	s.refusesRunWorktreeCallers(socket.Request{Verb: socket.VerbLocalReviewAdopt, Key: "ACM-7", Repo: "acme-api", File: "binding.json", Body: "result.json", Text: "Owner approved the native review", ExitCode: &exit})
+	s.refusesRunWorktreeCallersButAdmitsTheControlRoom(socket.Request{Verb: socket.VerbLocalReviewAdopt, Key: "ACM-7", Repo: "acme-api", File: "binding.json", Body: "result.json", Text: "Owner approved the native review", ExitCode: &exit})
 }
 
 func (s *CLISuite) TestRunWorktreeProcessCannotApproveInTheThread() {
-	s.refusesRunWorktreeCallers(socket.Request{Verb: socket.VerbLocalReviewApprove, Key: "ACM-7", Repo: "acme-api", SHA: strings.Repeat("a", 40), ThreadTS: "1700002100.000100"})
+	s.refusesRunWorktreeCallersButAdmitsTheControlRoom(socket.Request{Verb: socket.VerbLocalReviewApprove, Key: "ACM-7", Repo: "acme-api", SHA: strings.Repeat("a", 40), ThreadTS: "1700002100.000100"})
 }
 
 func (s *CLISuite) TestApprovalVerbsRefuseARequestWithNoPeerProcess() {

@@ -502,7 +502,7 @@ func TestWorksInSeesAProcessInTheFolderButNotInASiblingFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	inside := startEchoingPID(t, worktree, "sh", "-c", "echo $$; exec sleep 60")
-	beside := startEchoingPID(t, sibling, "sh", "-c", "echo $$; exec sleep 60")
+	beside := startEchoingPID(t, sibling, harnessProgram(t, "claude"), "-c", "sh -c 'echo $$; exec sleep 60'; exit $?")
 	sys := proc.New()
 
 	for _, dir := range []string{runs, worktree} {
@@ -519,7 +519,7 @@ func TestWorksInSeesAProcessInTheFolderButNotInASiblingFolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	if works {
-		t.Errorf("process %d works in the sibling folder %s, but WorksIn(%s) = true", beside, sibling, runs)
+		t.Errorf("the claude session child %d works in the sibling folder %s, but WorksIn(%s) = true", beside, sibling, runs)
 	}
 }
 
