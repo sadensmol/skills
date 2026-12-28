@@ -69,10 +69,14 @@ start_session() { # <dir> <agterm workspace> <harness>
         flag=" --conversation $conversation"
       fi
       model="gemini-4-neon-high"
+      if [ -f "$1/.workspace/autopilot/model" ]; then
+        stored_model="$(head -n 1 "$1/.workspace/autopilot/model" 2>/dev/null | tr -d '[:space:]' || true)"
+        case "$stored_model" in ""|*/*|*[!A-Za-z0-9._-]*) stored_model="" ;; *) model="$stored_model" ;; esac
+      fi
       eval_py="${AUTOPILOT_MODEL_EVAL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." 2>/dev/null && pwd)/harness/model_eval.py}"
-      if [ -f "$eval_py" ] && command -v python3 >/dev/null 2>&1; then
+      if [ -z "${stored_model:-}" ] && [ -f "$eval_py" ] && command -v python3 >/dev/null 2>&1; then
         picked="$(python3 -I "$eval_py" eval --no-log 2>/dev/null <<JSON | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("effective") or {}).get("agy_model") or "")' 2>/dev/null || true
-{"workspace_base":"$1","caller":"autopilot.control-room","scope":"main","harness":"antigravity","provider":"google","capability":"code","complexity":"medium","risk":"medium","engine":"rules","baseline":{"model":"google-ai-plan/gemini-4-neon","effort":"high","agy_model":"gemini-4-neon-high"}}
+{"workspace_base":"$1","caller":"autopilot.control-room","scope":"main","task_domain":"control-room","harness":"antigravity","provider":"google","capability":"code","complexity":"medium","risk":"medium","engine":"rules","baseline":{"model":"google-ai-plan/gemini-4-neon","effort":"high","agy_model":"gemini-4-neon-high"}}
 JSON
 )"
         case "$picked" in ""|*[!A-Za-z0-9._-]*) ;; *) model="$picked" ;; esac

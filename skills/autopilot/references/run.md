@@ -36,15 +36,21 @@ All work runs in three subagents of this session (`spawn-subagent`, as a `backgr
   checks bind to that worker.
 - Write every worker id in the run log. Start a new worker also when continuing fails (its id
   is unknown after a restart of this session, or the harness reports that it is gone).
-- **Evaluate mission model and effort.** Before starting or continuing a mission, evaluate the
-  target with `python3 -I <skills>/harness/model_eval.py eval --json` (`plan` → `plan`,
-  `contract`/`implement` → `code`, `fix` → `code` with `failed_attempts` equal to the fix-round
-  count, `tests`/`verify` → `code`/`execute`, `review`/`fixture-audit` → `critique`). Pass
-  `workspace_base`, `run_id` (`<KEY>`), `worker.warm` and `worker.current_model` from
-  `run_cost.py warm` so warm-cache continuity holds. Default mode `shadow` logs to
-  `${XDG_STATE_HOME:-$HOME/.local/state}/model-eval/decisions.jsonl` and keeps the baseline;
-  `MODEL_EVAL_MODE=enforce` applies `effective` (on Antigravity subagents, only `agy_model`:
-  `flash_lite`, `flash`, `pro` or `inherit`). Keep `agents/autopilot/*.md` without `model:`.
+- **Evaluate mission harness, model, and effort.** Before starting or continuing a mission,
+  evaluate the target with `python3 -I <skills>/harness/model_eval.py eval --json` (`plan` →
+  `plan`, `contract`/`implement` → `code`, `fix` → `code` with `failed_attempts` equal to the
+  fix-round count, `tests`/`verify` → `code`/`execute`, `review`/`fixture-audit` → `critique`).
+  Pass `workspace_base`, `run_id` (`<KEY>`), `task_domain`, `phase`, `worker.warm` and
+  `worker.current_model` from `run_cost.py warm` so warm-cache continuity holds. At clean
+  phase/mission boundaries (after `work check` passes and no `red`/`gate` or lineage lock is
+  active), pass `harness: "auto"` and `current_run` — if `effective_harness` differs from the
+  active harness in `enforce` mode, run `autopilot switch-harness <KEY> --auto --phase <phase>`
+  so the service checkpoints and resumes in the target harness. After a mission finishes, log its
+  real tokens and cost with `run_cost.py outcome --base <run-base> --harness <h> --decision-id <id> --record`.
+  Default mode `shadow` logs to `${XDG_STATE_HOME:-$HOME/.local/state}/model-eval/decisions.jsonl`
+  and keeps the baseline; `MODEL_EVAL_MODE=enforce` applies `effective` (on Antigravity
+  subagents, only `agy_model`: `flash_lite`, `flash`, `pro` or `inherit`). Keep
+  `agents/autopilot/*.md` without `model:`.
 - **Fresh worker.** Its mission names `Skills to load` (*Missions*) and a `Read first:` with
   `<repo>/AGENTS.md`, `run/issue.md`, `PLAN.md`, the role's last report and its checkpoint, and
   the inputs of the mission. A follow-up of a finished mission keeps that mission's report and

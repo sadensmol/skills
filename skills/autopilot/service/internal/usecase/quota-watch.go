@@ -54,9 +54,13 @@ type QuotaWatchData struct {
 	Alert func(ctx context.Context, text string) error
 	// Location is the owner's timezone, for the times in an alert; UTC when nil.
 	Location *time.Location
-	Tick            time.Duration
-	Now             func() time.Time
-	Sleep           func(context.Context, time.Duration) error
+	// MarkExhausted marks a provider lane exhausted in quota-cache.json; nil skips cache update.
+	MarkExhausted func(ctx context.Context, lane string, resetAt time.Time) error
+	// AutoSwitch tries to switch a quota-stopped run or auto-main to another healthy harness; returns true when switched.
+	AutoSwitch func(ctx context.Context, key domain.IssueKey, reason string) (bool, error)
+	Tick       time.Duration
+	Now        func() time.Time
+	Sleep      func(context.Context, time.Duration) error
 }
 
 type quotaEntry struct {
@@ -68,6 +72,8 @@ type quotaTarget struct {
 	sessionID string
 	control   bool
 	run       domain.Run
+	harness   string
+	limit     agterm.QuotaLimit
 	family    string
 }
 
@@ -192,7 +198,7 @@ func (w *QuotaWatch) alertOnce(ctx context.Context, limit agterm.QuotaLimit, tex
 }
 
 func (w *QuotaWatch) Tick(ctx context.Context) error {
-	if w.d.Usage == nil {
+	if w.d.Usage == nil && w.d.AutoSwitch == nil {
 		return nil
 	}
 	candidates, err := w.candidates(ctx)
@@ -215,12 +221,44 @@ func (w *QuotaWatch) Tick(ctx context.Context) error {
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot read screen of session %s for quota check", c.sessionID)
 			continue
 		}
-		if !agterm.AntigravityQuotaExhausted(screen) {
+		limit, isExhausted := agterm.QuotaExhausted(screen)
+		if !isExhausted {
 			w.clearSeen(c.sessionID)
 			continue
 		}
-		fp := sha256.Sum256([]byte(agterm.AntigravityLastTurn(screen)))
+		c.limit = limit
+		fpInput := agterm.AntigravityLastTurn(screen)
+		if limit != agterm.QuotaAntigravity {
+			fpInput = string(limit) + ":" + screen[max(0, len(screen)-400):]
+		}
+		fp := sha256.Sum256([]byte(fpInput))
 		if !w.trackAndAllow(c.sessionID, fp, now) {
+			continue
+		}
+		if w.d.MarkExhausted != nil {
+			lane := quotaLaneForLimit(limit)
+			resetAt := w.estimateResetForCache(ctx, limit, now)
+			if lane != "" {
+				if err := w.d.MarkExhausted(ctx, lane, resetAt); err != nil {
+					log.Warn().Ctx(ctx).Err(err).Msgf("cannot mark lane %s exhausted in quota cache", lane)
+				}
+			}
+		}
+		if w.d.AutoSwitch != nil {
+			key := c.run.IssueKey
+			if c.control {
+				key = domain.ControlRoomKey
+			}
+			switched, swErr := w.d.AutoSwitch(ctx, key, fmt.Sprintf("%s quota exhausted", limit))
+			if swErr != nil {
+				log.Warn().Ctx(ctx).Err(swErr).Msgf("auto-switch on %s quota exhaustion failed for %s", limit, key)
+			} else if switched {
+				w.markWoken(c.sessionID, fp, now)
+				log.Info().Ctx(ctx).Msgf("quota exhaustion (%s): switched %s to another healthy harness", limit, key)
+				continue
+			}
+		}
+		if limit != agterm.QuotaAntigravity {
 			continue
 		}
 		model := c.run.Model
@@ -231,7 +269,7 @@ func (w *QuotaWatch) Tick(ctx context.Context) error {
 		c.family = antigravity.QuotaFamily(model)
 		exhausted = append(exhausted, c)
 	}
-	if len(exhausted) == 0 {
+	if len(exhausted) == 0 || w.d.Usage == nil {
 		return nil
 	}
 	var fetched *antigravity.Quota
@@ -282,12 +320,32 @@ func (w *QuotaWatch) Tick(ctx context.Context) error {
 	return nil
 }
 
+func quotaLaneForLimit(limit agterm.QuotaLimit) string {
+	switch limit {
+	case agterm.QuotaAntigravity:
+		return "antigravity/google"
+	case agterm.QuotaOpenAIUsage:
+		return "opencode/openai"
+	case agterm.QuotaGoogleMonthly:
+		return "opencode/google-ai-plan"
+	default:
+		return ""
+	}
+}
+
+func (w *QuotaWatch) estimateResetForCache(ctx context.Context, limit agterm.QuotaLimit, now time.Time) time.Time {
+	if limit == agterm.QuotaAntigravity {
+		return now.Add(time.Hour)
+	}
+	return w.estimateReset(ctx, limit, now)
+}
+
 func (w *QuotaWatch) candidates(ctx context.Context) ([]quotaTarget, error) {
 	var out []quotaTarget
 	if w.d.Control != nil {
 		if controlID, err := w.d.Sessions.SessionByName(ctx, w.d.AgtermWorkspace, controlSession); err == nil {
-			if harness, err := w.d.Sessions.Harness(ctx, controlID); err == nil && harness == harnessAntigravity {
-				out = append(out, quotaTarget{sessionID: controlID, control: true})
+			if harness, err := w.d.Sessions.Harness(ctx, controlID); err == nil {
+				out = append(out, quotaTarget{sessionID: controlID, control: true, harness: harness})
 			}
 		}
 	}
@@ -308,7 +366,7 @@ func (w *QuotaWatch) candidates(ctx context.Context) ([]quotaTarget, error) {
 			slices.Contains(running, run.IssueKey) {
 			continue
 		}
-		if run.Harness != "" && run.Harness != harnessAntigravity {
+		if run.Harness != "" && run.Harness != harnessAntigravity && run.Harness != harnessOpenCode {
 			continue
 		}
 		live, err := w.d.Sessions.Realized(ctx, run.SessionID)
@@ -320,10 +378,10 @@ func (w *QuotaWatch) candidates(ctx context.Context) ([]quotaTarget, error) {
 			continue
 		}
 		harness, err := w.d.Sessions.Harness(ctx, run.SessionID)
-		if err != nil || harness != harnessAntigravity {
+		if err != nil || (harness != harnessAntigravity && harness != harnessOpenCode) {
 			continue
 		}
-		out = append(out, quotaTarget{sessionID: run.SessionID, run: run})
+		out = append(out, quotaTarget{sessionID: run.SessionID, run: run, harness: harness})
 	}
 	return out, nil
 }

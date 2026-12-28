@@ -1,10 +1,41 @@
 {
-  "version": 1,
+  "version": 2,
   "mode": "shadow",
   "evaluator_timeout_ms": 15000,
   "min_cache_saving_ratio": 0.2,
   "quota_downgrade_pct": 15,
   "quota_cache_ttl_seconds": 300,
+  "harness_routing": {
+    "mode": "shadow",
+    "soft_quota_pct": 10,
+    "hard_quota_pct": 2,
+    "switch_hysteresis": 0.15,
+    "min_samples": 5,
+    "spread_window_hours": 24,
+    "tie_margin": 0.02,
+    "weights": {
+      "quality": 0.35,
+      "cost": 0.30,
+      "quota": 0.20,
+      "spread": 0.15
+    }
+  },
+  "domains": {
+    "ui": { "base_turns": 18, "model_bonus": {} },
+    "logic": { "base_turns": 20, "model_bonus": {} },
+    "devops": { "base_turns": 16, "model_bonus": {} },
+    "qa": { "base_turns": 18, "model_bonus": {} },
+    "review": { "base_turns": 12, "model_bonus": {} },
+    "docs": { "base_turns": 12, "model_bonus": {} },
+    "planning": { "base_turns": 14, "model_bonus": {} },
+    "control-room": { "base_turns": 10, "model_bonus": {} }
+  },
+  "harness_efficiency": {
+    "claude-code/anthropic": { "token_multiplier": 1.0, "reliability": 1.0, "source": "prior" },
+    "opencode/openai": { "token_multiplier": 1.0, "reliability": 1.0, "source": "prior" },
+    "opencode/google-ai-plan": { "token_multiplier": 1.0, "reliability": 1.0, "source": "prior" },
+    "antigravity/google": { "token_multiplier": 1.0, "reliability": 1.0, "source": "prior" }
+  },
   "evaluators": {
     "claude-code": {
       "provider": "anthropic",

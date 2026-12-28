@@ -22,12 +22,33 @@ var ErrNoSession = errors.New("not in the agterm tree")
 
 // Client calls agtermctl with an explicit socket and a clean environment.
 type Client struct {
-	bin    string
-	socket string
+	bin         string
+	socket      string
+	settingsDir string
 }
 
 func New(bin, socket string) *Client {
 	return &Client{bin: bin, socket: socket}
+}
+
+func (c *Client) WithSettingsDir(dir string) *Client {
+	c.settingsDir = dir
+	return c
+}
+
+func (c *Client) settingsHarness() string {
+	if c.settingsDir == "" {
+		return ""
+	}
+	data, err := os.ReadFile(filepath.Join(c.settingsDir, "harness"))
+	if err != nil {
+		return ""
+	}
+	h := strings.TrimSpace(string(data))
+	if slices.Contains(harnesses, h) {
+		return h
+	}
+	return ""
 }
 
 type NewSessionData struct {
@@ -115,6 +136,12 @@ func (c *Client) SetContext(ctx context.Context, sessionID, text string) error {
 	return err
 }
 
+// Rename changes the sidebar name of a session.
+func (c *Client) Rename(ctx context.Context, sessionID, name string) error {
+	_, err := c.run(ctx, "session", "rename", "--socket", c.socket, "--target", sessionID, name)
+	return err
+}
+
 // SetInfo shows one activity line under the session's sidebar row; agterm drops it after hideAfter unless it is set again.
 func (c *Client) SetInfo(ctx context.Context, sessionID, text string, hideAfter time.Duration) error {
 	seconds := max(1, int(math.Ceil(hideAfter.Seconds())))
@@ -186,6 +213,9 @@ func (c *Client) Harness(ctx context.Context, sessionID string) (string, error) 
 		return "", fmt.Errorf("cannot detect the harness of session %s: %w", sessionID, err)
 	}
 	if sessionID == os.Getenv("AUTOPILOT_CALLER_SESSION") {
+		if h := c.settingsHarness(); h != "" {
+			return h, nil
+		}
 		harness := os.Getenv("AUTOPILOT_HARNESS")
 		if harness == "" && insideAntigravity() {
 			return harnessAntigravity, nil
@@ -211,6 +241,9 @@ func (c *Client) Harness(ctx context.Context, sessionID string) (string, error) 
 		default:
 			return "", fmt.Errorf("session %s runs neither Claude Code, OpenCode nor Antigravity", sessionID)
 		}
+	}
+	if h := c.settingsHarness(); h != "" {
+		return h, nil
 	}
 	switch harness := os.Getenv("AUTOPILOT_HARNESS"); {
 	case slices.Contains(harnesses, harness):

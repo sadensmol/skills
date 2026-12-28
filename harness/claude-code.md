@@ -99,7 +99,11 @@ the `effective` target from `harness/model_eval.py` with `capability: "plan"`).
 model, the model of the task stage) and `effort: "medium"` (or the `effective` target from
 `harness/model_eval.py` for the task's `capability` and `risk`). `--model` and `--effort` are
 launch flags: a running session cannot switch its model, so a stage change restarts the
-session (task skill → *Stages*). The evaluator itself runs on `claude-haiku-5-5` (`claude -p --json-schema`) with deterministic fallback.
+session (task skill → *Stages*). In Autopilot, `harness/model_eval.py` also supports
+cross-harness `harness: "auto"` evaluation and `autopilot switch-harness <KEY|auto-main>`
+cleanly switches between Claude Code, OpenCode, and Antigravity at safe boundaries. The
+single-harness evaluator itself runs on `claude-haiku-5-5` (`claude -p --json-schema`) with
+deterministic fallback.
 
 ## fan-out
 

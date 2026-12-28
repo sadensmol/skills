@@ -86,6 +86,8 @@ const (
 	VerbHostWait = "host-wait"
 	// VerbWhatsAppGroup creates the WhatsApp group of a project and prints its id and invite link.
 	VerbWhatsAppGroup = "whatsapp-group"
+	// VerbSwitchHarness switches a run or auto-main cleanly to another harness.
+	VerbSwitchHarness = "switch-harness"
 )
 
 // Verbs lists every verb the service knows; a verb without a handler answers "not implemented yet".
@@ -103,7 +105,7 @@ var Verbs = []string{
 	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFinish, VerbFix,
 	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbRequestIssues, VerbRequestReopen, VerbIssue, VerbStart, VerbPriority, VerbRelate, VerbIssueNew, VerbProjectPriority, VerbRestart,
 	VerbInbox, VerbFault, VerbTell, VerbHostWait, VerbChannelHistory, VerbPRTest, VerbTestStop, VerbPRReview, VerbPRReviewStatus, VerbPostDeploy, VerbPostDeployDone,
-	VerbWhatsAppGroup,
+	VerbWhatsAppGroup, VerbSwitchHarness,
 }
 
 // response codes; the CLI uses them as exit codes.
@@ -157,6 +159,11 @@ type Request struct {
 	Limit int `json:"limit,omitempty"`
 	Cursor string `json:"cursor,omitempty"`
 	ThreadTS string `json:"thread_ts,omitempty"`
+	To       string `json:"to,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	Model    string `json:"model,omitempty"`
+	Auto     bool   `json:"auto,omitempty"`
+	Trigger  string `json:"trigger,omitempty"`
 }
 
 type Response struct {

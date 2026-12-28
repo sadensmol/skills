@@ -1366,11 +1366,11 @@ func (s *StartRunTestSuite) TestRevivePreservesTheStoredFixtureGenerationBranchF
 	}
 }
 
-func (s *StartRunTestSuite) TestReviveStuck_RunOfAnotherHarness_StartsAgainInTheHarnessOfTheControlRoom() {
+func (s *StartRunTestSuite) TestReviveStuck_RunWhoseLiveHarnessDiffersFromStoredHarness_StartsAgainInStoredHarness() {
 	s.Require().NoError(s.start())
+	s.Require().NoError(s.runs.SetHarness(s.Ctx, "ACM-7", domain.HarnessOpenCode, s.Clock.Now()))
 	mixed := strings.Replace(treeRealized, `"id":"ctl-1"`, `"id":"ctl-1","foreground":["opencode"]`, 1)
 	s.writeFake("tree.json", strings.Replace(mixed, `"id":"sess-1"`, `"id":"sess-1","foreground":["claude"]`, 1))
-	// the fourth read, after the close, shows the run session gone
 	before := len(s.callsOf("tree"))
 	for n := 4; n <= 40; n++ {
 		s.writeFake(fmt.Sprintf("tree-%d.json", before+n), strings.Replace(treeRevived, `"id":"ctl-1"`, `"id":"ctl-1","foreground":["opencode"]`, 1))
@@ -1388,7 +1388,7 @@ func (s *StartRunTestSuite) TestReviveStuck_RunOfAnotherHarness_StartsAgainInThe
 	s.Equal("sess-2", s.stored().SessionID)
 }
 
-func (s *StartRunTestSuite) TestReviveStuck_RunOfAnotherHarnessThatWaitsForAPerson_IsOnlyClosed() {
+func (s *StartRunTestSuite) TestReviveStuck_RunMatchingStoredHarnessStaysOpenBesideAnotherControlRoom() {
 	s.Require().NoError(s.start())
 	s.Require().NoError(s.runs.SetPhase(s.Ctx, "ACM-7", "pr", s.Clock.Now()))
 	mixed := strings.Replace(treeRealized, `"id":"ctl-1"`, `"id":"ctl-1","foreground":["opencode"]`, 1)
@@ -1397,7 +1397,7 @@ func (s *StartRunTestSuite) TestReviveStuck_RunOfAnotherHarnessThatWaitsForAPers
 	s.starter.ReviveStuck(s.Ctx, map[string]config.Project{"C1": s.product})
 	s.starter.Wait()
 
-	s.Len(s.callsOf("session", "close"), 1)
+	s.Empty(s.callsOf("session", "close"))
 	s.Len(s.callsOf("session", "new"), 1)
 }
 

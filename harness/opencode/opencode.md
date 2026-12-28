@@ -22,9 +22,12 @@ and `write`. Use the file-edit tools your own registry shows.
 
 ## load-skill
 
-The `skill` tool: `skill({ name: "sadensmol-programming-go" })`. Skill ids are flat and
-namespace-prefixed; there is no colon form. Reading the `SKILL.md` file is not a
-substitute.
+The `skill` tool: `skill({ id: "programming-go" })`. The id is the skill's folder name, never
+the `sadensmol-` name of its frontmatter (`sadensmol-linear` fails with "Unable to load skill").
+There is no colon form. Reading the `SKILL.md` file is not a substitute, with one exception: a
+shared name (linear, slack, …) loads only the workspace skill (linear →
+`<workspace>-linear`). For one, read the base `~/.agents/skills/sadensmol/<name>/SKILL.md`
+first, then load `skill({ id: "<name>" })`.
 
 The tool does not deduplicate calls: a prior `<skill_content name="…">` block for that skill
 in the current context means it is loaded.
@@ -123,7 +126,11 @@ Their mission protocol never applies to a task-flow planner.
 An autopilot run is one unattended session on a private server (`autopilot opencode`). Its roles run as `subagent` children of that
 session; pass the `sessionID` of a role to continue it. The rows under the session show the
 state of each item only: there is no Claude Code transcript to follow.
-The remote box installs OpenCode, uses its own provider login, and keeps the caller's harness.
+The remote box installs OpenCode, prepares all three harness folders, and selects the harness
+via `harness/model_eval.py` (`harness: "auto"`, defaulting to `shadow` mode) unless `--harness`
+overrides it; active runs and `auto main` switch across Claude Code, OpenCode, and Antigravity
+at clean boundaries via `autopilot switch-harness` while intra-session OpenCode subagents stay
+locked to their parent session's provider.
 
 ## main-subagent
 

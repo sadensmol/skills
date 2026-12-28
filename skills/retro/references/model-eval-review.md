@@ -9,13 +9,17 @@ cheap-model retry or rejection loops?
 
 ```bash
 python3 -I <sadensmol-retro skill dir>/scripts/model-eval-scores.py \
-  --base <workspace base dir> --since <window start, ISO UTC> [--json]
+  --base <workspace base dir> --since <window start, ISO UTC> \
+  [--write-stats-proposal <local-path>] [--json]
 ```
 
 It reads `${XDG_STATE_HOME:-$HOME/.local/state}/model-eval/decisions.jsonl` on this machine
 and, when `<base>/.workspace/autopilot/remote.yaml` exists, also reads the autopilot box's
-`decisions.jsonl` over read-only `ssh`. It filters strictly by workspace and `[Monday 00:00,
-now]`. Zero evaluations is a result to state, not a finding.
+`decisions.jsonl` over read-only `ssh`. It joins `eval`, `outcome`, and `switch` events
+(remaining backward-compatible with v1 rows without `event_type`), filters strictly by
+workspace and `[Monday 00:00, now]`, and optionally writes a proposed local
+`harness-stats.json` calibration file without editing git-tracked `harness/model-policy.json`.
+Zero evaluations is a result to state, not a finding.
 
 ## The numbers
 
@@ -39,6 +43,15 @@ now]`. Zero evaluations is a result to state, not a finding.
 | `high-override` | guardrail override rate `> 25%` | evaluator prompt disagrees with policy traits, floors, or warm-cache break-even |
 | `slow-evaluator` | `p95_ms > 4000` | slow cheap-model CLI startup or missing `--standalone` / `--no-session-persistence` |
 | `cheap-retry` | downgraded pick followed by retry, failure escalation, or review rejection | capability threshold too low in `harness/model-policy.json` for that task type |
+| `token-bloat` | `(domain, harness, model)` median tokens `>= 1.5x` domain median | harness/model inefficient for that task domain; calibrate local `harness-stats.json` |
+| `cost-outlier` | `(domain, harness, model)` median USD `>= 1.5x` domain median | overpriced lane for that domain; update local stats or policy weights |
+| `high-retry` | domain bucket success `< 80%` or high retries/rejects | raise threshold or lower reliability in local `harness-stats.json` |
+| `low-quota-pick` | lane selected when cached quota snapshot was `< 10%` | quota cache stale or `soft_quota_pct` penalty too weak |
+
+The output also includes a per-domain effectiveness table (`Domain | Harness / model | Missions |
+Success | Median tokens | Token mult | Median USD | Retries / rejects | Low-quota picks | Verdict`)
+and a mid-task switch summary table (`Trigger | Switches | Succeeded | Failed`). Promote proposed
+local `harness-stats.json` updates only after user review; never auto-edit `harness/model-policy.json`.
 
 ## Judge
 

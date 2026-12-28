@@ -161,10 +161,18 @@ signin_provider() {
 # with gemini-4-neon-high as the baseline and fallback
 agy_control_model=gemini-4-neon-high
 agy_resolve_control_model() {
-  local dir="$1" eval_py="${AUTOPILOT_MODEL_EVAL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." 2>/dev/null && pwd)/harness/model_eval.py}" picked=""
+  local dir="$1" eval_py="${AUTOPILOT_MODEL_EVAL:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." 2>/dev/null && pwd)/harness/model_eval.py}" picked="" stored=""
+  if [ -f "$dir/.workspace/autopilot/model" ]; then
+    stored="$(head -n 1 "$dir/.workspace/autopilot/model" 2>/dev/null | tr -d '[:space:]' || true)"
+    case "$stored" in ""|*/*|*[!A-Za-z0-9._-]*) stored="" ;; esac
+  fi
+  if [ -n "$stored" ]; then
+    printf '%s' "$stored"
+    return 0
+  fi
   if [ -f "$eval_py" ] && command -v python3 >/dev/null 2>&1; then
     picked="$(python3 -I "$eval_py" eval --no-log 2>/dev/null <<JSON | python3 -c 'import json,sys; d=json.load(sys.stdin); print((d.get("effective") or {}).get("agy_model") or "")' 2>/dev/null || true
-{"workspace_base":"$dir","caller":"autopilot.control-room","scope":"main","harness":"antigravity","provider":"google","capability":"code","complexity":"medium","risk":"medium","engine":"rules","baseline":{"model":"google-ai-plan/gemini-4-neon","effort":"high","agy_model":"$agy_control_model"}}
+{"workspace_base":"$dir","caller":"autopilot.control-room","scope":"main","task_domain":"control-room","harness":"antigravity","provider":"google","capability":"code","complexity":"medium","risk":"medium","engine":"rules","baseline":{"model":"google-ai-plan/gemini-4-neon","effort":"high","agy_model":"$agy_control_model"}}
 JSON
 )"
   fi
@@ -172,6 +180,20 @@ JSON
     ""|*[!A-Za-z0-9._-]*) printf '%s' "$agy_control_model" ;;
     *) printf '%s' "$picked" ;;
   esac
+}
+# ready_harnesses: prints installed and signed-in harnesses available on this box, one per line.
+ready_harnesses() {
+  if command -v claude >/dev/null 2>&1 && claude auth status --json 2>/dev/null | jq -e '.loggedIn == true' >/dev/null 2>&1; then
+    echo claude-code
+  fi
+  if command -v opencode >/dev/null 2>&1 && opencode_signed_in ""; then
+    echo opencode
+  fi
+  local agy_cmd
+  agy_cmd="$(agy_bin)"
+  if [ -x "$agy_cmd" ] && "$agy_cmd" usage --json >/dev/null 2>&1; then
+    echo antigravity
+  fi
 }
 # agy_bin: the agy binary; Google's installer puts it in ~/.local/bin
 agy_bin() { command -v agy 2>/dev/null || printf '%s' "$HOME/.local/bin/agy"; }
@@ -228,7 +250,7 @@ link_into_disk() {
 }
 mkdir -p "$HOME/.config" "$HOME/.local/share" /secure/home/.claude /secure/home/.config/gh /secure/home/workspaces \
   /secure/home/.config/opencode /secure/home/.local/share/opencode /secure/home/.agents/skills /secure/home/.gemini  # pragma: allowlist secret
-if [ "$harness" = claude ]; then link_into_disk "$HOME/.claude" /secure/home/.claude; fi
+link_into_disk "$HOME/.claude" /secure/home/.claude
 link_into_disk "$HOME/.config/gh" /secure/home/.config/gh  # pragma: allowlist secret
 link_into_disk "$HOME/.config/opencode" /secure/home/.config/opencode
 link_into_disk "$HOME/.local/share/opencode" /secure/home/.local/share/opencode
@@ -525,7 +547,6 @@ jq --arg n "$ws" --arg d "$dest" '.[$n] = $d' "$index" > "$tmp" && chmod 600 "$t
 echo "   $dest"
 
 echo "== folder trust"
-if [ "$harness" = claude ]; then
 dir="$(readlink -f "$dest")"
 conf="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
 [ -f "$conf" ] || echo '{}' > "$conf"
@@ -534,9 +555,7 @@ if [ "$(jq -r --arg d "$dir" '.projects[$d].hasTrustDialogAccepted // false' "$c
   jq --arg d "$dir" '.projects[$d].hasTrustDialogAccepted = true' "$conf" > "$tmp" && chmod 600 "$tmp" && mv "$tmp" "$conf" \
     || bad "cannot record the folder trust of $dir"
 fi
-echo "   $dir is trusted"
-fi
-if [ "$harness" = antigravity ]; then
+if [ -d "$HOME/.gemini" ] || [ "$harness" = antigravity ]; then
   agy_trust "$HOME/.gemini/antigravity-cli/settings.json" "$dest" "$(readlink -f "$dest")" \
     && echo "   $dest is trusted" || bad "cannot record the folder trust of $dest for agy"
 fi
@@ -584,22 +603,8 @@ elif [ "$harness" = opencode ] && [ "$provider_changed" = 1 ]; then
   rm -f "$model_file"
 fi
 if [ "$mode" != sync ] && { [ "$old_harness" != "$harness" ] || [ "$provider_changed" = 1 ]; }; then
-  echo "== stopping the service that runs on the other harness or provider"
-  # first, so the watchdog brings everything back on the new harness
+  # keep autopilot serve and supervise running so queued inbox items and active runs on other harnesses survive
   printf '%s\n' "$harness" > "$harness_file"
-  # by its command line: supervise.pid can be stale
-  supervisor() { pgrep -f "^autopilot supervise --settings [^ ]*/workspaces/$ws/"; }
-  runs_supervisor() { supervisor >/dev/null; }
-  if runs_supervisor; then
-    supervisor | xargs -r kill -TERM
-    for _ in $(seq 60); do runs_supervisor || break; sleep 1; done
-    if runs_supervisor; then
-      printf '%s\n' "$old_harness" > "$harness_file"
-      if [ -e "$provider_file.before" ]; then mv -f "$provider_file.before" "$provider_file"; else rm -f "$provider_file"; fi
-      if [ -e "$model_file.before" ]; then mv -f "$model_file.before" "$model_file"; else rm -f "$model_file"; fi
-      die "the service of the old control room did not stop"
-    fi
-  fi
 fi
 rm -f "$provider_file.before" "$model_file.before"
 if [ "$mode" = switch ]; then

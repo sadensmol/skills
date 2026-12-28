@@ -19,6 +19,24 @@ const (
 
 type IssueKey string
 
+// ControlRoomKey identifies the control room in run_harness_segment history.
+const ControlRoomKey IssueKey = "auto-main"
+
+type HarnessSegment struct {
+	ID           int64
+	IssueKey     IssueKey
+	Seq          int
+	Harness      string
+	Provider     string
+	Model        string
+	AgentSession string
+	Phase        string
+	Trigger      string
+	DecisionID   string
+	StartedAt    time.Time
+	EndedAt      time.Time
+}
+
 // Phase names come from the status map of the workspace registry, so the store holds them as text.
 type Phase string
 

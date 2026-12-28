@@ -151,7 +151,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	router := channel.NewRouter(channel.RouterData{Slack: poster, WhatsApp: waClient, Messages: channelMessages, Registry: registry,
 		ConvertAudio: settings.WhatsApp.ConvertAudio, EventTemplate: settings.WhatsApp.EventTemplate, Now: timeNow})
 	linearClient := linear.NewClient(linear.DefaultEndpoint, settings.LinearAPIKey, nil)
-	agtermClient := agterm.New("agtermctl", agtermSocket)
+	agtermClient := agterm.New("agtermctl", agtermSocket).WithSettingsDir(settingsDir)
 	var quotaGate atomic.Pointer[usecase.QuotaWatch]
 	quotaReady := func(ctx context.Context, stop usecase.QuotaStop) (bool, error) {
 		if w := quotaGate.Load(); w != nil {
@@ -237,6 +237,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		ControlModel:     func() (string, error) { return controlModel(settingsDir) },
 		SignedIn:         opencode.SignedIn,
 		AntigravityBrain: antigravityBrain(),
+		EvaluateHarness:  runModelEval,
 	})
 	defer func() {
 		// the watches end with starterCtx; a serve that fails earlier must stop them before the store closes
@@ -309,6 +310,21 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:          timeNow,
 	})
 	steps := socket.NewSteps()
+	harnessSwitcher := usecase.NewHarnessSwitcher(usecase.HarnessSwitcherData{
+		Starter:         starter,
+		SettingsDir:     settingsDir,
+		WorkspaceFolder: settings.WorkspaceFolder,
+		AgtermWorkspace: registry.AgtermWorkspace,
+		Runs:            repository.NewRun(db),
+		Steps:           steps,
+		Guard:           asks,
+		Sessions:        agtermClient,
+		SignedIn:        opencode.SignedIn,
+		EvaluateHarness: runModelEval,
+		RecordSwitch:    recordSwitchLedger,
+		Now:             timeNow,
+	})
+	mux.Register(socket.VerbSwitchHarness, socket.NewSwitchHarnessHandler(harnessSwitcher))
 	quotaWatch := usecase.NewQuotaWatch(usecase.QuotaWatchData{
 		AgtermWorkspace: registry.AgtermWorkspace,
 		Location:        registry.Timezone,
@@ -317,6 +333,16 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Sessions:        agtermClient,
 		Control:         controlQueue,
 		Waker:           starter,
+		MarkExhausted:   markQuotaExhaustedCache,
+		AutoSwitch: func(ctx context.Context, key domain.IssueKey, reason string) (bool, error) {
+			res, err := harnessSwitcher.Switch(ctx, usecase.SwitchHarnessData{
+				Key:     key,
+				Auto:    true,
+				Trigger: "quota",
+				Reason:  reason,
+			})
+			return res.Switched, err
+		},
 		Usage: func(ctx context.Context) (antigravity.Quota, error) {
 			return antigravity.Usage(ctx, "")
 		},

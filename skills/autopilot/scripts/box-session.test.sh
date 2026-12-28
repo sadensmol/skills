@@ -226,4 +226,8 @@ grep -q '^  agy_trust "$HOME/.gemini/antigravity-cli/settings.json" "$dest" "$(r
   || fail "the agy folder trust is not recorded"
 grep -q '^    line="$(agy_line "$dest")"' "$here/box-session.sh" || fail "the Antigravity control room does not start from agy_line"
 grep -q '^link_into_disk "$HOME/.gemini" /secure/home/.gemini$' "$here/box-session.sh" || fail "~/.gemini is not on the disk"
+grep -q '^link_into_disk "$HOME/.claude" /secure/home/.claude$' "$here/box-session.sh" || fail "~/.claude is not unconditionally linked on the disk"
+echo "gemini-4-carbon-high" > "$dir/.workspace/autopilot/model"
+[ "$(agy_resolve_control_model "$dir")" = "gemini-4-carbon-high" ] || fail "agy_resolve_control_model ignored stored control model"
+rm -f "$dir/.workspace/autopilot/model"
 echo "box-session.test.sh: ok"
