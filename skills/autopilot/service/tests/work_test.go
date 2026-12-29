@@ -533,6 +533,19 @@ func (s *WorkTestSuite) TestMergeHandoffRefusesPerTestOwnershipOfAnIncomingWhole
 	}
 }
 
+func (s *WorkTestSuite) TestMergeHandoffRefusesTheUnchangedExemptionWhenTheUpstreamCompareFails() {
+	// fails when a git failure while comparing the incoming whole file with the merge base counts as unchanged upstream
+	s.mergeIncomingWholeFile()
+	token := s.captureIncomingWholeFile(incomingWholeFiles, ownedRedTest)
+	tree := s.git("rev-parse", fmt.Sprintf("%s^{tree}", s.incoming))
+	s.Require().NoError(os.Remove(filepath.Join(s.git("rev-parse", "--absolute-git-dir"), "objects", tree[:2], tree[2:])))
+
+	code, _, errOut := s.checkMergeQA(token, "src/a/**")
+
+	s.Equal(1, code)
+	s.Contains(errOut, "cannot compare incoming QA path src/a/shared_test.go with the merge base")
+}
+
 func (s *WorkTestSuite) TestMergeHandoffRefusesBogusIncomingOwnership() {
 	s.mergeConflict()
 	incomingManifest := filepath.Join(s.base, "incoming-qa-tests.json")
