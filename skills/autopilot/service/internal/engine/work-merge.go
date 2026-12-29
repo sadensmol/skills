@@ -411,6 +411,19 @@ func mergeWorkChanges(ctx context.Context, d WorkData) ([]string, error) {
 			if gone {
 				continue
 			}
+			if slices.ContainsFunc(slices.Concat(receipt.QA.Tests, receipt.QA.SupplementaryTests), func(q QATest) bool { return SameFile(q.File, f) }) {
+				base, err := mergeGit(ctx, parents.Repo, "merge-base", parents.Head, parents.Incoming)
+				if err != nil {
+					return nil, fmt.Errorf("cannot find the merge base of the recorded parents: %w", err)
+				}
+				upstream, err := mergeGit(ctx, parents.Repo, "diff", "--no-renames", "--name-only", strings.TrimSpace(base), parents.Incoming, "--", f)
+				if err != nil {
+					return nil, fmt.Errorf("cannot compare incoming QA path %s with the merge base: %w", f, err)
+				}
+				if strings.TrimSpace(upstream) == "" {
+					continue
+				}
+			}
 			return nil, fmt.Errorf("incoming QA ownership is missing: %s", f)
 		}
 		alreadyWholeProof := slices.ContainsFunc(receipt.QA.Files, func(q string) bool { return SameFile(q, f) })

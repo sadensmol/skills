@@ -391,7 +391,11 @@ Only this parent session runs the handoff command and keeps its token, never a s
    ```
 
    It must print `work ok`. It requires final ownership for every incoming path, including
-   unchanged imports. It rejects changed pinned parents and deleted/non-descendant remote refs.
+   unchanged imports. One exception: an incoming whole-file entry for a file that upstream left
+   unchanged since the merge base is satisfied by the run's per-test entries in that file held at
+   capture; QA keeps those entries and adds no whole-file entry. A file that upstream changed, or
+   per-test entries added after capture, still need whole-file ownership.
+   It rejects changed pinned parents and deleted/non-descendant remote refs.
    It also rejects index edits, dropped/moved ownership, invalid receipts and out-of-zone QA edits.
    An automatic upstream deletion does not retire an existing owned input.
    QA must preserve that input at its original path with the exact bytes and mode from the pinned pre-merge HEAD.

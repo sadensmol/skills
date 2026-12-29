@@ -64,6 +64,7 @@ The parent captures the baseline before **any** QA mission, including metadata-o
 QA then registers incoming tests and helpers and resolves files under that same baseline.
 Every incoming whole-file or per-test entry must enter final ownership, even if unchanged.
 An incoming path that upstream left unchanged since the merge base, and that is absent at the recorded HEAD and in the merged tree, is exempt: the merge does not bring it back.
+An incoming whole-file entry for a file that upstream left unchanged since the merge base is also satisfied by the run's own per-test entries (`tests` or `supplementary_tests`) in that file, when the receipt already held them at capture: keep those entries and add no whole-file entry. A file that upstream changed, or per-test entries added after capture, get no exemption.
 New whole-file imports go under `supplementary_files` and new per-test imports go under
 `supplementary_tests`; existing entries cannot be dropped or moved between lists. The
 check uses the receipt's frozen incoming list, not a later edit of the source manifest.
