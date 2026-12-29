@@ -1,0 +1,346 @@
+package tests
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/suite"
+
+	"github.com/sadensmol/autopilot/internal/controller/socket"
+	"github.com/sadensmol/autopilot/internal/domain"
+	"github.com/sadensmol/autopilot/internal/repository"
+	"github.com/sadensmol/autopilot/internal/slackpost"
+	"github.com/sadensmol/autopilot/internal/usecase"
+)
+
+const (
+	cardCloseChannel = "C0CARD"
+	cardCloseOther   = "C0OTHER"
+	cardCloseThread  = "1700000100.000001"
+	cardCloseTS      = "1700000100.000002"
+	cardCloseTS2     = "1700000100.000003"
+	cardCloseState   = "Approved."
+	cardCloseRunKey  = domain.IssueKey("ACM-31")
+	cardCloseRunEnd  = "Run ended."
+)
+
+var cardClosePauses = []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute,
+	16 * time.Minute, 32 * time.Minute, time.Hour}
+
+type cardCloseControl struct {
+	mu    sync.Mutex
+	lines []string
+	err   error
+}
+
+func (c *cardCloseControl) Send(_ context.Context, _, line string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return c.err
+	}
+	c.lines = append(c.lines, line)
+	return nil
+}
+
+func (c *cardCloseControl) Lines() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.lines...)
+}
+
+func (c *cardCloseControl) Refuse(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.err = err
+}
+
+type CardCloseTestSuite struct {
+	Suite
+	slack   *FakeSlack
+	control *cardCloseControl
+	closes  *usecase.CardCloses
+	poster  *slackpost.Poster
+	runs    *repository.Run
+}
+
+func TestCardCloseTestSuite(t *testing.T) {
+	suite.Run(t, new(CardCloseTestSuite))
+}
+
+func (s *CardCloseTestSuite) SetupTest() {
+	s.Suite.SetupTest()
+	s.slack = NewFakeSlack(s.T())
+	s.control = &cardCloseControl{}
+	s.service()
+}
+
+func (s *CardCloseTestSuite) service() {
+	s.closes = usecase.NewCardCloses(usecase.CardClosesData{
+		Retries: repository.NewCardCloseRetry(s.DB), Control: s.control, Now: s.Clock.Now,
+	})
+	s.poster = slackpost.NewPoster(s.slack.API())
+	s.poster.GateCardCloses(s.closes)
+	s.runs = repository.NewRun(s.DB)
+}
+
+func (s *CardCloseTestSuite) restart() {
+	s.Require().NoError(s.DB.Close())
+	reopened, err := repository.Open(s.Ctx, s.DBPath)
+	s.Require().NoError(err)
+	s.DB = reopened
+	s.service()
+}
+
+func (s *CardCloseTestSuite) breakCard(channel, ts string) {
+	s.slack.AddReply(channel, cardCloseThread, ts, fmt.Sprintf(`{"type":"message","user":"UBOT","ts":%q,"text":"Review ready","blocks":[`+
+		`{"type":"section","text":{"type":"mrkdwn","text":"Review ready"}},`+
+		`{"type":"actions","elements":[{"type":"button","action_id":"approve","text":{"type":"plain_text","text":"Approve"}}]}]}`, ts))
+}
+
+func (s *CardCloseTestSuite) fixCard(channel, ts, state string) {
+	s.slack.AddReply(channel, cardCloseThread, ts, fmt.Sprintf(`{"type":"message","user":"UBOT","ts":%q,"text":"Review ready","blocks":[`+
+		`{"type":"section","text":{"type":"mrkdwn","text":"Review ready"}},`+
+		`{"type":"context","block_id":"card-closed","elements":[{"type":"plain_text","text":%q}]}]}`, ts, state))
+}
+
+func (s *CardCloseTestSuite) closeCard(channel, ts, state string) error {
+	return s.poster.CloseCard(s.Ctx, slackpost.CardLocation{ChannelID: channel, ThreadTS: cardCloseThread, TS: ts}, state)
+}
+
+func (s *CardCloseTestSuite) updatesOf(channel, ts string) int {
+	n := 0
+	for _, update := range s.slack.Updates() {
+		if update.Channel == channel && update.TS == ts {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *CardCloseTestSuite) giveUp(channel, ts, state string) {
+	for i := range domain.CardCloseFailureCap {
+		s.Require().Error(s.closeCard(channel, ts, state))
+		if i < len(cardClosePauses) {
+			s.Clock.Advance(cardClosePauses[i])
+		}
+	}
+}
+
+func (s *CardCloseTestSuite) endedRun() {
+	_, err := s.runs.Create(s.Ctx, domain.Run{IssueKey: cardCloseRunKey, ChannelID: cardCloseChannel, ThreadTS: cardCloseThread,
+		RequestTS: cardCloseThread, CardTS: cardCloseTS, Phase: "done"}, s.Clock.Now())
+	s.Require().NoError(err)
+	s.Require().NoError(s.runs.End(s.Ctx, cardCloseRunKey, s.Clock.Now()))
+}
+
+func (s *CardCloseTestSuite) reconciliation() *usecase.CardReconciliation {
+	return usecase.NewCardReconciliation(usecase.CardReconciliationData{
+		Runs: s.runs, Slack: s.poster, Guard: usecase.NewAsk(usecase.AskData{}), Now: s.Clock.Now, Closes: s.closes,
+	})
+}
+
+func (s *CardCloseTestSuite) TestHoldsAFailedCardUntilItsOneMinutePauseEnds() {
+	s.breakCard(cardCloseChannel, cardCloseTS)
+	s.breakCard(cardCloseChannel, cardCloseTS2)
+
+	s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+	s.Clock.Advance(59 * time.Second)
+	held := s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState)
+	s.Require().ErrorIs(held, usecase.ErrCardCloseHeld)
+	s.Equal(1, s.updatesOf(cardCloseChannel, cardCloseTS))
+	s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS2, cardCloseState))
+	s.Equal(1, s.updatesOf(cardCloseChannel, cardCloseTS2))
+	s.Clock.Advance(time.Second)
+	again := s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState)
+
+	s.Require().Error(again)
+	s.NotErrorIs(again, usecase.ErrCardCloseHeld)
+	s.Equal(2, s.updatesOf(cardCloseChannel, cardCloseTS))
+}
+
+func (s *CardCloseTestSuite) TestPauseDoublesAfterEachFailureUpToAnHour() {
+	s.breakCard(cardCloseChannel, cardCloseTS)
+
+	for i, pause := range cardClosePauses {
+		s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+		s.Clock.Advance(pause - time.Second)
+		s.Require().ErrorIs(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState), usecase.ErrCardCloseHeld, "failure %d", i+1)
+		s.Require().Equal(i+1, s.updatesOf(cardCloseChannel, cardCloseTS), "failure %d", i+1)
+		s.Clock.Advance(time.Second)
+	}
+}
+
+func (s *CardCloseTestSuite) TestHeldCloseReportsHeldAndNeverClosed() {
+	s.breakCard(cardCloseChannel, cardCloseTS)
+	s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+	s.fixCard(cardCloseChannel, cardCloseTS, cardCloseState)
+	s.Clock.Advance(30 * time.Second)
+
+	err := s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState)
+
+	s.Require().ErrorIs(err, usecase.ErrCardCloseHeld)
+	s.Equal(1, s.updatesOf(cardCloseChannel, cardCloseTS))
+}
+
+func (s *CardCloseTestSuite) TestPauseHoldsAfterARestart() {
+	s.breakCard(cardCloseChannel, cardCloseTS)
+	s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+
+	s.restart()
+	s.Clock.Advance(30 * time.Second)
+	err := s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState)
+
+	s.Require().ErrorIs(err, usecase.ErrCardCloseHeld)
+	s.Equal(1, s.updatesOf(cardCloseChannel, cardCloseTS))
+}
+
+func (s *CardCloseTestSuite) TestFailureCountSurvivesARestart() {
+	s.breakCard(cardCloseChannel, cardCloseTS)
+	s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+	s.Clock.Advance(time.Minute)
+	s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+
+	s.restart()
+	s.Clock.Advance(90 * time.Second)
+	s.Require().ErrorIs(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState), usecase.ErrCardCloseHeld)
+	s.Clock.Advance(30 * time.Second)
+	s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+	s.Clock.Advance(4*time.Minute - time.Second)
+	held := s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState)
+
+	s.Require().ErrorIs(held, usecase.ErrCardCloseHeld)
+	s.Equal(3, s.updatesOf(cardCloseChannel, cardCloseTS))
+}
+
+func (s *CardCloseTestSuite) TestGivesUpAfterTheEighthFailureWithOneFault() {
+	s.breakCard(cardCloseChannel, cardCloseTS)
+	for _, pause := range cardClosePauses {
+		s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+		s.Clock.Advance(pause)
+	}
+	s.Require().Empty(s.control.Lines())
+
+	s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+	s.Require().Len(s.control.Lines(), 1)
+	for range 3 {
+		s.Clock.Advance(10 * time.Hour)
+		s.Require().ErrorIs(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState), usecase.ErrCardCloseHeld)
+	}
+
+	s.Equal(domain.CardCloseFailureCap, s.updatesOf(cardCloseChannel, cardCloseTS))
+	lines := s.control.Lines()
+	s.Require().Len(lines, 1)
+	s.Contains(lines[0], cardCloseTS)
+	s.Contains(lines[0], cardCloseChannel)
+	s.Contains(lines[0], cardCloseThread)
+	s.Contains(lines[0], "cards-reconcile")
+}
+
+func (s *CardCloseTestSuite) TestFaultThatTheControlRoomRefusesIsRetriedHourlyAndSentOnce() {
+	s.breakCard(cardCloseChannel, cardCloseTS)
+	s.control.Refuse(fmt.Errorf("no control room session"))
+	s.giveUp(cardCloseChannel, cardCloseTS, cardCloseState)
+	s.control.Refuse(nil)
+
+	s.Clock.Advance(59 * time.Minute)
+	s.Require().ErrorIs(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState), usecase.ErrCardCloseHeld)
+	s.Require().Empty(s.control.Lines())
+	s.Clock.Advance(time.Minute)
+	s.Require().ErrorIs(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState), usecase.ErrCardCloseHeld)
+	s.Clock.Advance(2 * time.Hour)
+	s.Require().ErrorIs(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState), usecase.ErrCardCloseHeld)
+
+	s.Len(s.control.Lines(), 1)
+	s.Equal(domain.CardCloseFailureCap, s.updatesOf(cardCloseChannel, cardCloseTS))
+}
+
+func (s *CardCloseTestSuite) TestRepeatedClosesOfAHeldCardMakeOneSlackWrite() {
+	s.breakCard(cardCloseChannel, cardCloseTS)
+
+	for range 30 {
+		err := s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState)
+		s.Require().Error(err)
+		s.Clock.Advance(time.Second)
+	}
+
+	s.Equal(1, s.updatesOf(cardCloseChannel, cardCloseTS))
+}
+
+func (s *CardCloseTestSuite) TestAutomaticRepairLeavesAGivenUpRunCardAloneAndQuiet() {
+	s.endedRun()
+	s.breakCard(cardCloseChannel, cardCloseTS)
+	s.giveUp(cardCloseChannel, cardCloseTS, cardCloseRunEnd)
+	s.fixCard(cardCloseChannel, cardCloseTS, cardCloseRunEnd)
+	cards := s.reconciliation()
+
+	for range 3 {
+		s.Clock.Advance(5 * time.Minute)
+		s.Require().NoError(cards.Tick(s.Ctx))
+	}
+
+	s.Equal(domain.CardCloseFailureCap, s.updatesOf(cardCloseChannel, cardCloseTS))
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Equal([]domain.IssueKey{cardCloseRunKey}, keys)
+	s.Require().ErrorIs(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseRunEnd), usecase.ErrCardCloseHeld)
+}
+
+func (s *CardCloseTestSuite) TestSuccessfulCloseClearsTheRecordAndTheNextFailurePausesOneMinute() {
+	s.breakCard(cardCloseChannel, cardCloseTS)
+	s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+	s.Clock.Advance(time.Minute)
+	s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+	s.Clock.Advance(2 * time.Minute)
+	s.fixCard(cardCloseChannel, cardCloseTS, cardCloseState)
+	s.Require().NoError(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+	s.breakCard(cardCloseChannel, cardCloseTS)
+
+	s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+	s.Clock.Advance(59 * time.Second)
+	s.Require().ErrorIs(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState), usecase.ErrCardCloseHeld)
+	s.Clock.Advance(time.Second)
+	s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+
+	s.Equal(5, s.updatesOf(cardCloseChannel, cardCloseTS))
+}
+
+func (s *CardCloseTestSuite) TestCardsReconcileReleasesAGivenUpRunCardAndClosesIt() {
+	s.endedRun()
+	s.breakCard(cardCloseChannel, cardCloseTS)
+	s.giveUp(cardCloseChannel, cardCloseTS, cardCloseRunEnd)
+	s.fixCard(cardCloseChannel, cardCloseTS, cardCloseRunEnd)
+	handler := socket.NewCardReconciliationHandler(s.reconciliation())
+
+	response := handler(s.Ctx, socket.Request{Verb: socket.VerbCardsReconcile, Key: string(cardCloseRunKey)})
+
+	s.Require().Equal(socket.CodeOK, response.Code, response.Error)
+	s.Contains(response.Output, fmt.Sprintf("released 1 held card(s) in channel %s; reconciled %s: 1 cards", cardCloseChannel, cardCloseRunKey))
+	s.Equal(domain.CardCloseFailureCap+1, s.updatesOf(cardCloseChannel, cardCloseTS))
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Empty(keys)
+}
+
+func (s *CardCloseTestSuite) TestCardsReconcileReleasesOnlyTheCardsOfTheRunChannel() {
+	s.endedRun()
+	s.breakCard(cardCloseChannel, cardCloseTS)
+	s.breakCard(cardCloseOther, cardCloseTS2)
+	s.Require().Error(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseRunEnd))
+	s.Require().Error(s.closeCard(cardCloseOther, cardCloseTS2, cardCloseState))
+	s.fixCard(cardCloseChannel, cardCloseTS, cardCloseRunEnd)
+	s.fixCard(cardCloseOther, cardCloseTS2, cardCloseState)
+	s.Clock.Advance(10 * time.Second)
+	handler := socket.NewCardReconciliationHandler(s.reconciliation())
+
+	response := handler(s.Ctx, socket.Request{Verb: socket.VerbCardsReconcile, Key: string(cardCloseRunKey)})
+
+	s.Require().Equal(socket.CodeOK, response.Code, response.Error)
+	s.Contains(response.Output, fmt.Sprintf("released 1 held card(s) in channel %s;", cardCloseChannel))
+	s.Equal(2, s.updatesOf(cardCloseChannel, cardCloseTS))
+	s.Require().ErrorIs(s.closeCard(cardCloseOther, cardCloseTS2, cardCloseState), usecase.ErrCardCloseHeld)
+	s.Equal(1, s.updatesOf(cardCloseOther, cardCloseTS2))
+}
