@@ -143,7 +143,7 @@ The arguments are the text after `/autopilot`, or the message that loaded this s
 
 **A run worktree never enters the control room (MUST FOLLOW).** Check this before you use
 the table. When a part of the cwd path is `.autopilot-runs`, refuse every control-room
-mode (empty, `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `pr-test …`, `test-stop`, `priority <KEY> <level>`, `project-priority …`, `cancel <KEY>`, `resume <KEY>`, `remote …`).
+mode (empty, `status`, `runs`, `logs`, `pull`, `stop`, `restart`, `start <KEY>`, `pr-test …`, `test-stop`, `priority <KEY> <level>`, `project-priority …`, `cancel <KEY>`, `resume <KEY>`, `remote …`).
 Say in one line: "Control-room verbs run only in the `auto main` session, not in a run
 worktree." Then stop and do nothing else.
 
@@ -152,7 +152,7 @@ The same run-worktree restriction applies to `manual-policy-refresh`.
 | Arguments or message | Mode | Read |
 |---|---|---|
 | empty | control room: start | `references/control-room.md` → *Start* |
-| `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `switch-harness <KEY\|auto-main> …`, `priority <KEY> <level>`, `relate <KEY> <blocked-by\|related> <KEY>`, `project-priority [<project> <level>]`, `cancel <KEY>`, `resume <KEY>` | control room: verb | `references/control-room.md` → *Verbs* |
+| `status`, `runs`, `logs`, `pull`, `stop`, `restart`, `start <KEY>`, `switch-harness <KEY\|auto-main> …`, `priority <KEY> <level>`, `relate <KEY> <blocked-by\|related> <KEY>`, `project-priority [<project> <level>]`, `cancel <KEY>`, `resume <KEY>` | control room: verb | `references/control-room.md` → *Verbs* |
 | `pr-test <KEY> --repo <repo>`, `test-stop` | control room: test control | `references/control-room.md` → *PR preview and test stop* |
 | `manual-policy-refresh …` | control room: audited obligation-text correction | `references/testing.md` → *Source-bound obligation-text correction* |
 | `channel-post <project> --thread <ts> --file <path>` | control room: deliver a thread follow-up, including after run closure | `references/control-room.md` → *Deliver after a run ends* |
