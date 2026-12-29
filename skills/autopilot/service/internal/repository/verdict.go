@@ -11,7 +11,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/domain"
 )
 
-const verdictColumns = `issue_key, repo, sha, checks, manual, red_reproofs, created_at`
+const verdictColumns = `issue_key, repo, sha, merge_parent, checks, manual, red_reproofs, created_at`
 
 type Verdict struct {
 	db *sql.DB
@@ -39,8 +39,8 @@ func (v *Verdict) Save(ctx context.Context, verdict domain.Verdict, now time.Tim
 		return fmt.Errorf("cannot encode red re-proofs of %s in run %s: %w", verdict.Repo, verdict.IssueKey, err)
 	}
 	_, err = v.db.ExecContext(ctx, `
-INSERT INTO verdict (issue_key, repo, sha, checks, manual, red_reproofs, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		verdict.IssueKey, verdict.Repo, verdict.SHA, string(checks), manual, reProofs, formatTime(now))
+INSERT INTO verdict (issue_key, repo, sha, merge_parent, checks, manual, red_reproofs, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		verdict.IssueKey, verdict.Repo, verdict.SHA, verdict.MergeParent, string(checks), manual, reProofs, formatTime(now))
 	if err != nil {
 		return fmt.Errorf("cannot save verdict of %s in run %s: %w", verdict.Repo, verdict.IssueKey, err)
 	}
@@ -55,6 +55,19 @@ SELECT `+verdictColumns+` FROM verdict WHERE issue_key = ? AND repo = ? ORDER BY
 	}
 	if err != nil {
 		return domain.Verdict{}, fmt.Errorf("cannot find verdict of %s in run %s: %w", repo, key, err)
+	}
+	return verdict, nil
+}
+
+// FindBySHA is the newest verdict of repo at the commit sha.
+func (v *Verdict) FindBySHA(ctx context.Context, key domain.IssueKey, repo, sha string) (domain.Verdict, error) {
+	verdict, err := scanVerdict(v.db.QueryRowContext(ctx, `
+SELECT `+verdictColumns+` FROM verdict WHERE issue_key = ? AND repo = ? AND sha = ? ORDER BY id DESC LIMIT 1`, key, repo, sha))
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Verdict{}, fmt.Errorf("verdict of %s at %s in run %s: %w", repo, sha, key, domain.ErrNotFound)
+	}
+	if err != nil {
+		return domain.Verdict{}, fmt.Errorf("cannot find verdict of %s at %s in run %s: %w", repo, sha, key, err)
 	}
 	return verdict, nil
 }
@@ -82,7 +95,7 @@ func (v *Verdict) List(ctx context.Context, key domain.IssueKey) ([]domain.Verdi
 func scanVerdict(row rowScanner) (domain.Verdict, error) {
 	var verdict domain.Verdict
 	var checks, manual, reProofs, createdAt string
-	if err := row.Scan(&verdict.IssueKey, &verdict.Repo, &verdict.SHA, &checks, &manual, &reProofs, &createdAt); err != nil {
+	if err := row.Scan(&verdict.IssueKey, &verdict.Repo, &verdict.SHA, &verdict.MergeParent, &checks, &manual, &reProofs, &createdAt); err != nil {
 		return domain.Verdict{}, err
 	}
 	if err := json.Unmarshal([]byte(checks), &verdict.Checks); err != nil {

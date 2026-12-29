@@ -500,6 +500,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbTestStop, socket.NewTestStopHandler(prTest))
 	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
 		FixtureCheck: gates.RequireCurrentGate,
+		Registry:     registry,
 		Verdicts:  repository.NewVerdict(db),
 		Reviews:   reviews,
 		GH:        ghClient,
@@ -528,6 +529,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbRework, socket.NewReworkHandler(prOpen))
 	mux.Register(socket.VerbPR, socket.NewPRHandler(prOpen))
+	mux.Register(socket.VerbStackBase, socket.NewStackBaseHandler(usecase.NewStack(usecase.StackData{Registry: registry, Runs: repository.NewRun(db), GH: ghClient})))
 	mux.Register(socket.VerbManual, socket.NewManualHandler(prOpen))
 	heartbeat := usecase.NewHeartbeat(usecase.HeartbeatData{
 		Registry: registry,

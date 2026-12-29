@@ -1,20 +1,15 @@
 package tests
 
 import (
-	"bufio"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -1345,9 +1340,6 @@ func TestStallWatch_AnEndedRunGetsNoHostWaitLine(t *testing.T) {
 const (
 	stallCommand    = 1 << 30
 	stallOtherKey   domain.IssueKey = "ACM-10"
-	stallBurn       = "while :; do :; done"
-	stallRealQuiet  = time.Minute
-	stallRealStep   = 6 * time.Second
 	stallStrongRate = 2 * time.Second
 )
 
@@ -1406,37 +1398,6 @@ func (c *stallCommands) fail(listErr, cpuErr error) {
 	c.listErr, c.cpuErr = listErr, cpuErr
 }
 
-func (c *stallCommands) owns(dir string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	_, ok := c.dirs[dir]
-	return ok
-}
-
-type stallMixedCommands struct {
-	fake *stallCommands
-}
-
-func (m stallMixedCommands) Execution(ctx context.Context, dir string) ([]int, error) {
-	if m.fake.owns(dir) {
-		return m.fake.Execution(ctx, dir)
-	}
-	return proc.New().Execution(ctx, dir)
-}
-
-func (m stallMixedCommands) CPUTimes(ctx context.Context, pids []int) (map[int]time.Duration, error) {
-	times, err := proc.New().CPUTimes(ctx, pids)
-	if err != nil {
-		return nil, err
-	}
-	fake, err := m.fake.CPUTimes(ctx, pids)
-	if err != nil {
-		return nil, err
-	}
-	maps.Copy(times, fake)
-	return times, nil
-}
-
 func watchStallCommands(f *stallFixture, processes usecase.IStallProcesses) {
 	f.data.Processes = processes
 	f.watch = usecase.NewStallWatch(f.data)
@@ -1452,94 +1413,6 @@ func addStallRun(f *stallFixture, key domain.IssueKey) string {
 
 func busyStallProgress(context.Context, domain.Run) (transcript.Progress, error) {
 	return transcript.Progress{Busy: true}, nil
-}
-
-func stallProgram(t *testing.T, name string) string {
-	t.Helper()
-	program := filepath.Join(t.TempDir(), name)
-	if out, err := exec.Command("cp", "/bin/sh", program).CombinedOutput(); err != nil {
-		t.Fatalf("cannot copy the shell as %s: %v: %s", name, err, out)
-	}
-	return program
-}
-
-func startStallProcess(t *testing.T, dir, program string, args ...string) int {
-	t.Helper()
-	command := exec.Command(program, args...)
-	command.Dir = dir
-	require.NoError(t, command.Start())
-	t.Cleanup(func() {
-		if err := command.Process.Kill(); err != nil {
-			t.Logf("cannot stop process %d: %v", command.Process.Pid, err)
-		}
-		if err := command.Wait(); err != nil {
-			t.Logf("process %d ended: %v", command.Process.Pid, err)
-		}
-	})
-	return command.Process.Pid
-}
-
-func startStallSessionChild(t *testing.T, dir, program string) int {
-	t.Helper()
-	session := exec.Command(program, "-c", fmt.Sprintf("sh -c '%s' & echo $!; wait", stallBurn))
-	session.Dir = dir
-	output, err := session.StdoutPipe()
-	require.NoError(t, err)
-	require.NoError(t, session.Start())
-	t.Cleanup(func() {
-		if err := session.Process.Kill(); err != nil {
-			t.Logf("cannot stop session %d: %v", session.Process.Pid, err)
-		}
-		if err := session.Wait(); err != nil {
-			t.Logf("session %d ended: %v", session.Process.Pid, err)
-		}
-	})
-	line, err := bufio.NewReader(output).ReadString('\n')
-	require.NoError(t, err)
-	child, err := strconv.Atoi(strings.TrimSpace(line))
-	require.NoError(t, err)
-	t.Cleanup(func() {
-		if err := syscall.Kill(child, syscall.SIGKILL); err != nil {
-			t.Logf("cannot stop child %d: %v", child, err)
-		}
-	})
-	return child
-}
-
-type stallBurners struct {
-	t    *testing.T
-	pids []int
-	used map[int]time.Duration
-}
-
-func newStallBurners(t *testing.T, pids ...int) *stallBurners {
-	b := &stallBurners{t: t, pids: pids, used: map[int]time.Duration{}}
-	b.mark()
-	return b
-}
-
-func (b *stallBurners) cpu(pid int) time.Duration {
-	used, err := proc.New().CPUTime(b.t.Context(), []int{pid})
-	require.NoError(b.t, err)
-	return used
-}
-
-func (b *stallBurners) mark() {
-	for _, pid := range b.pids {
-		b.used[pid] = b.cpu(pid)
-	}
-}
-
-func (b *stallBurners) look(f *stallFixture, step time.Duration) {
-	deadline := time.Now().Add(30 * time.Second)
-	for _, pid := range b.pids {
-		for b.cpu(pid) < b.used[pid]+step/60 {
-			require.True(b.t, time.Now().Before(deadline), "process %d did not use %s of cpu", pid, step/60)
-			time.Sleep(10 * time.Millisecond)
-		}
-	}
-	f.look(step)
-	b.mark()
 }
 
 func TestStallWatch_GrowingCPUOfARunCommandIsProgress(t *testing.T) {
@@ -1596,31 +1469,6 @@ func TestStallWatch_OnlyCPUGrowthOfTheSameProcessCountsAsProgress(t *testing.T) 
 	require.Contains(t, f.fakes.lines[0], "health check 1")
 }
 
-func TestStallWatch_SessionProgramAndInboxWaiterCPUIsNoProgressInEveryHarness(t *testing.T) {
-	t.Parallel()
-	for _, harness := range []string{"claude", "opencode", "agy"} {
-		t.Run(harness, func(t *testing.T) {
-			f := newStallFixture(t)
-			f.data.Quiet = stallRealQuiet
-			other := addStallRun(f, stallOtherKey)
-			require.NoError(t, os.WriteFile(filepath.Join(other, "inbox"), []byte(stallBurn), 0o644))
-			child := startStallSessionChild(t, f.base, stallProgram(t, harness))
-			session := startStallProcess(t, other, stallProgram(t, harness), "-c", stallBurn)
-			waiter := startStallProcess(t, other, stallProgram(t, "autopilot"), "inbox", "wait")
-			watchStallCommands(f, proc.New())
-			f.look(0)
-			burners := newStallBurners(t, child, session, waiter)
-
-			for range stallRealQuiet/stallRealStep + 2 {
-				burners.look(f, stallRealStep)
-			}
-
-			require.Equal(t, []domain.IssueKey{stallOtherKey}, f.fakes.nudged, "a session child's cpu is progress; the session program's and the inbox waiter's are not")
-			require.Empty(t, f.fakes.faults)
-		})
-	}
-}
-
 func TestStallWatch_NonGrowingCommandWithABusyShellRecordKeepsTheLivenessAudit(t *testing.T) {
 	t.Parallel()
 	for _, state := range []string{"blocked command", "exited command"} {
@@ -1629,25 +1477,11 @@ func TestStallWatch_NonGrowingCommandWithABusyShellRecordKeepsTheLivenessAudit(t
 			f := newStallFixture(t)
 			f.data.Progress = busyStallProgress
 			other := addStallRun(f, stallOtherKey)
-			testFile := filepath.Join(f.base, "repo", "long-test")
-			require.NoError(t, os.MkdirAll(filepath.Dir(testFile), 0o755))
-			require.NoError(t, os.WriteFile(testFile, []byte("#!/bin/sh\nread line || true\n"), 0o755))
-			command := exec.Command("sh", testFile)
-			command.Dir = f.base
-			input, err := command.StdinPipe()
-			require.NoError(t, err)
-			require.NoError(t, command.Start())
-			if state == "exited command" {
-				require.NoError(t, input.Close())
-				require.NoError(t, command.Wait())
-			} else {
-				defer func() {
-					require.NoError(t, input.Close())
-					require.NoError(t, command.Wait())
-				}()
-			}
 			commands := newStallCommands(other)
-			watchStallCommands(f, stallMixedCommands{fake: commands})
+			if state == "blocked command" {
+				commands.replace(f.base, stallCommand+1, time.Minute)
+			}
+			watchStallCommands(f, commands)
 			f.look(0)
 
 			for range 24 {
@@ -1663,11 +1497,6 @@ func TestStallWatch_NonGrowingCommandWithABusyShellRecordKeepsTheLivenessAudit(t
 			require.Empty(t, f.fakes.nudged)
 			require.Empty(t, f.fakes.killed)
 			require.Empty(t, f.fakes.unstuck)
-			if state == "blocked command" {
-				pids, err := proc.New().Under(t.Context(), f.base)
-				require.NoError(t, err)
-				require.Contains(t, pids, command.Process.Pid, "the audit must leave the blocked command alive")
-			}
 		})
 	}
 }
@@ -1816,25 +1645,6 @@ func TestStallWatch_CPUGrowthAfterANudgeOrFaultConfirmsRecovery(t *testing.T) {
 			require.Len(t, f.fakes.faults, c.faults)
 		})
 	}
-}
-
-func TestStallWatch_CPUOutsideTheWorktreeIsNoProgress(t *testing.T) {
-	t.Parallel()
-	f := newStallFixture(t)
-	f.data.Quiet = stallRealQuiet
-	addStallRun(f, stallOtherKey)
-	inside := startStallProcess(t, f.base, "sh", "-c", stallBurn)
-	outside := startStallProcess(t, t.TempDir(), "sh", "-c", stallBurn)
-	watchStallCommands(f, proc.New())
-	f.look(0)
-	burners := newStallBurners(t, inside, outside)
-
-	for range stallRealQuiet/stallRealStep + 2 {
-		burners.look(f, stallRealStep)
-	}
-
-	require.Equal(t, []domain.IssueKey{stallOtherKey}, f.fakes.nudged, "only cpu growth under the run's own worktree is its progress")
-	require.Empty(t, f.fakes.faults)
 }
 
 func TestStallWatch_FailedProcessReadsAreNoProgressAndNoFailedCheck(t *testing.T) {

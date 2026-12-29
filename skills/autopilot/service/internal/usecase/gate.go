@@ -28,8 +28,8 @@ type IGateRuns interface {
 }
 
 type IVerdicts interface {
+	IVerdictHistory
 	Save(ctx context.Context, verdict domain.Verdict, now time.Time) error
-	Latest(ctx context.Context, key domain.IssueKey, repo string) (domain.Verdict, error)
 }
 
 type IProofMigrations interface {
@@ -149,15 +149,22 @@ func (g *Gate) Run(ctx context.Context, key domain.IssueKey, repo, sha string) (
 	}
 	var red domain.RedBase
 	var generation domain.FixtureGeneration
+	var stored domain.RunRepo
 	for _, r := range repos {
 		if r.Repo == repo {
 			if r.Migration != nil { return g.migrationGate(ctx, t, *r.Migration, sha) }
+			stored = r
 			red = redProof(r)
 			if r.Fixture != nil {
 				generation = *r.Fixture
 				if generation.Stage != "accepted" && generation.Stage != "gated" { return domain.Verdict{}, fmt.Errorf("%w: generation requires fresh acceptance before its gate", gate.ErrRefused) }
 				if _, _, err := g.fixtureGeneration(ctx, key, repo, generation.ID); err != nil { return domain.Verdict{}, err }
 			}
+		}
+	}
+	if stored.Fixture == nil {
+		if verdict, light, err := g.mergeGate(ctx, t, stored, sha); light || err != nil {
+			return verdict, err
 		}
 	}
 	policySeal, err := g.scopeGateSeal(ctx, t, red)

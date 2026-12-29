@@ -27,6 +27,8 @@ const (
 	// VerbSubtask creates a child issue under the issue of a run.
 	VerbSubtask = "subtask"
 	VerbPR      = "pr"
+	// VerbStackBase names the base branch of a run's new PR: the newest open autopilot PR of the repo, or its default branch.
+	VerbStackBase = "stack-base"
 	VerbCardsReconcile = "cards-reconcile"
 	VerbManual  = "manual"
 	VerbRework  = "rework"
@@ -105,7 +107,7 @@ var Verbs = []string{
 	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFinish, VerbFix,
 	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbRequestIssues, VerbRequestReopen, VerbIssue, VerbStart, VerbPriority, VerbRelate, VerbIssueNew, VerbProjectPriority, VerbRestart,
 	VerbInbox, VerbFault, VerbTell, VerbHostWait, VerbChannelHistory, VerbPRTest, VerbTestStop, VerbPRReview, VerbPRReviewStatus, VerbPostDeploy, VerbPostDeployDone,
-	VerbWhatsAppGroup, VerbSwitchHarness,
+	VerbWhatsAppGroup, VerbSwitchHarness, VerbStackBase,
 }
 
 // response codes; the CLI uses them as exit codes.

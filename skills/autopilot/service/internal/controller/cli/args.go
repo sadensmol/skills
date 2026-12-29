@@ -367,6 +367,19 @@ var specs = map[string]verbSpec{
 			return socket.Request{Verb: socket.VerbPR, Key: pos[0], URL: pos[1]}, nil
 		},
 	},
+	socket.VerbStackBase: {
+		usage:      "autopilot stack-base <KEY> --repo <repo>",
+		valueFlags: []string{"repo"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if err := exactly(1)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			if err := required(flags, "repo"); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbStackBase, Key: pos[0], Repo: flags["repo"][0]}, nil
+		},
+	},
 	socket.VerbRework: {
 		usage: `autopilot rework <KEY> <url> "<what changed>"`,
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {

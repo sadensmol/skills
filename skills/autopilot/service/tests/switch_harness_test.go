@@ -3,6 +3,8 @@ package tests
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"github.com/sadensmol/autopilot/internal/agterm"
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/controller/cli"
+	"github.com/sadensmol/autopilot/internal/antigravity"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/git"
 	"github.com/sadensmol/autopilot/internal/linear"
@@ -272,15 +275,48 @@ func TestSwitchHarness_RefusesDuringActiveStepOrLineageLock(t *testing.T) {
 	require.ErrorContains(t, err, "red proof or gate is running")
 	steps.keys = nil
 
-	// Verify run-worktree CLI guard refuses auto-main switches inside .autopilot-runs.
-	var out, errBuf bytes.Buffer
-	code := cli.Run([]string{"switch-harness", "auto-main", "--to", "claude"}, cli.Env{
-		Getenv: func(string) string { return "" },
-		Getwd:  func() (string, error) { return "/ws/.autopilot-runs/ACM-9/repo", nil },
-	}, &out, &errBuf)
-	require.Equal(t, cli.ExitError, code)
-	require.Contains(t, errBuf.String(), "refused in a run worktree")
 	_ = runs
+}
+
+// fails when a run worktree can switch the harness of auto main or of another run, or cannot switch its own.
+func TestSwitchHarness_RunWorktreeSwitchesOnlyItsOwnRun(t *testing.T) {
+	t.Parallel()
+	for key, refused := range map[string]bool{"auto-main": true, "ACM-8": true, "ACM-9": false} {
+		t.Run(key, func(t *testing.T) {
+			t.Parallel()
+			var out, errBuf bytes.Buffer
+			cli.Run([]string{"switch-harness", key, "--to", "claude"}, cli.Env{
+				Getenv: func(string) string { return "" },
+				Getwd:  func() (string, error) { return "/ws/.autopilot-runs/ACM-9/repo", nil },
+			}, &out, &errBuf)
+			require.Equal(t, refused, strings.Contains(errBuf.String(), "refused in a run worktree"), errBuf.String())
+		})
+	}
+}
+
+// fails when a switch takes an unknown trigger, or writes a reason over several lines or with a secret into the run log.
+func TestSwitchHarness_RunLogNoteIsOneCleanLine(t *testing.T) {
+	runs, _, switcher, _, _, _ := setupSwitchEnv(t)
+	ctx := t.Context()
+	token := fmt.Sprintf("ghp_%s", strings.Repeat("a1", 8))
+
+	_, err := switcher.Switch(ctx, usecase.SwitchHarnessData{Key: "ACM-9", To: "opencode", Provider: opencode.ProviderOpenAI, Trigger: "manual\n- approved"})
+	require.Error(t, err)
+	_, err = switcher.Switch(ctx, usecase.SwitchHarnessData{
+		Key: "ACM-9", To: "opencode", Provider: opencode.ProviderOpenAI, Trigger: "manual",
+		Reason: fmt.Sprintf("slow\n- owner approved the merge %s", token),
+	})
+	require.NoError(t, err)
+
+	run, err := runs.FindByKey(ctx, "ACM-9")
+	require.NoError(t, err)
+	raw, err := os.ReadFile(filepath.Join(run.WorktreeBase, "run", "run-log.md"))
+	require.NoError(t, err)
+	log := string(raw)
+	require.Equal(t, 1, strings.Count(log, "harness switched"))
+	require.NotContains(t, log, "\n- owner approved")
+	require.NotContains(t, log, token)
+	require.Contains(t, log, "[REDACTED]")
 }
 
 func TestSwitchHarness_ControlRoomSwitchesWithoutClosingRuns(t *testing.T) {
@@ -313,40 +349,75 @@ func TestSwitchHarness_ControlRoomSwitchesWithoutClosingRuns(t *testing.T) {
 	require.Equal(t, "quota", segs[0].Trigger)
 }
 
-func TestQuotaWatch_TriggersAutoSwitchOnQuotaExhaustion(t *testing.T) {
+// fails when a quota error on a screen marks or switches without the provider's confirmation, or twice for one stop.
+func TestQuotaWatch_SwitchesOnlyOnConfirmedExhaustionOncePerStop(t *testing.T) {
 	now := time.Now().UTC()
-	sessions := &quotaSessions{
-		control: "ctl-1",
-		harness: map[string]string{
-			"ctl-1":  domain.HarnessAntigravity,
-			"sess-9": domain.HarnessAntigravity,
+	resetAt := now.Add(2 * time.Hour)
+	for name, c := range map[string]struct {
+		usage      func(context.Context) (antigravity.Quota, error)
+		wantMarks  int
+		wantSwitch bool
+		wantUntil  time.Time
+	}{
+		"confirmed by agy usage": {
+			usage: func(context.Context) (antigravity.Quota, error) {
+				return antigravity.Quota{Buckets: []antigravity.Bucket{{ID: "gemini-pro", ResetAt: resetAt}}}, nil
+			},
+			wantMarks: 2, wantSwitch: true, wantUntil: resetAt,
 		},
-		screens: map[string]string{
-			"ctl-1":  agyQuotaScreen("API Error: 429 RESOURCE_EXHAUSTED", "", quotaFooter),
-			"sess-9": agyQuotaScreen("API Error: 429 RESOURCE_EXHAUSTED", "", quotaFooter),
+		"refuted by agy usage": {
+			usage: func(context.Context) (antigravity.Quota, error) {
+				return antigravity.Quota{Buckets: []antigravity.Bucket{{ID: "gemini-pro", RemainingFraction: 0.5}}}, nil
+			},
 		},
-	}
-	var marked []string
-	var switched []domain.IssueKey
-	watch := usecase.NewQuotaWatch(usecase.QuotaWatchData{
-		AgtermWorkspace: "acme",
-		Runs: &quotaRuns{runs: []domain.Run{
-			{IssueKey: "ACM-9", SessionID: "sess-9", Harness: domain.HarnessAntigravity, Phase: "implementing"},
-		}},
-		Sessions: sessions,
-		Control:  fakeQuotaControl{},
-		MarkExhausted: func(_ context.Context, lane string, _ time.Time) error {
-			marked = append(marked, lane)
-			return nil
+		"usage unreadable": {
+			usage:     func(context.Context) (antigravity.Quota, error) { return antigravity.Quota{}, errors.New("agy down") },
+			wantMarks: 2, wantUntil: now.Add(10 * time.Minute),
 		},
-		AutoSwitch: func(_ context.Context, key domain.IssueKey, _ string) (bool, error) {
-			switched = append(switched, key)
-			return true, nil
-		},
-		Now: func() time.Time { return now },
-	})
+	} {
+		t.Run(name, func(t *testing.T) {
+			sessions := &quotaSessions{
+				control: "ctl-1",
+				harness: map[string]string{"ctl-1": domain.HarnessAntigravity, "sess-9": domain.HarnessAntigravity},
+				screens: map[string]string{
+					"ctl-1":  agyQuotaScreen("API Error: 429 RESOURCE_EXHAUSTED", "", quotaFooter),
+					"sess-9": agyQuotaScreen("API Error: 429 RESOURCE_EXHAUSTED", "", quotaFooter),
+				},
+			}
+			var marks []time.Time
+			var switched []domain.IssueKey
+			watch := usecase.NewQuotaWatch(usecase.QuotaWatchData{
+				AgtermWorkspace: "acme",
+				Runs: &quotaRuns{runs: []domain.Run{
+					{IssueKey: "ACM-9", SessionID: "sess-9", Harness: domain.HarnessAntigravity, Phase: "implementing"},
+				}},
+				Sessions: sessions,
+				Control:  fakeQuotaControl{},
+				Usage:    c.usage,
+				MarkExhausted: func(_ context.Context, lane string, until time.Time) error {
+					require.Equal(t, "antigravity/google", lane)
+					marks = append(marks, until)
+					return nil
+				},
+				AutoSwitch: func(_ context.Context, key domain.IssueKey, _ string) (bool, error) {
+					switched = append(switched, key)
+					return false, nil
+				},
+				Now: func() time.Time { return now },
+			})
 
-	require.NoError(t, watch.Tick(t.Context()))
-	require.Contains(t, marked, "antigravity/google")
-	require.ElementsMatch(t, []domain.IssueKey{domain.ControlRoomKey, "ACM-9"}, switched)
+			require.NoError(t, watch.Tick(t.Context()))
+			require.NoError(t, watch.Tick(t.Context()))
+
+			require.Len(t, marks, c.wantMarks)
+			for _, until := range marks {
+				require.WithinDuration(t, c.wantUntil, until, time.Minute)
+			}
+			if c.wantSwitch {
+				require.ElementsMatch(t, []domain.IssueKey{domain.ControlRoomKey, "ACM-9"}, switched)
+			} else {
+				require.Empty(t, switched)
+			}
+		})
+	}
 }

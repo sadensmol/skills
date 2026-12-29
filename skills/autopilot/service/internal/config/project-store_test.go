@@ -216,7 +216,9 @@ func TestProjectStore_RepositoryPrioritySurvivesMigrationRestartAndMeasurements(
 	legacyPath := filepath.Join(folder, ".workspace", "projects", "widgets.json")
 	writeJSON(t, legacyPath, stale)
 	restarted := loadPolicyStore(t, folder)
-	if level := restarted.Priorities()[0]; level.Priority != domain.ProjectHighest || level.Source != policyPath || !level.Pending {
+	realPolicyPath, err := filepath.EvalSymlinks(policyPath)
+	if err != nil { t.Fatal(err) }
+	if level := restarted.Priorities()[0]; level.Priority != domain.ProjectHighest || level.Source != realPolicyPath || !level.Pending {
 		t.Fatalf("stale registry replaced repository priority: %+v", level)
 	}
 	for _, kind := range []domain.MemoryKind{domain.MemoryQA, domain.MemoryTest, domain.MemoryTestStartup, domain.MemoryTestRuntime} {

@@ -39,6 +39,7 @@ func (a Activity) VerifyReview(ctx context.Context, d ReviewData) (domain.Native
 	status := strings.Join(sections["Status"], "\n")
 	if status != "done" && !(d.Verdict == "FAIL" && strings.HasPrefix(status, "blocked:")) { return domain.NativeAudit{}, errors.New("review lacks a completed verdict") }
 	verdict:=sections["Verdict"]
+	if len(verdict)>1 { verdict[1]=strings.TrimPrefix(verdict[1],"- ") } // reviewers often write the repo line as a list item
 	if len(verdict)<2 || verdict[0]!=d.Verdict || verdict[1]!=fmt.Sprintf("%s at %s",d.Repo,d.SHA) { return domain.NativeAudit{}, errors.New("review must finish normally at the exact repo and SHA") }
 	if len(verdict)>2 {
 		if len(verdict)!=3 || !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(d.Generation) || verdict[2]!=fmt.Sprintf("Generation: `%s`.",d.Generation) { return domain.NativeAudit{}, errors.New("review has unexpected or mismatched verdict metadata") }

@@ -279,6 +279,12 @@ func (c *Client) Merge(ctx context.Context, prURL, method, headSHA string) error
 	return err
 }
 
+// SetBase changes the base branch of a pull request.
+func (c *Client) SetBase(ctx context.Context, ref PRRef, branch string) error {
+	_, err := c.run(ctx, "api", "-X", "PATCH", fmt.Sprintf("repos/%s/%s/pulls/%d", ref.Owner, ref.Repo, ref.Number), "-f", fmt.Sprintf("base=%s", branch))
+	return err
+}
+
 // DeleteBranch deletes a branch on GitHub; a branch that is gone already counts as deleted.
 func (c *Client) DeleteBranch(ctx context.Context, ref PRRef, branch string) error {
 	_, err := c.run(ctx, "api", "-X", "DELETE", fmt.Sprintf("repos/%s/%s/git/refs/heads/%s", ref.Owner, ref.Repo, branch))

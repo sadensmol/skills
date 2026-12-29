@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/rs/zerolog/log"
 
@@ -126,7 +128,33 @@ func evalHarnessName(serviceHarness string) string {
 	return serviceHarness
 }
 
+// switchTriggers are the causes a switch may name; the run log and the switch records hold no other.
+var switchTriggers = []string{"manual", "boundary", "idle", "quota"}
+
+const maxSwitchReason = 300
+
+var switchSecret = regexp.MustCompile(`xox[bp]-[A-Za-z0-9-]+|ghp_[A-Za-z0-9]+|github_pat_[A-Za-z0-9_]+|ATATT[A-Za-z0-9_-]+|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{16,}|-----BEGIN [A-Z ]*PRIVATE KEY-----`)
+
+// cleanSwitchReason makes a reason one short run-log line: control characters become spaces, secrets are redacted.
+func cleanSwitchReason(reason string) string {
+	flat := strings.Join(strings.Fields(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, reason)), " ")
+	redacted := []rune(switchSecret.ReplaceAllString(flat, "[REDACTED]"))
+	if len(redacted) > maxSwitchReason {
+		redacted = redacted[:maxSwitchReason]
+	}
+	return string(redacted)
+}
+
 func (s *HarnessSwitcher) Switch(ctx context.Context, d SwitchHarnessData) (SwitchHarnessResult, error) {
+	if d.Trigger != "" && !slices.Contains(switchTriggers, d.Trigger) {
+		return SwitchHarnessResult{}, fmt.Errorf("unknown switch trigger %q: use one of %s", d.Trigger, strings.Join(switchTriggers, ", "))
+	}
+	d.Reason = cleanSwitchReason(d.Reason)
 	if d.Key == domain.ControlRoomKey {
 		return s.switchControlRoom(ctx, d)
 	}
@@ -275,7 +303,7 @@ func (s *HarnessSwitcher) switchRun(ctx context.Context, d SwitchHarnessData) (S
 		return SwitchHarnessResult{}, err
 	}
 	if run.WorktreeBase != "" {
-		note := fmt.Sprintf("- harness switched: %s -> %s (trigger: %s, reason: %s)", curHarness, targetHarness, trigger, reason)
+		note := fmt.Sprintf("- harness switched: %s -> %s (trigger: %s, reason: %s)", curHarness, targetHarness, trigger, cleanSwitchReason(reason))
 		if err := appendLine(filepath.Join(run.WorktreeBase, runFolder, "run-log.md"), note); err != nil {
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot append switch note to run-log.md of %s", d.Key)
 		}

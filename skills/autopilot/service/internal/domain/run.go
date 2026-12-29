@@ -331,6 +331,42 @@ type RunRepo struct {
 	// MergeWantedSHA is the one head commit that an auto merge may merge; "" when the owner wanted the merge.
 	MergeWantedSHA string
 	Merge       Merge
+	// Stack is the PR whose head branch is the base of this PR; zero when the base is the default branch.
+	Stack StackParent
+	// MergeAfter names the lower PR that the thread was told must merge first; "" when no such line was posted.
+	MergeAfter string
+}
+
+// StackParent is the open PR that a stacked PR builds on: it merges first. IssueKey and PRURL are empty when no
+// active run registered the PR of Branch.
+type StackParent struct {
+	IssueKey IssueKey
+	PRURL    string
+	Branch   string
+}
+
+// ID tells one parent from another: its PR, or its branch when no run registered it.
+func (p StackParent) ID() string {
+	if p.PRURL != "" {
+		return p.PRURL
+	}
+	return p.Branch
+}
+
+// Name is the parent's issue key, or its branch when no run registered it.
+func (p StackParent) Name() string {
+	if p.IssueKey == "" {
+		return p.Branch
+	}
+	return string(p.IssueKey)
+}
+
+// Label is Name with the parent's PR.
+func (p StackParent) Label() string {
+	if p.PRURL == "" {
+		return p.Name()
+	}
+	return fmt.Sprintf("%s (%s)", p.Name(), p.PRURL)
 }
 
 // PRCard is the posted Slack card of a repo's PR: its message ts and its text, so the card can be redrawn.

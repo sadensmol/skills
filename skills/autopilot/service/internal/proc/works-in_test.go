@@ -36,7 +36,7 @@ func ancestorsOf(t *testing.T, pid int) []int {
 func startReparented(t *testing.T, dir, leftTo string) int {
 	t.Helper()
 	pidFile := filepath.Join(t.TempDir(), "orphan.pid")
-	launch := exec.Command("sh", "-c", `(cd "$1" && setsid sh -c 'echo $$ > "$0.tmp" && mv "$0.tmp" "$0"; exec sleep 60' "$2" </dev/null >/dev/null 2>&1 &); exit 0`, "launch", leftTo, pidFile)
+	launch := exec.Command("sh", "-c", `(cd "$1" && exec $(command -v setsid) sh -c 'echo $$ > "$0.tmp" && mv "$0.tmp" "$0"; exec sleep 60' "$2") </dev/null >/dev/null 2>&1 & exit 0`, "launch", leftTo, pidFile)
 	launch.Dir = dir
 	if out, err := launch.CombinedOutput(); err != nil {
 		t.Fatalf("cannot start the reparented process: %v: %s", err, out)

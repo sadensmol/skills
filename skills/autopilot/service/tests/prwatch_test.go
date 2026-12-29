@@ -875,7 +875,7 @@ func (s *PRWatchTestSuite) TestPRWatch_ConflictPointsOncePerHeadCommit() {
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.Require().NoError(watch.Tick(s.Ctx))
 	s.Equal(1, strings.Count(s.inboxText(), pointer), "the same conflict is pointed at once")
-	s.Contains(s.inboxText(), pointer+"; conflict: the PR conflicts with main, merge origin/main and resolve\n")
+	s.Contains(s.inboxText(), pointer+"; conflict: the PR conflicts with main, merge origin/main and resolve; a catch-up merge needs only the light merge gate\n")
 
 	s.view("OPEN", `"headRefOid":"def","mergeable":"CONFLICTING","reviews":[],"comments":[],"statusCheckRollup":[]`)
 	s.Require().NoError(watch.Tick(s.Ctx))

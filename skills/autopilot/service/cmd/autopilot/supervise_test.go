@@ -124,7 +124,9 @@ func TestSupervise_ARestartExitStartsServeAtOnceAndNeverCountsAsADeath(t *testin
 			return p
 		}
 		signals <- syscall.SIGTERM
-		return newFakeProcess(false)
+		last := newFakeProcess(false)
+		last.stubborn = true
+		return last
 	}
 	var errOut bytes.Buffer
 

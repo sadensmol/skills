@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -164,7 +165,28 @@ func (p *StubProfile) CountTests(ctx context.Context, d profile.Dirs) (profile.T
 	return p.Tests(ctx, d)
 }
 
+// FolderTests runs only the *_test.stub files that sit directly in folders, relative to the checkout.
+func (p *StubProfile) FolderTests(ctx context.Context, d profile.Dirs, folders []string) (profile.TestRun, error) {
+	found := false
+	for _, folder := range folders {
+		matches, err := filepath.Glob(filepath.Join(d.Repo, filepath.FromSlash(folder), "*_test.stub"))
+		if err != nil {
+			return profile.TestRun{}, err
+		}
+		found = found || len(matches) > 0
+	}
+	if !found {
+		return profile.TestRun{}, profile.ErrNoTests
+	}
+	return p.tests(ctx, d, folders)
+}
+
 func (p *StubProfile) Tests(ctx context.Context, d profile.Dirs) (profile.TestRun, error) {
+	return p.tests(ctx, d, nil)
+}
+
+// tests runs the *_test.stub files of the checkout, or only those directly in folders when folders is set.
+func (p *StubProfile) tests(ctx context.Context, d profile.Dirs, folders []string) (profile.TestRun, error) {
 	if stubExists(d.Repo, ".stub/sleep") {
 		<-ctx.Done()
 		return profile.TestRun{}, &profile.CouldNotRunError{Step: "test command", Err: fmt.Errorf("command stopped: %w", ctx.Err())}
@@ -187,7 +209,7 @@ func (p *StubProfile) Tests(ctx context.Context, d profile.Dirs) (profile.TestRu
 	p.testRuns[d.Repo]++
 	p.testOuts = append(p.testOuts, filepath.Base(d.Out))
 	p.mu.Unlock()
-	cases, err := stubCases(d.Repo, again)
+	cases, err := stubCases(d.Repo, again, folders)
 	if err != nil {
 		return profile.TestRun{}, err
 	}
@@ -214,8 +236,9 @@ func (p *StubProfile) Tests(ctx context.Context, d profile.Dirs) (profile.TestRu
 	return run, nil
 }
 
-// stubCases reads the testcases of the checkout; again is true for a later test run of the checkout.
-func stubCases(repo string, again bool) ([]stubJUnitCase, error) {
+// stubCases reads the testcases of the checkout, or only of the files directly in folders when folders is set; again
+// is true for a later test run of the checkout.
+func stubCases(repo string, again bool, folders []string) ([]stubJUnitCase, error) {
 	if broken, err := stubRedeclares(repo); err != nil || broken {
 		return nil, err
 	}
@@ -228,6 +251,9 @@ func stubCases(repo string, again bool) ([]stubJUnitCase, error) {
 			return filepath.SkipDir
 		}
 		if e.IsDir() || !strings.HasSuffix(path, "_test.stub") {
+			return nil
+		}
+		if rel, err := filepath.Rel(repo, filepath.Dir(path)); folders != nil && (err != nil || !slices.Contains(folders, filepath.ToSlash(rel))) {
 			return nil
 		}
 		f, err := os.Open(path)

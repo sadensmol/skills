@@ -85,6 +85,12 @@ continuing affected work. Preserve worker continuity and immutable evidence. Ver
 actual thread controls; a command receipt or promise does not prove cleanup.
 Follow `references/control-room.md` → *Test replies* in Claude Code, OpenCode and Antigravity.
 
+**Conflicts go from the lower PR to the higher one (MUST FOLLOW).** PRs of one repo stack: a
+new PR uses the newest open PR's branch as its base. The service merges them from the lower PR
+number to the higher one, and says in Slack which PR merges first. A conflict merge resolves only
+the conflicts and runs the light merge gate, never an implementation round, the full suite or a
+review: `references/run.md` → *Conflict merge*, in Claude Code, OpenCode and Antigravity.
+
 ## Project delivery approval (MUST FOLLOW)
 
 Read the project's explicit hosting-service approval in `AGENTS.md` and its registered
@@ -161,7 +167,7 @@ The same run-worktree restriction applies to `manual-policy-refresh`.
 | `autopilot quota reset <KEY>: continue the run …` (after provider quota resets) | run engine | `references/run.md` → *Recover after a quota reset* |
 | `autopilot restarted <KEY>: continue the run` | run engine | `references/run.md` → *Inputs and setup*, step 9 |
 | `autopilot owner message on <KEY>: …` | run engine | `references/run.md` → *Owner message* |
-| `Local review feedback on <KEY>: Document review <decision> …` | run engine | `references/run.md` → *PR*, step 2 |
+| `Local review feedback on <KEY>: Document review <decision> …` | run engine | `references/run.md` → *PR*, step 3 |
 | `autopilot quota reset: …` (after provider quota resets, from the inbox of `auto main`) | control room: quota reset recovery | `references/control-room.md` → *Quota reset recovery* |
 | `autopilot fault <KEY>: <text>` (a run's fault, from the inbox of `auto main`) | control room: fault | `references/control-room.md` → *Faults* |
 | `autopilot test expiry fault <repo>: …` (a default-branch test whose stop failed) | control room: fault | `references/control-room.md` → *Test lifetime*, then *Faults* |

@@ -68,7 +68,7 @@ type StatusData struct {
 	Guard   IRunGuard
 	// Waker wakes the run session on a resume.
 	Waker    IRunWaker
-	Verdicts IPROpenVerdicts
+	Verdicts IVerdictHistory
 	Review   func(context.Context, transcript.ReviewData) (domain.NativeAudit, error)
 	Git      *git.Git
 	Control  IControlRoom
@@ -223,10 +223,6 @@ func (s *Status) isVerifiedCatchUpMerge(ctx context.Context, run domain.Run) boo
 	if !ok {
 		return false
 	}
-	reports, err := filepath.Glob(filepath.Join(engine.RunFolder(run.WorktreeBase), "reviewer-*.md"))
-	if err != nil || len(reports) == 0 {
-		return false
-	}
 	behind := false
 	for _, repo := range project.Repos {
 		dir := filepath.Join(run.WorktreeBase, repo.Name)
@@ -254,20 +250,8 @@ func (s *Status) isVerifiedCatchUpMerge(ctx context.Context, run domain.Run) boo
 		if !hasVerdict || !verdict.Passed() || verdict.SHA != state.Head {
 			return false
 		}
-		passedReview := false
-		for i := len(reports) - 1; i >= 0; i-- {
-			if _, err := s.d.Review(ctx, transcript.ReviewData{
-				Run:     run,
-				Report:  reports[i],
-				Repo:    repo.Name,
-				SHA:     state.Head,
-				Verdict: "PASS",
-			}); err == nil {
-				passedReview = true
-				break
-			}
-		}
-		if !passedReview {
+		reviewed, err := reviewedSHA(ctx, s.d.Verdicts, verdict)
+		if err != nil || !reviewPassed(ctx, s.d.Review, run, repo.Name, reviewed) {
 			return false
 		}
 		if !state.BaseIsAncestor {

@@ -46,8 +46,14 @@ func Run(args []string, env Env, stdout, stderr io.Writer) int {
 		return ExitUsage
 	}
 	// the control room's inbox is the owner's: a run takes only its own lines
-	if IsOwnerVerb(args[0]) || (req.Verb == socket.VerbInbox && req.Key == "") || (req.Verb == socket.VerbSwitchHarness && req.Key == "auto-main") {
+	if IsOwnerVerb(args[0]) || (req.Verb == socket.VerbInbox && req.Key == "") {
 		if err := refuseInRunWorktree(env, args[0]); err != nil {
+			fmt.Fprintf(stderr, "autopilot %s: %v\n", args[0], err)
+			return ExitError
+		}
+	}
+	if req.Verb == socket.VerbSwitchHarness {
+		if err := refuseOtherRunSwitch(env, req.Key); err != nil {
 			fmt.Fprintf(stderr, "autopilot %s: %v\n", args[0], err)
 			return ExitError
 		}

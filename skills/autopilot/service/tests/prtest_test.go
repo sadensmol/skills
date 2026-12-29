@@ -88,19 +88,68 @@ func (s *PRTestTestSuite) SetupTest() {
 	s.Require().NoError(s.runs.SetPRCard(s.Ctx, statusRunKey, prRepo, domain.PRCard{TS: prCardTS, Text: prCardText}, s.Clock.Now()))
 }
 
+// prRepoSeed is a ready origin and its clone that each test of a suite copies instead of running git again.
+type prRepoSeed struct {
+	origin string
+	clone  string
+}
+
+var prSeed *prRepoSeed
+
+// seedPRRepo builds the origin of makeRepoWithPR once in dir; withArticle also commits the reviewed article to the PR.
+func seedPRRepo(dir string, git func(dir string, args ...string), withArticle bool) *prRepoSeed {
+	origin := filepath.Join(dir, "origin")
+	clone := filepath.Join(dir, "clone")
+	git("", "init", "-q", "-b", "main", origin)
+	git(origin, "commit", "-q", "--allow-empty", "-m", "main")
+	git(origin, "switch", "-q", "-c", "pr")
+	if err := os.WriteFile(filepath.Join(origin, prHeadFile), []byte(prHeadContent), 0o644); err != nil {
+		panic(err)
+	}
+	git(origin, "add", prHeadFile)
+	git(origin, "commit", "-q", "-m", "pr")
+	git(origin, "update-ref", "refs/pull/7/head", "pr")
+	git(origin, "switch", "-q", "main")
+	git("", "clone", "-q", origin, clone)
+	if withArticle {
+		git(origin, "switch", "-q", "pr")
+		if err := os.MkdirAll(filepath.Join(origin, "content"), 0o700); err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(filepath.Join(origin, reviewedArticle), []byte(reviewedContent), 0o600); err != nil {
+			panic(err)
+		}
+		git(origin, "add", reviewedArticle)
+		git(origin, "commit", "-q", "-m", "draft for review")
+		git(origin, "update-ref", "refs/pull/7/head", "pr")
+		git(origin, "switch", "-q", "main")
+	}
+	return &prRepoSeed{origin: origin, clone: clone}
+}
+
+func (s *PRTestTestSuite) SetupSuite() {
+	prSeed = seedPRRepo(s.T().TempDir(), s.git, false)
+}
+
+func (s *PRTestTestSuite) TearDownSuite() {
+	prSeed = nil
+}
+
 // makeRepoWithPR makes origin with a main commit and the head of PR 7 on refs/pull/7/head, and the repo
 // checkout of the workspace as its clone.
 func (s *PRTestTestSuite) makeRepoWithPR() {
+	seed := prSeed
+	if seed == nil {
+		seed = seedPRRepo(s.T().TempDir(), s.git, false)
+	}
 	origin := filepath.Join(s.T().TempDir(), "origin")
-	s.git("", "init", "-q", "-b", "main", origin)
-	s.git(origin, "commit", "-q", "--allow-empty", "-m", "main")
-	s.git(origin, "switch", "-q", "-c", "pr")
-	s.Require().NoError(os.WriteFile(filepath.Join(origin, prHeadFile), []byte(prHeadContent), 0o644))
-	s.git(origin, "add", prHeadFile)
-	s.git(origin, "commit", "-q", "-m", "pr")
-	s.git(origin, "update-ref", "refs/pull/7/head", "pr")
-	s.git(origin, "switch", "-q", "main")
-	s.git("", "clone", "-q", origin, filepath.Join(s.workspace, prRepo))
+	clone := filepath.Join(s.workspace, prRepo)
+	s.Require().NoError(os.CopyFS(origin, os.DirFS(seed.origin)))
+	s.Require().NoError(os.CopyFS(clone, os.DirFS(seed.clone)))
+	cfgPath := filepath.Join(clone, ".git", "config")
+	raw, err := os.ReadFile(cfgPath)
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(cfgPath, []byte(strings.ReplaceAll(string(raw), seed.origin, origin)), 0o644))
 }
 
 func (s *PRTestTestSuite) git(dir string, args ...string) {

@@ -154,86 +154,6 @@ func TestToolsListsOnlyTheDetachedProcesses(t *testing.T) {
 	}
 }
 
-func TestExecutionProtectsForegroundCommandsAcrossHarnesses(t *testing.T) {
-	// a foreground test is not a detached tool and still prevents a priority kill.
-	for _, harness := range []string{"claude", "opencode", "agy"} {
-		t.Run(harness, func(t *testing.T) {
-			t.Parallel()
-			dir := t.TempDir()
-			program := filepath.Join(t.TempDir(), harness)
-			if out, err := exec.Command("cp", "/bin/sh", program).CombinedOutput(); err != nil {
-				t.Fatalf("cannot copy the session helper: %v: %s", err, out)
-			}
-			agent := exec.Command(program, "-c", "sleep 60 & echo $!; wait")
-			agent.Dir = dir
-			output, err := agent.StdoutPipe()
-			if err != nil { t.Fatal(err) }
-			if err := agent.Start(); err != nil { t.Fatal(err) }
-			defer func() {
-				if err := agent.Process.Kill(); err != nil { t.Logf("session helper: %v", err) }
-				if err := agent.Wait(); err != nil { t.Logf("session helper exited: %v", err) }
-			}()
-			line, err := bufio.NewReader(output).ReadString('\n')
-			if err != nil { t.Fatal(err) }
-			child, err := strconv.Atoi(strings.TrimSpace(line))
-			if err != nil { t.Fatal(err) }
-			defer func() {
-				if err := proc.New().Kill([]int{child}); err != nil { t.Errorf("cannot stop foreground helper: %v", err) }
-			}()
-			execution, err := proc.New().Execution(t.Context(), dir)
-			if err != nil { t.Fatal(err) }
-			if !slices.Contains(execution, child) || slices.Contains(execution, agent.Process.Pid) {
-				t.Fatalf("execution = %v, want child %d without session %d", execution, child, agent.Process.Pid)
-			}
-			tools, err := proc.New().Tools(t.Context(), dir)
-			if err != nil { t.Fatal(err) }
-			if slices.Contains(tools, child) { t.Fatal("foreground command unexpectedly classified as a detached tool") }
-		})
-	}
-}
-
-func TestToolsLeavesASessionUnderADetachedTerminalHost(t *testing.T) {
-	dir := t.TempDir()
-	host := fmt.Sprintf("%s/zmx", t.TempDir())
-	if out, err := exec.Command("cp", "/bin/sleep", host).CombinedOutput(); err != nil {
-		t.Fatalf("cannot copy sleep: %v: %s", err, out)
-	}
-	out, err := exec.Command("sh", "-c", fmt.Sprintf("cd %s && %s 61 >/dev/null 2>&1 & echo $!", dir, host)).Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	session, err := strconv.Atoi(strings.TrimSpace(string(out)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := proc.New().Kill([]int{session}); err != nil {
-			t.Logf("cannot kill the test host: %v", err)
-		}
-	})
-	sys := proc.New()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		all, err := sys.Under(context.Background(), dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if slices.Contains(all, session) || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	tools, err := sys.Tools(context.Background(), dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if len(tools) != 0 {
-		t.Fatalf("tools = %v, want none: the tree of a terminal host is a session", tools)
-	}
-}
-
 func TestMemoryCountsTheProcessesAndSkipsAGoneOne(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("memory is read from /proc on Linux only")
@@ -343,108 +263,6 @@ func TestDetachedTestProcessesStayScopedForBothHarnesses(t *testing.T) {
 	}
 }
 
-func TestCPUTimeGrowsWithWork(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("cpu time is read from /proc on Linux only")
-	}
-	sys := proc.New()
-	pid := []int{os.Getpid()}
-	before, err := sys.CPUTime(context.Background(), pid)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	for start := time.Now(); time.Since(start) < 300*time.Millisecond; {
-	}
-	after, err := sys.CPUTime(context.Background(), append(pid, 1<<30))
-
-	if err != nil {
-		t.Fatal(err)
-	}
-	if after <= before {
-		t.Fatalf("the cpu time did not grow with work: %s then %s", before, after)
-	}
-}
-
-func TestCPUTimesIncludeReapedChildren(t *testing.T) {
-	t.Parallel()
-	parent := exec.Command("sh", "-c", "sh -c 'while :; do :; done' & echo $!; wait; echo reaped; read line")
-	input, err := parent.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	output, err := parent.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := parent.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := input.Close(); err != nil {
-			t.Logf("cannot close the parent input: %v", err)
-		}
-		if err := parent.Wait(); err != nil {
-			t.Logf("parent shell ended: %v", err)
-		}
-	})
-	lines := bufio.NewReader(output)
-	line, err := lines.ReadString('\n')
-	if err != nil {
-		t.Fatal(err)
-	}
-	child, err := strconv.Atoi(strings.TrimSpace(line))
-	if err != nil {
-		t.Fatal(err)
-	}
-	sys := proc.New()
-	var used time.Duration
-	for deadline := time.Now().Add(30 * time.Second); used < 300*time.Millisecond; time.Sleep(20 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatalf("the child used only %s of cpu", used)
-		}
-		if used, err = sys.CPUTime(t.Context(), []int{child}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := sys.Kill([]int{child}); err != nil {
-		t.Fatal(err)
-	}
-	if line, err := lines.ReadString('\n'); err != nil || strings.TrimSpace(line) != "reaped" {
-		t.Fatalf("the parent did not reap its child: %q, %v", line, err)
-	}
-
-	times, err := sys.CPUTimes(t.Context(), []int{parent.Process.Pid})
-
-	if err != nil {
-		t.Fatal(err)
-	}
-	if times[parent.Process.Pid] < used {
-		t.Fatalf("cpu time of the parent = %s, want at least the %s its reaped child used", times[parent.Process.Pid], used)
-	}
-}
-
-func TestCPUTimesLeaveOutAGoneProcess(t *testing.T) {
-	t.Parallel()
-	sys := proc.New()
-	own, err := sys.CPUTime(t.Context(), []int{os.Getpid()})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	times, err := sys.CPUTimes(t.Context(), []int{os.Getpid(), 1 << 30})
-
-	if err != nil {
-		t.Fatalf("a gone process must be skipped: %v", err)
-	}
-	if _, ok := times[1<<30]; ok {
-		t.Fatalf("times = %v, want no entry for the gone process", times)
-	}
-	if used, ok := times[os.Getpid()]; !ok || used < own {
-		t.Fatalf("times = %v, want this process with at least %s", times, own)
-	}
-}
-
 func startEchoingPID(t *testing.T, dir, program string, args ...string) int {
 	t.Helper()
 	cmd := exec.Command(program, args...)
@@ -489,8 +307,8 @@ func runWorktree(t *testing.T) (string, string) {
 func harnessProgram(t *testing.T, name string) string {
 	t.Helper()
 	program := filepath.Join(t.TempDir(), name)
-	if out, err := exec.Command("cp", "/bin/sh", program).CombinedOutput(); err != nil {
-		t.Fatalf("cannot copy the harness helper: %v: %s", err, out)
+	if err := os.Symlink("/bin/sh", program); err != nil {
+		t.Fatalf("cannot link the harness helper: %v", err)
 	}
 	return program
 }

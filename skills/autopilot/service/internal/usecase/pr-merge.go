@@ -10,6 +10,7 @@ import (
 
 	"github.com/rs/zerolog/log"
 
+	"github.com/sadensmol/autopilot/internal/config"
 	controllerslack "github.com/sadensmol/autopilot/internal/controller/slack"
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/gh"
@@ -30,6 +31,8 @@ type IPRMergeRuns interface {
 	Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error)
 	SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error
 	SetMergeWanted(ctx context.Context, key domain.IssueKey, repo string, wanted bool, now time.Time) error
+	SetAutoMergeWanted(ctx context.Context, key domain.IssueKey, repo, sha string, now time.Time) error
+	SetMergeAfter(ctx context.Context, key domain.IssueKey, repo, parent string, now time.Time) error
 }
 
 // IPRMergeSlack is the part of the Slack poster that a merge uses.
@@ -40,6 +43,8 @@ type IPRMergeSlack interface {
 
 type PRMergeData struct {
 	FixtureCheck func(context.Context, domain.IssueKey, string, string) error
+	// Registry tells whether a held merge is an auto merge, which keeps its head commit.
+	Registry config.Registry
 	GH IPRMergeGit
 	// OwnerID is mentioned on the PR card, as when it was posted.
 	OwnerID string
@@ -157,6 +162,13 @@ func (m *PRMerge) MergeRepo(ctx context.Context, run domain.Run, repo domain.Run
 		repo.MergeWantedSHA = pr.HeadRefOID
 	}
 	cards := prCards{slack: m.d.Slack, ownerID: m.d.OwnerID, testPages: m.d.TestPages, runs: m.d.Runs, gh: m.d.GH}
+	held, err := mergeOrder{runs: m.d.Runs, slack: m.d.Slack, cards: cards, now: m.d.Now}.hold(ctx, run, repo, true)
+	if err != nil {
+		return err
+	}
+	if held {
+		return m.keepWish(ctx, run, repo)
+	}
 	cards.redraw(ctx, run, repo, prCardMerging, "")
 	prURL := repo.PRURL
 	ref, err := gh.ParsePRURL(prURL)
@@ -191,6 +203,19 @@ func (m *PRMerge) MergeRepo(ctx context.Context, run domain.Run, repo domain.Run
 		return fmt.Errorf("cannot store the post time of run %s: %w", run.IssueKey, err)
 	}
 	return nil
+}
+
+// keepWish stores the merge wish of a PR that waits for a lower PR, so the PR watch merges it once it may: an auto
+// merge for its head commit only, any other merge at the head it has then.
+func (m *PRMerge) keepWish(ctx context.Context, run domain.Run, repo domain.RunRepo) error {
+	project, err := runProject(m.d.Registry, run)
+	if err != nil {
+		return err
+	}
+	if repo.MergeWantedSHA != "" && project.AutoMerge {
+		return m.d.Runs.SetAutoMergeWanted(ctx, run.IssueKey, repo.Repo, repo.MergeWantedSHA, m.d.Now())
+	}
+	return m.d.Runs.SetMergeWanted(ctx, run.IssueKey, repo.Repo, true, m.d.Now())
 }
 
 // RefreshCards draws the open PR cards of the active runs again, so a card posted by an older service shows the
