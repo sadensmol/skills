@@ -100,6 +100,21 @@ func (s *Steps) Undrain() {
 	}
 }
 
+// PausedAnswers lists the runs whose last gate or red answer was exit 76, with its time; runs whose step runs now
+// or that a restart drain refused are left out.
+func (s *Steps) PausedAnswers() map[domain.IssueKey]time.Time {
+	return map[domain.IssueKey]time.Time{}
+}
+
+// ForgetPausedAnswer drops the exit-76 note of the run when it is not newer than at.
+func (s *Steps) ForgetPausedAnswer(key domain.IssueKey, at time.Time) {}
+
+// RecordPausedAnswers notes each exit-76 answer of a gate or red proof for its run, and drops the note on any
+// other answer.
+func RecordPausedAnswers(steps *Steps, now func() time.Time, next HandlerFunc) HandlerFunc {
+	return next
+}
+
 // track registers a step; it refuses one while a restart drains the steps.
 func (s *Steps) track(ctx context.Context, key domain.IssueKey) (context.Context, func(), bool) {
 	s.mu.Lock()

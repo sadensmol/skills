@@ -43,6 +43,12 @@ type IStallSteps interface {
 	Running() []domain.IssueKey
 }
 
+// IStallRefusals lists the runs whose last gate or red answer was exit 76, and forgets one once it is resumed.
+type IStallRefusals interface {
+	PausedAnswers() map[domain.IssueKey]time.Time
+	ForgetPausedAnswer(key domain.IssueKey, at time.Time)
+}
+
 type IStallAsks interface {
 	FindOpen(ctx context.Context, key domain.IssueKey) (domain.Ask, error)
 }
@@ -70,6 +76,9 @@ type StallWatchData struct {
 	Waiting      func(domain.Run) (bool, error)
 	Blockers     func(context.Context, []string) (map[string][]linear.IssueRef, error)
 	HostWaits    IStallHostWaits
+	// Refusals and Waker resume a run stranded by exit 76 with no pause; either nil turns that check off.
+	Refusals IStallRefusals
+	Waker    IRunWaker
 	// HostWaitEscalate is the age of a host wait that sends its one control-room line; HostWaitLimit ends it.
 	HostWaitEscalate time.Duration
 	HostWaitLimit    time.Duration
