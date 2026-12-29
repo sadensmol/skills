@@ -21,7 +21,7 @@ import (
 type IPRMergeGit interface {
 	View(ctx context.Context, prURL string) (gh.PullRequest, error)
 	MergeMethod(ctx context.Context, ref gh.PRRef) (string, error)
-	Merge(ctx context.Context, prURL, method, headSHA string) error
+	Merge(ctx context.Context, d gh.MergeData) error
 }
 
 // IPRMergeRuns is the part of the run store that a merge uses.
@@ -54,8 +54,13 @@ type PRMergeData struct {
 	TestPages TestPages
 	Reviews IReviewApproval
 	Verdicts IPROpenVerdicts
+	// After runs f once d has passed; it ends the batch window of a fresh merge. Nil merges at once.
+	After func(d time.Duration, f func())
 	Now       func() time.Time
 }
+
+// MergeBatchWindow is how long a fresh merge waits for the PRs above it in its repo to join its batch.
+const MergeBatchWindow = 2 * time.Minute
 
 type IReviewApproval interface {
 	Enabled(run domain.Run, repo string) bool
@@ -177,7 +182,7 @@ func (m *PRMerge) MergeRepo(ctx context.Context, run domain.Run, repo domain.Run
 	}
 	method, err := m.d.GH.MergeMethod(ctx, ref)
 	if err == nil {
-		err = m.d.GH.Merge(ctx, prURL, method, repo.MergeWantedSHA)
+		err = m.d.GH.Merge(ctx, gh.MergeData{URL: prURL, Method: method, HeadSHA: repo.MergeWantedSHA})
 	}
 	if err == nil {
 		return nil

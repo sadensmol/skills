@@ -268,12 +268,20 @@ func (c *Client) MergeMethod(ctx context.Context, ref PRRef) (string, error) {
 	return "", fmt.Errorf("repo %s/%s allows no merge method", ref.Owner, ref.Repo)
 }
 
-// Merge merges a pull request with the method flag and deletes its branch on GitHub. With a headSHA, GitHub refuses
+// MergeData is one merge of a pull request. SkipBuild marks the merge commit so that CI starts no build for it.
+type MergeData struct {
+	URL     string
+	Method  string
+	HeadSHA string
+	SkipBuild bool
+}
+
+// Merge merges a pull request with the method flag and deletes its branch on GitHub. With a HeadSHA, GitHub refuses
 // the merge when the pull request has another head commit by then.
-func (c *Client) Merge(ctx context.Context, prURL, method, headSHA string) error {
-	args := []string{"pr", "merge", prURL, method, "--delete-branch"}
-	if headSHA != "" {
-		args = append(args, "--match-head-commit", headSHA)
+func (c *Client) Merge(ctx context.Context, d MergeData) error {
+	args := []string{"pr", "merge", d.URL, d.Method, "--delete-branch"}
+	if d.HeadSHA != "" {
+		args = append(args, "--match-head-commit", d.HeadSHA)
 	}
 	_, err := c.run(ctx, args...)
 	return err

@@ -277,6 +277,8 @@ type Merge struct {
 	DeployState DeployState
 	At          time.Time
 	RetriedAt   time.Time
+	// BuildSkipped is true when the merge commit carried the skip-build marker of a batch merge.
+	BuildSkipped bool
 }
 
 // WaitsSince is when the deploy timeout starts: the rerun of the failed jobs, or else the merge.

@@ -58,7 +58,7 @@ type IPRGit interface {
 	View(ctx context.Context, prURL string) (gh.PullRequest, error)
 	ReviewComments(ctx context.Context, ref gh.PRRef) ([]gh.ReviewComment, error)
 	MergeMethod(ctx context.Context, ref gh.PRRef) (string, error)
-	Merge(ctx context.Context, prURL, method, headSHA string) error
+	Merge(ctx context.Context, d gh.MergeData) error
 	SetBase(ctx context.Context, ref gh.PRRef, branch string) error
 	DeleteBranch(ctx context.Context, ref gh.PRRef, branch string) error
 }
@@ -334,7 +334,7 @@ func (w *PRWatch) mergeWanted(ctx context.Context, run domain.Run, repo domain.R
 	}
 	method, err := w.d.GH.MergeMethod(ctx, ref)
 	if err == nil {
-		err = w.d.GH.Merge(ctx, repo.PRURL, method, repo.MergeWantedSHA)
+		err = w.d.GH.Merge(ctx, gh.MergeData{URL: repo.PRURL, Method: method, HeadSHA: repo.MergeWantedSHA})
 	}
 	if err == nil {
 		log.Info().Ctx(ctx).Msgf("merged %s of run %s as the owner wanted", repo.PRURL, run.IssueKey)

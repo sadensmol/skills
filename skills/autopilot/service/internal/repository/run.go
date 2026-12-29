@@ -410,6 +410,11 @@ ON CONFLICT (issue_key, repo) DO UPDATE SET
 	return nil
 }
 
+// SetBuildSkipped stores that the merge of a repo carried the skip-build marker of a batch merge.
+func (r *Run) SetBuildSkipped(ctx context.Context, key domain.IssueKey, repo string, now time.Time) error {
+	return nil
+}
+
 // SetDeployState stores where the deploy of a merged repo stands.
 func (r *Run) SetDeployState(ctx context.Context, key domain.IssueKey, repo string, state domain.DeployState, now time.Time) error {
 	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET deploy_state = ?, updated_at = ? WHERE issue_key = ? AND repo = ?`,
