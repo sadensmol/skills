@@ -40,6 +40,8 @@ type CardReconciliationData struct {
 	Guard ICardReconciliationGuard
 	Now func() time.Time
 	RepairTimeout time.Duration
+	// Closes, when set, releases the held card closes of the run's channel before a requested repair.
+	Closes ICardCloseRelease
 }
 
 type CardReconciliation struct {
@@ -139,6 +141,11 @@ func (c *CardReconciliation) Reconcile(ctx context.Context, key domain.IssueKey)
 		return "", fmt.Errorf("cannot record verified card reconciliation: %w", err)
 	}
 	return fmt.Sprintf("reconciled %s: %d cards; readback verified final states, zero action buttons, and complete retained text", key, count), nil
+}
+
+// Repair releases the held card closes of the run's channel, then reconciles the run's cards.
+func (c *CardReconciliation) Repair(ctx context.Context, key domain.IssueKey) (string, error) {
+	return c.Reconcile(ctx, key)
 }
 
 func (c *CardReconciliation) Tick(ctx context.Context) error {

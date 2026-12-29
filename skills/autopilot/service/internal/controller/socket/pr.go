@@ -25,6 +25,7 @@ type IPublicationRequests interface {
 
 type ICardReconciliation interface {
 	Reconcile(ctx context.Context, key domain.IssueKey) (string, error)
+	Repair(ctx context.Context, key domain.IssueKey) (string, error)
 	Diagnose(ctx context.Context, key domain.IssueKey) (string, error)
 }
 

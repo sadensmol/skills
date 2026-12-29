@@ -16,6 +16,16 @@ type CardLocation struct {
 	TS string
 }
 
+// ICardCloseGate decides when a card close may reach Slack and records its outcome.
+type ICardCloseGate interface {
+	Close(ctx context.Context, location CardLocation, close func(context.Context) error) error
+}
+
+// GateCardCloses sends every later card close through gate; the service sets it once, before any close.
+func (p *Poster) GateCardCloses(gate ICardCloseGate) {
+	p.gate = gate
+}
+
 func (p *Poster) CloseCard(ctx context.Context, location CardLocation, state string) error {
 	message, err := p.cardMessage(ctx, location)
 	if err != nil {
