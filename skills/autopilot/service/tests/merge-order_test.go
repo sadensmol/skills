@@ -507,3 +507,124 @@ func (s *PRWatchTestSuite) TestBatchWindow_EndsWithoutAMergeWhenTheWishWasDroppe
 
 	s.Empty(s.mergesOf(prURL))
 }
+
+// fails when the batch window drops the exact head that a merge request authorized (security finding S1).
+func (s *PRWatchTestSuite) TestBatchWindow_ARequestedMergeKeepsItsAuthorizedHeadAcrossTheWindow() {
+	s.openPR(s.newAsk())
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.registerPR(higherKey, higherURL, higherBranch)
+	s.gated("abc")
+	timer := &batchTimer{}
+	s.Require().NoError(s.batchMerger(timer.after, nil).Request(s.Ctx, statusRunKey, prRepo, "abc"))
+	s.Require().Len(timer.ends, 1, "the request starts one batch window")
+	s.view("OPEN", `"headRefOid":"def","mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[]`)
+
+	timer.ends[0]()
+
+	for _, line := range s.mergesOf(prURL) {
+		s.Contains(line, "\t--match-head-commit\tabc", "a merge after the window stays pinned to the authorized head")
+	}
+}
+
+// fails when the end of a batch window merges a head that was pushed during the window without a gate (security
+// finding S2).
+func (s *PRWatchTestSuite) TestBatchWindow_AHeadPushedDuringTheWindowIsNotMergedUngated() {
+	timer := s.windowOpen()
+	s.view("OPEN", `"headRefOid":"def","mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[]`)
+
+	timer.ends[0]()
+
+	for _, line := range s.mergesOf(prURL) {
+		s.Contains(line, "\t--match-head-commit\tabc", "only the clicked head may merge after the window")
+	}
+}
+
+// fails when a merge skips its build for a next PR that the PR watch cannot merge on its next poll (security
+// finding S3).
+func (s *PRWatchTestSuite) TestBatchMerge_NoMarkerWhenTheNextPRCannotMergeOnItsNextPoll() {
+	s.openPR(s.newAsk())
+	cases := []struct {
+		name  string
+		extra string
+		phase domain.Phase
+	}{
+		{name: "conflicts with main", extra: `"mergeable":"CONFLICTING","reviews":[],"comments":[],"statusCheckRollup":[]`},
+		{name: "a failed check", extra: `"mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[{"conclusion":"FAILURE","completedAt":"` + laterThanOpen + `"}]`},
+		{name: "new review feedback", extra: `"mergeable":"MERGEABLE","reviews":[{"state":"COMMENTED","submittedAt":"` + laterThanOpen + `"}],"comments":[],"statusCheckRollup":[]`},
+		{name: "its run reworks", extra: `"mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[]`, phase: "implementing"},
+	}
+	for i, c := range cases {
+		s.Run(c.name, func() {
+			s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+			number := 9 + 2*i
+			key := domain.IssueKey(fmt.Sprintf("ACM-%d", 40+i))
+			branch := fmt.Sprintf("acm-%d-next", 40+i)
+			s.waitingAbove(key, fmt.Sprintf("https://github.com/acme/acme-api/pull/%d", number), branch)
+			s.clickMerge(s.batchMerger(nil, nil), statusRunKey, prURL)
+			merges := s.mergesOf(prURL)
+			s.Require().Equal(mergeCall(prURL, "--merge", "", true), merges[len(merges)-1], "the ready next PR joins the batch")
+			s.writeGH(fmt.Sprintf("view-%d.json", number), `{"state":"OPEN","headRefName":"`+branch+`","baseRefName":"main","headRefOid":"`+nextHead+`","createdAt":"`+prCreated+`",`+c.extra+`}`)
+			if c.phase != "" {
+				s.Require().NoError(s.runs.SetPhase(s.Ctx, key, c.phase, s.Clock.Now()))
+			}
+
+			s.clickMerge(s.batchMerger(nil, nil), statusRunKey, prURL)
+
+			merges = s.mergesOf(prURL)
+			s.Equal(mergeCall(prURL, "--merge", "", false), merges[len(merges)-1])
+			s.Require().NoError(s.runs.End(s.Ctx, key, s.Clock.Now()))
+		})
+	}
+}
+
+// fails when a PR with no other open PR in its repo waits a batch window before its merge.
+func (s *PRWatchTestSuite) TestBatchWindow_AClickWithNoPRAboveMergesAtOnceWithoutAWindow() {
+	s.openPR(s.newAsk())
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	timer := &batchTimer{}
+
+	s.clickMerge(s.batchMerger(timer.after, nil), statusRunKey, prURL)
+
+	s.Equal([]string{mergeCall(prURL, "--merge", "", false)}, s.mergesOf(prURL))
+	s.Empty(timer.waits)
+}
+
+// fails when an auto merge skips the batch window or loses the head commit it may merge.
+func (s *PRWatchTestSuite) TestBatchWindow_AnAutoMergeWaitsTheWindowAndStaysPinnedToItsHead() {
+	s.openPR(s.newAsk())
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.registerPR(higherKey, higherURL, higherBranch)
+	s.registry.Projects[0].AutoMerge = true
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	repo := repos[0]
+	repo.MergeWantedSHA = "abc"
+	timer := &batchTimer{}
+
+	s.Require().NoError(s.batchMerger(timer.after, nil).MergeRepo(s.Ctx, run, repo))
+	s.Empty(s.mergesOf(prURL))
+	s.Require().Len(timer.ends, 1)
+	stored, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.Equal("abc", stored[0].MergeWantedSHA)
+	timer.ends[0]()
+
+	s.Equal([]string{mergeCall(prURL, "--merge", "abc", false)}, s.mergesOf(prURL))
+}
+
+// fails when a read error on the PR above marks the merge, or stops it, instead of a merge that builds.
+func (s *PRWatchTestSuite) TestBatchMerge_AnUnreadableNextPRMergesWithoutTheMarker() {
+	s.openPR(s.newAsk())
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.waitingAbove(higherKey, higherURL, higherBranch)
+	s.writeGH("view-fails", "")
+
+	s.clickMerge(s.batchMerger(nil, nil), statusRunKey, prURL)
+
+	s.Equal([]string{mergeCall(prURL, "--merge", "", false)}, s.mergesOf(prURL))
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.False(repos[0].Merge.BuildSkipped)
+}

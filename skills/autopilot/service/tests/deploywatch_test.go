@@ -584,3 +584,21 @@ func (s *DeployWatchTestSuite) TestMarkedMergeReRunsNoCIRunWhenTheNewerCommitFai
 	s.Empty(s.typed())
 	s.Equal(domain.DeployPending, s.deployState())
 }
+
+// fails when a merge that skipped its build loses the deploy timeout while no newer commit contains it.
+func (s *DeployWatchTestSuite) TestMarkedMergeWithNoNewerCommitIsStuckAfterTheTimeout() {
+	s.Require().NoError(s.runs.SetMerge(s.Ctx, statusRunKey, prRepo, domain.Merge{
+		Branch: prBranch, SHA: mergeSHA, DeployState: domain.DeployPending, At: s.Clock.Now(), BuildSkipped: true,
+	}, s.Clock.Now()))
+	s.writeGH("head.json", `{"object":{"sha":"`+mergeSHA+`"}}`)
+	s.Clock.Advance(59 * time.Minute)
+	s.tick()
+	s.Empty(s.slack.Posts())
+
+	s.Clock.Advance(2 * time.Minute)
+	s.tick()
+
+	s.requireStuck("⛔ ACM-9 is stuck: deploy of acme-api not live after 60 minutes.", domain.DeployFaulted)
+	s.Len(s.typed(), 2, "the fault goes to the control room")
+	s.Empty(s.calls(s.ghDir, "run", "rerun"))
+}
