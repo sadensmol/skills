@@ -97,21 +97,29 @@ conversation, so the brief must stand alone.
 
 ## cheap-subagent
 
-`invoke_subagent` with `TypeName: "self"` and `Model: "flash_lite"`. Use it for exact commands,
+`invoke_subagent` with `TypeName: "self"` and `Model: "flash_lite"` (the `agy_model` alias
+returned by `harness/model_eval.py` for `capability: "execute"`). Use it for exact commands,
 bounded log extraction and completion reporting. Prefer a background command when no reasoning
 is needed.
 
 ## planner-subagent
 
-`invoke_subagent` with `TypeName: "task-planner"` and `Model: "pro"`. `send_message` continues
+`invoke_subagent` with `TypeName: "task-planner"` and `Model: "pro"` (the `agy_model` alias
+returned by `harness/model_eval.py` for `capability: "plan"`). `send_message` continues
 the same planner for a revision. If the type is missing, report the installation fault
 (`harness/antigravity/install.sh` generates it).
 
 ## main-subagent
 
-`invoke_subagent` with `TypeName: "self"` and `Model: "inherit"`: the model of the session, which
-is the model of the task stage. A running session cannot switch its model, so a stage change
-restarts the session (task skill → *Stages*).
+`invoke_subagent` with `TypeName: "self"` and `Model: "inherit"` (or the `agy_model` alias
+`flash_lite` / `flash` / `pro` from `harness/model_eval.py`; subagents accept only those four
+aliases, while main-session launches take full `<slug>-<effort>` names). A running session
+cannot switch its model, so a stage change restarts the session (task skill → *Stages*). In
+Autopilot, `harness/model_eval.py` supports cross-harness `harness: "auto"` evaluation (with
+Antigravity as tie-breaker for Google work) and `autopilot switch-harness <KEY|auto-main>`
+switches between Claude Code, OpenCode, and Antigravity at clean boundaries. The single-harness
+evaluator itself runs on `gemini-4-hydrogen-low` (`agy -p --effort low --json-schema` with
+`side_env()`) and falls back to rules on failure.
 
 ## fan-out
 

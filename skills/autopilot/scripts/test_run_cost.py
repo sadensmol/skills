@@ -747,6 +747,39 @@ class CacheReportTest(RecordsCase):
         self.assertIn(f"gap claude-code {CLAUDE_MODEL} 5-6m 3 calls 0% hit", lines)
         self.assertIn(f"window claude-code {CLAUDE_MODEL} ttl 300s", lines)
 
+    def test_outcome_extracts_tokens_cost_and_records_ledger_across_harnesses(self) -> None:
+        base = self.records.run_base("TECH-235")
+        start = NOW - timedelta(minutes=20)
+        session = "5e5a0000-0000-4000-8000-000000000035"
+        self.records.claude_worker(base, session, "b0000000000000035", BUILDER, [
+            Call(at=start, input=50_000, output=3_000, cache_read=100_000, cache_write=20_000),
+            Call(at=start + timedelta(minutes=5), input=10_000, output=2_000, cache_read=120_000)])
+        self.records.opencode_session("ses_m35", base, "main")
+        self.records.opencode_session("ses_b35", base, BUILDER, parent="ses_m35")
+        self.records.opencode_calls("ses_b35", [
+            Call(at=start, took=60, input=40_000, output=4_000, cache_read=80_000)])
+        parent = "c0ffee00-0000-4000-8000-000000000035"
+        (base / "run" / "agy-session").write_text(f"{parent}\n", encoding="utf-8")
+        self.records.agy_child(parent, "c0ffee00-0000-4000-8000-000000000036", BUILDER)
+        self.records.agy_conversation("c0ffee00-0000-4000-8000-000000000036", [
+            Call(at=start, input=30_000, output=2_500, cache_read=60_000)])
+
+        ledger = base / "decisions.jsonl"
+        for harness, expected_in in (("claude-code", 60_000), ("opencode", 40_000), ("antigravity", 30_000)):
+            code, out = run_cli(
+                "outcome", "--base", str(base), "--harness", harness,
+                "--decision-id", f"ev-{harness}", "--task-domain", "ui", "--phase", "implementing",
+                "--record", "--ledger", str(ledger),
+            )
+            self.assertEqual(code, 0)
+            row = json.loads(out)
+            self.assertEqual(row["event_type"], "outcome")
+            self.assertEqual(row["decision_id"], f"ev-{harness}")
+            self.assertEqual(row["tokens_in"], expected_in)
+            self.assertGreater(row["cost_usd"], 0.0)
+        lines = [json.loads(ln) for ln in ledger.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(lines), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

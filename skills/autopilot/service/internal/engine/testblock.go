@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -10,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 )
+
+var errTestNotFound = errors.New("test not found")
 
 var (
 	pyDefLine   = regexp.MustCompile(`^([ \t]*)(?:async[ \t]+)?def[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*\(`)
@@ -1121,7 +1124,7 @@ func stubFileEnvelope(content string) string {
 func pickSingleMatch(filePath, target string, matches []string) (string, error) {
 	switch len(matches) {
 	case 0:
-		return "", fmt.Errorf("test %q not found in %s", target, filePath)
+		return "", fmt.Errorf("%w: %q in %s", errTestNotFound, target, filePath)
 	case 1:
 		return matches[0], nil
 	default:

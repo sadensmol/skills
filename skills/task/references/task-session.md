@@ -241,7 +241,8 @@ in the task worktree or by a task launcher, and its subagents. No other session 
 
 - A tool refused with `TASK BUDGET STOP`: show the user the choices in that message, end the turn.
 - Never raise a budget, run the raise path or change the budget files. Only the user raises it, as
-  plain text `task budget raise <n>%` in that role's own interactive session; the hook applies it.
+  plain text `task budget raise <n>%` in that role's own interactive session, or `task budget
+  raise reviewer <n>%` in the main (writer) session of a pair; the hook applies it.
 - A `TASK BUDGET RAISED` note follows a raise: give the new limit in one line and go on. No note →
   the raise did not apply: tell the user, with that exact form and the session to type it in.
 - Typed as plain text, not as `/task …`, `task fresh` and `task switch --single` still run while

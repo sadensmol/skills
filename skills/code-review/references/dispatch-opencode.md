@@ -10,10 +10,15 @@ harness's answer to `fan-out` from the runtime contract.
 
 There is no orchestration script here, so you are the orchestrator.
 
-The reviewers' models live in **`opencode.jsonc`**, not in the agent markdown: its
-`agent.<name>.model` / `variant` entries are this harness's place for an `openai/*` model.
-The shared `agents/code-reviewer/*.md` files (the same directory Claude Code reads) carry no
-`model`, because a frontmatter `model` overrides `opencode.jsonc` — never add one.
+The reviewers' baseline models live in **`opencode.jsonc`** (OpenAI) or generated
+**`harness/opencode/provider-models.json`** (other providers, synced from
+`harness/model-policy.json`), not in the agent markdown. When dynamic routing is active,
+pre-evaluate each concern through `harness/model_eval.py` (`documentation`/`simplification` →
+`summarize`, `implementation`/`quality`/`testing` → medium-risk `critique`, `security` →
+high-risk `critique`) and pass its same-provider `provider/model#variant` in `model` on the
+`subagent` call. Never spawn `opencode run` synchronously inside a server plugin. The shared
+`agents/code-reviewer/*.md` files (the same directory Claude Code reads) carry no `model`,
+because a frontmatter `model` overrides `opencode.jsonc` — never add one.
 
 1. Build each reviewer's brief exactly as `brief()` in `dispatch-claude-code.md` builds it
    from `REVIEWERS`: its area, its focus, its

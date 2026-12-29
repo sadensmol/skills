@@ -9,12 +9,14 @@ agents for every concern do not.
   below and ask for its final review. Its landed-code checks are prior context, not a
   reason to skip the final pass. Do not start Quality, Implementation, Simplification
   and Testing agents alongside it.
-- **Single mode:** start one `quality` reviewer in a fresh context. Explicitly assign
-  implementation, quality, simplicity, test coverage and the security screen below.
+- **Single mode:** start one `quality` reviewer in a fresh context (evaluating its model via
+  `harness/model_eval.py` with `capability: "critique"` when dynamic routing is active).
+  Explicitly assign implementation, quality, simplicity, test coverage and the security screen
+  below.
 - **Specialists:** start one only for a named unresolved question, with file paths and
-  the primary reviewer's evidence. Assign that question only, not the whole diff again.
-  Reuse its context for follow-up fixes. An explicit full multi-agent review uses the
-  harness dispatch reference instead.
+  the primary reviewer's evidence (evaluate `security` specialists as high-risk `critique`).
+  Assign that question only, not the whole diff again. Reuse its context for follow-up fixes.
+  An explicit full multi-agent review uses the harness dispatch reference instead.
 
 ## Brief
 

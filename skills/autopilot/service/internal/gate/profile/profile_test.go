@@ -1457,3 +1457,17 @@ func TestProbe_NodeTestRunnerNeedsANodeWhoseJUnitNamesTheFile(t *testing.T) {
 	require.ErrorIs(t, err, profile.ErrCouldNotRun)
 	assert.Contains(t, err.Error(), "node >= 25")
 }
+
+func TestUnrunTestFiles_ListsChangedTestsOfAnotherTestFolder(t *testing.T) {
+	repo := repoWith(t, "go.mod", "internal/x/x_test.go")
+	writeFile(t, filepath.Join(repo, "web", "package.json"), vitestPackage)
+	writeFile(t, filepath.Join(repo, "web", "src", "a.test.ts"), "")
+	changed := []string{"internal/x/x_test.go", "internal/x/x.go", "web/src/a.test.ts", "web/src/a.ts"}
+
+	fromWeb := profile.UnrunTestFiles(repo, nil, filepath.Join(repo, "web"), changed)
+	fromRoot := profile.UnrunTestFiles(repo, nil, repo, changed)
+
+	assert.Equal(t, []string{"internal/x/x_test.go"}, fromWeb)
+	assert.Equal(t, []string{"web/src/a.test.ts"}, fromRoot)
+	assert.Empty(t, profile.UnrunTestFiles(repo, nil, repo, []string{"internal/x/x_test.go", "README.md"}))
+}

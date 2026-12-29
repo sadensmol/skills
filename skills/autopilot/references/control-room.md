@@ -133,8 +133,7 @@ session resumes the old conversation of its harness: in Claude Code the `agent_s
 run, in OpenCode the newest session of the run base, in Antigravity the conversation that `harness/antigravity/hook.py`
 wrote to the file of `AGY_SESSION_FILE`. An OpenCode run session runs `autopilot opencode`: a private
 server that ends with its pane, with the no permissions overlay. A new session gets its first prompt once that server
-has loaded the agent, and runs `/autopilot run <KEY>` as a command; a session whose first prompt fails is deleted. A run session of another harness than this
-control room is closed first, and its run goes on in this one. A working run whose session lives and shows its prompt gets the line `autopilot restarted
+has loaded the agent, and runs `/autopilot run <KEY>` as a command; a session whose first prompt fails is deleted. Each run keeps its own stored harness across restarts: the service closes a live run session only when it differs from that run's stored harness, never because `auto main` runs another harness. A working run whose session lives and shows its prompt gets the line `autopilot restarted
 <KEY>: continue the run` in its inbox. A session that shows a dialog gets nothing. A run that
 waits for a person (phase `pr` or `blocked`) gets its session only when a line for it arrives:
 an owner message, PR feedback or a resume. The line waits in `run/inbox.md` of its run base. When a
@@ -187,7 +186,8 @@ thing it types is `/compact` (*A small session*).
 
 ## Ten-minute stuck check (MUST FOLLOW)
 
-On entry or restart, start this one-shot timer through the harness's native background-shell capability:
+On entry or restart, start this one-shot timer through the harness's native background-shell capability,
+with the job description `autopilot heartbeat` (the per-prompt hooks see that name and drop the quote rule):
 
 ```bash
 python3 -c 'import threading; threading.Event().wait(600); print("AUTOPILOT_CONTROL_ROOM_HEARTBEAT: restart the reminder, then recover any stuck run or cleared handoff.")'
@@ -202,7 +202,9 @@ When it fires, restart the timer at once. Then do one short check in this sessio
    or when it stays `blocked` with no open ask, no open Linear blocker, and resumes below the cap.
    Recover each stuck or unhandled `blocked` run with *Run health*, *Resume a blocked run*, and *Dependency resolution and handoff closure*.
 3. Release a handoff whose release condition cleared, and verify the same worker starts.
-4. Nothing is stuck or cleared: end the turn with no chat text. Do not read logs, reports or files for a healthy run.
+4. Nothing is stuck or cleared: end the turn with no chat text, and no quote: the timer is not a user message.
+   Each wake-up costs the whole context.
+   Do not read logs, reports or files for a healthy run.
    Write to the owner only what changed for them: a run recovered, blocked, finished, or stopped by quota.
 
 Never use a timer shorter than ten minutes. The service scans every run each minute without the model
@@ -285,7 +287,17 @@ When `autopilot quota reset: …` arrives after provider quota resets, recover a
 
 ### Dependency resolution and handoff closure (MUST FOLLOW)
 
-Apply `SKILL.md` → *Resolve dependencies and complete handoffs* to every active session, including valid waits.
+Check every active session at each ten-minute stuck check and after completion, checkpoint, dependency, resource, or restart events.
+Follow each blocked task to its first actionable prerequisite. Record its cause, responsible actor, and exact release condition.
+Repair technical blockers through the control room; preserve real approval, proof, dependency, and resource guards.
+When a release condition clears, release the next eligible task through native admission in the same handling turn.
+A safe checkpoint must not leave both the yielding worker and its successor waiting for another reminder.
+Verify the same worker starts its saved step. A sent message or accepted queue entry is not that proof.
+If admission refuses, resolve its exact cause and next retry event; never leave a cleared dependency as an indefinite wait.
+Keep the fault open until actual continuation or a newly verified external wait explains it.
+Do not invent a read-only restriction from earlier assistant messages; follow current harness instructions and actual permission errors.
+
+Apply these rules to every active session, including valid waits.
 For each dependency, inspect its prerequisite and identify the next available action, actor, and exact pending command.
 Track approval, implementation, proof, resource, and control-room waits separately; a phase label alone explains none of them.
 Read completion and checkpoint evidence before accepting a handoff as safe; preserve actual busy workers and tests.
@@ -334,6 +346,9 @@ blocked run*), then answer with what you changed. Never answer it with an explan
 
 A harness mode that blocks the next action (a read-only plan mode, a denied permission) is the
 owner's to change. In the first reply that hits it, ask the owner once for the exact switch.
+The owner reads Slack, not this session: post that ask also once to the run's thread
+(`autopilot channel-post <project> --thread <thread-ts> --file <text-file>`, *Deliver after a run ends*),
+in the owner's language, naming the blocked command and what it does.
 Answer no later wake line with the same refusal until the owner makes the change.
 
 Keep a repair worker's objective and report obligation when adding context or preferences.
@@ -641,8 +656,10 @@ Run each verb from this session only. Never run a control-room verb from a run w
 | `status` | Check the supervisor: `kill -0 "$(cat <settings>/supervise.pid)"`. Then `autopilot ping`, `autopilot runs` and `autopilot project-priority`. Report in at most 6 lines, with the project priorities on one line. |
 | `runs` | `autopilot runs`. Each line is `<KEY>  <phase>  <project>  <project priority>`, and `paused (<pause>)` for a run that the resource watch holds: `step`, `frozen`, `lane` (waits for memory, session open), `parked` or `test` (session closed) (`run.md` → *Resource pause*). Show them as they are. |
 | `project-priority [<project> <level>]` | `autopilot project-priority` lists priorities and their policy sources. The setter edits `.autopilot/config.json` in the registered primary/default-branch repository. A lowering requires `--allow-downgrade --reason "<nonsecret owner intent>"`. Use that opt-in only when the owner explicitly lowers that project. An issue-only priority request never authorizes changing another project's policy. Missing repository policy uses a visible legacy fallback; adoption preserves its explicit value. Report pending publication honestly: transfer requires an owner-authorized commit and push. |
+| `pull` | `autopilot pull` fetches and fast-forwards the own checkout of every registry repo (never a run worktree, a detached HEAD or a branch without an upstream) and prints one line per repo. It never discards a local change: when one blocks the fast-forward, the repo stays as it was and the line says why. Report the lines. |
 | `logs` | Show the last 40 lines of `<settings>/supervise.log` (or the number the owner gives). |
 | `start <KEY>` | `autopilot start <KEY>` starts a run on an existing issue with no Slack message of the owner. The service finds the project by the issue's team and Linear project, posts `▶️ <KEY> <title>: started from the control room.` in the project's channel and runs the issue in that line's thread. Use it when the owner asks a session to hand an issue to autopilot. A key that runs or ran already is refused. A start ends the wait of a waiting issue (*Work requests*). Report its answer. |
+| `switch-harness <KEY\|auto-main> (--to <claude\|opencode\|antigravity> \| --auto) [--provider <p>] [--model <m>] [--phase <p>] [--reason <text>]` | `autopilot switch-harness …` evaluates (`--auto`) or explicitly moves an active run or `auto-main` to another harness cleanly. Refuses active `red`/`gate` steps or immutable fixture/proof-migration lineage locks, clears stale session/provider/model fields, logs a `run_harness_segment` row and `decisions.jsonl` `switch` event, and keeps `serve`, queued inbox items, and runs on other harnesses intact. `auto-main` is refused inside `.autopilot-runs`. |
 | `priority <KEY> <level>` | `autopilot priority <KEY> <urgent\|high\|medium\|low\|none>` sets the Linear priority of a run's issue and of the run at once. Waiting execution follows project priority, issue priority (urgent, high, medium, low, then none), then tracker issue creation timestamp, oldest first. Never substitute phase, issue number or run-start time. The service also copies the Linear priority of every run each minute, so a priority the owner sets in Linear counts too. Use it when the owner asks to prioritize an issue, or to start a waiting run now. Report its answer. Never kill the processes of a gate or red proof to free the device: a signal makes the tool end with no result, and the run loses the step. |
 | `relate <KEY> <blocked-by\|related> <KEY>` | `autopilot relate …` marks the relation of two issues in Linear (*Order the tasks*). It refuses two issues that would wait for each other. Report its answer. |
 | `issue-new <project> "<title>" --file <md> [--related <KEY> ...] [--after <KEY> ...]` | `autopilot issue-new …` creates an issue with no Slack request in the registered project (its Slack channel or project file name), in the same team, Linear project, label and status as a request's issue. `--related` relates it, `--after` makes that issue block it. It prints the new key and URL and starts no run: run `autopilot start <KEY>` next. |
@@ -807,6 +824,14 @@ The one other approval path is the owner's explicit approval written as a reply 
 session). The service verifies that the message is a person's own reply in the run thread, posted after the review
 opened, for the unchanged draft; it then ends the page, removes the buttons and sends the run its approval line.
 Never infer approval from a reaction or a vague reply, and never record one for the owner without such a reply.
+The service refuses `local-review-approve` and `local-review-adopt` when the calling process, or a parent up to its
+topmost Claude Code, OpenCode or Antigravity session, works in a run worktree, when no such session is among its
+parents, and when it cannot identify the caller. An
+approval counts only when the service's own record of the owner action (page Approve, button click, verified thread
+reply or control-room adoption) matches the reviewed commit and content. The review store alone never approves: a
+stored approval without that record, also one from before the record existed, needs one new owner review of the draft.
+The service also records the page copies it opened and each newer head whose documents it compared: a changed page
+copy, or a head added only in the store, gets no approval and no merge.
 Only current-version approval allows GitHub sharing. After the normal gate, reviewer, and push, an explicit owner publish request uses:
 
 ```bash

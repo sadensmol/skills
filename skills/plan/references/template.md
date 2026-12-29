@@ -20,6 +20,7 @@ Status: draft · Stage: PLAN · Mode: single | pair · Updated: <YYYY-MM-DD>
 <What happens now, what should happen, who it affects, and why it matters.>
 
 **Evidence:** <the strongest observation, with a source link or reference.>
+**Owner's words:** <each statement of the owner on the task's purpose and limits, quoted, with its source (chat time, ticket, comment)>
 **Proof:** PROVED | NOT REPRODUCED | NOT A PROBLEM
 
 ## Done when

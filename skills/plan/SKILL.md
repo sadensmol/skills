@@ -218,6 +218,13 @@ Which gaps become a question:
    it is accepted, or a critical choice (scope beyond the ticket, a production, data,
    money, security or compliance trade-off, a reversal of a user decision).
 
+**The owner's words bound the scope (MUST FOLLOW).** Before you write the plan, collect the
+owner's own statements about the task's purpose and limits (the chat, the ticket, its
+comments) and quote them in `## Problem`. Check each plan item and question against them. A
+question they answer is a fact. An item they do not ask for (a child task, a new table, a new
+mechanism, a case outside the stated purpose) stays out of the plan. Raise it as one question
+only when the work cannot be done without it.
+
 The entry format is `references/template.md` → `## Open questions` (`question`,
 `recommendation`, `assumed`, `affects`, then closed `options`, `checked`, `answer`).
 

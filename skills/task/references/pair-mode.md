@@ -273,9 +273,11 @@ includes it in cleanup.
 
 Each role has its own task budget (`references/task-session.md` → *Task budget*): the writer on its harness
 and model, the reviewer on its own. Its subagents and pair threads spend from it. A role over
-its budget stops alone: every tool of that role is refused until the user types `task budget
-raise <n>%` in that role's pane, and `pair.py` sends it no message or thread prompt (exit 11).
-Its peer gets one `BUDGET:` message (`../pair.md`) and goes on.
+its budget stops alone: every tool of that role is refused until a raise, and `pair.py` sends
+it no message or thread prompt (exit 11). Its peer gets one `BUDGET:` message (`../pair.md`).
+A writer is raised by `task budget raise <n>%` in its pane. A stopped reviewer stops the writer
+too: the writer asks the user in the main session, and the user types `task budget raise
+reviewer <n>%` there.
 `task switch --pair` turns the single budget into the writer's; `--single` uses the writer's.
 
 ## `pair`

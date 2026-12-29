@@ -508,4 +508,26 @@ else
   fail "older Mac workspace attach" "log=[$(cat "$work/state/follow.log")]"
 fi
 
+# Fails when a box-side auto main harness switch closes Mac run rows instead of re-targeting remote-session.json.
+reset_state
+write_two_windows false false true
+cat > "$work/state/box-tree.json" <<'JSON'
+{"ok":true,"result":{"tree":{"workspaces":[{"id":"bws-1","name":"example","sessions":[
+  {"id":"box-main-new","name":"auto main","content":"terminal","ended":false},
+  {"id":"box-run1","name":"auto ACM-1","content":"terminal","ended":false}
+]}]}}}
+JSON
+cat > "$work/ws/.workspace/autopilot/remote-session.json" <<'JSON'
+{"box_alias":"box","box_session_id":"box-main-old","after":"caller","window_id":"win-main"}
+JSON
+AUTOPILOT_FOLLOW_POLL=0 AUTOPILOT_FOLLOW_TICKS=1 run_follow "$work/ws" > "$work/state/follow.log" 2>&1
+if [ "$(jq -r '.box_session_id' "$work/ws/.workspace/autopilot/remote-session.json")" = "box-main-new" ] \
+  && grep -q "re-targeted auto main to box-main-new" "$work/state/follow.log" \
+  && grep -q "box session box-run1 is shown" "$work/state/follow.log" \
+  && ! grep -q "box session box-run1 ended" "$work/state/follow.log"; then
+  pass "box-side auto main switch re-targets remote-session.json without closing Mac run rows"
+else
+  fail "box-side auto main switch retarget" "log=[$(cat "$work/state/follow.log")] json=[$(cat "$work/ws/.workspace/autopilot/remote-session.json")]"
+fi
+
 exit "$fails"

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Checks for pair-scores.py. Run: python3 -I skills/retro/scripts/pair-scores.test.py"""
 import json
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -36,13 +37,28 @@ with tempfile.TemporaryDirectory() as tmp:
         "not json",
     ]) + "\n")
     log = root / "opencode.log"
+    here = str(root / "proj").replace("/", "%2F")
+    db = root / "opencode.db"
+    con = sqlite3.connect(db)
+    con.execute("create table session_v2 (id text, directory text)")
+    con.execute("insert into session_v2 values ('ses_mine', ?), ('ses_other', '/elsewhere/repo')", (str(root / "proj"),))
+    con.commit()
+    con.close()
+    warn = "level=WARN run={} message=\"Background service is unresponsive; x\""
+    start = "level=INFO run={} message=\"cli starting\" args=\"[\\\"api\\\",\\\"GET\\\",\\\"{}\\\"]\""
     log.write_text("\n".join([
-        "timestamp=2026-01-01T08:00:00.000Z level=WARN message=\"Background service is unresponsive; x\"",
-        "timestamp=2026-01-07T08:00:00.000Z level=WARN message=\"Background service is unresponsive; x\"",
-        "timestamp=2026-01-07T08:00:01.000Z level=INFO message=\"cli starting\"",
+        "timestamp=2026-01-01T07:59:00.000Z " + start.format("r0", f"/api/session?directory={here}"),
+        "timestamp=2026-01-01T08:00:00.000Z " + warn.format("r0"),
+        "timestamp=2026-01-07T07:59:00.000Z " + start.format("r1", f"/api/session?directory={here}"),
+        "timestamp=2026-01-07T08:00:00.000Z " + warn.format("r1"),
+        "timestamp=2026-01-07T08:01:00.000Z " + start.format("r2", "/api/session/ses_mine/message"),
+        "timestamp=2026-01-07T08:02:00.000Z " + warn.format("r2"),
+        "timestamp=2026-01-07T08:03:00.000Z " + start.format("r3", "/api/session/ses_other/message"),
+        "timestamp=2026-01-07T08:04:00.000Z " + warn.format("r3"),
+        "timestamp=2026-01-07T08:05:00.000Z level=WARN message=\"Background service is unresponsive; x\"",
     ]) + "\n")
     out = subprocess.run([sys.executable, "-I", str(HERE / "pair-scores.py"), "--base", str(root),
-                          "--since", "2026-01-05T00:00", "--opencode-log", str(log), "--json"],
+                          "--since", "2026-01-05T00:00", "--opencode-log", str(log), "--opencode-db", str(db), "--json"],
                          capture_output=True, text=True, check=False)
     check("exit 0", out.returncode, 0)
     report = json.loads(out.stdout or "{}")
@@ -52,6 +68,8 @@ with tempfile.TemporaryDirectory() as tmp:
     check("a silent reviewer is flagged", by_task.get("abc-2-silent"),
           ["silent", "unreviewed", "no-premortem", "no-critique"])
     check("nits above 2 per landed file are noise", by_task.get("abc-3-noisy"), ["noisy"])
-    check("forced server restarts in the window", report.get("opencode_server_restarts"), 1)
+    check("forced server restarts of this workspace in the window", report.get("opencode_server_restarts"), 2)
+    check("restarts by origin", report.get("opencode_server_restarts_by_origin"),
+          {"here": 2, "elsewhere": 1, "unattributed": 1})
 
 sys.exit(1 if failed else 0)

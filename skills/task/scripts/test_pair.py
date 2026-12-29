@@ -4459,6 +4459,21 @@ class ReviewLedgerTests(PairTestCase):
         card = self.scorecard()
         self.assertEqual((card["landed_files"], card["unreviewed"]), (2, ["Makefile", "svc/a.go"]))
 
+    def test_a_landed_path_with_spaces_stays_whole(self):
+        # fails when `docs/01. general.md` is cut at its first space into `docs/01.`
+        (self.base / "docs").mkdir()
+        (self.base / "docs/01. general.md").write_text("")
+        queue_record(self.base, "writer", "reviewer", "LANDED: docs/01. general.md")
+        card = self.scorecard()
+        self.assertEqual(card["unreviewed"], ["docs/01. general.md"])
+
+    def test_generated_files_and_a_reviewed_module_go_mod_are_not_unreviewed(self):
+        queue_record(self.base, "writer", "reviewer",
+                     "LANDED: repo/go.mod, repo/go.sum, repo/svc/a.go, repo/api/x.pb.go, other/go.mod")
+        self.reviewed("files: svc/a.go\nchecked: correctness")
+        card = self.scorecard()
+        self.assertEqual((card["landed_files"], card["unreviewed"]), (5, ["other/go.mod"]))
+
     def test_end_archives_the_scorecard_in_the_workspace_folder(self):
         (self.root / ".workspace").mkdir(mode=0o700)
         self.reviewed("files: a.go\nchecked: correctness")

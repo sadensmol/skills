@@ -13,12 +13,13 @@ Use the `Workflow` tool with the script below. Do not launch the reviewers by ha
 - **You are already opted in.** The `Workflow` tool refuses to run without explicit user
   opt-in; "the user invoked a skill whose instructions tell you to call Workflow" *is* that
   opt-in. Do not ask for permission.
-- **Pass `model: 'claude-opus-5-5'` (the main model, task skill → *Stages*) and
-  `effort: 'medium'` on every reviewer call** (the script below,
-  and each `Agent` call in the fallbacks). The six agent files in `agents/code-reviewer/`
-  carry no `model`: they are **shared with OpenCode** (`~/.config/opencode/agents` symlinks
-  to the same directory), and a frontmatter `model` overrides OpenCode's `opencode.jsonc`.
-  Never write a `model` into those files.
+- **Resolve reviewer models through `harness/model_eval.py` into `args.modelsByArea`**
+  (`documentation`/`simplification` → `summarize`, `implementation`/`quality`/`testing` →
+  medium-risk `critique`, `security` hunters and verifier → high-risk `critique`; default
+  baseline `model: 'claude-opus-5-5'`, `effort: 'medium'` when omitted or in shadow mode).
+  The six agent files in `agents/code-reviewer/` carry no `model`: they are **shared with
+  OpenCode** (`~/.config/opencode/agents` symlinks to the same directory), and a frontmatter
+  `model` overrides OpenCode's `opencode.jsonc`. Never write a `model` into those files.
 - **Findings come back structured**, so the report is assembled from data rather than from
   prose blobs.
 - **Security runs as its own branch**, through the upstream `security-audit` skill: two
@@ -220,7 +221,12 @@ const SECURITY_HUNTERS = [
 
 const SEVERITY_PRIORITY = { critical: 'P0', high: 'P0', medium: 'P1', low: 'P2', informational: 'P2' }
 
-const { filesCmd, diffCmd, branch, commits, skills = [], testReads = [], goal, security = 'review', docs = 'review', lintOwner = 'reviewer', checkLogs = [] } = args
+const { filesCmd, diffCmd, branch, commits, skills = [], testReads = [], goal, security = 'review', docs = 'review', lintOwner = 'reviewer', checkLogs = [], modelsByArea = {} } = args
+const DEFAULT_MODEL = { model: 'claude-opus-5-5', effort: 'medium' }
+const modelFor = (area) => ({
+  model: modelsByArea?.[area]?.model || DEFAULT_MODEL.model,
+  effort: modelsByArea?.[area]?.effort || DEFAULT_MODEL.effort,
+})
 const ACTIVE = docs === 'skip' ? REVIEWERS.filter((r) => r.type !== 'documentation') : REVIEWERS
 
 const loadLines = (reads) => [
@@ -337,8 +343,7 @@ const securityBranch = async () => {
         label: `review:Security-${h.key}`,
         phase: 'Review',
         agentType: 'security',
-        model: 'claude-opus-5-5',
-        effort: 'medium',
+        ...modelFor('Security'),
         schema: SECURITY_SCHEMA,
       }),
     ),
@@ -356,8 +361,7 @@ const securityBranch = async () => {
         label: 'verify:Security',
         phase: 'Verify',
         agentType: 'security',
-        model: 'claude-opus-5-5',
-        effort: 'medium',
+        ...modelFor('Security'),
         schema: VERDICT_SCHEMA,
       })
     : { decisions: [] }
@@ -383,8 +387,7 @@ const [general, securityResult] = await Promise.all([
         label: `review:${r.area}`,
         phase: 'Review',
         agentType: r.type,
-        model: 'claude-opus-5-5',
-        effort: 'medium',
+        ...modelFor(r.area),
         schema: FINDINGS_SCHEMA,
       }).then((res) => (res ? { area: r.area, ...res } : null)),
     ),

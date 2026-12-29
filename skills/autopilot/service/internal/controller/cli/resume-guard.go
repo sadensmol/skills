@@ -32,3 +32,21 @@ func refuseInRunWorktree(env Env, verb string) error {
 	}
 	return nil
 }
+
+// refuseOtherRunSwitch lets a run worktree switch the harness of its own run only: the key must be the folder that
+// follows the runs folder in the working folder. Outside a run worktree it refuses nothing.
+func refuseOtherRunSwitch(env Env, key string) error {
+	cwd, err := env.Getwd()
+	if err != nil {
+		return fmt.Errorf("cannot read the working folder: %w", err)
+	}
+	parts := strings.Split(filepath.ToSlash(cwd), "/")
+	i := slices.Index(parts, domain.RunsFolder)
+	if i < 0 {
+		return nil
+	}
+	if i+1 >= len(parts) || parts[i+1] == "" || parts[i+1] != key {
+		return fmt.Errorf("refused in a run worktree (%s): a run switches only its own harness, not %s", domain.RunsFolder, key)
+	}
+	return nil
+}

@@ -245,6 +245,51 @@ var specs = map[string]verbSpec{
 			return socket.Request{Verb: socket.VerbTell, Key: pos[0], Text: pos[1]}, nil
 		},
 	},
+	socket.VerbSwitchHarness: {
+		usage:      "autopilot switch-harness <KEY|auto-main> (--to <claude|opencode|antigravity> | --auto) [--provider <p>] [--model <m>] [--phase <p>] [--trigger <t>] [--reason <text>]",
+		valueFlags: []string{"to", "provider", "model", "phase", "trigger", "reason"},
+		boolFlags:  []string{"auto"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+				return socket.Request{}, errArgs
+			}
+			auto := len(flags["auto"]) > 0
+			to := ""
+			if len(flags["to"]) > 0 {
+				if err := required(flags, "to"); err != nil {
+					return socket.Request{}, err
+				}
+				to = strings.TrimSpace(flags["to"][0])
+			}
+			if auto == (to != "") {
+				return socket.Request{}, fmt.Errorf("pass either --to or --auto: %w", errArgs)
+			}
+			req := socket.Request{Verb: socket.VerbSwitchHarness, Key: pos[0], To: to, Auto: auto}
+			for _, name := range []string{"provider", "model", "phase", "trigger", "reason"} {
+				if len(flags[name]) > 0 {
+					if err := required(flags, name); err != nil {
+						return socket.Request{}, err
+					}
+				}
+			}
+			if len(flags["provider"]) == 1 {
+				req.Provider = flags["provider"][0]
+			}
+			if len(flags["model"]) == 1 {
+				req.Model = flags["model"][0]
+			}
+			if len(flags["phase"]) == 1 {
+				req.Phase = flags["phase"][0]
+			}
+			if len(flags["trigger"]) == 1 {
+				req.Trigger = flags["trigger"][0]
+			}
+			if len(flags["reason"]) == 1 {
+				req.Reason = flags["reason"][0]
+			}
+			return req, nil
+		},
+	},
 	socket.VerbHostWait: {
 		usage: `autopilot host-wait <KEY> "<what the host must do>"`,
 		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
@@ -320,6 +365,19 @@ var specs = map[string]verbSpec{
 				return socket.Request{}, err
 			}
 			return socket.Request{Verb: socket.VerbPR, Key: pos[0], URL: pos[1]}, nil
+		},
+	},
+	socket.VerbStackBase: {
+		usage:      "autopilot stack-base <KEY> --repo <repo>",
+		valueFlags: []string{"repo"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if err := exactly(1)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			if err := required(flags, "repo"); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbStackBase, Key: pos[0], Repo: flags["repo"][0]}, nil
 		},
 	},
 	socket.VerbRework: {

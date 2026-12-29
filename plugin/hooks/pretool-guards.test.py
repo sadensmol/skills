@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks for pretool-guards.py: one process gives the verdict of the five separate guard hooks.
+"""Checks for pretool-guards.py: one process gives the verdict of the six separate guard hooks.
 The oracle is the guards run the old way, one process each. Run: python3 -I plugin/hooks/pretool-guards.test.py"""
 import json
 import os
@@ -12,7 +12,7 @@ HERE = Path(__file__).resolve().parent
 FRONT = HERE / "pretool-guards.py"
 SEPARATE = [["secret-scan.py", "--pretooluse"], ["secret-output-guard.py", "--pretooluse"],
             ["test-wrapper-guard.py", "--pretooluse"], ["guard-approval.py"],
-            ["autopilot-ask-guard.py", "--pretooluse"]]
+            ["autopilot-ask-guard.py", "--pretooluse"], ["gh-scope-guard.py", "--pretooluse"]]
 KEY = "AKIA" + "Q" * 16
 
 failed = total = 0
@@ -64,6 +64,7 @@ CASES = [
     ("two guards refuse one command", bash("cat ~/.config/opencode/opencode.json; git commit -m x", repo)),
     ("question in an autopilot run", {"tool_name": "AskUserQuestion", "tool_input": {}, "cwd": str(autopilot_run)}),
     ("question outside an autopilot run", {"tool_name": "AskUserQuestion", "tool_input": {}, "cwd": str(tmp)}),
+    ("widened gh login", bash("gh auth refresh -h github.com -s workflow")),
     ("plain edit", {"tool_name": "Edit", "tool_input": {"file_path": str(repo / "conf.txt")}, "cwd": str(repo)}),
 ]
 

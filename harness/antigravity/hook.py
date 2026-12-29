@@ -23,8 +23,8 @@ What they do, the same jobs the Claude Code plugin and the pair settings do ther
   staged finding (secret-scan.py), a command that prints secret-bearing config
   (secret-output-guard.py), `go test` outside run-check.py in a task worktree
   (test-wrapper-guard.py), and a secret-scan bypass or a red-check merge with no
-  `ask_question` answer this turn (guard-approval.py), and `ask_question` inside an
-  autopilot run worktree (autopilot-ask-guard.py);
+  `ask_question` answer this turn (guard-approval.py), `ask_question` inside an
+  autopilot run worktree (autopilot-ask-guard.py), and a widened gh OAuth login (gh-scope-guard.py);
 - session file: when the launcher set AGY_SESSION_FILE, keep the main conversation id in
   it, because `agy` cannot be started with a chosen id;
 - pair mode: when PAIR_BASE and PAIR_ROLE are set, run `pair.py user-prompt | guard |
@@ -81,6 +81,15 @@ QUOTE_RULE = (
     "QUOTE THE QUESTION (HARD RULE, instructions/AGENTS.md): start your chat reply with a quote "
     'of the user message it answers: > <their words, verbatim; shorten a long one with "…">.'
 )
+RUN_LINE = "AUTOPILOT RUN: no routing pass in a run worktree (sadensmol-router → Rules → Autopilot run worktree). Load only the skills that sadensmol-autopilot and its run.md name."
+HEARTBEAT_RULE = (
+    "AUTOPILOT HEARTBEAT: this turn is the timer of the control room, not a user message: write no quote. Restart the timer and do the stuck check; when nothing is stuck or cleared, end the turn with no chat text."
+)
+HEARTBEAT = re.compile(r"AUTOPILOT_CONTROL_ROOM_HEARTBEAT|autopilot heartbeat|stuck-check reminder")
+# a task notification or a posted pair message (`[pair#<id> <from>]`) is no user message either:
+# no routing pass and no quote of it (plugin/hooks/skill-activation.sh has the same case)
+BACKGROUND = re.compile(r"^\s*(<task-notification>|\[pair#\d+ )")
+BACKGROUND_LINE = "BACKGROUND EVENT: not a user message. No routing pass for it. A reply to the user quotes the user request it answers; when nothing is for the user, write no chat text."
 TIMEOUT = 20
 # a copy of AGY_BRIEF_SEP in skills/task/scripts/pair.py: its agy launcher puts the standing
 # instructions after this line of the first prompt
@@ -548,8 +557,19 @@ def on_pre_invocation(p: dict) -> dict:
     texts, cwd = [], p.get("cwd")
     if p.get("invocationNum", 0) == 0 and is_main(p) and new_user_turn(p):
         prompt = p.get("lastUserInput") or ""
-        texts.append(router_reminder() if not FRESH.match(prompt) and router_in_context(p) else router_text(prompt))
-        workspace = None if FRESH.match(prompt) else session_workspace(cwd or "")
+        if "/.autopilot-runs/" in (cwd or "").rstrip("/") + "/":
+            seen = segment_state(p, RUN_LINE[:40])[1]
+            texts.append(RUN_LINE + ("" if seen else "\n" + runtime_block()) + "\n" + QUOTE_RULE)
+        else:
+            texts.append(router_reminder() if not FRESH.match(prompt) and router_in_context(p) else router_text(prompt))
+        background = False
+        if HEARTBEAT.search(prompt) and "task-notification" in prompt:
+            texts[-1] = texts[-1].replace(QUOTE_RULE, HEARTBEAT_RULE)
+        elif BACKGROUND.match(prompt):
+            texts[-1], background = BACKGROUND_LINE, True
+        in_run = "/.autopilot-runs/" in (cwd or "").rstrip("/") + "/"
+        workspace = (None if FRESH.match(prompt) or in_run or background
+                     else session_workspace(cwd or ""))
         if workspace:
             ws, reason = workspace
             texts.append(workspace_reminder(ws, reason) if router_in_context(p, ws)
@@ -577,10 +597,10 @@ def on_pre_tool(p: dict) -> dict:
         # the plugin's Bash and file guards, in this process (plugin/hooks/pretool-guards.py)
         guards = load_plugin_hook("pretool-guards")
         if guards is not None:
-            found = guards.reasons({**tool_payload(p), "cwd": cwd or "",
+            found = guards.refusal({**tool_payload(p), "cwd": cwd or "",
                                     "transcript_path": p.get("transcriptPath") or ""}, "antigravity")
             if found:
-                return {"decision": "deny", "reason": "\n\n".join(found)}
+                return {"decision": "deny", "reason": found}
     env = pair_env()
     if env and env[1] == "writer" and name in FILE_TOOLS:
         reason = block_of(*pair("edit-guard", claude_payload(p, "PreToolUse", **tool_payload(p)), cwd))
@@ -611,6 +631,10 @@ def on_stop(p: dict) -> dict:
     cleanup = PLUGIN_HOOKS / "cleanup-notify.py"
     if cleanup.is_file():
         reasons.append(block_of(*run_hook([sys.executable, "-I", str(cleanup)], payload, cwd)))
+    # a reply to a typed message must quote it (plugin/hooks/quote-check.py)
+    quote = PLUGIN_HOOKS / "quote-check.py"
+    if quote.is_file():
+        reasons.append(block_of(*run_hook([sys.executable, "-I", str(quote)], payload, cwd)))
     sync = PLUGIN_HOOKS / "autopilot-skill-sync.sh"
     if sync.is_file():
         run_hook(["bash", str(sync)], payload, cwd)

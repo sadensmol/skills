@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -86,11 +85,14 @@ func (r *DocumentReviews) approveInThread(ctx context.Context, key domain.IssueK
 	if !draft.matches(current) {
 		return domain.DocumentReview{}, nil, errors.New("the local draft or images changed after the review opened; the owner must review this version")
 	}
-	opened, err := os.Stat(current.Documents[0].Snapshot)
-	if err != nil {
-		return domain.DocumentReview{}, nil, fmt.Errorf("cannot read when the local review opened: %w", err)
+	if r.d.Events == nil {
+		return domain.DocumentReview{}, nil, errNoReviewEvents
 	}
-	if !sent.After(opened.ModTime()) {
+	opened, err := r.d.Events.Find(ctx, current.ID, domain.ReviewOpened)
+	if err != nil {
+		return domain.DocumentReview{}, nil, fmt.Errorf("cannot read when the service opened the local review: %w", err)
+	}
+	if !sent.After(opened.CreatedAt) {
 		return domain.DocumentReview{}, nil, errors.New("the owner's message predates the local review")
 	}
 	if d.MessageTS == run.ThreadTS {
@@ -105,6 +107,9 @@ func (r *DocumentReviews) approveInThread(ctx context.Context, key domain.IssueK
 	}
 	if message.UserID == "" || message.BotID != "" {
 		return domain.DocumentReview{}, nil, errors.New("a thread approval must come from a person, not a bot")
+	}
+	if err := r.recordApproval(ctx, current, domain.ApprovedInThread, d.MessageTS); err != nil {
+		return domain.DocumentReview{}, nil, fmt.Errorf("cannot record the thread approval: %w", err)
 	}
 	live := r.live[current.ID]
 	if live != nil {

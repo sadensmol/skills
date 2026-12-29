@@ -151,7 +151,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	router := channel.NewRouter(channel.RouterData{Slack: poster, WhatsApp: waClient, Messages: channelMessages, Registry: registry,
 		ConvertAudio: settings.WhatsApp.ConvertAudio, EventTemplate: settings.WhatsApp.EventTemplate, Now: timeNow})
 	linearClient := linear.NewClient(linear.DefaultEndpoint, settings.LinearAPIKey, nil)
-	agtermClient := agterm.New("agtermctl", agtermSocket)
+	agtermClient := agterm.New("agtermctl", agtermSocket).WithSettingsDir(settingsDir)
 	var quotaGate atomic.Pointer[usecase.QuotaWatch]
 	quotaReady := func(ctx context.Context, stop usecase.QuotaStop) (bool, error) {
 		if w := quotaGate.Load(); w != nil {
@@ -237,6 +237,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		ControlModel:     func() (string, error) { return controlModel(settingsDir) },
 		SignedIn:         opencode.SignedIn,
 		AntigravityBrain: antigravityBrain(),
+		EvaluateHarness:  runModelEval,
 	})
 	defer func() {
 		// the watches end with starterCtx; a serve that fails earlier must stop them before the store closes
@@ -255,7 +256,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	reviews := usecase.NewDocumentReviews(usecase.DocumentReviewsData{
 		Dir: filepath.Join(settingsDir, "document-reviews"), Workspace: registry.AgtermWorkspace,
 		Registry: registry, Runs: repository.NewRun(db), Slots: testSlots, GH: ghClient, Slack: poster,
-		Waker: starter, Bin: "plannotator", Background: reviewCtx,
+		Waker: starter, Bin: "plannotator", Background: reviewCtx, Events: repository.NewDocumentReviewEvent(db),
 		OpenTunnel: func(ctx context.Context, origin string) (string, error) {
 			quick, err := tunnel.Open(ctx, "cloudflared", origin, tunnelWait)
 			return quick.URL, err
@@ -309,6 +310,21 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:          timeNow,
 	})
 	steps := socket.NewSteps()
+	harnessSwitcher := usecase.NewHarnessSwitcher(usecase.HarnessSwitcherData{
+		Starter:         starter,
+		SettingsDir:     settingsDir,
+		WorkspaceFolder: settings.WorkspaceFolder,
+		AgtermWorkspace: registry.AgtermWorkspace,
+		Runs:            repository.NewRun(db),
+		Steps:           steps,
+		Guard:           asks,
+		Sessions:        agtermClient,
+		SignedIn:        opencode.SignedIn,
+		EvaluateHarness: runModelEval,
+		RecordSwitch:    recordSwitchLedger,
+		Now:             timeNow,
+	})
+	mux.Register(socket.VerbSwitchHarness, socket.NewSwitchHarnessHandler(harnessSwitcher))
 	quotaWatch := usecase.NewQuotaWatch(usecase.QuotaWatchData{
 		AgtermWorkspace: registry.AgtermWorkspace,
 		Location:        registry.Timezone,
@@ -317,6 +333,16 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Sessions:        agtermClient,
 		Control:         controlQueue,
 		Waker:           starter,
+		MarkExhausted:   markQuotaExhaustedCache,
+		AutoSwitch: func(ctx context.Context, key domain.IssueKey, reason string) (bool, error) {
+			res, err := harnessSwitcher.Switch(ctx, usecase.SwitchHarnessData{
+				Key:     key,
+				Auto:    true,
+				Trigger: "quota",
+				Reason:  reason,
+			})
+			return res.Switched, err
+		},
 		Usage: func(ctx context.Context) (antigravity.Quota, error) {
 			return antigravity.Usage(ctx, "")
 		},
@@ -430,8 +456,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbLocalReviewCheck, socket.NewLocalReviewHandler(reviews, true))
 	mux.Register(socket.VerbLocalReviewStatus, socket.NewDocumentReviewHandler(reviews, false))
 	mux.Register(socket.VerbLocalReviewStop, socket.NewLocalReviewStopHandler(reviews))
-	mux.Register(socket.VerbLocalReviewAdopt, socket.NewNativeReviewAdoptHandler(reviews))
-	mux.Register(socket.VerbLocalReviewApprove, socket.NewThreadReviewApproveHandler(reviews))
+	runFolders := filepath.Join(settings.WorkspaceFolder, domain.RunsFolder)
+	mux.Register(socket.VerbLocalReviewAdopt, socket.OutsideRunFolders(proc.New(), runFolders, socket.NewNativeReviewAdoptHandler(reviews)))
+	mux.Register(socket.VerbLocalReviewApprove, socket.OutsideRunFolders(proc.New(), runFolders, socket.NewThreadReviewApproveHandler(reviews)))
 	prTest := usecase.NewPRTest(usecase.PRTestData{
 		Channels:        router,
 		Cleanup:         testCleanup,
@@ -473,6 +500,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbTestStop, socket.NewTestStopHandler(prTest))
 	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
 		FixtureCheck: gates.RequireCurrentGate,
+		Registry:     registry,
 		Verdicts:  repository.NewVerdict(db),
 		Reviews:   reviews,
 		GH:        ghClient,
@@ -501,6 +529,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbRework, socket.NewReworkHandler(prOpen))
 	mux.Register(socket.VerbPR, socket.NewPRHandler(prOpen))
+	mux.Register(socket.VerbStackBase, socket.NewStackBaseHandler(usecase.NewStack(usecase.StackData{Registry: registry, Runs: repository.NewRun(db), GH: ghClient})))
 	mux.Register(socket.VerbManual, socket.NewManualHandler(prOpen))
 	heartbeat := usecase.NewHeartbeat(usecase.HeartbeatData{
 		Registry: registry,
@@ -566,6 +595,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbCardsReconcile, socket.NewCardReconciliationHandler(cards))
 	prWatch := usecase.NewPRWatch(usecase.PRWatchData{
+		Verdicts:   repository.NewVerdict(db),
 		Channels:   router,
 		Cards:      cards,
 		PostDeploy: postDeploy,

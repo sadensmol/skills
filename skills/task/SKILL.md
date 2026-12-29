@@ -1,6 +1,6 @@
 ---
 name: sadensmol-task
-description: "Task/worktree flow: /task dispatches to the [workspace]-task skill and runs generic subcommands. Use for '/task' or 'task [sub]': new, plan, list, status, switch, pair, fresh, budget, changes, discuss, zed, code, console, review, reviewc, reviewd, reviewq, reviews, finish, cleanup, pull, help, multica; 'new task', 'create worktree', 'show changes', 'review decisions', 'delegate to Multica'."
+description: "Task/worktree flow: /task dispatches to [workspace]-task or runs generic subcommands. Use for '/task' or 'task [sub]': new, plan, list, status, switch, pair, fresh, budget, changes, discuss, zed, code, console, review, reviewc, reviewd, reviewq, reviews, reviewt, finish, cleanup, pull, help, multica; 'new task', 'create worktree', 'show changes', 'review decisions', 'delegate to Multica'."
 ---
 
 # Task (dispatcher)
@@ -12,8 +12,9 @@ reached through this dispatcher, or loaded directly through `load-skill`.
 **Task session rules (MUST FOLLOW).** Before `new`, `plan`, `finish`, `fresh` or any step
 inside a task session, read `references/task-session.md`: pair mode, session branches and
 stages, the logs, infra, tests, stories, autonomy, budget, guards, the gates, migrations and
-docs. A tool refused with `TASK BUDGET STOP`: show the user that message's choices and end
-the turn; never raise a budget (*Task budget* there). Never end `review`, `changes`, `status`
+docs. A tool refused with `TASK BUDGET STOP`, or a `BUDGET:` note of a stopped reviewer: show
+the user that message's choices in the main session and end the turn; never raise a budget
+(*Task budget* there). Never end `review`, `changes`, `status`
 or `finish` by proposing `cleanup` while work remains (*Never suggest cleanup* there).
 
 **This skill holds the default task flow and knows no workspace (MUST FOLLOW).**
@@ -93,10 +94,11 @@ You need the plugin namespace `<workspace>`, which gives `<workspace>-task`. In 
 | `reviewd` ("review decisions") | `sadensmol-review` → `references/decisions.md` |
 | `reviewq` ("review questions") | `sadensmol-review` → `references/questions.md` |
 | `reviews` ("review the plan steps") | `sadensmol-review` → `references/plan-steps.md` |
+| `reviewt` ("open the Linear board") | `references/reviewt.md` |
 | `status`, `status --all`, `list`, `switch` (incl. `--pair` / `--single`) | `references/status.md` |
 | `pair` | `references/pair-mode.md` → *`pair`* |
 | `fresh` | `references/fresh.md` |
-| `budget raise <n>%` | nothing: the budget hook applies it before you see it (`references/task-session.md` → *Task budget*) |
+| `budget raise [reviewer] <n>%` | nothing: the budget hook applies it before you see it (`references/task-session.md` → *Task budget*) |
 | bare `budget` | run `python3 <sadensmol-task-skill-dir>/scripts/budget.py show --base <worktree-base>` and give its lines |
 | `new <branch> on multica` (the standard flow run on Multica), `delegate multica [agent]`, `multica [status\|log\|comment\|steer\|takeover\|handback\|cancel\|close]` | `references/delegate.md` |
 

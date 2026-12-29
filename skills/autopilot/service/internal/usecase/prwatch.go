@@ -32,6 +32,8 @@ type IPRWatchRuns interface {
 	SetPRWatch(ctx context.Context, key domain.IssueKey, repo string, w domain.PRWatch, now time.Time) error
 	SetMerge(ctx context.Context, key domain.IssueKey, repo string, m domain.Merge, now time.Time) error
 	SetMergeWanted(ctx context.Context, key domain.IssueKey, repo string, wanted bool, now time.Time) error
+	SetMergeAfter(ctx context.Context, key domain.IssueKey, repo, parent string, now time.Time) error
+	SetStack(ctx context.Context, key domain.IssueKey, repo string, parent domain.StackParent, now time.Time) error
 	SetPhase(ctx context.Context, key domain.IssueKey, phase domain.Phase, now time.Time) error
 	SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error
 	End(ctx context.Context, key domain.IssueKey, now time.Time) error
@@ -50,12 +52,14 @@ type IPRWatchSlack interface {
 	IPRCardSlack
 }
 
-// IPRGit reads pull requests, merges a wanted one and deletes the branch of a merged one.
+// IPRGit reads pull requests, merges a wanted one, moves the PRs stacked on a merged one to the default branch and
+// deletes the branch of a merged one.
 type IPRGit interface {
 	View(ctx context.Context, prURL string) (gh.PullRequest, error)
 	ReviewComments(ctx context.Context, ref gh.PRRef) ([]gh.ReviewComment, error)
 	MergeMethod(ctx context.Context, ref gh.PRRef) (string, error)
 	Merge(ctx context.Context, prURL, method, headSHA string) error
+	SetBase(ctx context.Context, ref gh.PRRef, branch string) error
 	DeleteBranch(ctx context.Context, ref gh.PRRef, branch string) error
 }
 
@@ -85,6 +89,8 @@ type PRWatchData struct {
 	OwnerID  string
 	Slack    IPRWatchSlack
 	Runs     IPRWatchRuns
+	// Verdicts confirms the gate PASS of the head a wanted merge merges; nil merges no wish.
+	Verdicts IPROpenVerdicts
 	Asks     IPRAsks
 	Sessions IPRSessions
 	Waker    IRunWaker
@@ -217,6 +223,9 @@ func (w *PRWatch) pollPR(ctx context.Context, run domain.Run, repo domain.RunRep
 		if err := w.d.Runs.SetMerge(ctx, run.IssueKey, repo.Repo, merge, w.d.Now()); err != nil {
 			return "", fmt.Errorf("cannot store the merge of %s in run %s: %w", repo.Repo, run.IssueKey, err)
 		}
+		if err := w.retarget(ctx, run, ref, pr.HeadRefName); err != nil {
+			return "", err
+		}
 	}
 	watch := domain.PRWatch{State: state, LastCommentID: repo.Watch.LastCommentID, ConflictSHA: repo.Watch.ConflictSHA, CheckedAt: w.d.Now()}
 	if err := w.d.Runs.SetPRWatch(ctx, run.IssueKey, repo.Repo, watch, w.d.Now()); err != nil {
@@ -255,13 +264,21 @@ func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunR
 	unchecked := pr
 	unchecked.Checks = nil
 	feedback := !newestFeedback(unchecked, inline, seen).IsZero()
-	merge := repo.MergeWanted && pr.ReadyToMerge() && !feedback
+	merge := repo.MergeWanted && pr.ReadyToMerge() && !feedback && w.gatePassedAt(ctx, run.IssueKey, repo.Repo, pr.HeadRefOID)
 	if merge && repo.MergeWantedSHA != "" {
 		project, err := runProject(w.d.Registry, run)
 		if err != nil {
 			return err
 		}
 		merge = project.AutoMerge && repo.MergeWantedSHA == pr.HeadRefOID
+	}
+	if merge && run.Phase == prPhase {
+		cards := prCards{slack: w.d.Slack, ownerID: w.d.OwnerID, runs: w.d.Runs, gh: w.d.GH}
+		held, err := mergeOrder{runs: w.d.Runs, slack: w.d.Slack, cards: cards, now: w.d.Now}.hold(ctx, run, repo, false)
+		if err != nil {
+			return err
+		}
+		merge = !held
 	}
 	watch := domain.PRWatch{State: prOpen, LastCommentID: repo.Watch.LastCommentID, ConflictSHA: repo.Watch.ConflictSHA, CheckedAt: w.d.Now()}
 	if !newest.IsZero() || conflict || merge {
@@ -294,6 +311,19 @@ func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunR
 	return nil
 }
 
+// gatePassedAt reports whether the latest gate of repo passed at sha: a wanted merge merges only a gated head.
+func (w *PRWatch) gatePassedAt(ctx context.Context, key domain.IssueKey, repo, sha string) bool {
+	if w.d.Verdicts == nil {
+		return false
+	}
+	verdict, err := w.d.Verdicts.Latest(ctx, key, repo)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the gate of %s in run %s before its pinned merge", repo, key)
+		return false
+	}
+	return verdict.SHA == sha && verdict.Passed()
+}
+
 // mergeWanted merges the PR whose merge the owner wanted; the next poll sees the merge and finishes the run. A failed
 // merge drops the wish, brings the card's buttons back and is told in the thread.
 func (w *PRWatch) mergeWanted(ctx context.Context, run domain.Run, repo domain.RunRepo, ref gh.PRRef) error {
@@ -312,6 +342,47 @@ func (w *PRWatch) mergeWanted(ctx context.Context, run domain.Run, repo domain.R
 	}
 	log.Warn().Ctx(ctx).Err(err).Msgf("cannot merge %s of run %s", repo.PRURL, run.IssueKey)
 	return w.dropWish(ctx, run, repo, fmt.Sprintf("could not merge %s: %s", repo.PRURL, err))
+}
+
+// retarget moves every open registered PR whose base is head, the branch of a merged PR, to its default branch before
+// the branch is deleted, and forgets its stack parent. The conflict pointer then drives its catch-up merge if one is
+// needed.
+func (w *PRWatch) retarget(ctx context.Context, run domain.Run, merged gh.PRRef, head string) error {
+	if head == "" {
+		return nil
+	}
+	children, err := openPRs(ctx, w.d.Runs, run.IssueKey, merged.Owner, merged.Repo)
+	if err != nil {
+		return err
+	}
+	for _, child := range children {
+		pr, err := w.d.GH.View(ctx, child.ref.URL())
+		if err != nil {
+			return fmt.Errorf("cannot read the PR %s stacked on %s: %w", child.ref.URL(), merged.URL(), err)
+		}
+		if pr.BaseRefName != head && child.repo.Stack.Branch != head {
+			continue
+		}
+		project, err := runProject(w.d.Registry, child.run)
+		if err != nil {
+			return err
+		}
+		configured, ok := project.Repo(child.repo.Repo)
+		if !ok {
+			return fmt.Errorf("repo %s of run %s is not in the registry", child.repo.Repo, child.run.IssueKey)
+		}
+		if pr.BaseRefName == head {
+			if err := w.d.GH.SetBase(ctx, child.ref, configured.DefaultBranch); err != nil {
+				return fmt.Errorf("cannot move %s from %s to %s: %w", child.ref.URL(), head, configured.DefaultBranch, err)
+			}
+			log.Info().Ctx(ctx).Msgf("moved %s of run %s from %s to %s after %s of run %s merged",
+				child.ref.URL(), child.run.IssueKey, head, configured.DefaultBranch, merged.URL(), run.IssueKey)
+		}
+		if err := w.d.Runs.SetStack(ctx, child.run.IssueKey, child.repo.Repo, domain.StackParent{}, w.d.Now()); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // dropWish forgets that the merge of a PR is wanted, brings the card's buttons back and tells the thread why.
@@ -335,7 +406,7 @@ func (w *PRWatch) dropWish(ctx context.Context, run domain.Run, repo domain.RunR
 func feedbackCauses(pr gh.PullRequest, inline []gh.ReviewComment, since time.Time, conflict bool) []string {
 	var causes []string
 	if conflict {
-		causes = append(causes, fmt.Sprintf("conflict: the PR conflicts with %[1]s, merge origin/%[1]s and resolve", pr.BaseRefName))
+		causes = append(causes, fmt.Sprintf("conflict: the PR conflicts with %[1]s, merge origin/%[1]s and resolve; a catch-up merge needs only the light merge gate", pr.BaseRefName))
 	}
 	var failed []string
 	for _, c := range pr.Checks {

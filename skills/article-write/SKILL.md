@@ -138,7 +138,7 @@ you write, review or answer. The summary in this skill is not the full rule.
 - Generate diagrams using `mmdc` (globally installed) with `-b transparent -t neutral` — blog CSS auto-inverts on dark theme. Data charts are opaque white JPGs instead (diagrams.md → *Data charts*)
 - Never disclose specifics of the owner's machines or setup (hardware model, memory, disk sizes, free space, hostnames, versions, security measures). Use general terms, in text and images
 - **NEVER use ASCII-art tables or box diagrams** (`┌──┐`, `│ │`, `└──┘`) — they render badly. Use Mermaid diagrams for any table/box/layout schematic instead
-- Generate LinkedIn, X.com, and Threads text drafts after confirmed article deployment, using the final approved article
+- Generate LinkedIn, X.com, and Threads text drafts after confirmed article deployment, using the final approved article; every draft carries the verified live article URL
 - Always include source/reference links when article is based on external content
 - For `learning_*` repos (e.g. `learning_system-design`), always use the series title format: `Learning System Design #<N>: <Topic>` — auto-detect the part number from existing posts
 - Series intro opener uses the `#N` numeral (e.g. `Part #12 of the ... series!`), never a spelled-out ordinal

@@ -387,7 +387,12 @@ func redTests(criteria engine.Criteria, qa engine.QATests, tracked []string) ([]
 			if t.Proof == "retained" || t.Proof == "fixture" {
 				allowedWhole = ownedWhole
 			}
-			if _, ok := trackedPath(allowedWhole, t.File); ok {
+			// a merge import can add a retained test's file whole to supplementary_files: the per-test entry keeps
+			// the stored per-test identity
+			perTest := t.Proof == "retained" && slices.ContainsFunc(ownedPerTest, func(qt engine.QATest) bool {
+				return engine.SameFile(qt.File, t.File) && engine.TestMatchesJUnit(qt.Name, t.JUnitName)
+			})
+			if _, ok := trackedPath(allowedWhole, t.File); ok && !perTest {
 				ref := domain.CriterionTest{ID: t.ID, JUnitName: t.JUnitName, File: real, Proof: t.Proof, CriterionID: cr.ID, HasInputs: cr.HasInputs}
 				tests = append(tests, ref)
 				continue

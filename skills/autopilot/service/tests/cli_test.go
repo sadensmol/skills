@@ -725,6 +725,7 @@ func (s *CLISuite) TestEveryVerbRoundTripsItsArguments() {
 		{"issue-new", []string{"issue-new", "widgets", "Rename show", "--file", file, "--related", "ACM-3", "--after", "ACM-4"},
 			socket.Request{Verb: socket.VerbIssueNew, Project: "widgets", Text: "Rename show", Body: "# body\n", Related: []string{"ACM-3"}, After: []string{"ACM-4"}}},
 		{"pr", []string{"pr", "ACM-7", "https://example.test/pr/1"}, socket.Request{Verb: socket.VerbPR, Key: "ACM-7", URL: "https://example.test/pr/1"}},
+		{"stack-base", []string{"stack-base", "ACM-7", "--repo", "api"}, socket.Request{Verb: socket.VerbStackBase, Key: "ACM-7", Repo: "api"}},
 		{"rework", []string{"rework", "ACM-7", "https://github.com/acme/acme-api/pull/7", "blue button"}, socket.Request{Verb: socket.VerbRework, Key: "ACM-7", URL: "https://github.com/acme/acme-api/pull/7", Text: "blue button"}},
 		{"manual", []string{"manual", "ACM-7", "--file", file}, socket.Request{Verb: socket.VerbManual, Key: "ACM-7", Body: "# body\n"}},
 		{"cancel", []string{"cancel", "ACM-7"}, socket.Request{Verb: socket.VerbCancel, Key: "ACM-7"}},
@@ -855,8 +856,8 @@ func TestEveryVerbIsAnOwnerOrARunVerb(t *testing.T) {
 	runVerbs := []string{
 		"proof-migration-state", "proof-migration-reserve", "proof-migration-accept", "proof-migration-review",
 		"fixture-replace", "fixture-prepare", "fixture-review", "fixture-accept", "local-review-check",
-		"ping", "post", "status", "ask", "ask-wait", "red", "gate", "comment", "subtask", "pr", "manual", "rework",
-		"runs", "finish", "issue", "inbox", "fault",
+		"ping", "post", "status", "ask", "ask-wait", "red", "gate", "comment", "subtask", "pr", "stack-base", "manual", "rework",
+		"runs", "finish", "issue", "inbox", "fault", "switch-harness",
 	}
 	for _, v := range socket.Verbs {
 		owner := cli.IsOwnerVerb(v)
@@ -1419,4 +1420,96 @@ func TestHostRequestScript_AFailedNotificationRecordsNoHostWait(t *testing.T) {
 	if records := h.calls("autopilot"); len(records) != 0 {
 		t.Errorf("no host wait may be recorded for an unsent request, got %q", records)
 	}
+}
+
+type callerFolders struct {
+	mu sync.Mutex
+	works bool
+	err error
+	asked []string
+}
+
+func (c *callerFolders) WorksIn(_ context.Context, pid int, dir string) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.asked = append(c.asked, fmt.Sprintf("%d %s", pid, dir))
+	return c.works, c.err
+}
+
+func (s *CLISuite) runWorktree() (string, string) {
+	runs := filepath.Join(s.workspace, domain.RunsFolder)
+	worktree := filepath.Join(runs, "ACM-7", "acme-api")
+	s.Require().NoError(os.MkdirAll(worktree, 0o700))
+	return runs, worktree
+}
+
+func (s *CLISuite) TestApprovalVerbsRefuseARunWorktreeCaller() {
+	runs, _ := s.runWorktree()
+	rec := new(recorder)
+	callers := &callerFolders{works: true}
+	mux := socket.NewMux()
+	mux.Register(socket.VerbLocalReviewAdopt, socket.OutsideRunFolders(callers, runs, rec.Handle))
+	mux.Register(socket.VerbLocalReviewApprove, socket.OutsideRunFolders(callers, runs, rec.Handle))
+	s.start(mux)
+	for _, args := range [][]string{
+		{"local-review-adopt", "ACM-7", "--repo", "acme-api", "--binding", "binding.json", "--result", "result.json", "--exit-code", "0", "--reason", "Owner approved the native review"},
+		{"local-review-approve", "ACM-7", "--repo", "acme-api", "--sha", strings.Repeat("a", 40), "--message-ts", "1700002100.000100"},
+	} {
+		code, _, errOut := s.viaEnv(args...)
+
+		s.Equal(1, code, "%s: %s", args[0], errOut)
+	}
+	s.Empty(rec.reqs, "a refused request never reaches the approval handler")
+	s.Len(callers.asked, 2)
+}
+
+func (s *CLISuite) TestApprovalVerbsRefuseARequestWithNoPeerProcess() {
+	runs, _ := s.runWorktree()
+	exit := 0
+	for _, req := range []socket.Request{
+		{Verb: socket.VerbLocalReviewAdopt, Key: "ACM-7", Repo: "acme-api", File: "binding.json", Body: "result.json", Text: "Owner approved", ExitCode: &exit},
+		{Verb: socket.VerbLocalReviewApprove, Key: "ACM-7", Repo: "acme-api", SHA: strings.Repeat("a", 40), ThreadTS: "1700002100.000100"},
+	} {
+		rec := new(recorder)
+		callers := new(callerFolders)
+
+		answer := socket.OutsideRunFolders(callers, runs, rec.Handle)(s.Ctx, req)
+
+		s.Equal(socket.CodeError, answer.Code, "%s with no peer process: %s", req.Verb, answer.Output)
+		s.Empty(rec.reqs, req.Verb)
+	}
+}
+
+func (s *CLISuite) TestApprovalVerbsRefuseACallerWhoseProcessChainCannotBeRead() {
+	runs, _ := s.runWorktree()
+	rec := new(recorder)
+	callers := &callerFolders{err: errors.New("cannot list the processes")}
+	mux := socket.NewMux()
+	mux.Register(socket.VerbLocalReviewAdopt, socket.OutsideRunFolders(callers, runs, rec.Handle))
+	mux.Register(socket.VerbLocalReviewApprove, socket.OutsideRunFolders(callers, runs, rec.Handle))
+	s.start(mux)
+	for _, args := range [][]string{
+		{"local-review-adopt", "ACM-7", "--repo", "acme-api", "--binding", "binding.json", "--result", "result.json", "--exit-code", "0", "--reason", "Owner approved the native review"},
+		{"local-review-approve", "ACM-7", "--repo", "acme-api", "--sha", strings.Repeat("a", 40), "--message-ts", "1700002100.000100"},
+	} {
+		code, _, errOut := s.viaEnv(args...)
+
+		s.Equal(1, code, "%s: %s", args[0], errOut)
+	}
+	s.Empty(rec.reqs)
+}
+
+func (s *CLISuite) TestApprovalVerbGuardAsksAboutTheSocketPeerProcess() {
+	runs, _ := s.runWorktree()
+	rec := new(recorder)
+	callers := new(callerFolders)
+	mux := socket.NewMux()
+	mux.Register(socket.VerbLocalReviewApprove, socket.OutsideRunFolders(callers, runs, rec.Handle))
+	s.start(mux)
+
+	code, _, errOut := s.viaEnv("local-review-approve", "ACM-7", "--repo", "acme-api", "--sha", strings.Repeat("a", 40), "--message-ts", "1700002100.000100")
+
+	s.Require().Equal(0, code, errOut)
+	s.Len(rec.reqs, 1)
+	s.Equal([]string{fmt.Sprintf("%d %s", os.Getpid(), runs)}, callers.asked)
 }

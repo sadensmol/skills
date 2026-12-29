@@ -56,6 +56,22 @@ func NewMergeRequestHandler(merger IPublicationRequests) HandlerFunc {
 	}
 }
 
+// IStackBase names the base branch of a run's new PR.
+type IStackBase interface {
+	Base(ctx context.Context, key domain.IssueKey, repo string) (string, error)
+}
+
+// NewStackBaseHandler answers with the base branch of a run's new PR.
+func NewStackBaseHandler(s IStackBase) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		line, err := s.Base(ctx, domain.IssueKey(req.Key), req.Repo)
+		if err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("cannot name the stack base: %v", err)}
+		}
+		return Response{Output: line}
+	}
+}
+
 // NewPRHandler stores the PR of a run for watching and posts it to the thread.
 func NewPRHandler(p IPROpen) HandlerFunc {
 	return func(ctx context.Context, req Request) Response {

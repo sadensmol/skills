@@ -141,6 +141,9 @@ const (
 
 const openCodeOpenAIUsageMarker = "usage limit has been reached"
 
+// openCodeErrorRow starts the row in which OpenCode shows the error that ended a turn.
+const openCodeErrorRow = "Error:"
+
 var openCodeGoogleMonthlyMarker = regexp.MustCompile(`monthly [\p{L}\p{N} ]*allowance`)
 
 // QuotaExhausted reports the quota limit that the last turn of an idle agy or OpenCode screen stopped on.
@@ -151,8 +154,17 @@ func QuotaExhausted(screen string) (QuotaLimit, bool) {
 	if !strings.Contains(screen, openCodeFoot) || !Idle(screen) {
 		return "", false
 	}
-	// the error of a long message wraps over several rows
-	last := strings.Join(strings.Fields(strings.ToLower(openCodeLastTurn(screen))), " ")
+	// only the error row of the turn counts, so a reply that quotes a limit text stops nothing; its text wraps over
+	// several rows
+	turn := strings.Split(openCodeLastTurn(screen), "\n")
+	at := len(turn) - 1
+	for at >= 0 && !strings.HasPrefix(strings.TrimSpace(turn[at]), openCodeErrorRow) {
+		at--
+	}
+	if at < 0 {
+		return "", false
+	}
+	last := strings.Join(strings.Fields(strings.ToLower(strings.Join(turn[at:], " "))), " ")
 	switch {
 	case strings.Contains(last, openCodeOpenAIUsageMarker):
 		return QuotaOpenAIUsage, true

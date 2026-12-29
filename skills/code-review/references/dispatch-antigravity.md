@@ -13,8 +13,11 @@ You are the orchestrator. `run_workflow` could script the fan-out, but like Clau
 
 The reviewers are the subagent types `documentation`, `implementation`, `quality`,
 `security`, `simplification` and `testing`, generated from the shared
-`agents/code-reviewer/*.md` by `harness/antigravity/install.sh`. They run on the session's model
-unless you pass `Model`; pass none.
+`agents/code-reviewer/*.md` by `harness/antigravity/install.sh`. They inherit the session's
+model by default; when dynamic routing is active, evaluate each concern through
+`harness/model_eval.py` (`scope: "subagent"`) and pass only its returned `agy_model` alias
+(`flash` for `documentation`/`simplification`, `pro` for `critique`/`security`, or `inherit`
+in shadow mode) as `Model` on `invoke_subagent`. Never add `model:` to the shared agent files.
 
 1. Build each reviewer's brief exactly as `brief()` in `dispatch-claude-code.md` builds it
    from `REVIEWERS`: its area, its focus, its

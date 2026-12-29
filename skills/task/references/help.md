@@ -56,6 +56,7 @@ rows below, unchanged. Add a workspace-only subcommand at the end.
 | `reviewc` | Opens the whole codebase in plannotator for line comments; the comments become rework, in a new task when outside one |
 | `reviewd` | Shows every logged decision, so you can keep, change or revert it |
 | `reviewq` | Shows every question of the task and its answer, so you can comment |
+| `reviewt` | Opens the workspace's Linear board in the workspace's browser |
 | `status [--all]` | Where this task stands: phase, PRs, CI, what blocks `finish`; `--all` for every task |
 | `list` | Lists the task worktrees of the workspace |
 | `switch <branch> [--pair\|--single]` | Selects that task's session, opening it if needed |

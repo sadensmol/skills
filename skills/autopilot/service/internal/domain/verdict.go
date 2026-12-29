@@ -20,10 +20,12 @@ type CheckResult struct {
 
 // Verdict is the gate's result for one repo at one SHA. Manual lists the criteria a human must check at the PR;
 // RedReProofs lists every red re-proof with the QA test files it changed, for the owner to read at the PR.
+// MergeParent is set only on the light gate of a catch-up merge: the gated first parent whose review covers it.
 type Verdict struct {
 	IssueKey    IssueKey
 	Repo        string
 	SHA         string
+	MergeParent string `json:",omitempty"`
 	Checks      []CheckResult
 	Manual      []string
 	RedReProofs []string

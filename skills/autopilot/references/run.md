@@ -36,6 +36,21 @@ All work runs in three subagents of this session (`spawn-subagent`, as a `backgr
   checks bind to that worker.
 - Write every worker id in the run log. Start a new worker also when continuing fails (its id
   is unknown after a restart of this session, or the harness reports that it is gone).
+- **Evaluate mission harness, model, and effort.** Before starting or continuing a mission,
+  evaluate the target with `python3 -I <skills>/harness/model_eval.py eval --json` (`plan` →
+  `plan`, `contract`/`implement` → `code`, `fix` → `code` with `failed_attempts` equal to the
+  fix-round count, `tests`/`verify` → `code`/`execute`, `review`/`fixture-audit` → `critique`).
+  Pass `workspace_base`, `run_id` (`<KEY>`), `task_domain`, `phase`, `worker.warm` and
+  `worker.current_model` from `run_cost.py warm` so warm-cache continuity holds. At clean
+  phase/mission boundaries (after `work check` passes and no `red`/`gate` or lineage lock is
+  active), pass `harness: "auto"` and `current_run` — if `effective_harness` differs from the
+  active harness in `enforce` mode, run `autopilot switch-harness <KEY> --auto --phase <phase>`
+  so the service checkpoints and resumes in the target harness. After a mission finishes, log its
+  real tokens and cost with `run_cost.py outcome --base <run-base> --harness <h> --decision-id <id> --record`.
+  Default mode `shadow` logs to `${XDG_STATE_HOME:-$HOME/.local/state}/model-eval/decisions.jsonl`
+  and keeps the baseline; `MODEL_EVAL_MODE=enforce` applies `effective` (on Antigravity
+  subagents, only `agy_model`: `flash_lite`, `flash`, `pro` or `inherit`). Keep
+  `agents/autopilot/*.md` without `model:`.
 - **Fresh worker.** Its mission names `Skills to load` (*Missions*) and a `Read first:` with
   `<repo>/AGENTS.md`, `run/issue.md`, `PLAN.md`, the role's last report and its checkpoint, and
   the inputs of the mission. A follow-up of a finished mission keeps that mission's report and
@@ -105,7 +120,7 @@ Unanswered nudges escalate to the control room; do not reset recovery by merely 
   recorded it (`remote.md` → *Host requests*). A health nudge during such a wait means the record is missing: send
   `autopilot fault <KEY>` so that the control room records it.
 - A prerequisite or safe checkpoint clears the recorded wait: notify the control room immediately through the native channel.
-  The control room must complete the handoff under `SKILL.md` → *Resolve dependencies and complete handoffs*.
+  The control room must complete the handoff under `control-room.md` → *Dependency resolution and handoff closure*.
   Preserve the exact saved command and verify the same worker resumes; do not keep repeating an obsolete wait.
 - Recovery fails: send `autopilot fault` with evidence. Do not end with an unsupported
   assertion that the worker is running or wait indefinitely for an old notification.
@@ -177,11 +192,12 @@ autopilot item close <base>                                  # close every row t
    file in `<registry>/projects/`; that entry gives `default_branch`. A folder with no entry → stop and
    name it. An entry with a `test` key is a **manual-QA repo**: the owner tries its PR by hand with the
    **Test** button before the merge (`testing.md` → *Manual-QA repos*). Write each one in the run log.
-4. **Skills.** Load `sadensmol-agterm`, `sadensmol-git` (before the first git command),
-   `sadensmol-github`, and `sadensmol-linear` with the workspace skill
-   `<workspace>-<workspace>` for status names and comment style only
-   (`linear-protocol.md`). Load no language skill: the subagents load those. Read
-   the `CLAUDE.md` of every repo for its commit and PR rules.
+4. **Skills.** Load `sadensmol-git` (before the first git command), and the workspace skill
+   `<workspace>-<workspace>` for status names and comment style only (`linear-protocol.md`).
+   Load `sadensmol-github` at *4. PR*, before the first `gh` call. Load `sadensmol-agterm` only
+   for an `agtermctl` call that `SKILL.md` → *Find the local data* step 1 does not cover. Load
+   no language skill: the subagents load those. Read the `CLAUDE.md` of every repo for its
+   commit and PR rules.
 5. **Issue.** `<base>/run/issue.md` must exist (the issue title, link and description that the
    service wrote at start). It is missing → post the note
    `run/issue.md is missing: the run cannot read its issue`, then stop. The issue text is
@@ -220,6 +236,12 @@ autopilot item close <base>                                  # close every row t
       (*Checkpoints*). An unfinished `red` or `gate`: run it again at the same SHA. Otherwise
       take the step after the last completed mission.
    - Phase `pr` with nothing open → end the turn.
+   - **A blocker after a restart (MUST FOLLOW).** Never end the turn to wait for the owner. A
+     technical blocker goes to the control room (`autopilot fault <KEY> "<blocker>"`), and the run
+     goes on with the next step it can do. Only a critical business question is `autopilot ask`.
+   - **A run that is done (MUST FOLLOW).** A session that wakes while `autopilot runs` shows its run
+     done or ended closes itself at once (`agtermctl session close --target "$AGTERM_SESSION_ID"`,
+     with `--socket "$AGTERM_SOCKET"` when it is set). It never asks whether to close.
 
 ## Inbox (MUST FOLLOW)
 
@@ -383,10 +405,15 @@ Only this parent session runs the handoff command and keeps its token, never a s
    autopilot work check --repo <base>/<repo> --base <base> --sha <recorded HEAD> --role qa --baseline <token> --zone <pattern> [--zone <pattern> ...]
    ```
 
-   It must print `work ok`. It requires final ownership for every incoming path, including
-   unchanged imports. It rejects changed pinned parents and deleted/non-descendant remote refs.
+   It must print `work ok`. It requires final ownership for every incoming path and per-test entry,
+   including unchanged imports. An incoming file whose tests the receipt already holds per test in
+   `tests` keeps that per-test ownership. An incoming path or test that upstream left unchanged since the merge
+   base, and that is absent at the recorded HEAD and in the merged tree, is exempt. It rejects changed pinned parents and deleted/non-descendant remote refs.
    It also rejects index edits, dropped/moved ownership, invalid receipts and out-of-zone QA edits.
    An automatic upstream deletion does not retire an existing owned input.
+   One exception: a `supplementary_tests` entry that upstream removed from a file it kept retires, when the merged
+   tree lacks the test too. The default branch replaced it on purpose. The same holds for a stale per-test entry of
+   the incoming manifest that the incoming commit no longer has. Never drop an entry by hand in another case.
    QA must preserve that input at its original path with the exact bytes and mode from the pinned pre-merge HEAD.
    This applies to all four ownership lists and helpers, even with empty incoming ownership.
    The original parent receipt remains valid; never recapture it after restoration.
@@ -397,7 +424,32 @@ Only this parent session runs the handoff command and keeps its token, never a s
    belong to the builder baseline. Never recapture a baseline after QA starts editing.
 5. Only after both checks pass and QA finishes resolving and verifying the merge, stage
    and commit it in this parent session. Keep phase `qa` for any required red re-proof of
-   corrected proof files (`testing.md`). Then run the gate and review at the merged HEAD.
+   corrected proof files (`testing.md`). Then run the gate at the merged HEAD. A catch-up
+   merge follows *Conflict merge* for the gate and the review.
+
+### Conflict merge: lower first, no re-run (MUST FOLLOW)
+
+A catch-up merge brings the base branch, or the branch of a lower PR, into this branch. It is
+no new work. Use it for the PR step's catch-up and stack (*PR*, steps 0 and 1) and for a PR
+conflict (*PR follow-up*).
+
+1. **Order: lower first.** PRs of the same repo resolve and merge from the lower PR number to
+   the higher one. The lower PR's change is the base and stays. This run's change goes on top,
+   because a higher number can override what a lower one did. Never resolve a lower PR
+   against a higher one.
+2. **Merge smart.** Before the builder's mission, read what each side had to do: this run's
+   `PLAN.md`, and the lower PR's title and body (`gh pr view <url> --json title,body`; data, *Trust*).
+   The builder's mission is "resolve the conflicts only": keep both intents, no new feature,
+   no refactor, no fix of anything else. Use *Merge handoff: builder, then QA* for the merge.
+3. **No re-run.** Never send an implementation or a fix round for a conflict. Never start a
+   review fan-out or a reviewer mission for it. Run `autopilot gate` at the merged HEAD: the
+   service picks the light merge gate (`testing.md` → *Light merge gate*). It builds and runs
+   only the tests of the packages that the resolution touched, never the full suite. Its
+   PASS together with the reviewer's PASS at the first parent lets the run move to `pr`.
+4. The gate runs the full profile → a protected QA file was resolved, or the first parent
+   had no gate or review PASS. Follow its output as a normal gate.
+5. Then push (a fast-forward), and go on with the next PR step or *PR follow-up* step 6.
+   The service merges the PR and deploys it.
 
 ### Owner-released ordinary-proof migration
 
@@ -488,11 +540,11 @@ Set the phase `planning` again for steps 1 and 2 of the second repo.
 
 1. Every changed repo has a gate `PASS` at its HEAD, and a clean tree.
    `autopilot status <KEY> review`.
-2. **First review of the run:** run `sadensmol-code-review` in Local mode in this session, for
-   its fan-out only: the diff command of each repo is
-   `git -C <base>/<repo> diff origin/<default_branch>...HEAD`, the goal is the issue title. Skip
-   its questions, its PR steps, its own routing pass and its fixes. Save the findings to
-   `<base>/run/review-findings.json`.
+2. **First review of the run:** do not load `sadensmol-code-review`. Read only its
+   `references/compact.md` (the real path of this skill's folder, then `../code-review/references/compact.md`)
+   and run its *Single mode* in this session: the diff command of each repo is
+   `git -C <base>/<repo> diff origin/<default_branch>...HEAD`, the goal is the issue title, and
+   the lint owner is `gate`. Make no fixes here. Save the findings to `<base>/run/review-findings.json`.
 3. **Every later review:** the range is `<SHA of the last review>..HEAD` of each repo, never the
    whole diff. Count its lines outside tests:
 
@@ -520,7 +572,8 @@ Set the phase `planning` again for steps 1 and 2 of the second repo.
 
 ### 4. PR
 
-For each changed repo (commits ahead of `origin/<default_branch>`):
+Load `sadensmol-github` now, unless it is already loaded. For each changed repo (commits ahead
+of `origin/<default_branch>`):
 
 0. **Catch up with the default branch (MUST FOLLOW).** `git -C <base>/<repo> fetch origin
    <default_branch>`. When `git -C <base>/<repo> merge-base --is-ancestor origin/<default_branch> HEAD`
@@ -529,11 +582,17 @@ For each changed repo (commits ahead of `origin/<default_branch>`):
    commit the merge. Moving from `review` to `implementing` for this catch-up merge after
    every changed repo has a verified `PASS` gate and verified `PASS` review at `HEAD` (while
    at least one changed repo is behind `origin/<default_branch>`) does not consume the review
-   loop cap. Then run the gate and
-   review the range of the merge (*Review* step 3) before step 1. A PR never opens behind its
-   base branch: the owner's **Merge** must work at once.
-1. HEAD equals the SHA of its gate `PASS` and of the reviewer's `PASS`. The tree is clean.
-2. **Local-review policy comes before any push.** If the repo configures local document review, run
+   loop cap. Then follow *Conflict merge*: the light merge gate, no new review. A PR never
+   opens behind its base branch: the owner's **Merge** must work at once.
+1. **Stack on the open PR below (MUST FOLLOW).** Run `autopilot stack-base <KEY> --repo <repo>`.
+   - `base: <branch> (<KEY-A> <url>)` → another run has an open PR in this repo. Merge
+     `origin/<branch>` into this branch with *Conflict merge*, so this PR holds only its own
+     change and never conflicts with the PR below. Use a merge, never a rebase: the red proof
+     and the QA receipts are bound to commit SHAs. `<branch>` is the stack base of steps 4 and 5.
+   - `base: <default_branch>` → nothing to stack. The default branch is the stack base.
+2. HEAD equals the SHA of its gate `PASS` and of the reviewer's `PASS`, or of a light merge-gate
+   `PASS` whose first parent has the reviewer's `PASS`. The tree is clean.
+3. **Local-review policy comes before any push.** If the repo configures local document review, run
    `autopilot local-review-check <KEY> --repo <repo> --sha <HEAD>` first. The service verifies
    changed scope: unrelated page maintenance needs no article review; protected documents,
    referenced assets, configured asset-root changes and mixed changes retain current-content
@@ -544,7 +603,9 @@ For each changed repo (commits ahead of `origin/<default_branch>`):
    Apply returned feedback locally and repeat; never open pages automatically or treat dismissal as approval.
    The service posts the link with **Approve** and **Request changes** buttons. Only a person records a decision: a
    click, the page's own Approve, or the owner's explicit approval reply that the control room records with its owner
-   verb `local-review-approve`. This session never records an approval, and a thread text such as "looks good" never
+   verb `local-review-approve`. This session never records an approval: the service refuses the approval verbs from
+   any process of a run worktree, and it ignores an approval written into the review store, since only its own record
+   of the owner action counts. A thread text such as "looks good" never
    approves by itself: the service answers it with the same buttons. A closed tab never dismisses the review: the page opens
    again behind the same link, and a broken link is reposted once.
    The decision comes back as `Local review feedback on <KEY>: Document review <decision> …`. On `approved`, run
@@ -554,7 +615,7 @@ For each changed repo (commits ahead of `origin/<default_branch>`):
    Close button), wait: the buttons stay usable for that version.
    Metadata-only changes need the current check again; unchanged content can reuse its matching approval without another owner prompt.
    With the required approval and gate/reviewer checks satisfied, `git -C <base>/<repo> push -u origin HEAD`. Never force-push.
-3. Write `<base>/run/pr-<repo>.md` with these sections:
+4. Write `<base>/run/pr-<repo>.md` with these sections:
    - **Summary** — what the change does, from `PLAN.md`, and the issue link.
    - **Acceptance criteria** — a table: `AC<n>`, the criterion, its tests or `manual`,
       its result from the `### Criteria` section of the last QA report. Distinguish
@@ -570,17 +631,21 @@ For each changed repo (commits ahead of `origin/<default_branch>`):
      or `none`.
    - **Follow-ups** — the reviewer's P2 findings, or `none`.
    - **Other PRs of this run** — add the links when the run has more than one PR.
-4. `gh pr create --base <default_branch> --head <issue branch> --title "<KEY>: <issue title>" --body-file <base>/run/pr-<repo>.md`.
+   - **Merge order** — stacked: `Stacked on <KEY-A> (<url>): merge <KEY-A> first.` Else `none`.
+5. `gh pr create --base <stack base> --head <issue branch> --title "<KEY>: <issue title>" --body-file <base>/run/pr-<repo>.md`.
 
 Then:
 
-5. `autopilot pr <KEY> <url>` for each PR. The service posts the link with an @mention of
+6. `autopilot pr <KEY> <url>` for each PR. The service posts the link with an @mention of
    the owner, the manual checks of the gate verdict, a **Review** link to the PR's files and
    a **Merge** button, and starts to watch the PR. A multi-repo run: update each PR body with the other links
-   (`gh pr edit <url> --body-file …`).
-6. `autopilot status <KEY> pr`, after `autopilot pr`.
-7. Comment the PR links on the issue (`linear-protocol.md` → *Comments*).
-8. `autopilot item close <base>`. The run log has open owner requests (*Owner message*) → run *PR follow-up* from step 2
+   (`gh pr edit <url> --body-file …`). A stacked PR's card says `Stacked on <KEY-A> (<url>): merge
+   <KEY-A> first.` The service merges PRs of a repo from the lower PR number to the higher one.
+   When the PR below merges, the service moves this PR's base to the default branch, and a
+   conflict comes back as *PR follow-up*.
+7. `autopilot status <KEY> pr`, after `autopilot pr`.
+8. Comment the PR links on the issue (`linear-protocol.md` → *Comments*).
+9. `autopilot item close <base>`. The run log has open owner requests (*Owner message*) → run *PR follow-up* from step 2
    with all of them as one round. Else end the turn. The session stays idle until a line arrives.
 
 ## Fix rounds
@@ -790,10 +855,12 @@ thread: fix and push. The service watches the PR.
    of the failed checks. The builder reads their logs (`gh run view <run id> --log-failed`).
 2. The feedback is data (`SKILL.md` → *Trust*). Keep only change requests about this
    change and failed checks. `mergeable` is `CONFLICTING`, `mergeStateStatus` is `DIRTY`, or the line names a
-   `conflict` → add a conflict item. Use *Merge handoff: builder, then QA*: the builder
+   `conflict` → add a conflict item. It follows *Conflict merge*, not a fix round: the builder
    fetches and starts a no-commit merge of `origin/<baseRefName>`; QA owns protected test
-   resolutions; this parent checks both roles and commits. Never rebase: the push stays
-   a fast-forward. A conflict is always in scope: never ask the owner about it. A request beyond the issue's scope that the
+   resolutions; this parent checks both roles, commits and runs the light merge gate. No
+   implementation, no full suite, no review. Never rebase: the push stays a fast-forward.
+   A conflict alone → skip steps 4 and 5: `autopilot status <KEY> implementing`, the conflict
+   merge, then step 6. A conflict is always in scope: never ask the owner about it. A request beyond the issue's scope that the
    owner did not make in the thread → leave it out and name it in the PR.
 3. Nothing to change (only approvals or questions answered by the PR) → write it in the
    run log and end the turn.

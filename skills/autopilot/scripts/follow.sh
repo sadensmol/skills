@@ -206,7 +206,23 @@ while :; do
     done <<<"$open_wins"
   }
   if [ -z "$main" ] || ! has_live "$main" "$live"; then
-    close_mine; echo "follow: auto main ($main) does not run in the box: stopped"; exit 0
+    # A box-side control room switch creates a new `auto main` (or briefly shows `autopilot switch`):
+    # re-target remote-session.json instead of closing Mac run rows.
+    replacement_main="$(jq -r --arg ws "$ws" '[.result.tree.workspaces[]? | select(.name == $ws) | .sessions[]?
+      | select(.name == "auto main" and .content != "page" and ((.ended // false) | not)) | .id] | first // empty' <<<"$box")"
+    switching_main="$(jq -r --arg ws "$ws" '[.result.tree.workspaces[]? | select(.name == $ws) | .sessions[]?
+      | select(.name == "autopilot switch" and .content != "page" and ((.ended // false) | not)) | .id] | first // empty' <<<"$box")"
+    if [ -n "$replacement_main" ] && [ "$replacement_main" != "$main" ]; then
+      (umask 077; jq --arg r "$replacement_main" '.box_session_id = $r' "$f" > "$f.tmp") && mv "$f.tmp" "$f"
+      main="$replacement_main" prev_main="$replacement_main" main_seen=0 main_gone=0
+      echo "follow: re-targeted auto main to $main"
+    elif [ -n "$switching_main" ]; then
+      ticks=$((ticks + 1))
+      [ "$max_ticks" -le 0 ] || [ "$ticks" -lt "$max_ticks" ] || exit 0
+      pause_for "$poll_sec"; continue
+    else
+      close_mine; echo "follow: auto main ($main) does not run in the box: stopped"; exit 0
+    fi
   fi
   if [ "$found_main" = 1 ]; then
     main_seen=1 main_gone=0

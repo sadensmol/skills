@@ -3,7 +3,7 @@
 #
 # Usage: bash plannotator-update.sh check         # before every plannotator launch
 #        bash plannotator-update.sh install       # only after the user said yes
-#        bash plannotator-update.sh skip <v>      # only after the user chose to skip <v>
+#        bash plannotator-update.sh skip <v>      # only after the user chose to keep the installed version over <v>
 #
 # check prints `CURRENT <v>` and `LATEST <v>`, then one status line:
 #   UP_TO_DATE              exit 0

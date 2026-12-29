@@ -767,6 +767,95 @@ def cmd_cache(bases: Sequence[str], windows: bool) -> int:
     return 0
 
 
+def extract_outcome(
+    base: Path,
+    *,
+    harness: str,
+    worker: str | None = None,
+    role: str | None = None,
+    decision_id: str = "",
+    run_id: str = "",
+    task_domain: str = "",
+    phase: str = "",
+    retries: int = 0,
+    review_rejected: bool = False,
+    succeeded: bool = True,
+    workspace_base: str = "",
+) -> Json:
+    prices = Prices.load()
+    calls: list[Call] = []
+    if worker:
+        calls = worker_calls(harness, worker)
+    else:
+        for w in run_workers(base):
+            if w.harness != harness:
+                continue
+            if role and w.role != role:
+                continue
+            calls.extend(w.calls)
+    tokens_in = sum(c.usage.input for c in calls)
+    tokens_out = sum(c.usage.output + c.usage.reasoning for c in calls)
+    cache_read = sum(c.usage.cache_read for c in calls)
+    cache_write = sum(c.usage.cache_write + c.usage.cache_write_1h for c in calls)
+    cost_usd = round(sum(c.usage.usd(prices.price_for(c.model)) for c in calls), 6)
+    if calls:
+        starts = [c.start for c in calls]
+        ends = [c.end for c in calls]
+        duration_s = max(0, int((max(ends) - min(starts)).total_seconds()))
+        last = max(calls, key=lambda c: c.end)
+        model = last.model
+        provider = call_provider(harness, last, prices)
+    else:
+        duration_s = 0
+        model = ""
+        provider = "anthropic" if harness == CLAUDE else ("google" if harness == ANTIGRAVITY else "")
+    return {
+        "decision_id": decision_id,
+        "workspace_base": workspace_base,
+        "run_id": run_id or base.name,
+        "harness": harness,
+        "provider": provider,
+        "model": model,
+        "task_domain": task_domain,
+        "phase": phase,
+        "tokens_in": tokens_in,
+        "tokens_out": tokens_out,
+        "cache_read": cache_read,
+        "cache_write": cache_write,
+        "cost_usd": cost_usd,
+        "duration_s": duration_s,
+        "retries": max(0, retries),
+        "review_rejected": review_rejected,
+        "succeeded": succeeded,
+    }
+
+
+def cmd_outcome(args: argparse.Namespace) -> int:
+    payload = extract_outcome(
+        Path(args.base).resolve(),
+        harness=args.harness,
+        worker=args.worker,
+        role=args.role,
+        decision_id=args.decision_id,
+        run_id=args.run_id,
+        task_domain=args.task_domain,
+        phase=args.phase,
+        retries=args.retries,
+        review_rejected=args.review_rejected,
+        succeeded=not args.failed,
+        workspace_base=args.workspace_base,
+    )
+    if args.record:
+        sys.path.insert(0, str(REPO / "harness"))
+        import model_eval
+
+        row = model_eval.record_outcome(payload, path=args.ledger)
+        print(json.dumps(row, indent=2))
+        return 0
+    print(json.dumps(payload, indent=2))
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(
         prog="run_cost.py", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -793,6 +882,22 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="add the share of calls that still hit per finer gap, and the window of each model",
     )
+
+    outcome = commands.add_parser("outcome", help="extract per-mission tokens and cost for model-eval ledger")
+    outcome.add_argument("--base", required=True, help="run base directory")
+    outcome.add_argument("--harness", required=True, choices=HARNESSES)
+    outcome.add_argument("--worker", default=None, type=worker_id)
+    outcome.add_argument("--role", default=None)
+    outcome.add_argument("--decision-id", default="")
+    outcome.add_argument("--run-id", default="")
+    outcome.add_argument("--task-domain", default="")
+    outcome.add_argument("--phase", default="")
+    outcome.add_argument("--workspace-base", default="")
+    outcome.add_argument("--retries", type=int, default=0)
+    outcome.add_argument("--review-rejected", action="store_true")
+    outcome.add_argument("--failed", action="store_true")
+    outcome.add_argument("--record", action="store_true", help="append outcome row to decisions.jsonl")
+    outcome.add_argument("--ledger", type=Path, default=None)
     return root
 
 
@@ -805,6 +910,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return cmd_runs(args.bases, args.json)
         if args.command == "ab":
             return cmd_ab(args.bases, args.json)
+        if args.command == "outcome":
+            return cmd_outcome(args)
         return cmd_cache(args.bases, args.windows)
     except RecordError as exc:
         print(f"run_cost.py: {exc}", file=sys.stderr)

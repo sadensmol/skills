@@ -643,7 +643,7 @@ func TestNativeAuditContinuationAuthenticatesOriginalRoleAndCurrentMission(t *te
 func TestNativeFullReviewsAuthenticateExistingMarkdownAndRejectSubstitutions(t *testing.T) {
 	const sha = "0123456789abcdef0123456789abcdef01234567"
 	for _, harness := range []string{"opencode", "claude", "claude-background"} {
-		for _, change := range []string{"valid", "lifecycle blocked FAIL", "wrong role", "wrong SHA", "copied report", "equivalence verdict", "mixed verdict", "incomplete report", "changed report", "blocked PASS"} {
+		for _, change := range []string{"valid", "lifecycle blocked FAIL", "wrong role", "wrong SHA", "copied report", "equivalence verdict", "mixed verdict", "incomplete report", "changed report", "blocked PASS", "dashed repo line"} {
 			t.Run(fmt.Sprintf("%s/%s", harness, change), func(t *testing.T) {
 				t.Parallel()
 				base := physicalTempDir(t)
@@ -655,6 +655,7 @@ func TestNativeFullReviewsAuthenticateExistingMarkdownAndRejectSubstitutions(t *
 				if change == "blocked PASS" { verdict, blocking = "PASS", "none" }
 				body := fmt.Sprintf("### Status\n%s\n### Verdict\n%s\nrepo at %s\n### Summary\nOne important assertion gap.\n### Earlier findings\nfirst review\n### Blocking\n%s\n### Completion\nAC1 needs the expected value.\n### Follow-ups\nnone\n", status, verdict, sha, blocking)
 				if change == "incomplete report" { body = strings.ReplaceAll(body, "### Follow-ups\nnone\n", "") }
+				if change == "dashed repo line" { body = strings.Replace(body, "\nrepo at ", "\n- repo at ", 1) }
 				final := fmt.Sprintf("done\n%s\nrepo at %s\nrun/reviewer.md", verdict, sha)
 				if change == "lifecycle blocked FAIL" { final = fmt.Sprintf("blocked: replacement lifecycle\nFAIL\nrepo at %s\nrun/reviewer.md", sha) }
 				if change == "equivalence verdict" { final = fmt.Sprintf("fixture-audit equivalent %x", sha256.Sum256([]byte(body))) }
@@ -667,7 +668,7 @@ func TestNativeFullReviewsAuthenticateExistingMarkdownAndRejectSubstitutions(t *
 				if change == "copied report" { d.Report = filepath.Join(base, "copy.md"); require.NoError(t, os.WriteFile(d.Report, []byte(body), 0o600)) }
 				if change == "changed report" { require.NoError(t, os.WriteFile(path, []byte(strings.ReplaceAll(body, "One important assertion gap.", "Another report.")), 0o600)) }
 				audit, err := fx.Activity.VerifyReview(t.Context(), d)
-				if change != "valid" && change != "lifecycle blocked FAIL" { require.Error(t, err); return }
+				if change != "valid" && change != "lifecycle blocked FAIL" && change != "dashed repo line" { require.Error(t, err); return }
 				require.NoError(t, err)
 				require.Equal(t, "child-1", audit.Child)
 				require.Equal(t, "coordinator", audit.Coordinator)

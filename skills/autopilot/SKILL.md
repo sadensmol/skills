@@ -9,28 +9,28 @@ Autopilot turns an owner's request into a reviewed pull request with no human st
 the PR. The `autopilot` service (Go) owns Slack, Linear, the run state, the red proof and
 the hard gate. This skill tells a Claude Code, OpenCode or Antigravity session what to do in each mode.
 
-**Keep the caller's harness (MUST FOLLOW).** Autopilot started in OpenCode uses OpenCode
-for its control room and its runs, here and in the remote box. Claude Code starts
-Claude Code. Antigravity (the `agy` CLI) starts Antigravity. Read the calling session, never
-the GUI-selected session. Without `--harness`, `remote` always uses the caller's harness and
-switches `auto main` when the box runs another harness; `remote --harness opencode` (or `claude`,
-or `antigravity`) overrides it from any caller. The service reads `auto main`: every run, task,
-and subagent uses `auto main`'s harness (never overridden by provider), and at start the service
-closes each run session that runs another harness so it goes on in `auto main`'s harness.
-`scripts/harness.sh` detects the caller's pane (`agy` is Antigravity). A pane that shows no program
-takes `AUTOPILOT_HARNESS`, else Antigravity when `ANTIGRAVITY_AGENT=1`. Remote startup transports
-that result as `AUTOPILOT_HARNESS`, because agterm-server may omit foreground argv. An older server
-without that marker keeps the existing Claude Code default. An unsupported program fails.
+**Choose the best harness and model per run, boundary, and control room (MUST FOLLOW).**
+Without `--harness`, `/autopilot remote` evaluates the best eligible harness and model across
+Claude Code, OpenCode (OpenAI and Google AI plan), and Antigravity using `harness/model_eval.py`
+(`harness: "auto"`, `task_domain: "control-room"`), defaulting to `shadow` mode (which keeps
+the caller's harness while logging picks) until promoted to `enforce`. Explicit `--harness`
+(`claude`, `opencode`, `antigravity`) overrides it from any caller. Each new run evaluates its
+harness independently and keeps its stored harness across restarts: the service closes a live
+run session only when it differs from that run's stored harness, never because `auto main` runs
+another harness. Active runs and `auto main` can switch harnesses cleanly mid-work through
+`autopilot switch-harness <KEY|auto-main> (--to <harness> | --auto)` (automatically on quota
+exhaustion or clean mission/phase/idle boundaries with hysteresis in `enforce` mode), while
+refusing unsafe switches during active `red`/`gate` steps or immutable fixture/proof-migration
+lineage locks. `scripts/harness.sh` detects the caller's pane (`agy` is Antigravity). An
+unsupported program fails.
 
-**Keep the caller's provider and model (MUST FOLLOW).** In OpenCode, autopilot also keeps the provider and model
-of the caller's / `auto main`'s session (`scripts/provider.sh`), here and in the box: the control room records them,
-and each new run takes `auto main`'s provider and model at its first start and keeps them through every resume,
-restart and revive. Each session of the run starts on that provider's small model and that session model (falling back
-to the provider table when no explicit model is recorded), and each subagent follows the provider of its parent session.
-The models of each role live in one table for every mode, `harness/opencode/provider-models.json` of this repository;
-the `openai` provider keeps the models of the owner's OpenCode config when no explicit model is recorded, and needs no
-table. A run on another provider checks its sign-in where it runs, and that the OpenCode server there lists the
-`provider-follow` plugin, and never falls back to another provider.
+**Keep intra-session provider continuity in OpenCode (MUST FOLLOW).** Inside an OpenCode
+session, every subagent follows its parent session's provider (`provider-follow` plugin) and
+uses `harness/opencode/provider-models.json` for its role. Switching across harnesses or
+providers happens only at clean run, phase, idle, or quota boundaries through `switch-harness`,
+which clears stale session and model fields before resuming in the target harness. A run on
+a non-OpenAI OpenCode provider checks its sign-in and `provider-follow` first, and never falls
+back silently inside a session.
 
 **Autopilot is not the task flow (MUST FOLLOW).** Never load `sadensmol-task` or a
 `<workspace>-task` skill, never run their scripts or gates, and never use `.worktrees/`.
@@ -85,6 +85,12 @@ continuing affected work. Preserve worker continuity and immutable evidence. Ver
 actual thread controls; a command receipt or promise does not prove cleanup.
 Follow `references/control-room.md` → *Test replies* in Claude Code, OpenCode and Antigravity.
 
+**Conflicts go from the lower PR to the higher one (MUST FOLLOW).** PRs of one repo stack: a
+new PR uses the newest open PR's branch as its base. The service merges them from the lower PR
+number to the higher one, and says in Slack which PR merges first. A conflict merge resolves only
+the conflicts and runs the light merge gate, never an implementation round, the full suite or a
+review: `references/run.md` → *Conflict merge*, in Claude Code, OpenCode and Antigravity.
+
 ## Project delivery approval (MUST FOLLOW)
 
 Read the project's explicit hosting-service approval in `AGENTS.md` and its registered
@@ -125,32 +131,11 @@ Tracked proofs keep their admission through cleanup and result storage.
 Model-only planning stays active in every project and reserves no QA memory.
 Use this order for admission, resource pauses, recovery, and every control-room choice of the next task.
 
-## Resolve dependencies and complete handoffs (MUST FOLLOW)
+## Control-room rules (MUST FOLLOW)
 
-Check every active session at each ten-minute stuck check and after completion, checkpoint, dependency, resource, or restart events.
-Follow each blocked task to its first actionable prerequisite. Record its cause, responsible actor, and exact release condition.
-Repair technical blockers through the control room; preserve real approval, proof, dependency, and resource guards.
-When a release condition clears, release the next eligible task through native admission in the same handling turn.
-A safe checkpoint must not leave both the yielding worker and its successor waiting for another reminder.
-Verify the same worker starts its saved step. A sent message or accepted queue entry is not that proof.
-If admission refuses, resolve its exact cause and next retry event; never leave a cleared dependency as an indefinite wait.
-Keep the fault open until actual continuation or a newly verified external wait explains it.
-Do not invent a read-only restriction from earlier assistant messages; follow current harness instructions and actual permission errors.
-
-## Ten-minute stuck check (MUST FOLLOW)
-
-Keep one native background reminder active beside the inbox waiter throughout control-room work.
-Every ten minutes, its completion wakes this session with `AUTOPILOT_CONTROL_ROOM_HEARTBEAT`.
-Restart the reminder first. Then look for a stuck run or a cleared handoff, and recover it.
-When nothing is stuck, end the turn with no other work: each wake-up costs the whole context.
-Never add a faster timer. The service watches every run each minute without the model.
-Follow `references/control-room.md` → *Ten-minute stuck check* in Claude Code, OpenCode and Antigravity.
-
-## Clean the context after each request (MUST FOLLOW)
-
-A request, fault or stuck check that is finished leaves nothing in this session for the next one.
-End the turn when the work is done, so the session goes idle. The service then compacts it
-(`references/control-room.md` → *A small session*). Do long work (a fix, an investigation) in a subagent.
+The control room follows `references/control-room.md` → *Dependency resolution and handoff closure*,
+*Ten-minute stuck check* and *A small session*, in Claude Code, OpenCode and Antigravity. It reads
+that file at start, so a run session does not carry them.
 
 ## Pick the mode
 
@@ -158,7 +143,7 @@ The arguments are the text after `/autopilot`, or the message that loaded this s
 
 **A run worktree never enters the control room (MUST FOLLOW).** Check this before you use
 the table. When a part of the cwd path is `.autopilot-runs`, refuse every control-room
-mode (empty, `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `pr-test …`, `test-stop`, `priority <KEY> <level>`, `project-priority …`, `cancel <KEY>`, `resume <KEY>`, `remote …`).
+mode (empty, `status`, `runs`, `logs`, `pull`, `stop`, `restart`, `start <KEY>`, `pr-test …`, `test-stop`, `priority <KEY> <level>`, `project-priority …`, `cancel <KEY>`, `resume <KEY>`, `remote …`).
 Say in one line: "Control-room verbs run only in the `auto main` session, not in a run
 worktree." Then stop and do nothing else.
 
@@ -167,7 +152,7 @@ The same run-worktree restriction applies to `manual-policy-refresh`.
 | Arguments or message | Mode | Read |
 |---|---|---|
 | empty | control room: start | `references/control-room.md` → *Start* |
-| `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `priority <KEY> <level>`, `relate <KEY> <blocked-by\|related> <KEY>`, `project-priority [<project> <level>]`, `cancel <KEY>`, `resume <KEY>` | control room: verb | `references/control-room.md` → *Verbs* |
+| `status`, `runs`, `logs`, `pull`, `stop`, `restart`, `start <KEY>`, `switch-harness <KEY\|auto-main> …`, `priority <KEY> <level>`, `relate <KEY> <blocked-by\|related> <KEY>`, `project-priority [<project> <level>]`, `cancel <KEY>`, `resume <KEY>` | control room: verb | `references/control-room.md` → *Verbs* |
 | `pr-test <KEY> --repo <repo>`, `test-stop` | control room: test control | `references/control-room.md` → *PR preview and test stop* |
 | `manual-policy-refresh …` | control room: audited obligation-text correction | `references/testing.md` → *Source-bound obligation-text correction* |
 | `channel-post <project> --thread <ts> --file <path>` | control room: deliver a thread follow-up, including after run closure | `references/control-room.md` → *Deliver after a run ends* |
@@ -182,7 +167,7 @@ The same run-worktree restriction applies to `manual-policy-refresh`.
 | `autopilot quota reset <KEY>: continue the run …` (after provider quota resets) | run engine | `references/run.md` → *Recover after a quota reset* |
 | `autopilot restarted <KEY>: continue the run` | run engine | `references/run.md` → *Inputs and setup*, step 9 |
 | `autopilot owner message on <KEY>: …` | run engine | `references/run.md` → *Owner message* |
-| `Local review feedback on <KEY>: Document review <decision> …` | run engine | `references/run.md` → *PR*, step 2 |
+| `Local review feedback on <KEY>: Document review <decision> …` | run engine | `references/run.md` → *PR*, step 3 |
 | `autopilot quota reset: …` (after provider quota resets, from the inbox of `auto main`) | control room: quota reset recovery | `references/control-room.md` → *Quota reset recovery* |
 | `autopilot fault <KEY>: <text>` (a run's fault, from the inbox of `auto main`) | control room: fault | `references/control-room.md` → *Faults* |
 | `autopilot test expiry fault <repo>: …` (a default-branch test whose stop failed) | control room: fault | `references/control-room.md` → *Test lifetime*, then *Faults* |
@@ -220,8 +205,9 @@ missing item and the path that must hold it. Never ask for a path, never guess a
 and never use a value from another workspace.
 
 1. **agterm.** `AGTERM_ENABLED=1` and `AGTERM_SESSION_ID` must be set, and `agtermctl`
-   must be on `PATH`. Else stop: autopilot needs agterm. Load `sadensmol-agterm` for every
-   `agtermctl` call (it says how to pass the socket).
+   must be on `PATH`. Else stop: autopilot needs agterm. Load `sadensmol-agterm` before any
+   `agtermctl` call except `tree --json`, `session overlay open` and `session close`. For those, put options
+   after the subcommand and pass `--socket "$AGTERM_SOCKET"` when it is set (never as `${…:+…}`).
 2. **Workspace name.** Read the name of the agterm workspace whose id is
    `$AGTERM_WORKSPACE_ID` from `agtermctl tree --json`. Call it `<workspace>`. No name →
    stop.

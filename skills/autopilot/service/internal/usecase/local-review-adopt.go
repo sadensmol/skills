@@ -60,6 +60,7 @@ func (r *DocumentReviews) AdoptLocal(ctx context.Context, key domain.IssueKey, d
 	defer r.mu.Unlock()
 	if d.ExitCode == nil || *d.ExitCode != 0 || strings.TrimSpace(d.Reason) == "" { return domain.DocumentReview{}, errors.New("adoption requires the completed native process exit code 0 and an owner-authorization audit reason") }
 	if len(r.live) != 0 { return domain.DocumentReview{}, errors.New("a service review still runs; adoption never stops or replaces an active review") }
+	if r.d.Events == nil { return domain.DocumentReview{}, errNoReviewEvents }
 	_, repo, checkout, head, err := r.localTarget(ctx, key, d.Repo, "")
 	if err != nil { return domain.DocumentReview{}, err }
 	bindingBytes, err := os.ReadFile(d.Binding)
@@ -122,7 +123,7 @@ func (r *DocumentReviews) AdoptLocal(ctx context.Context, key domain.IssueKey, d
 	bindingHash, resultHash := fmt.Sprintf("%x", sha256.Sum256(bindingBytes)), fmt.Sprintf("%x", sha256.Sum256(resultBytes))
 	old, err := r.store.Current(key, d.Repo)
 	if err != nil && !errors.Is(err, domain.ErrNotFound) { return domain.DocumentReview{}, err }
-	if err == nil && old.Adoption != nil && old.Adoption.BindingSHA256 == bindingHash && old.Adoption.ResultSHA256 == resultHash && old.SHA == binding.LocalCommit && (old.SHA == head || slices.Contains(old.EquivalentHeads, head)) { return old, nil }
+	if err == nil && old.Adoption != nil && old.Adoption.BindingSHA256 == bindingHash && old.Adoption.ResultSHA256 == resultHash && old.SHA == binding.LocalCommit && (old.SHA == head || slices.Contains(old.EquivalentHeads, head)) && r.recorded(ctx, old, domain.ReviewApproved) == nil { return old, nil }
 	id := uuid.NewString()
 	record := domain.DocumentReview{ID: id, IssueKey: key, Repo: d.Repo, SHA: binding.LocalCommit, Local: true, Dir: filepath.Join(r.d.Dir, id), Decision: "approved", Feedback: result.Feedback, URL: binding.URL, Delivered: true, StatusReported: true,
 		Adoption: &domain.NativeReviewAdoption{BindingFile: d.Binding, BindingSHA256: bindingHash, ResultFile: d.Result, ResultSHA256: resultHash, ReviewDocument: binding.Document, ReviewSHA256: fmt.Sprintf("%x", sha256.Sum256(reviewBytes)), PersistentDataDir: binding.DataDir, Reason: d.Reason, ExitCode: *d.ExitCode, RecordedAt: time.Now().UTC()},
@@ -138,6 +139,7 @@ func (r *DocumentReviews) AdoptLocal(ctx context.Context, key domain.IssueKey, d
 	for name, body := range map[string][]byte{"native-binding.json": bindingBytes, "native-result.json": resultBytes, "native-review.md": reviewBytes} {
 		if err := os.WriteFile(filepath.Join(record.Dir, name), body, 0o600); err != nil { return domain.DocumentReview{}, fmt.Errorf("cannot preserve native approval evidence: %w", err) }
 	}
+	if err := r.recordApproval(ctx, record, domain.ApprovedByAdoption, bindingHash); err != nil { return domain.DocumentReview{}, fmt.Errorf("cannot record the adopted approval: %w", err) }
 	if err := r.store.Save(record, true); err != nil { return domain.DocumentReview{}, err }
 	return record, nil
 }

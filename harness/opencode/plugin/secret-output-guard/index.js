@@ -15,10 +15,21 @@ export const reasonFor = (command, run = spawnSync) => {
   return (r.stderr || r.stdout || "").trim() || "guard: secret-bearing config output"
 }
 
+// A refusal of a command the guards refused before gets a repeat line first (plugin/hooks/guard-repeat.py).
+const REPEAT = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "..", "..", "plugin", "hooks", "guard-repeat.py")
+export const withRepeat = (command, reason, run = spawnSync) => {
+  try {
+    const r = run("python3", ["-I", REPEAT, "--note"], { input: JSON.stringify({ command, reason }), encoding: "utf8", timeout: 5000 })
+    return (r?.status === 0 && (r.stdout || "").trim()) || reason
+  } catch {
+    return reason
+  }
+}
+
 export const makeHook = (run = spawnSync) => (event) => {
   if (event?.tool !== "shell" && event?.tool !== "bash") return
   const reason = reasonFor(event?.input?.command, run)
-  if (reason) throw new Error(reason)
+  if (reason) throw new Error(withRepeat(String(event?.input?.command ?? ""), reason, run))
 }
 
 export default {

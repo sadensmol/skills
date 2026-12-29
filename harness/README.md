@@ -30,9 +30,10 @@ the capability is absent.
 | `browser` | Act in the user's authenticated browser through the workspace server the workspace policy names: reuse its tabs, never another browser |
 | `run-background-shell` | Start a long-running command, keep working, collect it later |
 | `spawn-subagent` | Delegate one unit of work to a fresh context |
-| `cheap-subagent` | `spawn-subagent` on the harness's cheapest model that can still run commands and read their output |
-| `planner-subagent` | `spawn-subagent` on the harness's planning model, allowed to write the plan file |
-| `main-subagent` | `spawn-subagent` on the main session's model (the model of the task stage) at the IMPL stage's effort |
+| `cheap-subagent` | `spawn-subagent` on the harness's cheapest model that can still run commands and read their output (evaluated via `harness/model_eval.py` for `execute` capability when enabled) |
+| `planner-subagent` | `spawn-subagent` on the harness's planning model, allowed to write the plan file (evaluated via `harness/model_eval.py` for `plan` capability when enabled) |
+| `main-subagent` | `spawn-subagent` on the main session's model (the model of the task stage) at the IMPL stage's effort (evaluated via `harness/model_eval.py` for `code` / `critique` capability when enabled) |
+| `model-evaluator` | `python3 -I harness/model_eval.py eval --json`: supports single-harness evaluation (cheap model + guardrails) and cross-harness `harness: "auto"` scoring across Claude Code, OpenCode (OpenAI and Google AI plan), and Antigravity using task domain, capability, measured token multipliers (`harness-stats.json`), quota floors (`10%` soft / `2%` hard), recent load spreading, and switch hysteresis; defaults to `shadow` mode and logs `eval`, `outcome`, and `switch` events to `${XDG_STATE_HOME:-$HOME/.local/state}/model-eval/decisions.jsonl` |
 | `fan-out` | Run several subagents over independent inputs |
 | `background-subagent` | Delegate without blocking, and be told when it finishes |
 | `stop-subagent` | Abandon work already started |
@@ -46,7 +47,8 @@ the capability is absent.
 Inside agterm (`AGTERM_ENABLED=1`), a question longer than 3 lines (with its context) is a
 **question page**: a local HTML page that explains the question and takes the answer. It never
 goes to the agterm ask dialog (`agtermctl ask`), the harness's question tool or chat text. A
-short question still uses the harness tool. So does a guard skip: a hook looks for that call.
+walk of decisions (retro step 7, and every question with options to weigh) is always pages, also
+for a short question. Any other short question still uses the harness tool. So does a guard skip: a hook looks for that call.
 
 The page holds these parts, in this order:
 

@@ -375,6 +375,26 @@ func (r *Run) SetAutoMergeWanted(ctx context.Context, key domain.IssueKey, repo,
 	return requireAffected(result, fmt.Sprintf("repo %s of run %s", repo, key))
 }
 
+// SetStack stores the PR that a repo's PR is stacked on; a zero parent means its base is the default branch.
+func (r *Run) SetStack(ctx context.Context, key domain.IssueKey, repo string, parent domain.StackParent, now time.Time) error {
+	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET stack_key = ?, stack_pr_url = ?, stack_branch = ?, updated_at = ? WHERE issue_key = ? AND repo = ?`,
+		parent.IssueKey, parent.PRURL, parent.Branch, formatTime(now), key, repo)
+	if err != nil {
+		return fmt.Errorf("cannot store the stack parent of %s in run %s: %w", repo, key, err)
+	}
+	return requireAffected(result, fmt.Sprintf("repo %s of run %s", repo, key))
+}
+
+// SetMergeAfter stores the lower PR that the thread was told must merge before a repo's PR.
+func (r *Run) SetMergeAfter(ctx context.Context, key domain.IssueKey, repo, parent string, now time.Time) error {
+	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET merge_after = ?, updated_at = ? WHERE issue_key = ? AND repo = ?`,
+		parent, formatTime(now), key, repo)
+	if err != nil {
+		return fmt.Errorf("cannot store the merge order of %s in run %s: %w", repo, key, err)
+	}
+	return requireAffected(result, fmt.Sprintf("repo %s of run %s", repo, key))
+}
+
 // SetMerge stores the merge of a repo's PR; a repo without a row gets one.
 func (r *Run) SetMerge(ctx context.Context, key domain.IssueKey, repo string, m domain.Merge, now time.Time) error {
 	_, err := r.db.ExecContext(ctx, `
@@ -459,7 +479,7 @@ func (r *Run) pendingDeployKeys(ctx context.Context) ([]domain.IssueKey, error) 
 func (r *Run) Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error) {
 	rows, err := r.db.QueryContext(ctx, `
 SELECT repo, red_base_sha, red_tests_sha, red_test_ids, red_qa_files, red_criteria_tests, red_reproofs, pr_url, pr_card_ts, pr_card_text, pr_state, pr_last_comment_id, pr_conflict_sha, pr_checked_at,
-    merge_wanted, merge_wanted_sha, branch, merge_sha, deploy_state, merged_at, deploy_retried_at
+    merge_wanted, merge_wanted_sha, branch, merge_sha, deploy_state, merged_at, deploy_retried_at, stack_key, stack_pr_url, stack_branch, merge_after
 FROM run_repo WHERE issue_key = ? ORDER BY repo`, key)
 	if err != nil {
 		return nil, fmt.Errorf("cannot list repos of run %s: %w", key, err)
@@ -472,7 +492,8 @@ FROM run_repo WHERE issue_key = ? ORDER BY repo`, key)
 		var ids, qaFiles, criteriaTests, reProofs string
 		if err := rows.Scan(&repo.Repo, &repo.RedBaseSHA, &repo.RedTestsSHA, &ids, &qaFiles, &criteriaTests, &reProofs,
 			&repo.PRURL, &repo.PRCard.TS, &repo.PRCard.Text, &repo.Watch.State, &repo.Watch.LastCommentID, &repo.Watch.ConflictSHA, &checkedAt,
-			&repo.MergeWanted, &repo.MergeWantedSHA, &repo.Merge.Branch, &repo.Merge.SHA, &repo.Merge.DeployState, &mergedAt, &retriedAt); err != nil {
+			&repo.MergeWanted, &repo.MergeWantedSHA, &repo.Merge.Branch, &repo.Merge.SHA, &repo.Merge.DeployState, &mergedAt, &retriedAt,
+			&repo.Stack.IssueKey, &repo.Stack.PRURL, &repo.Stack.Branch, &repo.MergeAfter); err != nil {
 			return nil, fmt.Errorf("cannot read repo of run %s: %w", key, err)
 		}
 		if repo.RedTestIDs, err = decodeStrings(ids); err != nil {

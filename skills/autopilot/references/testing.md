@@ -64,8 +64,11 @@ The parent captures the baseline before **any** QA mission, including metadata-o
 QA then registers incoming tests and helpers and resolves files under that same baseline.
 Every incoming whole-file or per-test entry must enter final ownership, even if unchanged.
 An incoming path that upstream left unchanged since the merge base, and that is absent at the recorded HEAD and in the merged tree, is exempt: the merge does not bring it back.
+The same holds for an incoming per-test entry (`tests`, `supplementary_tests`): when its test body is equal at the merge base and the incoming commit, and the test is absent at the recorded HEAD and in the merged tree, it is exempt. A test changed upstream, or present at HEAD or in the merged tree, still needs ownership.
 New whole-file imports go under `supplementary_files` and new per-test imports go under
-`supplementary_tests`; existing entries cannot be dropped or moved between lists. The
+`supplementary_tests`; existing entries cannot be dropped or moved between lists.
+An incoming whole-file path in which the receipt's own `tests` already hold per-test proof keeps that
+per-test classification and needs no `supplementary_files` entry; per-test entries added after the capture do not count. The
 check uses the receipt's frozen incoming list, not a later edit of the source manifest.
 QA's work check uses its token, so preexisting product resolutions do not count as QA edits. Both
 roles keep the index unchanged; only the parent stages and commits after both checks pass.
@@ -132,7 +135,8 @@ Move promoted files into red inputs only through QA, outside an active merge han
 On a normal re-proof, retained refs keep their verified baseline. After an actual default
 branch merge, the service may advance that baseline only after verifying the same existing
 test identities green and files unchanged on the newly built merged base. Local changes
-cannot move the baseline. Evidence appears under `run/red/<repo>/retained-<n>/`; the red
+cannot move the baseline. A retained per-test ref keeps its per-test identity when a merge import also lists its
+file in `supplementary_files`. Evidence appears under `run/red/<repo>/retained-<n>/`; the red
 reply lists retained baselines separately. Keep those distinctions in the run log and PR.
 Adding retained criterion refs after the first proof also requires `autopilot red` in QA
 to verify and store their baselines; ownership registration alone is not criterion proof.
@@ -541,7 +545,8 @@ cover. QA's tests of that repo go in that folder.
 A repo with no `dir` override can hold a second project with its own marker file in a subfolder,
 such as Go tests at the root and a web app with its own `package.json` in `web/`. The red proof,
 the gate and `criteria check` test the folder of QA's test files: the nearest folder above them
-that holds a marker file. A change whose QA tests sit in `web/` runs the `web/` profile, with
+that holds a marker file. A changed test file in another test folder fails `tests-pass`: the gate
+cannot run it. A change whose QA tests sit in `web/` runs the `web/` profile, with
 its JUnit names and its coverage: `diff-coverage` reads the changed files from that folder, as its coverage report
 names them. QA's tests of one run go in one test folder of a repo; test
 files in two folders are refused. Split such work into one issue per folder.
@@ -652,6 +657,26 @@ line per red re-proof. The checks:
 | `test-count` | no new skip marker exists, and a lower test count than the merge base is allowed when every removed base test is listed with a non-empty reason in `<base>/run/deleted-tests.json` (`{"deletions":[{"junit_name":"...","reason":"..."}]}`). The check replaces each address with a port, such as `127.0.0.1:41111`, `[::1]:41111` or `localhost:41111`, by one placeholder in base, head and deletion names before it matches them. The merge base runs without coverage (Go, Python with four workers, Node). No cached baseline or QA report substitutes for this run |
 
 A check is `pass`, `fail`, `n/a` (nothing to measure), `diagnostic` (informational, non-blocking) or `could-not-run`.
+
+### Light merge gate
+
+A catch-up merge (`run.md` → *Conflict merge*) needs no full suite. The service picks the light
+gate by itself when all of these are true:
+
+- HEAD is a merge commit with two parents.
+- The first parent has a gate `PASS` and the reviewer's `PASS` in this run.
+- The second parent comes from `origin/<default_branch>`, or it is a commit with a gate `PASS` and
+  a reviewer `PASS` in the active run whose open PR this PR is stacked on.
+- The merge differs from git's own merge of its parents only in files that git reported as
+  conflicted. Any other changed file means the full gate.
+- The merge resolved no QA-owned proof file.
+
+The light gate builds the repo and runs only the tests of the packages that hold the files the
+merge resolved. It runs no full suite, repeat, test count, diff coverage or mutation. Its checks
+are `merge-gate`, `build` and `resolved-tests`. Its `PASS` and the reviewer's `PASS` at the
+first parent let the run move to `pr`. Any condition false → the full gate above. GitHub
+checks on the PR still must pass before the merge. The PR watch merges a wanted PR only at a head
+whose latest gate passed.
 
 - **Exit 0 (`PASS`)**: the verdict is stored for that SHA. Save the output to
   `<base>/run/gate-<repo>.txt` for the PR body and the reviewer. A later commit needs a

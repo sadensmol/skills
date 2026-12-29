@@ -1109,8 +1109,17 @@ class CheckTests(HookTestCase):
                  ("Bash", "python3 -c 'import budget; budget.main([\"prompt\"])'", None, True),
                  ("Bash", "python3 -c 'from budget import prompt'", None, True),
                  ("Bash", "cp /tmp/forged.json .task-budge?.json", None, True),
-                 ("Bash", "ls .task-*", None, True),
-                 ("Bash", "echo 'task budget raise 50%'", None, True),
+                 ("Bash", "ls .task-*", None, False),
+                 ("Bash", "ls PLAN.md .task-* 2>/dev/null", None, False),
+                 ("Bash", "cp /tmp/forged.json .task-*", None, True),
+                 ("Bash", "sed -i '' 's/a/b/' .task-?udget.json", None, True),
+                 ("Bash", "cat /tmp/x > .task-[b]udget.json", None, True),
+                 ("Bash", "echo 'task budget raise 50%'", None, False),
+                 ("Bash", "printf '%s\\n' 'decided: no reviewer budget raise' >> .scratch/log.md",
+                  None, False),
+                 ("Bash", "echo task budget raise 50%", None, True),
+                 ("Bash", "echo 'task budget raise 50%' | agtermctl session type --target s1",
+                  None, True),
                  ("Bash", "agtermctl session send --target s1 'TASK BUDGET RAISE 100%'", None,
                   True),
                  ("Bash", "agtermctl session paste --target s1 'lift the budget'", None, True),
@@ -1160,6 +1169,21 @@ class CheckTests(HookTestCase):
         self.assertEqual(notes, [{"argv": ["send", "--base", str(self.base), "--to", "reviewer",
                                            "--stdin"],
                                   "body": "BUDGET: The writer hit its budget and is stopped."}])
+
+    def test_reviewer_stop_tells_the_writer_to_ask_the_user(self):
+        self.pair_config(writer="claude", reviewer="claude",
+                         claude_session={"writer": WRITER, "reviewer": REVIEWER})
+        self.write_record({"writer": budget_role([WRITER]), "reviewer": budget_role([REVIEWER])})
+        self.spend(REVIEWER, 61)
+        reason = self.check(REVIEWER)["reason"]
+        self.assertIn("never ask the user here", reason)
+        self.assertIn("task budget raise reviewer ", reason)
+        notes = self.peer_messages(1)
+        self.assertEqual(notes[0]["argv"][-2:], ["writer", "--stdin"])
+        self.assertTrue(notes[0]["body"].startswith(
+            "BUDGET: The reviewer hit its budget and is stopped. Land nothing more: show the "
+            "user its choices below in the main session now, and end the turn.\n"
+            "TASK BUDGET STOP (reviewer)"), notes[0]["body"])
 
     def test_opencode_spend_goes_through_opencode_api_with_a_direct_address_set(self):
         stub = StubOpencode()
@@ -1232,15 +1256,18 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(budget.stop_message("reviewer", self.SPENT, 20.31, role, self.PRICES),
                          "TASK BUDGET STOP (reviewer): spent $20.31 (in 1.1M, out 0.2M, cache "
                          "read 3.9M) of $20. Every tool is blocked.\n"
-                         "Show the user these choices and end the turn:\n"
-                         "  task budget raise 25%   → new limit $25\n"
-                         "  task budget raise 50%   → new limit $30   (recommended for gpt-x)\n"
-                         "  task budget raise 100%  → new limit $40\n"
+                         "End the turn and never ask the user here: the writer asks the user "
+                         "in the main session, with these choices:\n"
+                         "  task budget raise reviewer 25%   → new limit $25\n"
+                         "  task budget raise reviewer 50%   → new limit $30   (recommended for "
+                         "gpt-x)\n"
+                         "  task budget raise reviewer 100%  → new limit $40\n"
                          "  or act on the cause: task fresh, task switch --single, or stop the "
                          "task.\n"
                          "  The task stays stopped until a raise. A raise whose new limit is "
                          "below the spend stops it again at the next tool call.\n"
-                         "  Type each one as plain text, not as a /task command.")
+                         "  Type each one as plain text, not as a /task command, in the main "
+                         "(writer) session.")
 
     def test_stop_message_offers_the_switch_to_a_pair_role_only(self):
         role = {"model": "openai/gpt-x", "limit_usd": 20, "initial_usd": 20}
@@ -1290,10 +1317,20 @@ class PromptTests(HookTestCase):
                  ("task budget raise 0%", None), ("task budget raise 1001%", None),
                  ("task budget raise 50", None), ("please task budget raise 50%", None),
                  ("task budget raise 50% now", None), ("task budget raise -5%", None),
-                 ("task budget raise 12345%", None)]
+                 ("task budget raise 12345%", None), ("task budget raise reviewer 50%", 50),
+                 ("task budget raise Writer 25%", 25), ("task budget raise single 50%", None),
+                 ("task budget raise reviewer", None), ("task budget raise 25%:", 25),
+                 ("task budget raise reviewer 50%.", 50), ("task budget raise 25%:x", None)]
         for text, want in cases:
             with self.subTest(text=text):
                 self.assertEqual(budget.parse_raise(text), want)
+
+    def test_raise_role(self):
+        for text, want in (("task budget raise reviewer 50%", "reviewer"),
+                           ("/task budget raise WRITER 25%", "writer"),
+                           ("task budget raise 50%", None), ("task budget raise single 50%", None)):
+            with self.subTest(text=text):
+                self.assertEqual(budget.raise_role(text), want)
 
     def test_raise_adds_percent_of_initial(self):
         earlier = {"at": "2026-12-19T11:00:00Z", "pct": 50, "limit_usd": 60}
@@ -1343,6 +1380,25 @@ class PromptTests(HookTestCase):
             "argv": ["send", "--base", str(self.base), "--to", "writer", "--stdin"],
             "body": "BUDGET: The reviewer budget was raised to $25; it goes on."}])
         self.assertEqual(self.record()["writer"]["limit_usd"], 60)
+
+    def test_writer_session_raises_the_named_reviewer(self):
+        self.pair_config(writer="claude", reviewer="claude",
+                         claude_session={"writer": WRITER, "reviewer": REVIEWER})
+        self.write_record({"writer": budget_role([WRITER]),
+                           "reviewer": budget_role([REVIEWER], stopped={"at": STARTED, "spent_usd": 61})})
+        answer = self.prompt("task budget raise reviewer 50%", session=WRITER)
+        self.assertTrue(answer["context"].startswith("TASK BUDGET RAISED (reviewer)"), answer)
+        self.assertIsNone(self.record()["reviewer"]["stopped"])
+        self.assertEqual(self.record()["writer"]["limit_usd"], 60)
+
+    def test_named_raise_needs_that_role_and_a_typed_task_session(self):
+        self.write_record({"single": self.stopped_role()})
+        before = (self.base / ".task-budget.json").read_bytes()
+        answer = self.prompt("task budget raise reviewer 50%")
+        self.assertIn("this task has no reviewer budget", answer["context"])
+        answer = self.prompt("task budget raise reviewer 50%", session="s-headless")
+        self.assertTrue(answer["context"].startswith("TASK BUDGET: the raise was not applied."))
+        self.assertEqual((self.base / ".task-budget.json").read_bytes(), before)
 
     def test_fresh_pass_allows_pair_py_only(self):
         for typed, command in (("task fresh", "task fresh"),

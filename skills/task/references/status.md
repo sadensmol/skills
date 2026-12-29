@@ -122,7 +122,8 @@ leftovers as blockers.
 - PR #N `CONFLICTING` — needs a rebase
 - PR #N open and unmerged
 - the `<role>` budget is stopped (its `Budget` line ends `stopped until a raise`) — only the
-  user lifts it, by typing `task budget raise <n>%` in that role's session
+  user lifts it, by typing `task budget raise <n>%` in that role's session (a reviewer:
+  `task budget raise reviewer <n>%` in the main session)
 - ticket `<id>` still needs its tracker move — the workspace skill owns it; name the id
   and the owner, never invent a status name
 

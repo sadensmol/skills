@@ -150,6 +150,11 @@ QA's tests must fail on it by assertion, not crash.
   independently checks incoming ownership, verifies Git provenance and records the handoff
   before any QA mission. QA then registers incoming files and resolves them under that
   baseline; the parent checks QA and commits the merge.
+- A conflict merge (`run.md` → *Conflict merge*) resolves the conflicts only. Read what each
+  side had to do: this run's `PLAN.md` and the lower PR's title and body from the mission.
+  The lower PR's change is the base and stays; this run's change goes on top. Keep both
+  intents. No new feature, no refactor, no other fix. Run only the build and the tests of the
+  packages you resolved, never the full suite.
 - Never commit, stage, stash, push, rebase or open a pull request: only the run session commits.
 - No global installs, no dotfile or global config edits. Tests, build, lint and type checks are fine.
 

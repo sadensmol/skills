@@ -3,9 +3,10 @@
 The issue is the run's record. The service holds the only Linear key, so every Linear read
 and write of a run goes through the `autopilot` CLI.
 
-**In a run, never use a tracker tool or a tracker server (MUST FOLLOW).** Load
-`sadensmol-linear` and the workspace skill `<workspace>-<workspace>` for the status names and
-the comment style only. Their steps that call a tracker server do not apply in a run.
+**In a run, never use a tracker tool or a tracker server (MUST FOLLOW).** Load the workspace
+skill `<workspace>-<workspace>` for the status names and the comment style only; its steps that
+call a tracker server do not apply in a run. Do not load `sadensmol-linear` in a run: it only
+holds tracker-server mechanics.
 
 ## Phases
 
@@ -50,8 +51,7 @@ that a run waits.
 ## Comments
 
 `autopilot comment <KEY> --file <md>` adds a comment to the issue. Write it in the comment
-style of `sadensmol-linear` (or of the workspace skill when it says more): short, plain
-English, facts first.
+style of the workspace skill when it has one, else short, plain English, facts first.
 
 - At the end of planning: the summary of `PLAN.md` (what changes per repo, the criteria `AC<n>`).
 - When the PRs are open: one line per PR with its link.

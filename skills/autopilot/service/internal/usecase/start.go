@@ -130,6 +130,45 @@ type IStartRuns interface {
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
 }
 
+type IHarnessSegments interface {
+	StartSegment(ctx context.Context, seg domain.HarnessSegment) (domain.HarnessSegment, error)
+	CloseSegment(ctx context.Context, key domain.IssueKey, endedAt time.Time) error
+	ListSegments(ctx context.Context, key domain.IssueKey) ([]domain.HarnessSegment, error)
+	SwitchRunHarness(ctx context.Context, key domain.IssueKey, harness, provider, model string, now time.Time) error
+	HasLineageLock(ctx context.Context, key domain.IssueKey) (string, error)
+}
+
+type HarnessEvalRequest struct {
+	Caller           string
+	Scope            string
+	WorkspaceBase    string
+	RunID            string
+	Phase            string
+	TaskDomain       string
+	TaskSummary      string
+	Capability       string
+	Complexity       string
+	Risk             string
+	BaselineHarness  string
+	BaselineProvider string
+	CurrentHarness   string
+	CurrentProvider  string
+	ContextTokens    int
+	LineageLocked    bool
+}
+
+type HarnessEvalResult struct {
+	DecisionID        string
+	Mode              string
+	SelectedHarness   string
+	SelectedProvider  string
+	EffectiveHarness  string
+	EffectiveProvider string
+	EffectiveModel    string
+	SwitchRecommended bool
+	Reason            string
+}
+
 // IStartRequests is the part of the intake record that the run start uses.
 type IStartRequests interface {
 	Claim(ctx context.Context, channelID, requestTS string, now time.Time) (domain.IntakeRequest, error)
@@ -210,6 +249,10 @@ type RunStarterData struct {
 	AntigravityBrain string
 	// EnsureAgy finds the script that installs, updates and checks agy; nil is antigravity.EnsureScript.
 	EnsureAgy func() (string, error)
+	// Segments tracks harness switch segments; if nil, RunStarter checks whether Runs implements IHarnessSegments.
+	Segments IHarnessSegments
+	// EvaluateHarness picks a harness and model for new runs; nil keeps auto main's harness.
+	EvaluateHarness func(ctx context.Context, req HarnessEvalRequest) (HarnessEvalResult, error)
 }
 
 // RunStarter makes a run's worktrees and starts its session.
@@ -233,6 +276,11 @@ func NewRunStarter(d RunStarterData) *RunStarter {
 	}
 	if d.EnsureAgy == nil {
 		d.EnsureAgy = antigravity.EnsureScript
+	}
+	if d.Segments == nil {
+		if segs, ok := d.Runs.(IHarnessSegments); ok {
+			d.Segments = segs
+		}
 	}
 	return &RunStarter{d: d}
 }
@@ -334,9 +382,49 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	if err := s.d.Sessions.MoveToTop(ctx, control); err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot move session %s to the top of workspace %s", control, s.d.AgtermWorkspace)
 	}
-	harness, err := s.d.Sessions.Harness(ctx, control)
-	if err != nil {
-		return fmt.Errorf("cannot select the run harness: %w", err)
+	var harness, decisionID string
+	if run.Harness != "" {
+		harness = run.Harness
+	} else {
+		roomHarness, err := s.d.Sessions.Harness(ctx, control)
+		if err != nil {
+			return fmt.Errorf("cannot select the run harness: %w", err)
+		}
+		harness = roomHarness
+		if s.d.EvaluateHarness != nil {
+			evalRes, evalErr := s.d.EvaluateHarness(ctx, HarnessEvalRequest{
+				Caller:          "autopilot.start",
+				Scope:           "run",
+				WorkspaceBase:   s.d.WorkspaceFolder,
+				RunID:           string(run.IssueKey),
+				Phase:           string(run.Phase),
+				TaskSummary:     issue.Title,
+				Capability:      "code",
+				Complexity:      "medium",
+				Risk:            "medium",
+				BaselineHarness: roomHarness,
+			})
+			if evalErr != nil {
+				log.Warn().Ctx(ctx).Err(evalErr).Msgf("harness evaluation failed for %s: falling back to %s", run.IssueKey, roomHarness)
+			} else {
+				decisionID = evalRes.DecisionID
+				if chosen := normalizeServiceHarness(evalRes.EffectiveHarness); chosen != "" {
+					harness = chosen
+				}
+				if evalRes.Mode == "enforce" && harness == harnessOpenCode && evalRes.EffectiveProvider != "" && run.Provider == "" {
+					run.Provider = evalRes.EffectiveProvider
+					if err := s.d.Runs.SetProvider(ctx, run.IssueKey, run.Provider, s.d.Now()); err != nil {
+						return fmt.Errorf("cannot store evaluated provider of run %s: %w", run.IssueKey, err)
+					}
+				}
+				if evalRes.Mode == "enforce" && evalRes.EffectiveModel != "" && run.Model == "" {
+					run.Model = evalRes.EffectiveModel
+					if err := s.d.Runs.SetModel(ctx, run.IssueKey, run.Model, s.d.Now()); err != nil {
+						return fmt.Errorf("cannot store evaluated model of run %s: %w", run.IssueKey, err)
+					}
+				}
+			}
+		}
 	}
 	var agentSession, command, resumed string
 	if harness == harnessOpenCode && made.resume {
@@ -364,7 +452,7 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 		if agentSession, command, err = s.antigravityLine(ctx, run, base); err != nil {
 			return err
 		}
-	case s.hasTranscript(ctx, run.AgentSession):
+	case run.NativeHarness() == harnessClaude && s.hasTranscript(ctx, run.AgentSession):
 		agentSession = run.AgentSession
 		command = fmt.Sprintf("claude --dangerously-skip-permissions --resume %s '%s'", agentSession, fmt.Sprintf(restartLine, run.IssueKey))
 	default:
@@ -388,6 +476,23 @@ func (s *RunStarter) launch(ctx context.Context, run domain.Run, product config.
 	}
 	if err := s.d.Runs.SetHarness(ctx, run.IssueKey, harness, s.d.Now()); err != nil {
 		return fmt.Errorf("cannot store the harness of the run: %w", err)
+	}
+	if s.d.Segments != nil {
+		if existing, segErr := s.d.Segments.ListSegments(ctx, run.IssueKey); segErr == nil && len(existing) == 0 {
+			if _, segErr := s.d.Segments.StartSegment(ctx, domain.HarnessSegment{
+				IssueKey:     run.IssueKey,
+				Harness:      harness,
+				Provider:     run.Provider,
+				Model:        run.Model,
+				AgentSession: agentSession,
+				Phase:        string(run.Phase),
+				Trigger:      "start",
+				DecisionID:   decisionID,
+				StartedAt:    s.d.Now(),
+			}); segErr != nil {
+				log.Warn().Ctx(ctx).Err(segErr).Msgf("cannot record initial harness segment for %s", run.IssueKey)
+			}
+		}
 	}
 	if err := s.d.Sessions.SetContext(ctx, made.sessionID, issue.URL); err != nil {
 		return fmt.Errorf("cannot set the session context: %w", err)
@@ -458,7 +563,7 @@ func (s *RunStarter) openCodeProfile(ctx context.Context, run domain.Run) (openc
 	if err != nil {
 		return opencode.Profile{}, err
 	}
-	if run.Model != "" {
+	if run.Model != "" && strings.HasPrefix(run.Model, fmt.Sprintf("%s/", run.Provider)) {
 		profile.Model = run.Model
 	}
 	if profile.Provider != "" {
@@ -767,34 +872,37 @@ func (s *RunStarter) dependencyWaits(ctx context.Context, runs []domain.Run) map
 	return waiting
 }
 
-// closeForeign closes the run sessions that run another harness than the control room, so each run goes on in
-// auto main's harness: a working run at once, another run when a line arrives for it.
+// closeForeign closes a run session only when its live harness differs from that run's stored harness (falling back to
+// auto main only for legacy runs with no stored harness). Runs keep their own harness across restarts.
 func (s *RunStarter) closeForeign(ctx context.Context, runs []domain.Run) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	control, err := s.d.Sessions.SessionByName(ctx, s.d.AgtermWorkspace, controlSession)
-	if err != nil {
-		log.Warn().Ctx(ctx).Err(err).Msg("cannot find the control room to compare the harness of the runs")
-		return
-	}
-	room, err := s.d.Sessions.Harness(ctx, control)
-	if err != nil {
-		log.Warn().Ctx(ctx).Err(err).Msg("cannot detect the harness of the control room")
-		return
+	room := ""
+	if control, err := s.d.Sessions.SessionByName(ctx, s.d.AgtermWorkspace, controlSession); err == nil {
+		if detected, err := s.d.Sessions.Harness(ctx, control); err == nil {
+			room = detected
+		}
 	}
 	for _, run := range runs {
 		if run.SessionID == "" {
 			continue
 		}
+		want := run.Harness
+		if want == "" {
+			want = room
+		}
+		if want == "" {
+			continue
+		}
 		have, err := s.d.Sessions.Harness(ctx, run.SessionID)
-		if err != nil || have == room {
+		if err != nil || have == want {
 			continue
 		}
 		if err := s.d.Sessions.Close(ctx, run.SessionID); err != nil {
 			log.Error().Ctx(ctx).Err(err).Msgf("cannot close the %s session of run %s", have, run.IssueKey)
 			continue
 		}
-		log.Info().Ctx(ctx).Msgf("closed the %s session of run %s: it belongs in %s", have, run.IssueKey, room)
+		log.Info().Ctx(ctx).Msgf("closed the %s session of run %s: it belongs in %s", have, run.IssueKey, want)
 	}
 }
 
