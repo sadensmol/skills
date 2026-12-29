@@ -34,6 +34,7 @@ type IPRWatchRuns interface {
 	SetMergeWanted(ctx context.Context, key domain.IssueKey, repo string, wanted bool, now time.Time) error
 	SetMergeAfter(ctx context.Context, key domain.IssueKey, repo, parent string, now time.Time) error
 	SetStack(ctx context.Context, key domain.IssueKey, repo string, parent domain.StackParent, now time.Time) error
+	SetBuildSkipped(ctx context.Context, key domain.IssueKey, repo string, now time.Time) error
 	SetPhase(ctx context.Context, key domain.IssueKey, phase domain.Phase, now time.Time) error
 	SetLastPostAt(ctx context.Context, key domain.IssueKey, at time.Time) error
 	End(ctx context.Context, key domain.IssueKey, now time.Time) error
@@ -216,7 +217,7 @@ func (w *PRWatch) pollPR(ctx context.Context, run domain.Run, repo domain.RunRep
 		if err != nil {
 			return "", err
 		}
-		merge := domain.Merge{Branch: pr.HeadRefName, SHA: pr.MergeCommit.OID, At: w.d.Now()}
+		merge := domain.Merge{Branch: pr.HeadRefName, SHA: pr.MergeCommit.OID, At: w.d.Now(), BuildSkipped: repo.Merge.BuildSkipped}
 		if r, ok := project.Repo(repo.Repo); ok && r.Deploy.Manual == "" {
 			merge.DeployState = domain.DeployPending
 		}
@@ -324,8 +325,9 @@ func (w *PRWatch) gatePassedAt(ctx context.Context, key domain.IssueKey, repo, s
 	return verdict.SHA == sha && verdict.Passed()
 }
 
-// mergeWanted merges the PR whose merge the owner wanted; the next poll sees the merge and finishes the run. A failed
-// merge drops the wish, brings the card's buttons back and is told in the thread.
+// mergeWanted merges the PR whose merge the owner wanted; the next poll sees the merge and finishes the run. The merge
+// skips its build when the PR above it waits to merge right after it. A failed merge drops the wish, brings the
+// card's buttons back and is told in the thread.
 func (w *PRWatch) mergeWanted(ctx context.Context, run domain.Run, repo domain.RunRepo, ref gh.PRRef) error {
 	if w.d.Reviews != nil && w.d.Reviews.Enabled(run, repo.Repo) {
 		if err := w.d.Reviews.Require(ctx, run, repo, repo.MergeWantedSHA); err != nil {
@@ -333,11 +335,20 @@ func (w *PRWatch) mergeWanted(ctx context.Context, run domain.Run, repo domain.R
 		}
 	}
 	method, err := w.d.GH.MergeMethod(ctx, ref)
+	skip := false
 	if err == nil {
-		err = w.d.GH.Merge(ctx, gh.MergeData{URL: repo.PRURL, Method: method, HeadSHA: repo.MergeWantedSHA})
+		batch := mergeBatch{registry: w.d.Registry, runs: w.d.Runs, gh: w.d.GH, verdicts: w.d.Verdicts, reviews: w.d.Reviews}
+		skip, _ = batch.plan(ctx, run, ref, method)
+		err = w.d.GH.Merge(ctx, gh.MergeData{URL: repo.PRURL, Method: method, HeadSHA: repo.MergeWantedSHA, SkipBuild: skip})
 	}
 	if err == nil {
-		log.Info().Ctx(ctx).Msgf("merged %s of run %s as the owner wanted", repo.PRURL, run.IssueKey)
+		log.Info().Ctx(ctx).Msgf("merged %s of run %s as the owner wanted (build skipped for a batch: %t)", repo.PRURL, run.IssueKey, skip)
+		if !skip {
+			return nil
+		}
+		if err := w.d.Runs.SetBuildSkipped(ctx, run.IssueKey, repo.Repo, w.d.Now()); err != nil {
+			return fmt.Errorf("cannot store the skipped build of %s in run %s: %w", repo.Repo, run.IssueKey, err)
+		}
 		return nil
 	}
 	log.Warn().Ctx(ctx).Err(err).Msgf("cannot merge %s of run %s", repo.PRURL, run.IssueKey)

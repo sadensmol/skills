@@ -87,7 +87,9 @@ Follow `references/control-room.md` → *Test replies* in Claude Code, OpenCode 
 
 **Conflicts go from the lower PR to the higher one (MUST FOLLOW).** PRs of one repo stack: a
 new PR uses the newest open PR's branch as its base. The service merges them from the lower PR
-number to the higher one, and says in Slack which PR merges first. A conflict merge resolves only
+number to the higher one, and says in Slack which PR merges first. Ready PRs of one repo merge as
+one batch: every merge but the last carries `[skip ci]`, so the post-merge build runs once, after
+the last merge, and a fresh merge with an open PR above it waits a 2-minute batch window. A conflict merge resolves only
 the conflicts and runs the light merge gate, never an implementation round, the full suite or a
 review: `references/run.md` → *Conflict merge*, in Claude Code, OpenCode and Antigravity.
 

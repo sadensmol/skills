@@ -157,7 +157,8 @@ type deployFault struct {
 
 // check moves one pending deploy on. A deploy that is not live yet stays pending, quietly. The first failed or
 // skipped deploy job re-runs the failed jobs of its CI run, quietly. A live or stuck deploy is posted to the thread
-// before its state is stored, so a failed post is tried again. A faulted deploy waits for the fix, quietly.
+// before its state is stored, so a failed post is tried again. A faulted deploy waits for the fix, quietly. A merge
+// that skipped its build for a batch goes live with a newer head that contains it, and is never re-run or stuck then.
 func (w *DeployWatch) check(ctx context.Context, p domain.PendingDeploy) error {
 	project, err := runProject(w.d.Registry, p.Run)
 	if err != nil {
@@ -174,6 +175,17 @@ func (w *DeployWatch) check(ctx context.Context, p domain.PendingDeploy) error {
 	c := deployCommit{repo: repo, slug: fmt.Sprintf("%s/%s", ref.Owner, ref.Repo), sha: p.Repo.Merge.SHA}
 	if p.Repo.Merge.DeployState == domain.DeployFaulted {
 		return w.waitFix(ctx, p, project, c)
+	}
+	if p.Repo.Merge.BuildSkipped {
+		head, newer, err := w.newerHead(ctx, p, c)
+		if err != nil {
+			return err
+		}
+		if newer {
+			// the merge that made the head owns its deploy: its watch re-runs or faults it
+			c.sha = head
+			return w.liveOnceDeployed(ctx, p, project, c)
+		}
 	}
 	step, err := w.progress(ctx, p, c)
 	if err != nil {
@@ -257,22 +269,38 @@ func (w *DeployWatch) rerun(ctx context.Context, p domain.PendingDeploy, slug st
 	return nil
 }
 
+// newerHead reads the head of the default branch and reports whether it is a newer commit that contains the merge.
+func (w *DeployWatch) newerHead(ctx context.Context, p domain.PendingDeploy, c deployCommit) (string, bool, error) {
+	head, err := w.d.GH.BranchHead(ctx, c.slug, c.repo.DefaultBranch)
+	if err != nil {
+		return "", false, fmt.Errorf("cannot read the head of %s of %s in run %s: %w", c.repo.DefaultBranch, p.Repo.Repo, p.Run.IssueKey, err)
+	}
+	if head == c.sha {
+		return head, false, nil
+	}
+	contains, err := w.d.GH.Contains(ctx, c.slug, head, c.sha)
+	if err != nil {
+		return "", false, fmt.Errorf("cannot compare the head of %s with the merge of %s in run %s: %w", c.repo.DefaultBranch, p.Repo.Repo, p.Run.IssueKey, err)
+	}
+	return head, contains, nil
+}
+
 // waitFix watches a faulted deploy until the fix of the control room is live: the newest commit of the default
 // branch that contains the merge commit passes the deploy job and the deploy check. It posts nothing before that.
 func (w *DeployWatch) waitFix(ctx context.Context, p domain.PendingDeploy, project config.Project, c deployCommit) error {
-	head, err := w.d.GH.BranchHead(ctx, c.slug, c.repo.DefaultBranch)
+	head, newer, err := w.newerHead(ctx, p, c)
 	if err != nil {
-		return fmt.Errorf("cannot read the head of %s of %s in run %s: %w", c.repo.DefaultBranch, p.Repo.Repo, p.Run.IssueKey, err)
+		return err
 	}
-	if head != c.sha {
-		contains, err := w.d.GH.Contains(ctx, c.slug, head, c.sha)
-		if err != nil {
-			return fmt.Errorf("cannot compare the head of %s with the merge of %s in run %s: %w", c.repo.DefaultBranch, p.Repo.Repo, p.Run.IssueKey, err)
-		}
-		if contains {
-			c.sha = head
-		}
+	if newer {
+		c.sha = head
 	}
+	return w.liveOnceDeployed(ctx, p, project, c)
+}
+
+// liveOnceDeployed stores the deploy as live once commit c passes the deploy job and the deploy check; it posts
+// nothing before that.
+func (w *DeployWatch) liveOnceDeployed(ctx context.Context, p domain.PendingDeploy, project config.Project, c deployCommit) error {
 	step, err := w.progress(ctx, p, c)
 	if err != nil {
 		return err

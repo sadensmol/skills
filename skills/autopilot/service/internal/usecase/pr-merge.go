@@ -33,6 +33,7 @@ type IPRMergeRuns interface {
 	SetMergeWanted(ctx context.Context, key domain.IssueKey, repo string, wanted bool, now time.Time) error
 	SetAutoMergeWanted(ctx context.Context, key domain.IssueKey, repo, sha string, now time.Time) error
 	SetMergeAfter(ctx context.Context, key domain.IssueKey, repo, parent string, now time.Time) error
+	SetBuildSkipped(ctx context.Context, key domain.IssueKey, repo string, now time.Time) error
 }
 
 // IPRMergeSlack is the part of the Slack poster that a merge uses.
@@ -138,8 +139,15 @@ func (m *PRMerge) Request(ctx context.Context, key domain.IssueKey, name, sha st
 }
 
 // MergeRepo merges the PR of a repo of an active run, as a click on its Merge button does: its card, when it has
-// one, shows the merge. Auto merge calls it when the PR is ready, with no card.
+// one, shows the merge. Auto merge calls it when the PR is ready, with no card. A PR with an open PR of another run
+// above it in its repo waits the batch window first, unless that PR waits to merge right after it already.
 func (m *PRMerge) MergeRepo(ctx context.Context, run domain.Run, repo domain.RunRepo) error {
+	return m.mergeRepo(ctx, run, repo, false)
+}
+
+// mergeRepo merges as MergeRepo does; windowDone says that the batch window of this merge has ended, so the merge
+// waits no second window.
+func (m *PRMerge) mergeRepo(ctx context.Context, run domain.Run, repo domain.RunRepo, windowDone bool) error {
 	if m.d.FixtureCheck != nil {
 		pr, err := m.d.GH.View(ctx, repo.PRURL)
 		if err != nil { return fmt.Errorf("cannot verify fixture merge head: %w", err) }
@@ -174,17 +182,32 @@ func (m *PRMerge) MergeRepo(ctx context.Context, run domain.Run, repo domain.Run
 	if held {
 		return m.keepWish(ctx, run, repo)
 	}
-	cards.redraw(ctx, run, repo, prCardMerging, "")
 	prURL := repo.PRURL
 	ref, err := gh.ParsePRURL(prURL)
 	if err != nil {
 		return fmt.Errorf("cannot merge the PR of run %s: %w", run.IssueKey, err)
 	}
 	method, err := m.d.GH.MergeMethod(ctx, ref)
+	skip := false
 	if err == nil {
-		err = m.d.GH.Merge(ctx, gh.MergeData{URL: prURL, Method: method, HeadSHA: repo.MergeWantedSHA})
+		batch := mergeBatch{registry: m.d.Registry, runs: m.d.Runs, gh: m.d.GH, verdicts: m.d.Verdicts, reviews: m.d.Reviews}
+		var open bool
+		skip, open = batch.plan(ctx, run, ref, method)
+		if open && !skip && !windowDone && m.d.After != nil {
+			return m.waitForBatch(ctx, run, repo, cards)
+		}
+	}
+	cards.redraw(ctx, run, repo, prCardMerging, "")
+	if err == nil {
+		err = m.d.GH.Merge(ctx, gh.MergeData{URL: prURL, Method: method, HeadSHA: repo.MergeWantedSHA, SkipBuild: skip})
 	}
 	if err == nil {
+		if !skip {
+			return nil
+		}
+		if err := m.d.Runs.SetBuildSkipped(ctx, run.IssueKey, repo.Repo, m.d.Now()); err != nil {
+			return fmt.Errorf("cannot store the skipped build of %s in run %s: %w", repo.Repo, run.IssueKey, err)
+		}
 		return nil
 	}
 	if pr, viewErr := m.d.GH.View(ctx, prURL); viewErr == nil && pr.Conflicting() {
@@ -208,6 +231,42 @@ func (m *PRMerge) MergeRepo(ctx context.Context, run domain.Run, repo domain.Run
 		return fmt.Errorf("cannot store the post time of run %s: %w", run.IssueKey, err)
 	}
 	return nil
+}
+
+// waitForBatch keeps the merge wish of a PR and merges it when the batch window ends, so that a click on a PR above
+// it in the window makes both merge as one batch.
+func (m *PRMerge) waitForBatch(ctx context.Context, run domain.Run, repo domain.RunRepo, cards prCards) error {
+	if err := m.keepWish(ctx, run, repo); err != nil {
+		return err
+	}
+	cards.redraw(ctx, run, repo, fmt.Sprintf("Merging in %d minutes, together with any other ready PR of this repo…", int(MergeBatchWindow.Minutes())), "")
+	key, name := run.IssueKey, repo.Repo
+	ctx = context.WithoutCancel(ctx)
+	m.d.After(MergeBatchWindow, func() { m.endWindow(ctx, key, name) })
+	log.Info().Ctx(ctx).Msgf("%s of run %s waits the batch window before its merge", repo.PRURL, key)
+	return nil
+}
+
+// endWindow merges a PR whose batch window ended, when its run is still active and its merge is still wanted.
+func (m *PRMerge) endWindow(ctx context.Context, key domain.IssueKey, name string) {
+	run, err := m.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		log.Error().Ctx(ctx).Err(err).Msgf("cannot find run %s at the end of its batch window", key)
+		return
+	}
+	repos, err := m.d.Runs.Repos(ctx, key)
+	if err != nil {
+		log.Error().Ctx(ctx).Err(err).Msgf("cannot read the repos of run %s at the end of its batch window", key)
+		return
+	}
+	i := slices.IndexFunc(repos, func(r domain.RunRepo) bool { return r.Repo == name })
+	if !run.EndedAt.IsZero() || i < 0 || !repos[i].MergeWanted || repos[i].Watch.State == prMerged || repos[i].Watch.State == prClosed {
+		log.Info().Ctx(ctx).Msgf("the batch window of %s in run %s ended with no merge to make", name, key)
+		return
+	}
+	if err := m.mergeRepo(ctx, run, repos[i], true); err != nil {
+		log.Error().Ctx(ctx).Err(err).Msgf("cannot merge %s of run %s after its batch window", name, key)
+	}
 }
 
 // keepWish stores the merge wish of a PR that waits for a lower PR, so the PR watch merges it once it may: an auto

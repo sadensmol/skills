@@ -270,11 +270,15 @@ func (c *Client) MergeMethod(ctx context.Context, ref PRRef) (string, error) {
 
 // MergeData is one merge of a pull request. SkipBuild marks the merge commit so that CI starts no build for it.
 type MergeData struct {
-	URL     string
-	Method  string
-	HeadSHA string
+	URL       string
+	Method    string
+	HeadSHA   string
 	SkipBuild bool
 }
+
+// skipBuildBody is the merge commit body of a batch merge: GitHub starts no push workflow for a commit message with
+// [skip ci].
+const skipBuildBody = "[skip ci] batch merge: the build runs after the last merge of the batch"
 
 // Merge merges a pull request with the method flag and deletes its branch on GitHub. With a HeadSHA, GitHub refuses
 // the merge when the pull request has another head commit by then.
@@ -282,6 +286,9 @@ func (c *Client) Merge(ctx context.Context, d MergeData) error {
 	args := []string{"pr", "merge", d.URL, d.Method, "--delete-branch"}
 	if d.HeadSHA != "" {
 		args = append(args, "--match-head-commit", d.HeadSHA)
+	}
+	if d.SkipBuild {
+		args = append(args, "--body", skipBuildBody)
 	}
 	_, err := c.run(ctx, args...)
 	return err

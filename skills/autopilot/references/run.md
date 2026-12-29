@@ -641,6 +641,8 @@ Then:
    a **Merge** button, and starts to watch the PR. A multi-repo run: update each PR body with the other links
    (`gh pr edit <url> --body-file …`). A stacked PR's card says `Stacked on <KEY-A> (<url>): merge
    <KEY-A> first.` The service merges PRs of a repo from the lower PR number to the higher one.
+   Ready PRs of a repo merge as one batch, and only the last merge of the batch starts the
+   post-merge build.
    When the PR below merges, the service moves this PR's base to the default branch, and a
    conflict comes back as *PR follow-up*.
 7. `autopilot status <KEY> pr`, after `autopilot pr`.
