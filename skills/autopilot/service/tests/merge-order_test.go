@@ -1,6 +1,8 @@
 package tests
 
 import (
+	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -19,6 +21,13 @@ const (
 	higherURL   = "https://github.com/acme/acme-api/pull/9"
 	waitLine    = "Merge ACM-8 (" + lowerURL + ") before ACM-9: ACM-9 waits for it."
 	mergeLine   = "pr\tmerge\t" + prURL + "\t--merge\t--delete-branch"
+
+	higherBranch = "acm-10-higher"
+	thirdKey     = domain.IssueKey("ACM-12")
+	thirdURL     = "https://github.com/acme/acme-api/pull/11"
+	nextHead     = "low"
+	batchMarker  = "\t--body\t[skip ci] batch merge: the build runs after the last merge of the batch"
+	windowCard   = `"text":"Merging in 2 minutes, together with any other ready PR of this repo…"`
 )
 
 // registerPR gives run key an open registered PR at url whose head branch is branch.
@@ -153,4 +162,348 @@ func (s *PRWatchTestSuite) TestStackBase_NamesTheBranchOfTheNewestOpenPROfTheRep
 
 	s.Equal("base: main", alone)
 	s.Equal("base: acm-10-higher (ACM-10 "+higherURL+")", stacked)
+}
+
+// batchTimer records each batch window that a merge starts and the merge that ends it.
+type batchTimer struct {
+	waits []time.Duration
+	ends  []func()
+}
+
+func (t *batchTimer) after(d time.Duration, f func()) {
+	t.waits = append(t.waits, d)
+	t.ends = append(t.ends, f)
+}
+
+// approvalFor asks a document approval for the PR of run key only.
+type approvalFor struct {
+	key domain.IssueKey
+}
+
+func (a approvalFor) Enabled(run domain.Run, _ string) bool { return run.IssueKey == a.key }
+
+func (a approvalFor) Require(context.Context, domain.Run, domain.RunRepo, string) error { return nil }
+
+func (s *PRWatchTestSuite) batchMerger(after func(time.Duration, func()), reviews usecase.IReviewApproval) *usecase.PRMerge {
+	s.T().Setenv("FAKE_GH_DIR", s.ghDir)
+	return usecase.NewPRMerge(usecase.PRMergeData{
+		Registry: s.registry,
+		GH:       gh.New(s.fakeBin("fake-gh.sh"), time.Second),
+		OwnerID:  statusOwnerID,
+		Slack:    slackpost.NewPoster(s.slack.API()),
+		Runs:     s.runs,
+		Verdicts: s.verdicts,
+		Reviews:  reviews,
+		After:    after,
+		Now:      s.Clock.Now,
+	})
+}
+
+func (s *PRWatchTestSuite) gateOf(key domain.IssueKey, sha string, status domain.CheckStatus) {
+	s.Require().NoError(s.verdicts.Save(s.Ctx, domain.Verdict{
+		IssueKey: key, Repo: prRepo, SHA: sha, Checks: []domain.CheckResult{{Name: "tests", Status: status}},
+	}, s.Clock.Now()))
+}
+
+// waitingAbove registers the open PR of run key at url, with a merge wish and a gate PASS at its head.
+func (s *PRWatchTestSuite) waitingAbove(key domain.IssueKey, url, branch string) {
+	s.registerPR(key, url, branch)
+	s.Require().NoError(s.runs.SetMergeWanted(s.Ctx, key, prRepo, true, s.Clock.Now()))
+	s.gateOf(key, nextHead, domain.CheckPass)
+}
+
+func (s *PRWatchTestSuite) clickMerge(m *usecase.PRMerge, key domain.IssueKey, url string) {
+	s.Require().NoError(m.Merge(s.Ctx, controllerslack.MergeClick{IssueKey: string(key), PRURL: url, ChannelID: statusChannelID}))
+}
+
+// tickUntil polls the PRs until the gh log holds line, at most four times.
+func (s *PRWatchTestSuite) tickUntil(watch *usecase.PRWatch, line string) {
+	for range 4 {
+		if strings.Contains(s.ghLog(), line) {
+			return
+		}
+		s.Require().NoError(watch.Tick(s.Ctx))
+	}
+}
+
+func (s *PRWatchTestSuite) mergedOnGitHub(number, branch string) {
+	s.writeGH("view-"+number+".json", `{"state":"MERGED","headRefName":"`+branch+`","baseRefName":"main","mergeCommit":{"oid":"fed8765cba4321"},"reviews":[],"comments":[],"statusCheckRollup":[]}`)
+}
+
+func (s *PRWatchTestSuite) mergesOf(url string) []string {
+	var lines []string
+	for _, line := range strings.Split(s.ghLog(), "\n") {
+		if strings.HasPrefix(line, "pr\tmerge\t"+url+"\t") {
+			lines = append(lines, line+"\n")
+		}
+	}
+	return lines
+}
+
+func mergeCall(url, method, head string, marked bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "pr\tmerge\t%s\t%s\t--delete-branch", url, method)
+	if head != "" {
+		fmt.Fprintf(&b, "\t--match-head-commit\t%s", head)
+	}
+	if marked {
+		b.WriteString(batchMarker)
+	}
+	b.WriteString("\n")
+	return b.String()
+}
+
+func (s *PRWatchTestSuite) TestBatchMerge_AClickMarksTheMergeWhenTheNextPRWaitsAndTheNextMergesWithoutTheMarker() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.waitingAbove(higherKey, higherURL, higherBranch)
+
+	s.clickMerge(s.batchMerger(nil, nil), statusRunKey, prURL)
+	s.view("MERGED", mergedView)
+	s.tickUntil(s.newWatch(ask), mergeCall(higherURL, "--merge", nextHead, false))
+
+	s.Equal([]string{mergeCall(prURL, "--merge", "", true)}, s.mergesOf(prURL))
+	s.Equal([]string{mergeCall(higherURL, "--merge", nextHead, false)}, s.mergesOf(higherURL))
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.True(repos[0].Merge.BuildSkipped, "the marked merge records its skipped build")
+	s.Equal("abc1234def5678", repos[0].Merge.SHA)
+}
+
+func (s *PRWatchTestSuite) TestBatchMerge_ThreeWaitingPRsMarkEveryMergeButTheLast() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.gated("abc")
+	s.Require().NoError(s.runs.SetMergeWanted(s.Ctx, statusRunKey, prRepo, true, s.Clock.Now()))
+	s.view("OPEN", `"mergeable":"MERGEABLE","baseRefName":"main","reviews":[],"comments":[],"statusCheckRollup":[]`)
+	s.waitingAbove(higherKey, higherURL, higherBranch)
+	s.waitingAbove(thirdKey, thirdURL, "acm-12-third")
+	watch := s.newWatch(ask)
+
+	s.tickUntil(watch, mergeCall(prURL, "--merge", "abc", true))
+	s.view("MERGED", mergedView)
+	s.tickUntil(watch, mergeCall(higherURL, "--merge", nextHead, true))
+	s.mergedOnGitHub("9", higherBranch)
+	s.tickUntil(watch, mergeCall(thirdURL, "--merge", nextHead, false))
+
+	s.Equal([]string{mergeCall(prURL, "--merge", "abc", true)}, s.mergesOf(prURL))
+	s.Equal([]string{mergeCall(higherURL, "--merge", nextHead, true)}, s.mergesOf(higherURL))
+	s.Equal([]string{mergeCall(thirdURL, "--merge", nextHead, false)}, s.mergesOf(thirdURL))
+}
+
+func (s *PRWatchTestSuite) TestBatchMerge_ANextPRStackedOnThisPRJoinsTheBatch() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.waitingAbove(higherKey, higherURL, higherBranch)
+	s.Require().NoError(s.runs.SetStack(s.Ctx, higherKey, prRepo, domain.StackParent{IssueKey: statusRunKey, PRURL: prURL, Branch: prBranch}, s.Clock.Now()))
+
+	s.clickMerge(s.batchMerger(nil, nil), statusRunKey, prURL)
+
+	s.Equal([]string{mergeCall(prURL, "--merge", "", true)}, s.mergesOf(prURL))
+}
+
+func (s *PRWatchTestSuite) TestBatchMerge_AFailedMarkedMergeRecordsNoSkippedBuild() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.waitingAbove(higherKey, higherURL, higherBranch)
+	s.writeGH("merge-fails", "Pull request acme/acme-api#7 is not mergeable")
+
+	s.clickMerge(s.batchMerger(nil, nil), statusRunKey, prURL)
+
+	s.Equal([]string{mergeCall(prURL, "--merge", "", true)}, s.mergesOf(prURL))
+	s.Contains(s.lastPost(), "could not merge "+prURL)
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.False(repos[0].Merge.BuildSkipped)
+}
+
+func (s *PRWatchTestSuite) TestBatchMerge_NoMarkerWhenTheNextPRIsNotReady() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	cases := []struct {
+		name    string
+		method  string
+		reviews bool
+		unready func(key domain.IssueKey, number int)
+	}{
+		{name: "no merge wish", unready: func(key domain.IssueKey, _ int) {
+			s.Require().NoError(s.runs.SetMergeWanted(s.Ctx, key, prRepo, false, s.Clock.Now()))
+		}},
+		{name: "gate PASS at another head", unready: func(key domain.IssueKey, _ int) {
+			s.Clock.Advance(time.Second)
+			s.gateOf(key, "older", domain.CheckPass)
+		}},
+		{name: "failed gate at its head", unready: func(key domain.IssueKey, _ int) {
+			s.Clock.Advance(time.Second)
+			s.gateOf(key, nextHead, domain.CheckFail)
+		}},
+		{name: "pinned head differs", unready: func(key domain.IssueKey, _ int) {
+			s.registry.Projects[0].AutoMerge = true
+			s.Require().NoError(s.runs.SetAutoMergeWanted(s.Ctx, key, prRepo, "older", s.Clock.Now()))
+		}},
+		{name: "document approval needed", reviews: true},
+		{name: "stacked on another branch", unready: func(key domain.IssueKey, _ int) {
+			s.Require().NoError(s.runs.SetStack(s.Ctx, key, prRepo, domain.StackParent{Branch: "acm-4-other"}, s.Clock.Now()))
+		}},
+		{name: "closed on GitHub", unready: func(_ domain.IssueKey, number int) {
+			s.writeGH(fmt.Sprintf("view-%d.json", number), `{"state":"CLOSED","headRefName":"x","baseRefName":"main","headRefOid":"`+nextHead+`","reviews":[],"comments":[],"statusCheckRollup":[]}`)
+		}},
+		{name: "rebase-only repo", method: "--rebase", unready: func(domain.IssueKey, int) {
+			s.writeGH("repo.json", `{"allow_rebase_merge":true}`)
+		}},
+	}
+	for i, c := range cases {
+		s.Run(c.name, func() {
+			s.registry = testRegistry()
+			s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+			number := 9 + 2*i
+			key := domain.IssueKey(fmt.Sprintf("ACM-%d", 20+i))
+			s.waitingAbove(key, fmt.Sprintf("https://github.com/acme/acme-api/pull/%d", number), fmt.Sprintf("acm-%d-next", 20+i))
+			s.clickMerge(s.batchMerger(nil, nil), statusRunKey, prURL)
+			s.Require().Equal(mergeCall(prURL, "--merge", "", true), s.mergesOf(prURL)[len(s.mergesOf(prURL))-1], "the ready next PR joins the batch")
+			if c.unready != nil {
+				c.unready(key, number)
+			}
+			var reviews usecase.IReviewApproval
+			if c.reviews {
+				reviews = approvalFor{key: key}
+			}
+			method := "--merge"
+			if c.method != "" {
+				method = c.method
+			}
+
+			s.clickMerge(s.batchMerger(nil, reviews), statusRunKey, prURL)
+
+			merges := s.mergesOf(prURL)
+			s.Equal(mergeCall(prURL, method, "", false), merges[len(merges)-1])
+			s.Require().NoError(s.runs.End(s.Ctx, key, s.Clock.Now()))
+		})
+	}
+}
+
+// conflictAfterBatch merges the suite's PR in a batch with the PR above it, which then conflicts with main; it
+// returns the PR watch after two polls of the conflict and the lines the watch delivered.
+func (s *PRWatchTestSuite) conflictAfterBatch() (*usecase.PRWatch, *recordedLines) {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	waker := &recordedLines{}
+	s.waker = waker
+	s.waitingAbove(higherKey, higherURL, higherBranch)
+	s.clickMerge(s.batchMerger(nil, nil), statusRunKey, prURL)
+	s.Require().Equal([]string{mergeCall(prURL, "--merge", "", true)}, s.mergesOf(prURL))
+	s.view("MERGED", mergedView)
+	s.nextHeadIs("CONFLICTING", nextHead)
+	watch := s.newWatch(ask)
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.Require().NoError(watch.Tick(s.Ctx))
+	return watch, waker
+}
+
+func (s *PRWatchTestSuite) nextHeadIs(mergeable, head string) {
+	s.writeGH("view-9.json", `{"state":"OPEN","headRefName":"`+higherBranch+`","baseRefName":"main","headRefOid":"`+head+`","createdAt":"`+prCreated+`","mergeable":"`+mergeable+`","reviews":[],"comments":[],"statusCheckRollup":[]}`)
+}
+
+func (s *PRWatchTestSuite) TestBatchMerge_ANextPRThatConflictsAfterTheBatchMergeGetsTheLightGatePointerAndCarriesTheBuild() {
+	watch, waker := s.conflictAfterBatch()
+
+	s.Contains(waker.lines, "ACM-10: PR feedback on "+higherURL+": run the follow-up loop; conflict: the PR conflicts with main, merge origin/main and resolve; a catch-up merge needs only the light merge gate")
+	s.Empty(s.mergesOf(higherURL))
+
+	const caughtUp = "caught"
+	s.nextHeadIs("MERGEABLE", caughtUp)
+	s.gateOf(higherKey, caughtUp, domain.CheckPass)
+	s.tickUntil(watch, mergeCall(higherURL, "--merge", caughtUp, false))
+
+	s.Equal([]string{mergeCall(higherURL, "--merge", caughtUp, false)}, s.mergesOf(higherURL))
+}
+
+func (s *PRWatchTestSuite) TestBatchMerge_ACaughtUpNextPRDoesNotMergeBeforeTheGatePassesAtItsNewHead() {
+	watch, _ := s.conflictAfterBatch()
+	const caughtUp = "caught"
+	s.nextHeadIs("MERGEABLE", caughtUp)
+
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.Require().NoError(watch.Tick(s.Ctx))
+
+	s.Empty(s.mergesOf(higherURL), "the gate PASS of the head before the catch-up does not count")
+}
+
+func (s *PRWatchTestSuite) TestBatchWindow_AClickWaitsTwoMinutesAndAHigherClickInsideJoinsTheBatch() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.registerPR(higherKey, higherURL, higherBranch)
+	s.gateOf(higherKey, nextHead, domain.CheckPass)
+	timer := &batchTimer{}
+	merger := s.batchMerger(timer.after, nil)
+
+	s.clickMerge(merger, statusRunKey, prURL)
+
+	s.Empty(s.mergesOf(prURL))
+	s.Equal([]time.Duration{2 * time.Minute}, timer.waits)
+	updates := s.slack.Updates()
+	s.Require().NotEmpty(updates)
+	s.Contains(updates[len(updates)-1].Blocks, windowCard)
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.True(repos[0].MergeWanted)
+
+	s.clickMerge(merger, higherKey, higherURL)
+	s.Require().Len(timer.ends, 1)
+	timer.ends[0]()
+
+	s.Equal([]string{mergeCall(prURL, "--merge", "", true)}, s.mergesOf(prURL))
+	s.Empty(s.mergesOf(higherURL), "the higher PR waits for the lower one")
+	s.Len(timer.waits, 1)
+}
+
+func (s *PRWatchTestSuite) TestBatchWindow_AWindowThatEndsAloneMergesOnceWithoutTheMarker() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.registerPR(higherKey, higherURL, higherBranch)
+	timer := &batchTimer{}
+
+	s.clickMerge(s.batchMerger(timer.after, nil), statusRunKey, prURL)
+	s.Empty(s.mergesOf(prURL))
+	s.Require().Len(timer.ends, 1)
+	timer.ends[0]()
+
+	s.Equal([]string{mergeCall(prURL, "--merge", "", false)}, s.mergesOf(prURL))
+	s.Len(timer.waits, 1, "a PR waits at most one window")
+}
+
+// windowOpen clicks Merge on the suite's PR while an unwished PR is open above it; it returns the window timer.
+func (s *PRWatchTestSuite) windowOpen() *batchTimer {
+	s.openPR(s.newAsk())
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.registerPR(higherKey, higherURL, higherBranch)
+	timer := &batchTimer{}
+	s.clickMerge(s.batchMerger(timer.after, nil), statusRunKey, prURL)
+	s.Require().Len(timer.ends, 1, "the click starts one batch window")
+	return timer
+}
+
+func (s *PRWatchTestSuite) TestBatchWindow_EndsWithoutAMergeWhenTheRunEndedMeanwhile() {
+	timer := s.windowOpen()
+	s.Require().NoError(s.runs.End(s.Ctx, statusRunKey, s.Clock.Now()))
+
+	timer.ends[0]()
+
+	s.Empty(s.mergesOf(prURL))
+}
+
+func (s *PRWatchTestSuite) TestBatchWindow_EndsWithoutAMergeWhenTheWishWasDroppedMeanwhile() {
+	timer := s.windowOpen()
+	s.Require().NoError(s.runs.SetMergeWanted(s.Ctx, statusRunKey, prRepo, false, s.Clock.Now()))
+
+	timer.ends[0]()
+
+	s.Empty(s.mergesOf(prURL))
 }
