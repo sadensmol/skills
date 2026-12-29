@@ -820,3 +820,103 @@ func (s *StartRunTestSuite) TestStart_GoogleRunOfAnOpenCodeControlRoomStaysInOpe
 	s.Equal("opencode", run.Harness)
 	s.Equal("google-ai-plan", run.Provider)
 }
+
+func (s *StartRunTestSuite) TestStart_AnnouncesTheNewRunInTheInboxOfEveryOtherActiveRun() {
+	s.writeFake("tree.json", strings.Replace(treeRealized, `{"id":"sess-1","name":"x","realized":true}`,
+		`{"id":"sess-1","name":"x","realized":true},{"id":"sess-30","name":"auto ACM-3","realized":true}`, 1))
+	login, voice := addLoginAndVoicePeers(&s.Suite, s.runs)
+
+	s.Require().NoError(s.start())
+
+	s.Equal([]string{newRunAnnounced}, inboxLines(s.T(), login))
+	s.Equal([]string{newRunAnnounced}, inboxLines(s.T(), voice), "a run whose session is gone keeps the line in its inbox")
+	s.Len(s.callsOf("session", "new"), 1)
+	for _, call := range s.calls() {
+		s.NotContains(call, "sess-30")
+		s.NotContains(call, "sess-90")
+	}
+}
+
+func (s *StartRunTestSuite) TestStart_GivesTheNewRunTheOtherActiveRunsInSchedulingOrder() {
+	addLoginAndVoicePeers(&s.Suite, s.runs)
+
+	s.Require().NoError(s.start())
+
+	s.Equal([]string{bothListed}, inboxLines(s.T(), s.base()))
+}
+
+func (s *StartRunTestSuite) TestStart_LeavesEndedRunsAndRunsWithoutARunBaseOutOfTheAnnouncement() {
+	login := addPeer(&s.Suite, s.runs, loginPeer)
+	ended := addPeer(&s.Suite, s.runs, startPeer{key: "ACM-5", product: "widgets", phase: "pr", title: "Old work", session: "sess-50"})
+	s.Require().NoError(s.runs.End(s.Ctx, "ACM-5", s.Clock.Now()))
+	_, err := s.runs.Create(s.Ctx, domain.Run{IssueKey: "ACM-6", Product: "widgets", ChannelID: "C9", RequestTS: "ACM-6", Phase: "todo"}, s.Clock.Now())
+	s.Require().NoError(err)
+
+	s.Require().NoError(s.start())
+
+	s.Equal([]string{newRunAnnounced}, inboxLines(s.T(), login))
+	s.Nil(inboxLines(s.T(), ended))
+	s.Equal([]string{"autopilot active runs for ACM-7: " + loginListed}, inboxLines(s.T(), s.base()))
+}
+
+func (s *StartRunTestSuite) TestStart_AppendsTheAnnouncementAfterTheLinesThatAlreadyWait() {
+	login := addPeer(&s.Suite, s.runs, loginPeer)
+	s.Require().NoError(os.WriteFile(filepath.Join(login, "run", "inbox.md"), []byte("owner message\n"), 0o644))
+
+	s.Require().NoError(s.start())
+
+	s.Equal([]string{"owner message", newRunAnnounced}, inboxLines(s.T(), login))
+}
+
+func (s *StartRunTestSuite) TestStart_ListsARunWithoutAnIssueFileByItsKey() {
+	addPeer(&s.Suite, s.runs, startPeer{key: "ACM-3", product: "widgets", phase: "qa", session: "sess-30"})
+
+	s.Require().NoError(s.start())
+
+	lines := inboxLines(s.T(), s.base())
+	s.Require().Len(lines, 1)
+	s.True(strings.HasPrefix(lines[0], "autopilot active runs for ACM-7: ACM-3 "), lines[0])
+	s.Contains(lines[0], `session "auto ACM-3"`)
+	s.Contains(lines[0], "project widgets, phase qa")
+}
+
+func (s *StartRunTestSuite) TestStart_AnUnwritableInboxOfOneRunDoesNotStopTheStart() {
+	broken := addPeer(&s.Suite, s.runs, startPeer{key: "ACM-2", product: "widgets", phase: "implementing", title: "Broken inbox", session: "sess-20", issueAt: StartTime.AddDate(0, -3, 0)})
+	s.Require().NoError(os.MkdirAll(filepath.Join(broken, "run", "inbox.md"), 0o755))
+	login := addPeer(&s.Suite, s.runs, loginPeer)
+
+	s.Require().NoError(s.start())
+
+	s.Equal("sess-1", s.stored().SessionID)
+	s.Len(s.callsOf("session", "new"), 1)
+	s.Empty(s.slack.Posts())
+	s.Equal([]string{newRunAnnounced}, inboxLines(s.T(), login))
+	s.Equal([]string{`autopilot active runs for ACM-7: ACM-2 "Broken inbox" (session "auto ACM-2 · Broken inbox", project widgets, phase implementing); ` + loginListed},
+		inboxLines(s.T(), s.base()))
+}
+
+func (s *StartRunTestSuite) TestRevive_SendsNoSecondAnnouncementAndNoSecondList() {
+	login, voice := addLoginAndVoicePeers(&s.Suite, s.runs)
+	s.Require().NoError(s.start())
+	s.writeFake("tree.json", treeRevived)
+
+	revived, err := s.revive()
+
+	s.Require().NoError(err)
+	s.True(revived)
+	s.Equal([]string{newRunAnnounced}, inboxLines(s.T(), login))
+	s.Equal([]string{newRunAnnounced}, inboxLines(s.T(), voice))
+	s.Equal([]string{bothListed}, inboxLines(s.T(), s.base()))
+}
+
+func (s *StartRunTestSuite) TestDeliver_ADeadSessionStartsAgainWithoutASecondAnnouncement() {
+	login, _ := addLoginAndVoicePeers(&s.Suite, s.runs)
+	s.Require().NoError(s.start())
+	s.writeFake("tree.json", treeRevived)
+
+	s.Require().NoError(s.deliver("owner message"))
+
+	s.Len(s.callsOf("session", "new"), 2)
+	s.Equal([]string{newRunAnnounced}, inboxLines(s.T(), login))
+	s.Equal([]string{bothListed, "owner message"}, inboxLines(s.T(), s.base()))
+}
