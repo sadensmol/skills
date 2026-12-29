@@ -35,8 +35,9 @@ func (s *GateTestSuite) reviewedGate(reviewed ...string) *usecase.Gate {
 	})
 }
 
+// gatedHead is a gated run head whose branch changed tests/notes.txt, so a base that changes it too conflicts there.
 func (s *GateTestSuite) gatedHead() string {
-	head := s.provenRed(nil)
+	head := s.provenRed(map[string]string{"tests/notes.txt": "branch\n"})
 	s.Require().True(s.runGate(head).Passed())
 	return head
 }
@@ -120,9 +121,8 @@ func (s *GateTestSuite) TestMergeGate_ResolvedFilesWithoutTestsRunTheBuildOnly()
 
 func (s *GateTestSuite) TestMergeGate_AFailingResolvedTestFailsTheLightGate() {
 	parent := s.gatedHead()
-	head := s.catchUp(map[string]string{"tests/notes.txt": "main\n"}, map[string]string{
-		"tests/notes.txt": "main and branch\n", "tests/merge_test.stub": "acme.merge TestMerge fail\n",
-	})
+	head := s.catchUp(map[string]string{"tests/notes.txt": "main\n", "tests/merge_test.stub": "acme.merge TestMerge fail\n"},
+		map[string]string{"tests/notes.txt": "main and branch\n"})
 
 	verdict, err := s.reviewedGate(parent).Run(s.Ctx, gateKey, gateRepo, head)
 
@@ -183,4 +183,66 @@ func (s *GateTestSuite) TestMergeGate_ASecondCatchUpMergeBuildsOnTheFirstLightGa
 	s.Require().NoError(err)
 	s.True(verdict.Passed(), "%+v", verdict.Checks)
 	s.Equal(first, verdict.MergeParent)
+}
+
+// fails when a merge commit can carry a hand change of a file that had no conflict through the light gate.
+func (s *GateTestSuite) TestMergeGate_AHandChangeOfAFileWithoutConflictRunsTheFullGate() {
+	parent := s.gatedHead()
+	head := s.catchUp(map[string]string{"tests/notes.txt": "main\n"}, map[string]string{
+		"tests/notes.txt": "main and branch\n", "src/smuggled.txt": "not in either parent\n",
+	})
+
+	s.requireFullGate(s.reviewedGate(parent), head)
+}
+
+const stackKey = domain.IssueKey("ACM-10")
+
+// stackedOnSide makes the run's PR stacked on the branch side; registered gives side to an active run ACM-10 with
+// an open PR, as autopilot pr records a stack on another run's PR.
+func (s *GateTestSuite) stackedOnSide(registered bool) (string, string) {
+	parent := s.gatedHead()
+	s.git(s.checkout, "checkout", "--quiet", "-b", "side", "main")
+	s.commit("side work", map[string]string{"tests/notes.txt": "side\n"})
+	s.git(s.checkout, "push", "--quiet", "origin", "side")
+	side := s.git(s.checkout, "rev-parse", "HEAD")
+	s.git(s.checkout, "checkout", "--quiet", gateBranch)
+	stack := domain.StackParent{Branch: "side"}
+	if registered {
+		const parentPR = "https://github.com/acme/acme-api/pull/10"
+		parentBase := filepath.Join(filepath.Dir(s.base), string(stackKey))
+		s.Require().NoError(os.MkdirAll(engine.RunFolder(parentBase), 0o755))
+		s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(parentBase), "reviewer-1.md"), []byte("# review\n"), 0o644))
+		_, err := s.runs.Create(s.Ctx, domain.Run{
+			IssueKey: stackKey, Product: gateProduct, ChannelID: "C1", RequestTS: "1.0", ThreadTS: "1.0", Phase: "pr",
+		}, s.Clock.Now())
+		s.Require().NoError(err)
+		s.Require().NoError(s.runs.SetSession(s.Ctx, stackKey, "sess-0", parentBase, s.Clock.Now()))
+		s.Require().NoError(s.runs.SetPR(s.Ctx, stackKey, gateRepo, parentPR, s.Clock.Now()))
+		s.Require().NoError(s.runs.SetPRWatch(s.Ctx, stackKey, gateRepo, domain.PRWatch{State: "open", CheckedAt: s.Clock.Now()}, s.Clock.Now()))
+		s.Require().NoError(s.verdicts.Save(s.Ctx, domain.Verdict{
+			IssueKey: stackKey, Repo: gateRepo, SHA: side, Checks: []domain.CheckResult{{Name: gate.CheckTestsPass, Status: domain.CheckPass}},
+		}, s.Clock.Now()))
+		stack = domain.StackParent{IssueKey: stackKey, PRURL: parentPR, Branch: "side"}
+	}
+	s.Require().NoError(s.runs.SetStack(s.Ctx, gateKey, gateRepo, stack, s.Clock.Now()))
+	head := s.mergeInto("origin/side", map[string]string{"tests/notes.txt": "both\n"})
+	return parent, head
+}
+
+// fails when a branch that the run only named as its PR base lets its content through the light gate.
+func (s *GateTestSuite) TestMergeGate_AStackBranchOfNoRegisteredPRRunsTheFullGate() {
+	parent, head := s.stackedOnSide(false)
+
+	s.requireFullGate(s.reviewedGate(parent), head)
+}
+
+func (s *GateTestSuite) TestMergeGate_ACatchUpOfTheGatedAndReviewedStackParentIsLight() {
+	parent, head := s.stackedOnSide(true)
+	side := s.git(s.checkout, "rev-parse", "HEAD^2")
+
+	verdict, err := s.reviewedGate(parent, side).Run(s.Ctx, gateKey, gateRepo, head)
+
+	s.Require().NoError(err)
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	s.Equal(parent, verdict.MergeParent)
 }

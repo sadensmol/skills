@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sadensmol/autopilot/internal/domain"
@@ -23,10 +25,14 @@ const (
 
 // MergeCommit is a commit with two parents and the files it resolved: those whose content differs from every parent.
 type MergeCommit struct {
-	SHA      string
-	First    string
-	Second   string
+	SHA    string
+	First  string
+	Second string
+	// Resolved are the files git reported as conflicted whose content the merge commit chose by hand.
 	Resolved []string
+	// Unexplained are the files that differ from git's own merge of the two parents but had no conflict: a change
+	// smuggled into the merge, which only the full gate may judge.
+	Unexplained []string
 }
 
 // ReadMerge reads the commit sha of checkout; ok is false when it does not have exactly two parents.
@@ -42,11 +48,44 @@ func ReadMerge(ctx context.Context, checkout, sha string) (MergeCommit, bool, er
 	if len(commits) != 3 {
 		return MergeCommit{}, false, nil
 	}
-	raw, err := gitRaw(ctx, checkout, "diff-tree", "-r", "--cc", "--name-only", "--no-commit-id", "-z", "--end-of-options", commits[0])
+	auto, conflicted, err := autoMerge(ctx, checkout, commits[1], commits[2])
 	if err != nil {
-		return MergeCommit{}, false, fmt.Errorf("cannot list the files that %s resolved: %w", sha, err)
+		return MergeCommit{}, false, err
 	}
-	return MergeCommit{SHA: commits[0], First: commits[1], Second: commits[2], Resolved: splitZ(raw)}, true, nil
+	raw, err := gitRaw(ctx, checkout, "diff-tree", "-r", "--name-only", "--no-commit-id", "-z", "--end-of-options", auto, commits[0])
+	if err != nil {
+		return MergeCommit{}, false, fmt.Errorf("cannot compare %s with git's own merge of its parents: %w", sha, err)
+	}
+	merge := MergeCommit{SHA: commits[0], First: commits[1], Second: commits[2]}
+	for _, file := range splitZ(raw) {
+		if slices.Contains(conflicted, file) {
+			merge.Resolved = append(merge.Resolved, file)
+		} else {
+			merge.Unexplained = append(merge.Unexplained, file)
+		}
+	}
+	return merge, true, nil
+}
+
+// autoMerge is git's own merge of first and second: the tree it writes, conflict markers included, and the files
+// it reports as conflicted.
+func autoMerge(ctx context.Context, checkout, first, second string) (string, []string, error) {
+	cmd := exec.CommandContext(ctx, "git", "--literal-pathspecs", "-c", "core.quotePath=false", "-C", checkout,
+		"merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", first, second)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if err != nil && (!errors.As(err, &exit) || exit.ExitCode() != 1) {
+		return "", nil, fmt.Errorf("cannot merge %s and %s as git does: %s: %w", first, second, strings.TrimSpace(stderr.String()), err)
+	}
+	fields := splitZ(stdout.String())
+	if len(fields) == 0 || !shaPattern.MatchString(fields[0]) {
+		return "", nil, fmt.Errorf("git merge-tree of %s and %s wrote no tree", first, second)
+	}
+	return fields[0], fields[1:], nil
 }
 
 // OnBranches reports whether commit is in one of branches on origin; each branch is fetched first.

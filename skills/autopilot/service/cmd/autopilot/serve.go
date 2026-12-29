@@ -595,6 +595,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbCardsReconcile, socket.NewCardReconciliationHandler(cards))
 	prWatch := usecase.NewPRWatch(usecase.PRWatchData{
+		Verdicts:   repository.NewVerdict(db),
 		Channels:   router,
 		Cards:      cards,
 		PostDeploy: postDeploy,

@@ -89,6 +89,8 @@ type PRWatchData struct {
 	OwnerID  string
 	Slack    IPRWatchSlack
 	Runs     IPRWatchRuns
+	// Verdicts confirms the gate PASS of the head a wanted merge merges; nil merges no wish.
+	Verdicts IPROpenVerdicts
 	Asks     IPRAsks
 	Sessions IPRSessions
 	Waker    IRunWaker
@@ -262,7 +264,7 @@ func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunR
 	unchecked := pr
 	unchecked.Checks = nil
 	feedback := !newestFeedback(unchecked, inline, seen).IsZero()
-	merge := repo.MergeWanted && pr.ReadyToMerge() && !feedback
+	merge := repo.MergeWanted && pr.ReadyToMerge() && !feedback && w.gatePassedAt(ctx, run.IssueKey, repo.Repo, pr.HeadRefOID)
 	if merge && repo.MergeWantedSHA != "" {
 		project, err := runProject(w.d.Registry, run)
 		if err != nil {
@@ -307,6 +309,19 @@ func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunR
 		return fmt.Errorf("cannot store the PR watch of %s in run %s: %w", repo.Repo, run.IssueKey, err)
 	}
 	return nil
+}
+
+// gatePassedAt reports whether the latest gate of repo passed at sha: a wanted merge merges only a gated head.
+func (w *PRWatch) gatePassedAt(ctx context.Context, key domain.IssueKey, repo, sha string) bool {
+	if w.d.Verdicts == nil {
+		return false
+	}
+	verdict, err := w.d.Verdicts.Latest(ctx, key, repo)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the gate of %s in run %s before its pinned merge", repo, key)
+		return false
+	}
+	return verdict.SHA == sha && verdict.Passed()
 }
 
 // mergeWanted merges the PR whose merge the owner wanted; the next poll sees the merge and finishes the run. A failed
