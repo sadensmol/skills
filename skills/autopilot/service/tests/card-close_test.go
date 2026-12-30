@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -141,6 +142,13 @@ func (s *CardCloseTestSuite) reconciliation() *usecase.CardReconciliation {
 	return usecase.NewCardReconciliation(usecase.CardReconciliationData{
 		Runs: s.runs, Slack: s.poster, Guard: usecase.NewAsk(usecase.AskData{}), Now: s.Clock.Now, Closes: s.closes,
 	})
+}
+
+func (s *CardCloseTestSuite) brokenRetries() *repository.CardCloseRetry {
+	db, err := repository.Open(s.Ctx, filepath.Join(s.T().TempDir(), "broken.db"))
+	s.Require().NoError(err)
+	s.Require().NoError(db.Close())
+	return repository.NewCardCloseRetry(db)
 }
 
 func (s *CardCloseTestSuite) TestHoldsAFailedCardUntilItsOneMinutePauseEnds() {
@@ -343,4 +351,124 @@ func (s *CardCloseTestSuite) TestCardsReconcileReleasesOnlyTheCardsOfTheRunChann
 	s.Equal(2, s.updatesOf(cardCloseChannel, cardCloseTS))
 	s.Require().ErrorIs(s.closeCard(cardCloseOther, cardCloseTS2, cardCloseState), usecase.ErrCardCloseHeld)
 	s.Equal(1, s.updatesOf(cardCloseOther, cardCloseTS2))
+}
+
+func (s *CardCloseTestSuite) TestCloseThatRunsOutOfItsDeadlinePausesTheCard() {
+	card := slackpost.CardLocation{ChannelID: cardCloseChannel, ThreadTS: cardCloseThread, TS: cardCloseTS}
+	ctx, cancel := context.WithTimeout(s.Ctx, 50*time.Millisecond)
+	defer cancel()
+	hung := s.closes.Close(ctx, card, func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	s.Require().ErrorIs(hung, context.DeadlineExceeded)
+	s.Clock.Advance(30 * time.Second)
+	calls := 0
+
+	// a hung Slack close whose deadline ended must still pause the card, else every loop retries it with no pause
+	held := s.closes.Close(s.Ctx, card, func(context.Context) error {
+		calls++
+		return nil
+	})
+
+	s.Require().ErrorIs(held, usecase.ErrCardCloseHeld)
+	s.Zero(calls)
+}
+
+func (s *CardCloseTestSuite) TestCanceledCloseIsNotCountedAsAFailure() {
+	card := slackpost.CardLocation{ChannelID: cardCloseChannel, ThreadTS: cardCloseThread, TS: cardCloseTS}
+	ctx, cancel := context.WithCancel(s.Ctx)
+	stopped := s.closes.Close(ctx, card, func(context.Context) error {
+		cancel()
+		return context.Canceled
+	})
+	s.Require().ErrorIs(stopped, context.Canceled)
+	calls := 0
+
+	err := s.closes.Close(s.Ctx, card, func(context.Context) error {
+		calls++
+		return nil
+	})
+
+	s.Require().NoError(err)
+	s.Equal(1, calls)
+}
+
+func (s *CardCloseTestSuite) TestSecondCloseOfACardInFlightIsHeldWithoutCallingSlack() {
+	card := slackpost.CardLocation{ChannelID: cardCloseChannel, ThreadTS: cardCloseThread, TS: cardCloseTS}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	first := make(chan error, 1)
+	go func() {
+		first <- s.closes.Close(s.Ctx, card, func(context.Context) error {
+			close(started)
+			<-release
+			return nil
+		})
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		s.FailNow("the first close never started")
+	}
+	calls := 0
+
+	second := s.closes.Close(s.Ctx, card, func(context.Context) error {
+		calls++
+		return nil
+	})
+
+	close(release)
+	s.Require().NoError(<-first)
+	s.Require().ErrorIs(second, usecase.ErrCardCloseHeld)
+	s.Zero(calls)
+}
+
+func (s *CardCloseTestSuite) TestCloseIsRefusedWhenItsRetryRecordCannotBeRead() {
+	closes := usecase.NewCardCloses(usecase.CardClosesData{Retries: s.brokenRetries(), Control: s.control, Now: s.Clock.Now})
+	card := slackpost.CardLocation{ChannelID: cardCloseChannel, ThreadTS: cardCloseThread, TS: cardCloseTS}
+	calls := 0
+
+	err := closes.Close(s.Ctx, card, func(context.Context) error {
+		calls++
+		return nil
+	})
+
+	s.Require().Error(err)
+	s.Zero(calls)
+}
+
+func (s *CardCloseTestSuite) TestCardsReconcileReleasesTheHeldCardsOfAnActiveRun() {
+	_, err := s.runs.Create(s.Ctx, domain.Run{IssueKey: cardCloseRunKey, ChannelID: cardCloseChannel, ThreadTS: cardCloseThread,
+		RequestTS: cardCloseThread, CardTS: cardCloseTS, Phase: "implement"}, s.Clock.Now())
+	s.Require().NoError(err)
+	s.breakCard(cardCloseChannel, cardCloseTS)
+	s.giveUp(cardCloseChannel, cardCloseTS, cardCloseState)
+	s.fixCard(cardCloseChannel, cardCloseTS, cardCloseState)
+	handler := socket.NewCardReconciliationHandler(s.reconciliation())
+
+	response := handler(s.Ctx, socket.Request{Verb: socket.VerbCardsReconcile, Key: string(cardCloseRunKey)})
+
+	s.Require().Equal(socket.CodeError, response.Code)
+	s.Contains(response.Error, fmt.Sprintf("released 1 held card(s) in channel %s;", cardCloseChannel))
+	s.Require().NoError(s.closeCard(cardCloseChannel, cardCloseTS, cardCloseState))
+	s.Equal(domain.CardCloseFailureCap+1, s.updatesOf(cardCloseChannel, cardCloseTS))
+}
+
+func (s *CardCloseTestSuite) TestCardsReconcileThatCannotReleaseHeldCardsLeavesTheRunPending() {
+	s.endedRun()
+	s.fixCard(cardCloseChannel, cardCloseTS, cardCloseRunEnd)
+	cards := usecase.NewCardReconciliation(usecase.CardReconciliationData{
+		Runs: s.runs, Slack: s.poster, Guard: usecase.NewAsk(usecase.AskData{}), Now: s.Clock.Now,
+		Closes: usecase.NewCardCloses(usecase.CardClosesData{Retries: s.brokenRetries(), Control: s.control, Now: s.Clock.Now}),
+	})
+	handler := socket.NewCardReconciliationHandler(cards)
+
+	response := handler(s.Ctx, socket.Request{Verb: socket.VerbCardsReconcile, Key: string(cardCloseRunKey)})
+
+	s.Require().Equal(socket.CodeError, response.Code)
+	s.Zero(s.updatesOf(cardCloseChannel, cardCloseTS))
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Equal([]domain.IssueKey{cardCloseRunKey}, keys)
 }
