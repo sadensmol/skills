@@ -1717,12 +1717,18 @@ func (r *stallRefusals) note(key domain.IssueKey, at time.Time) {
 type stallWaker struct {
 	mu    sync.Mutex
 	lines []string
+	tries []time.Duration
 	err   error
 }
 
-func (w *stallWaker) Deliver(_ context.Context, key domain.IssueKey, line string) error {
+func (w *stallWaker) Deliver(ctx context.Context, key domain.IssueKey, line string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	left := time.Duration(0)
+	if deadline, ok := ctx.Deadline(); ok {
+		left = time.Until(deadline)
+	}
+	w.tries = append(w.tries, left)
 	if w.err != nil {
 		return w.err
 	}
@@ -1734,6 +1740,12 @@ func (w *stallWaker) delivered() []string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return slices.Clone(w.lines)
+}
+
+func (w *stallWaker) timeLeftAtEachTry() []time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return slices.Clone(w.tries)
 }
 
 func (w *stallWaker) fail(err error) {
@@ -1813,10 +1825,35 @@ func TestStallWatch_AFailedResumeLineIsSentAgainOnTheNextScan(t *testing.T) {
 	require.Equal(t, map[domain.IssueKey]time.Time{stallKey: at}, refusals.PausedAnswers(), "a lost line keeps the note")
 
 	waker.fail(nil)
-	f.look(time.Minute)
+	f.look(f.data.Recovery)
 
 	require.Equal(t, []string{stallResumeLine(stallKey)}, waker.delivered())
 	require.Empty(t, refusals.PausedAnswers())
+}
+
+// fails when a failed resume line is tried again on every scan or on the short check context (TECH-266 B1)
+func TestStallWatch_AFailedResumeLineWaitsForTheRecoveryCooldown(t *testing.T) {
+	t.Parallel()
+	const checkTimeout = 15 * time.Second
+	f := newStallFixture(t)
+	f.data.CheckTimeout = checkTimeout
+	refusals, waker := watchStallRefusals(f)
+	at := f.now
+	refusals.note(stallKey, at)
+	waker.fail(errors.New("cannot start the session again"))
+	f.look(0)
+	f.look(stallQuiet)
+	tries := waker.timeLeftAtEachTry()
+	require.Len(t, tries, 1)
+	require.Greater(t, tries[0], checkTimeout, "a resume line can start the session again: it gets more time than a check")
+
+	f.look(time.Minute)
+	f.look(f.data.Recovery - 2*time.Minute)
+
+	require.Len(t, waker.timeLeftAtEachTry(), 1, "no new try inside the recovery cooldown")
+	require.Empty(t, f.fakes.nudged)
+	require.Empty(t, f.fakes.faults)
+	require.Equal(t, map[domain.IssueKey]time.Time{stallKey: at}, refusals.PausedAnswers())
 }
 
 func TestStallWatch_OnlyTheRunStrandedByExit76GetsTheResumeLine(t *testing.T) {
@@ -1932,8 +1969,6 @@ func (g *ownerStoppedStep) handle(ctx context.Context, _ socket.Request) socket.
 	return socket.Response{Output: ownerStoppedVerdict}
 }
 
-// stepStoppedByOwnersTest wires the step as serve.go does, lets its session leave, and starts an owner's test that
-// parks the run and stops the step, so the step keeper stores its exit 76.
 func (s *ResourceTestSuite) stepStoppedByOwnersTest(verb string, key domain.IssueKey) (socket.HandlerFunc, socket.Request) {
 	service := NewAnsweredSteps()
 	step := &ownerStoppedStep{started: make(chan struct{})}
