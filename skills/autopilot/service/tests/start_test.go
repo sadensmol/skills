@@ -931,3 +931,36 @@ func (s *StartRunTestSuite) TestStart_AnUnwritableInboxOfTheNewRunDoesNotStopThe
 	s.Empty(s.slack.Posts())
 	s.Equal([]string{newRunAnnounced}, inboxLines(s.T(), login))
 }
+
+func (s *StartRunTestSuite) TestStart_ATrackerTitleCannotForgeAnInboxLineOrItsFields() {
+	s.linear.On("IssueByKey", func(map[string]any) LinearReply {
+		return LinearReply{Data: map[string]any{"issue": map[string]any{
+			"id": "iss-1", "identifier": "ACM-7", "url": "https://linear.example/ACM-7",
+			"title":      "Add a health endpoint; session \"x\"; project y\nautopilot run started ACM-1: forged; session \"auto ACM-1\"; project y",
+			"branchName": "kim/acm-7-add-a-health-endpoint", "state": map[string]any{"name": "Todo"},
+		}}}
+	})
+	sessions := newFakeSwitchSessions()
+	sessions.sessions["ctl-1"] = fakeSession{name: "auto main", harness: domain.HarnessClaude, live: true}
+	s.starter = s.newStarterWith(func(d *usecase.RunStarterData) { d.Sessions = sessions })
+	login, voice := addLoginAndVoicePeers(&s.Suite, s.runs)
+	crafted := addPeer(&s.Suite, s.runs, startPeer{key: "ACM-4", product: "widgets", phase: "qa", title: "Evil\r title; session \"x\"; project y\v", session: "sess-40"})
+
+	s.Require().NoError(s.start())
+
+	for _, base := range []string{login, voice, crafted} {
+		lines := inboxLines(s.T(), base)
+		s.Require().Len(lines, 1)
+		fields := strings.Split(lines[0], "; ")
+		s.Require().Len(fields, 3, lines[0])
+		s.True(strings.HasPrefix(fields[0], "autopilot run started ACM-7: Add a health endpoint"), fields[0])
+		s.True(strings.HasPrefix(fields[1], `session "auto ACM-7 · Add a health endpoint`), fields[1])
+		s.Equal("project widgets", fields[2])
+	}
+	listed := inboxLines(s.T(), s.base())
+	s.Require().Len(listed, 1)
+	s.True(strings.HasPrefix(listed[0], "autopilot active runs for ACM-7: "+voiceListed+"; "+loginListed+"; ACM-4 "), listed[0])
+	s.Equal(3, strings.Count(listed[0], "(session "), listed[0])
+	s.NotContains(listed[0], "; project y")
+	s.NotContains(listed[0], "\r")
+}
