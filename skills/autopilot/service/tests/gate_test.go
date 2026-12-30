@@ -3075,6 +3075,91 @@ sys.exit(int(failed))
 	}
 }
 
+// fails when ambiguous assertion scope reaches installation or test execution.
+func TestRed_AssertionScopeRefusesAmbiguousSelections(t *testing.T) {
+	const (
+		goModule    = "module example.test/app\n"
+		nodePackage = "{}"
+	)
+	bin := t.TempDir()
+	for _, tool := range []string{"go", "uv", "node", "npm", "npx"} {
+		require.NoError(t, os.WriteFile(filepath.Join(bin, tool), []byte("#!/bin/sh\n: > \"${0%/*}/started\"\nexit 99\n"), 0o700))
+	}
+	t.Setenv("PATH", bin)
+	for _, tc := range []struct {
+		name       string
+		marker     string
+		content    string
+		assertions []profile.AssertionCase
+		extraFile  string
+		reason     string
+	}{
+		{
+			name: "same_identity_in_two_files", marker: "go.mod", content: goModule,
+			assertions: []profile.AssertionCase{
+				{File: "a_test.go", JUnitName: "example.test/app.TestAdd"},
+				{File: "b_test.go", JUnitName: "example.test/app.TestAdd"},
+			},
+			reason: `refers to both "a_test.go" and "b_test.go"`,
+		},
+		{
+			name: "go_identity_names_another_package", marker: "go.mod", content: goModule,
+			assertions: []profile.AssertionCase{{File: "calc/add_test.go", JUnitName: "example.test/app/other.TestAdd"}},
+			reason: `to package "example.test/app/calc"`,
+		},
+		{
+			name: "go_empty_subtest_segment_would_match_siblings", marker: "go.mod", content: goModule,
+			assertions: []profile.AssertionCase{{File: "a_test.go", JUnitName: "example.test/app.TestAdd//zero"}},
+			reason: `empty Go test path segment`,
+		},
+		{
+			name: "pytest_identity_names_another_module", marker: "pyproject.toml", content: "[project]\nname = 'app'\nversion = '1.0'\n",
+			assertions: []profile.AssertionCase{{File: "test_calc.py", JUnitName: "test_other.test_add[item]"}},
+			reason: `cannot map pytest identity "test_other.test_add[item]"`,
+		},
+		{
+			name: "node_flat_and_nested_names_collide", marker: "package.json", content: nodePackage,
+			assertions: []profile.AssertionCase{
+				{File: "calc.test.js", JUnitName: "calc.test.js > math > adds"},
+				{File: "calc.test.js", JUnitName: "calc.test.js > math adds"},
+			},
+			reason: `ambiguous Node title "math adds"`,
+		},
+		{
+			name: "vitest_decoy_cannot_be_excluded_literally", marker: "package.json", content: `{"devDependencies":{"vitest":"5.1.0"}}`,
+			assertions: []profile.AssertionCase{{File: "calc.test.js", JUnitName: "calc.test.js > math > adds"}},
+			extraFile: "extra[1]/calc.test.js",
+			reason: `cannot exclude "extra[1]/calc.test.js" exactly`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, out := t.TempDir(), t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(repo, tc.marker), []byte(tc.content), 0o600))
+			var files []string
+			for _, ref := range tc.assertions {
+				files = append(files, ref.File)
+			}
+			if tc.extraFile != "" {
+				files = append(files, tc.extraFile)
+			}
+			for _, file := range files {
+				path := filepath.Join(repo, file)
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
+				require.NoError(t, os.WriteFile(path, nil, 0o600))
+			}
+			p, err := profile.Detect(repo, nil)
+			require.NoError(t, err)
+
+			run, err := p.Tests(t.Context(), profile.Dirs{Repo: repo, Out: out, Assertions: tc.assertions})
+
+			require.ErrorIs(t, err, profile.ErrCouldNotRun)
+			require.ErrorContains(t, err, tc.reason)
+			require.Empty(t, run.JUnit)
+			require.NoFileExists(t, filepath.Join(bin, "started"))
+		})
+	}
+}
+
 func (s *GateTestSuite) TestRed_AssertionFailuresProveRed() {
 	qa := s.commitQA(qaTestsAdded, nil)
 
