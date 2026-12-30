@@ -202,7 +202,8 @@ func (s *System) Execution(ctx context.Context, dir string) ([]int, error) {
 		idleWaiter := false
 		if command, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil {
 			args := strings.Split(strings.TrimRight(string(command), "\x00"), "\x00")
-			idleWaiter = len(args) >= 3 && filepath.Base(args[0]) == "autopilot" && args[1] == "inbox" && args[2] == "wait"
+			idleWaiter = len(args) >= 3 && filepath.Base(args[0]) == "autopilot" &&
+				(args[1] == "inbox" && args[2] == "wait" || args[1] == "item" && args[2] == "view")
 		}
 		if !sessionProgram(pid) && !idleWaiter { continue }
 		for ancestor := pid; found[ancestor] && !session[ancestor]; ancestor = parents[ancestor] {

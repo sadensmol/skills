@@ -155,6 +155,11 @@ sid="$(bash "$task_dir/child-session.sh" "$name" --cwd "$base" --no-select \
   --command "zsh -l $run/run.zsh")" || { echo "AGTERM_SESSION_FAILED" >&2; exit 1; }
 echo "$sid" > "$lock/sid"
 echo "plannotator is running in agterm session '$name' ($sid)"
+# The gate instance: the agent reports a decision with these times, and accepts one only
+# from the run it started for the current gate (references/plannotator.md → gate results).
+gate_id="$(date +%Y%m%dT%H%M%S)-$$"
+echo "$gate_id" > "$lock/instance"
+echo "PLANNOTATOR_GATE_INSTANCE: $gate_id opened $(date +%H:%M:%S)"
 
 while [ ! -f "$run/rc" ]; do
   if tree="$(agtermctl tree --json 2>/dev/null)" && ! printf '%s' "$tree" | grep -qi "\"$sid\""; then
@@ -169,6 +174,7 @@ done
 
 cat "$run/out"
 rc="$(cat "$run/rc")"
+echo "PLANNOTATOR_GATE_DECIDED: $gate_id at $(date +%H:%M:%S)"
 # In a Live-sessions restore mode the session keeps a shell after the command
 # exits, so close it explicitly; otherwise it is already gone.
 agtermctl session close --target "$sid" >/dev/null 2>&1 || true

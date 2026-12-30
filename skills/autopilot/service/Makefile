@@ -1,5 +1,5 @@
 TAG ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
-TEST_TIMEOUT ?= 20m
+TEST_TIMEOUT ?= 5m
 
 .PHONY: build test secret-scan run-local
 

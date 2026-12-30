@@ -1513,3 +1513,35 @@ func (s *CLISuite) TestApprovalVerbGuardAsksAboutTheSocketPeerProcess() {
 	s.Len(rec.reqs, 1)
 	s.Equal([]string{fmt.Sprintf("%d %s", os.Getpid(), runs)}, callers.asked)
 }
+
+func (s *CLISuite) TestAsideSendsItsDurationOrOwnerWaitAndRefusesWrongArguments() {
+	rec := new(recorder)
+	mux := socket.NewMux()
+	for _, v := range socket.Verbs {
+		mux.Register(v, rec.Handle)
+	}
+	s.start(mux)
+
+	code, _, errOut := s.viaEnv("aside", "ACM-7", "--for", "8h", "the gate fails on a flaky host")
+	s.Require().Equal(0, code, errOut)
+	s.Equal(socket.Request{Verb: socket.VerbAside, Key: "ACM-7", Text: "the gate fails on a flaky host", For: "8h"}, rec.last())
+	code, _, errOut = s.viaEnv("aside", "ACM-7", "--owner", "needs a product decision")
+	s.Require().Equal(0, code, errOut)
+	s.Equal(socket.Request{Verb: socket.VerbAside, Key: "ACM-7", Text: "needs a product decision"}, rec.last())
+	code, _, errOut = s.viaEnv("aside-end", "ACM-7")
+	s.Require().Equal(0, code, errOut)
+	s.Equal(socket.Request{Verb: socket.VerbAsideEnd, Key: "ACM-7"}, rec.last())
+
+	calls := len(rec.reqs)
+	for _, args := range [][]string{
+		{"aside", "ACM-7", "why"},
+		{"aside", "ACM-7", "--for", "8h", "--owner", "why"},
+		{"aside", "ACM-7", "--for", "tomorrow", "why"},
+		{"aside", "ACM-7", "--owner", " "},
+		{"aside-end"},
+	} {
+		code, _, errOut := s.viaEnv(args...)
+		s.Equal(2, code, "%v: %s", args, errOut)
+	}
+	s.Len(rec.reqs, calls)
+}

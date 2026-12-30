@@ -2,12 +2,12 @@
 
 Read this in Step 9, after confirmed deployment and before writing LinkedIn, X.com, and Threads text drafts.
 Base each draft on the deployed article, including all accepted review changes. Do not post to a social account without a separate request.
-When the owner asks for the article link, include its verified live URL and count it toward the platform limit.
+**Every draft includes the article link (MUST FOLLOW).** Put the verified live URL of the deployed article in the LinkedIn, X.com and Threads drafts, and count it toward each platform limit. Never send a draft without it, and never use a placeholder.
 
 **LinkedIn post:**
 - 3-5 short paragraphs, hook-driven opening line (question or bold statement)
 - Include 1-2 key takeaways or insights from the article
-- End with a call-to-action engaging the reader (question, opinion request) — do NOT include link placeholders, the link is added manually later
+- End with a call-to-action engaging the reader (question, opinion request); put the article URL on its own line before the hashtags
 - Add 3-5 relevant hashtags at the bottom (e.g. #golang #systemdesign #backend #softwaredevelopment #programming)
 - Tone: professional but conversational, matching sadensmol's voice
 - **HARD character limit: 900 characters total including hashtags and newlines.** The poster tool rejects anything longer — this is not a soft guideline, it's been verified in practice. Target ~800 chars to leave headroom. Count characters with `wc -c` before presenting the post and trim if needed.
@@ -19,13 +19,13 @@ When the owner asks for the article link, include its verified live URL and coun
 - Attention-grabbing hook about the article topic
 - Use line breaks for readability
 - End with 2-3 relevant hashtags
-- Do NOT include a link placeholder — the link is added automatically later
+- Include the article URL before the hashtags (X counts a link as 23 chars)
 - Tone: punchy, direct, slightly provocative
 
 **Threads.com post:**
 - 2-3 short paragraphs, casual and conversational
 - Hook-driven opening line
-- Do NOT include a link placeholder — the link is added manually later
+- Include the article URL on its own line before the hashtags
 - End with 2-3 relevant hashtags
 - Keep under 500 characters for optimal engagement
 - Tone: relaxed, like talking to a friend, matching sadensmol's voice

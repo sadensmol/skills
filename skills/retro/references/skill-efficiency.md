@@ -20,7 +20,7 @@ It prints names, counts and sizes only, no transcript text:
 - reads of skill reference files;
 - per-prompt hook output: count, average size, and how many went over the hook size limit
   (Claude Code then shows the model only a 2 KB preview, so the rest is paid for and lost);
-- failed tool calls by tool, and by the skill loaded last before each one.
+- failed tool calls by tool, and by error class (exit code, hook refusal by hook, file not found, tool input error, …).
 
 OpenCode and Antigravity: the script does not read them. The Productivity reviewer counts the
 same things from their part of the review set (skill loads, injected text per turn, failed

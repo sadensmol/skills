@@ -122,7 +122,8 @@ leftovers as blockers.
 - PR #N `CONFLICTING` — needs a rebase
 - PR #N open and unmerged
 - the `<role>` budget is stopped (its `Budget` line ends `stopped until a raise`) — only the
-  user lifts it, by typing `task budget raise <n>%` in that role's session
+  user lifts it, by typing `task budget raise <n>%` in that role's session (a reviewer:
+  `task budget raise reviewer <n>%` in the main session)
 - ticket `<id>` still needs its tracker move — the workspace skill owns it; name the id
   and the owner, never invent a status name
 
@@ -201,7 +202,7 @@ The `.md` for the example task:
 
 **state:** code review — PR #1501 open, no review yet
 
-Budget single: $300 ≈ 235.2M tokens at claude-opus-5-5 API prices (spent $14.16, 5%: in 0.3M, out 0.4M, cache read 9.8M, cache write 0.6M)
+Budget single: $300 ≈ 235.2M tokens at claude-opus-5-6 API prices (spent $14.16, 5%: in 0.3M, out 0.4M, cache read 9.8M, cache write 0.6M)
 
 | repo      | dirty | ahead | behind | PR                 | checks      |
 |-----------|------:|------:|-------:|--------------------|-------------|

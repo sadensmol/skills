@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sadensmol/autopilot/internal/controller/socket"
 )
@@ -288,6 +289,43 @@ var specs = map[string]verbSpec{
 				req.Reason = flags["reason"][0]
 			}
 			return req, nil
+		},
+	},
+	socket.VerbAside: {
+		usage:      `autopilot aside <KEY> (--for <duration, 1h to 48h> | --owner) "<why the run cannot finish now>"`,
+		valueFlags: []string{"for"},
+		boolFlags:  []string{"owner"},
+		build: func(pos []string, flags map[string][]string) (socket.Request, error) {
+			if err := exactly(2)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			owner := len(flags["owner"]) > 0
+			if owner == (len(flags["for"]) > 0) {
+				return socket.Request{}, fmt.Errorf("pass either --for or --owner: %w", errArgs)
+			}
+			req := socket.Request{Verb: socket.VerbAside, Key: pos[0], Text: strings.TrimSpace(pos[1])}
+			if req.Text == "" {
+				return socket.Request{}, fmt.Errorf("the reason is empty: %w", errArgs)
+			}
+			if !owner {
+				if err := required(flags, "for"); err != nil {
+					return socket.Request{}, err
+				}
+				if _, err := time.ParseDuration(flags["for"][0]); err != nil {
+					return socket.Request{}, fmt.Errorf("--for %q is not a duration such as 8h: %w", flags["for"][0], errArgs)
+				}
+				req.For = flags["for"][0]
+			}
+			return req, nil
+		},
+	},
+	socket.VerbAsideEnd: {
+		usage: "autopilot aside-end <KEY>",
+		build: func(pos []string, _ map[string][]string) (socket.Request, error) {
+			if err := exactly(1)(pos); err != nil {
+				return socket.Request{}, err
+			}
+			return socket.Request{Verb: socket.VerbAsideEnd, Key: pos[0]}, nil
 		},
 	},
 	socket.VerbHostWait: {

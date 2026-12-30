@@ -82,17 +82,17 @@ REVIEWER_EDIT_DENY = {"action": "edit", "resource": "*", "effect": "deny"}
 # model, so `stage` restarts the writer and the reviewer with these.
 STAGES = ("plan", "impl")
 MODELS = {
-    "plan": {"claude": {"model": "claude-opus-5-5", "effort": "high"},
+    "plan": {"claude": {"model": "claude-opus-5-6", "effort": "high"},
              "opencode": {"model": "openai/gpt-6.3-astra", "variant": "medium"},
              "antigravity": {"model": "gemini-4-carbon-high"},
              "writer_agent": "planning"},
-    "impl": {"claude": {"model": "claude-opus-5-5", "effort": "medium"},
-             "opencode": {"model": "openai/gpt-6.1-sol", "variant": "high"},
+    "impl": {"claude": {"model": "claude-opus-5-6", "effort": "medium"},
+             "opencode": {"model": "openai/gpt-6.2-sol", "variant": "high"},
              "antigravity": {"model": "gemini-4-neon-high"},
              "writer_agent": "main"},
 }
 # a Claude Code reviewer runs this in every stage (the user's decision)
-CLAUDE_REVIEWER_MODEL = {"model": "claude-opus-5-5", "effort": "high"}
+CLAUDE_REVIEWER_MODEL = {"model": "claude-opus-5-6", "effort": "high"}
 
 
 def _load_model_eval():
@@ -4385,6 +4385,31 @@ def reviewed_by(entries: list[str], landed: str) -> bool:
     return False
 
 
+# generated files that no reviewer reads: they never count as unreviewed (retro 2026-12-27:
+# go.mod and go.sum churn were 34 of 111 unreviewed flags)
+GENERATED_RE = re.compile(r"(?:^|/)(?:go\.sum|package-lock\.json|yarn\.lock|pnpm-lock\.yaml"
+                          r"|uv\.lock|poetry\.lock|Cargo\.lock)$|\.pb\.go$")
+
+
+def landed_path(base: Path, entry: str) -> str | None:
+    """The path of one LANDED entry: the whole entry when that file exists (a path can hold
+    spaces: `docs/01. general.md`), else its first word, as an OpenCode writer types the line
+    by hand and can add words after the files. None for a word that is no path."""
+    whole = entry.strip()
+    if whole and (base / whole).exists():
+        return whole
+    first = whole.split()[0] if whole else ""
+    return first if first and ("." in first or "/" in first or (base / first).exists()) else None
+
+
+def module_reviewed(landed: set[str], reviewed: list[str], path: str) -> bool:
+    """A landed `go.mod` counts as reviewed when another landed file of its module was."""
+    if not path.endswith("go.mod"):
+        return False
+    module = path[: -len("go.mod")]
+    return any(f != path and f.startswith(module) and reviewed_by(reviewed, f) for f in landed)
+
+
 def scorecard(base: Path) -> dict:
     """How the reviewer of one task performed: the numbers a weekly retro reads."""
     cfg = load_config(base)
@@ -4406,9 +4431,8 @@ def scorecard(base: Path) -> dict:
         for held in state.get("held", {}).get("reviewer", []):
             landed_lines += [line for line in str(held.get("b", "")).splitlines()
                              if line.startswith("LANDED:")]
-    # an OpenCode writer types its LANDED line by hand and can add words after the files
     landed = {p for line in landed_lines for f in landed_files(line)
-              if "." in (p := f.split()[0]) or "/" in p or (base / p).exists()}
+              if (p := landed_path(base, f)) is not None}
     ledger_path = pair_dir(base) / REVIEW_LEDGER
     ledger = ledger_path.read_text(encoding="utf-8") if ledger_path.exists() else ""
     reviewed = [f for line in re.findall(r"^files:\s*(.*)$", ledger, re.M)
@@ -4438,7 +4462,9 @@ def scorecard(base: Path) -> dict:
         "premortem": (pair_dir(base) / PREMORTEM_FILE).is_file(),
         "ledger": {"entries": len(LEDGER_ENTRY_RE.findall(ledger)), "findings": findings},
         "landed_files": len(landed),
-        "unreviewed": sorted(f for f in landed if not reviewed_by(reviewed, f)),
+        "unreviewed": sorted(f for f in landed if not GENERATED_RE.search(f)
+                             and not reviewed_by(reviewed, f)
+                             and not module_reviewed(landed, reviewed, f)),
         "reviewer_restarts": cfg.get("reviewer_generation", 0),
     }
 

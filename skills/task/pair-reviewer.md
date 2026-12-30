@@ -22,6 +22,7 @@ Before your first review, and again after a restart, `/clear` or `fresh`:
    base. Load every skill it names: the language skill, `sadensmol-programming`,
    `sadensmol-tests` for a test file, `sadensmol-programming-db` for SQL or a migration,
    `sadensmol-programming-api` for an API spec or a `.proto`, and the workspace's own skill.
+   Load only these. Never load `sadensmol-agterm`: `pair.py` does every agterm step of the pair.
 2. Read the `AGENTS.md` and `CLAUDE.md` of each repository whose files you review.
 3. Name the skills in the `skills:` line of your first ledger entry.
 

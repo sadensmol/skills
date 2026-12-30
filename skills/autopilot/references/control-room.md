@@ -201,6 +201,7 @@ When it fires, restart the timer at once. Then do one short check in this sessio
 2. A run is stuck when it shows no meaningful progress for ten minutes and has no valid wait (*Run health*, step 2),
    or when it stays `blocked` with no open ask, no open Linear blocker, and resumes below the cap.
    Recover each stuck or unhandled `blocked` run with *Run health*, *Resume a blocked run*, and *Dependency resolution and handoff closure*.
+   A run that cannot finish now goes aside (*Set a run aside*), and the next eligible task goes on in the same turn.
 3. Release a handoff whose release condition cleared, and verify the same worker starts.
 4. Nothing is stuck or cleared: end the turn with no chat text, and no quote: the timer is not a user message.
    Each wake-up costs the whole context.
@@ -235,7 +236,8 @@ answer was exit 76, with no pause on its row and ten minutes without progress, g
 delivery retries on the next scan. Unresolved faults receive reminders at least thirty minutes apart;
 failed delivery retries use the recovery cooldown. A `blocked` run with no open ask, no open
 Linear blocker, and resumes below the cap also re-escalates to the control room every thirty
-minutes until investigated and resumed or canceled. Separately, the service polls served Linear
+minutes until investigated and resumed, set aside (*Set a run aside*) or canceled. A run set aside is a valid
+wait: it gets no nudge and no fault until its aside ends. Separately, the service polls served Linear
 teams for unstarted (`Backlog` and `Todo`) issues with no existing run, no open `issue_wait`,
 and no open or canceled Linear blockers, and starts them automatically in scheduling order.
 Meaningful progress or a verified valid wait resolves the fault, not inbox receipt. Active
@@ -571,6 +573,9 @@ of the project (`autopilot runs`, `request-issues`, `autopilot issue <KEY>` for 
   Preserve busy proofs through cleanup and result storage. Defer lower next steps at native safe checkpoints.
   Keep model-only planning active across Claude Code, OpenCode and Antigravity without QA reservations.
   Pause newer eligible local execution first and start or resume older eligible work first.
+- A run's fault `needs <OTHER>: …` (`run.md` → *Other runs*) is decided with the table above. Run
+  `autopilot relate <KEY> blocked-by <OTHER>` only when the run cannot work without the result of the other run.
+  Else `autopilot tell <KEY>` that it goes on.
 - `autopilot relate <KEY> blocked-by <KEY>` corrects an issue that waits already. A run that works goes on: never
   stop it to change the order.
 - A blocker that ends, or an issue that is canceled, changes the plan too: look again.
@@ -657,12 +662,14 @@ Run each verb from this session only. Never run a control-room verb from a run w
 | Verb | What to do |
 |---|---|
 | `status` | Check the supervisor: `kill -0 "$(cat <settings>/supervise.pid)"`. Then `autopilot ping`, `autopilot runs` and `autopilot project-priority`. Report in at most 6 lines, with the project priorities on one line. |
-| `runs` | `autopilot runs`. Each line is `<KEY>  <phase>  <project>  <project priority>`, and `paused (<pause>)` for a run that the resource watch holds: `step`, `frozen`, `lane` (waits for memory, session open), `parked` or `test` (session closed) (`run.md` → *Resource pause*). Show them as they are. |
+| `runs` | `autopilot runs`. Each line is `<KEY>  <phase>  <project>  <project priority>`, and `paused (<pause>)` for a run that the resource watch holds: `step`, `frozen`, `lane` (waits for memory, session open), `parked` or `test` (session closed) (`run.md` → *Resource pause*), or `aside` (set aside, session closed). A run set aside ends with `aside until <time>: <cause>` or `aside until the owner replies: <cause>` (*Set a run aside*). Show them as they are, with times in the owner's timezone. |
 | `project-priority [<project> <level>]` | `autopilot project-priority` lists priorities and their policy sources. The setter edits `.autopilot/config.json` in the registered primary/default-branch repository. A lowering requires `--allow-downgrade --reason "<nonsecret owner intent>"`. Use that opt-in only when the owner explicitly lowers that project. An issue-only priority request never authorizes changing another project's policy. Missing repository policy uses a visible legacy fallback; adoption preserves its explicit value. Report pending publication honestly: transfer requires an owner-authorized commit and push. |
+| `pull` | `autopilot pull` fetches and fast-forwards the own checkout of every registry repo (never a run worktree, a detached HEAD or a branch without an upstream) and prints one line per repo. It never discards a local change: when one blocks the fast-forward, the repo stays as it was and the line says why. Report the lines. |
 | `logs` | Show the last 40 lines of `<settings>/supervise.log` (or the number the owner gives). |
 | `start <KEY>` | `autopilot start <KEY>` starts a run on an existing issue with no Slack message of the owner. The service finds the project by the issue's team and Linear project, posts `▶️ <KEY> <title>: started from the control room.` in the project's channel and runs the issue in that line's thread. Use it when the owner asks a session to hand an issue to autopilot. A key that runs or ran already is refused. A start ends the wait of a waiting issue (*Work requests*). Report its answer. |
 | `switch-harness <KEY\|auto-main> (--to <claude\|opencode\|antigravity> \| --auto) [--provider <p>] [--model <m>] [--phase <p>] [--reason <text>]` | `autopilot switch-harness …` evaluates (`--auto`) or explicitly moves an active run or `auto-main` to another harness cleanly. Refuses active `red`/`gate` steps or immutable fixture/proof-migration lineage locks, clears stale session/provider/model fields, logs a `run_harness_segment` row and `decisions.jsonl` `switch` event, and keeps `serve`, queued inbox items, and runs on other harnesses intact. `auto-main` is refused inside `.autopilot-runs`. |
 | `priority <KEY> <level>` | `autopilot priority <KEY> <urgent\|high\|medium\|low\|none>` sets the Linear priority of a run's issue and of the run at once. Waiting execution follows project priority, issue priority (urgent, high, medium, low, then none), then tracker issue creation timestamp, oldest first. Never substitute phase, issue number or run-start time. The service also copies the Linear priority of every run each minute, so a priority the owner sets in Linear counts too. Use it when the owner asks to prioritize an issue, or to start a waiting run now. Report its answer. Never kill the processes of a gate or red proof to free the device: a signal makes the tool end with no result, and the run loses the step. |
+| `aside <KEY> (--for <1h to 48h> \| --owner) "<cause>"`, `aside-end <KEY>` | See *Set a run aside*. Report the answer as it is. |
 | `relate <KEY> <blocked-by\|related> <KEY>` | `autopilot relate …` marks the relation of two issues in Linear (*Order the tasks*). It refuses two issues that would wait for each other. Report its answer. |
 | `issue-new <project> "<title>" --file <md> [--related <KEY> ...] [--after <KEY> ...]` | `autopilot issue-new …` creates an issue with no Slack request in the registered project (its Slack channel or project file name), in the same team, Linear project, label and status as a request's issue. `--related` relates it, `--after` makes that issue block it. It prints the new key and URL and starts no run: run `autopilot start <KEY>` next. |
 | `cancel <KEY>` | `autopilot cancel <KEY>`. The service cancels the issue, closes the run's sessions and keeps the worktree. Report its answer. |
@@ -853,8 +860,9 @@ Only this session runs `autopilot resume`:
 
 1. Investigate why the run looped on your own by reading `run/run-log.md`, `run/reviewer-*.md`
    and `run/gate-*.txt` under `<base>/run`. Fix any systemic defect (service, skill, test, or
-   rule — test-first, fix, deploy) before resuming. Escalate to the owner only for a genuine
-   product decision or after the 2-resume safety cap is exhausted with no fixable root cause.
+   rule — test-first, fix, deploy) before resuming. No fix you can make now: set the run aside
+   (*Set a run aside*) instead of resuming it into the same failure. Escalate to the owner only for a
+   genuine product decision or after the 2-resume safety cap is exhausted with no fixable root cause.
 2. Run `autopilot resume <KEY>`, and follow it with `autopilot tell <KEY> "<guidance>"` when
    the run needs direction on what changed or how to proceed. The service restores the phase
    before the block, resets the gate and review loop counts, posts nothing to the thread, and
@@ -864,6 +872,47 @@ Only this session runs `autopilot resume`:
 3. The answer `resumed, but cannot wake its session <id>` means the run is resumed and
    the session did not get the line. Report it as it is. Never look for the run session by
    its name: use only the stored id.
+
+### Set a run aside (MUST FOLLOW)
+
+A run that cannot finish now must not hold the device, the QA lane or the project barrier while other
+eligible work waits. Never grind on it. Set it aside, take the next task, and try it again later.
+
+**When.** Any one of these:
+
+- The same failure came back after one real fix attempt, and its cause is outside the issue's own code: a broken or
+  flaky host, an external service or CI outage, a provider quota, a permission that a host request did not grant yet.
+- A loop reached `loop_cap` (the most rounds a loop may run), and *Resume a blocked run*, step 1, found no fix that
+  you can make now.
+- Only the owner can clear a critical product decision, and `autopilot ask` has an open question on the run.
+- The run has made no meaningful progress for one hour (*Run health*) while it holds the barrier or the lane and
+  other eligible work waits.
+
+Never set a run aside to skip a QA test, a review finding or a failure that the issue itself must fix: that is
+normal work. Never set one aside to get past an owner test, a proof or a guard.
+
+**How long.**
+
+- The cause looks temporary (an outage, a flaky host, a quota, a rate limit, an open host request, a prerequisite
+  PR that is about to merge): `autopilot aside <KEY> --for <8h to 24h> "<cause>"`. Use 8h for a cause that usually
+  clears within a working day, 24h for an unknown or external one. The service tries the run again at that time.
+- For a critical product decision, open the question with `autopilot ask` first, then use
+  `autopilot aside <KEY> --owner "<cause>"`. The service refuses an owner wait without an open question
+  and returns older waits without one to the queue. A text post does not create an owner wait.
+- Repair test setup and renew proof with the same assertions and acceptance criteria through normal QA.
+  If a technical cause survives two timed asides, route it to the control room as a tooling fault.
+
+**What the service does.** It refuses while a red proof or gate of the run runs: try again when the step ends.
+It closes the run session and ends the run's processes, and posts `⏸️ <KEY> is set aside: <cause>. …` in the
+thread. The barrier, the QA lane and the scheduling order skip the run, and the stall watch treats it as a valid
+wait. At its time, or on the owner's reply, the service takes the run back, posts `▶️ <KEY> is back in the queue: …`
+and wakes the session with the resume line. A `blocked` run comes back to this session as a fault instead: run
+`autopilot resume <KEY>` there, or set it aside again. `autopilot aside-end <KEY>` takes a run back earlier, when
+you fixed the cause.
+
+**Then.** In the same turn, take the next eligible task in `SKILL.md` → *Scheduling order*, and check with
+`autopilot runs` that the next run is admitted. When the aside ends, check the cause before the run goes on; a cause
+that is still there sends the run aside again, under the rules above.
 
 ### Stop
 

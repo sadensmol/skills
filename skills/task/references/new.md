@@ -48,7 +48,7 @@ its option, so the user picks by the quota left. Pass the answer as `--provider 
 `--provider google` or `--provider claude` to `new-task.sh` with `--pair`; without `--pair`
 the script refuses it. OpenAI runs the reviewer in OpenCode. Google runs it in Antigravity
 (`agy`), on the Antigravity quota of the Google plan. Claude Code runs it in a second Claude
-Code (`claude-opus-5-5`, effort `high`), also beside a Claude Code writer. `--provider google-opencode` runs it in OpenCode on Google (`google-ai-plan`)
+Code (`claude-opus-5-6`, effort `high`), also beside a Claude Code writer. `--provider google-opencode` runs it in OpenCode on Google (`google-ai-plan`)
 instead: use it only when the user asks for exactly that. An Antigravity writer gets a
 Claude Code reviewer, so do not ask it. A pair that already exists keeps its
 recorded provider: do not ask again. `pair.py init` checks the OpenCode Google sign-in

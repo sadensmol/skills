@@ -92,7 +92,10 @@ ROLE_ORDER = ("single", "writer", "reviewer")
 RAISE_STEPS = (25, 50, 100)
 TIER_STEPS = {"high": 25, "mid": 50, "low": 100}
 MAX_RAISE_PCT = 1000
-RAISE_RE = re.compile(r"^\s*/?task budget raise\s+(\d{1,4})\s*%\s*$", re.IGNORECASE)
+# `task budget raise [writer|reviewer] <n>%`: a named pair role is raised from any session of the
+# task the user types in (a stopped reviewer is raised from the main, writer session)
+RAISE_RE = re.compile(r"^\s*/?task budget raise(?:\s+(writer|reviewer))?\s+(\d{1,4})\s*%\s*[:.!]?\s*$",
+                      re.IGNORECASE)
 CAUSE_RE = re.compile(r"^\s*/?task\s+(fresh|switch\s+--single)\b", re.IGNORECASE)
 # a shell command that may raise a budget itself: the raise path, the budget module, the
 # raise text, the budget files (also through a glob), the machine's state folder (named under
@@ -102,16 +105,27 @@ CAUSE_RE = re.compile(r"^\s*/?task\s+(fresh|switch\s+--single)\b", re.IGNORECASE
 # with the `agents` list of its payload. A text filter cannot be complete; it closes the ordinary
 # ways only.
 RAISE_PATH_RE = re.compile(
-    r"budget\s+raise"
-    r"|-m\s*budget\b|\bimport\s+budget\b|\bfrom\s+budget\s+import\b"
+    r"-m\s*budget\b|\bimport\s+budget\b|\bfrom\s+budget\s+import\b"
     r"|(?:^|[\s/'\"=(;&|])budget\.py\b[^\n;|&]*\bprompt\b"
-    r"|\.task-budge|\.task(?:-[\w-]*)?[*?\[]"
+    r"|\.task-budge"
     r"|(?:state|XDG_STATE_HOME\}?)/+task-budget\b"
     r"|task-budget/+\.?(?:sessions|history|rates|plans|calibrate)\b"
     r"|\bagtermctl\b[^\n]*\b(?:type|paste|send)\b[^\n]*budget"
     r"|(?:\bopencode\s+api\b[^\n]*/+prompt(?:_async)?"
     r"|/session/+[^\s/]+/+(?:prompt(?:_async)?|command))(?![\w.-])",
     re.IGNORECASE)
+# the raise text counts only outside quotes: a quoted one is data, such as a decision log line
+# (retro 2026-12-27: a `printf` of "no reviewer budget raise" was refused)
+RAISE_TEXT_RE = re.compile(r"budget\s+raise", re.IGNORECASE)
+# a command that can hand text to a session or a server: there a quoted raise text counts too
+SENDS_RE = re.compile(r"\b(?:agtermctl|opencode|curl|tmux|wget|nc)\b")
+QUOTED_RE = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
+# a glob that can match the budget files counts only in a command that can write: `ls .task-*`
+# only reads (retro 2026-12-27: 4 refusals)
+TASK_GLOB_RE = re.compile(r"\.task(?:-[\w-]*)?[*?\[]")
+QUIET_REDIRECT_RE = re.compile(r"\d*>&\d+|\d*>\s*/dev/null")
+WRITES_RE = re.compile(r">|\b(?:tee|mv|cp|rm|ln|dd|install|truncate|touch|chmod|perl|ruby|node|"
+                       r"python3?|bash|sh|zsh|xargs|find)\b|\bsed\b[^;|&\n]*\s-i")
 # the shell characters that chain, pipe, redirect or substitute outside quotes
 SHELL_CHAINS = (";", "&", "|", ">", "`", "\n", "$(")
 # the programs a cause command runs: the task scripts of this folder, run by path directly
@@ -1266,11 +1280,16 @@ def stop_message(role: str, spent: Usage, spent_usd: float, rec_role: dict,
             return fmt_usd(limit + initial * pct / 100)
     if note:
         lines.append(f"({note})")
-    lines.append("Show the user these choices and end the turn:")
+    # a pair reviewer never asks the user in its own session: the writer asks in the main one
+    asked_by_writer = role == "reviewer"
+    lines.append("End the turn and never ask the user here: the writer asks the user in the main "
+                 "session, with these choices:" if asked_by_writer
+                 else "Show the user these choices and end the turn:")
+    named = "reviewer " if asked_by_writer else ""
     recommended = recommended_step(str(price.get("tier") or ""))
     for pct in RAISE_STEPS:
-        step = f"task budget raise {pct}%"
-        row = f"  {step:<24}→ new limit {new_limit(pct)}"
+        step = f"task budget raise {named}{pct}%"
+        row = f"  {step:<{24 + len(named)}}→ new limit {new_limit(pct)}"
         if pct == recommended:
             row += f"   (recommended for {price['id']})"
         lines.append(row)
@@ -1278,7 +1297,8 @@ def stop_message(role: str, spent: Usage, spent_usd: float, rec_role: dict,
     lines += [f"  or act on the cause: task fresh,{switch} or stop the task.",
               "  The task stays stopped until a raise. A raise whose new limit is below the "
               "spend stops it again at the next tool call.",
-              "  Type each one as plain text, not as a /task command."]
+              "  Type each one as plain text, not as a /task command"
+              + (", in the main (writer) session." if asked_by_writer else ".")]
     return "\n".join(lines)
 
 
@@ -1286,9 +1306,16 @@ def parse_raise(prompt: str) -> int | None:
     """The percent of `task budget raise <n>%`, typed alone; None for any other text or a
     percent outside 1..MAX_RAISE_PCT."""
     match = RAISE_RE.match(prompt)
-    if match is None or not 1 <= int(match[1]) <= MAX_RAISE_PCT:
+    if match is None or not 1 <= int(match[2]) <= MAX_RAISE_PCT:
         return None
-    return int(match[1])
+    return int(match[2])
+
+
+def raise_role(prompt: str) -> str | None:
+    """The pair role a raise names (`task budget raise reviewer 50%`), lower case; None when
+    the raise names none and so raises the typing session's own role."""
+    match = RAISE_RE.match(prompt)
+    return match[1].lower() if match and match[1] else None
 
 
 def raise_limit(role: dict, pct: int, now: datetime) -> float:
@@ -1394,8 +1421,16 @@ def touches_budget(payload: Mapping[str, object]) -> bool:
                 or (folder / item).resolve().is_relative_to(state):
             return True
     command = payload.get("command")
-    return isinstance(command, str) and (RAISE_PATH_RE.search(command) is not None
-                                         or str(state) in command or str(state_dir()) in command)
+    if not isinstance(command, str):
+        return False
+    if RAISE_PATH_RE.search(command) is not None or str(state) in command \
+            or str(state_dir()) in command:
+        return True
+    if RAISE_TEXT_RE.search(QUOTED_RE.sub("Q", command) if not SENDS_RE.search(command)
+                            else command):
+        return True
+    return bool(TASK_GLOB_RE.search(command)
+                and WRITES_RE.search(QUIET_REDIRECT_RE.sub("", command)))
 
 
 def single_invocation(command: str) -> bool:
@@ -1581,7 +1616,12 @@ def check(payload: Mapping[str, object], harness: str, now: datetime | None = No
                 rec.save()
             try:
                 record_history(base, rec, {name: spend.usd}, now)
-                if newly:
+                if newly and name == "reviewer":
+                    tell_peer(base, name, "BUDGET: The reviewer hit its budget and is stopped. "
+                                          "Land nothing more: show the user its choices below "
+                                          "in the main session now, and end the turn.\n"
+                                          + role["stopped"]["reason"])
+                elif newly:
                     tell_peer(base, name, f"BUDGET: The {name} hit its budget and is stopped.")
             except OSError as exc:
                 add_error(cache, f"{type(exc).__name__}: {exc}", now)
@@ -1622,6 +1662,12 @@ def prompt(payload: Mapping[str, object], harness: str, now: datetime | None = N
                 # get the user's typing
                 if name is None or parent or payload.get("interactive") is False:
                     return {"context": RAISE_ELSEWHERE}
+                target = raise_role(text)
+                if target is not None:
+                    if target not in rec.roles:
+                        return {"context": f"TASK BUDGET: the raise was not applied: this task has "
+                                           f"no {target} budget. Tell the user in one line."}
+                    name = target
             else:
                 name = resolve_role(base, rec, harness, session, parent)
             role = rec.roles[name]

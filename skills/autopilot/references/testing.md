@@ -128,7 +128,10 @@ The service freezes classes, test/criterion identities, known input-bearing stat
 requirements in optional fields of the existing JSON proof entries. No schema migration
 is needed. Removing a pending label without a new service proof still fails the gate.
 Source-backed obligation-text corrections use the owner-controlled protocol below; they never replace automated proof.
-Stored red tests cannot downgrade to retained/manual. Retained tests may promote to red
+Stored red tests cannot downgrade to retained/manual. After an actual default-branch merge, a stored red
+ref that passes on the merged red base, on the merged default-branch commit alone and on the head is
+`satisfied-by-upstream`: the service records it apart, keeps its red proof row, and needs no test edit.
+Retained tests may promote to red
 only while preserving their identities and proving actual assertion failures on the base.
 Move promoted files into red inputs only through QA, outside an active merge handoff.
 

@@ -187,12 +187,62 @@ def plain_cd(stage: str) -> bool:
     return bool(w) and w[0] == "cd" and len(w) <= 2 and not any(a.startswith("-") for a in w[1:])
 
 
+# a dotenv file (`.env`, `.env.local`, `ref:path/.env`); the templates `.env.example|sample|template|dist` hold no
+# values. `.envrc` and `.venv` are other names.
+ENV_FILE = re.compile(r"(?<![\w.-])\.env(?:\.(?!(?:example|sample|template|dist)\b)[\w-]+)?(?![\w./-])")
+# commands that print what they read; a command that only loads a dotenv (`source`, `--env-file`) prints nothing
+ENV_PRINTERS = {"cat", "bat", "less", "more", "head", "tail", "grep", "egrep", "rg", "sed", "awk", "cut", "sort",
+                "uniq", "nl", "tac", "strings", "xxd", "od", "column", "jq", "diff"}
+# stages that may sit between a dotenv print and the key cut: they pass whole lines on, unchanged
+ENV_PASS = {"grep", "egrep", "head", "tail", "sort", "uniq"}
+ENV_REASON = ("⛔ guard: this command prints values of a .env file ({what}). Print key names only: end the "
+              "pipeline in `| cut -d= -f1` (or use `grep -c`, `wc -l`, `test -f`).")
+
+
+def key_cut(stage: str) -> bool:
+    """`cut -d= -f1 [FILE]` or `awk -F= '{print $1}' [FILE]`: a stage that prints only the part before `=`."""
+    w = words(stage)
+    for form in (["cut", "-d=", "-f1"], ["cut", "-f1", "-d="], ["cut", "-d", "=", "-f1"], ["cut", "-f1", "-d", "="],
+                 ["awk", "-F=", "{print $1}"], ["awk", "-F", "=", "{print $1}"]):
+        if w[:len(form)] == form:
+            return not any(a.startswith("-") for a in w[len(form):])
+    return False
+
+
+def env_finding(command: str) -> str | None:
+    """The reason to refuse a command that prints values of a dotenv file, or None. A stage that names a dotenv
+    with a printing command passes only when it is a key-only form itself, or when a key cut follows it in the
+    same pipeline with only line-passing stages in between."""
+    for pipeline in stages(command):
+        for i, raw in enumerate(pipeline):
+            stage = re.sub(r"\s\d?>\s*/dev/null|\s\d>&\d", " ", raw)
+            if not ENV_FILE.search(stage):
+                continue
+            w = words(stage)
+            name = Path(w[0]).name if w else ""
+            if name == "git":
+                printing = len(w) > 1 and w[1] in ("show", "cat-file", "grep")
+            else:
+                printing = name in ENV_PRINTERS
+            if not printing or key_cut(stage) or key_only(stage):
+                continue
+            rest = pipeline[i + 1:]
+            cut = next((j for j, st in enumerate(rest) if key_cut(st)), None)
+            if cut is not None and all(words(st)[:1] and words(st)[0] in ENV_PASS for st in rest[:cut]):
+                continue
+            return ENV_REASON.format(what=f"`{name}` on {ENV_FILE.search(stage).group(0)}")
+    return None
+
+
 def finding(command: str) -> str | None:
     """The reason to refuse `command`, or None when it prints no secret-bearing config.
 
     A command that names a protected source is checked whole: every stage of every segment must be one of the
     allowed forms or a plain `cd`. A function, alias, assignment, `source`, `read` or `declare` beside it could
-    change what an allowed form runs, so none may appear."""
+    change what an allowed form runs, so none may appear. A dotenv file has its own, narrower rule:
+    `env_finding`."""
+    if reason := env_finding(command):
+        return reason
     dropped: list[str] = []
     pipelines = stages(command, dropped)
     # fail closed: a protected name in a dropped comment is refused, should the shell read it as code

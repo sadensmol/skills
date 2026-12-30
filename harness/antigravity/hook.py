@@ -86,6 +86,10 @@ HEARTBEAT_RULE = (
     "AUTOPILOT HEARTBEAT: this turn is the timer of the control room, not a user message: write no quote. Restart the timer and do the stuck check; when nothing is stuck or cleared, end the turn with no chat text."
 )
 HEARTBEAT = re.compile(r"AUTOPILOT_CONTROL_ROOM_HEARTBEAT|autopilot heartbeat|stuck-check reminder")
+# a task notification or a posted pair message (`[pair#<id> <from>]`) is no user message either:
+# no routing pass and no quote of it (plugin/hooks/skill-activation.sh has the same case)
+BACKGROUND = re.compile(r"^\s*(<task-notification>|\[pair#\d+ )")
+BACKGROUND_LINE = "BACKGROUND EVENT: not a user message. No routing pass for it. A reply to the user quotes the user request it answers; when nothing is for the user, write no chat text."
 TIMEOUT = 20
 # a copy of AGY_BRIEF_SEP in skills/task/scripts/pair.py: its agy launcher puts the standing
 # instructions after this line of the first prompt
@@ -558,10 +562,14 @@ def on_pre_invocation(p: dict) -> dict:
             texts.append(RUN_LINE + ("" if seen else "\n" + runtime_block()) + "\n" + QUOTE_RULE)
         else:
             texts.append(router_reminder() if not FRESH.match(prompt) and router_in_context(p) else router_text(prompt))
+        background = False
         if HEARTBEAT.search(prompt) and "task-notification" in prompt:
             texts[-1] = texts[-1].replace(QUOTE_RULE, HEARTBEAT_RULE)
+        elif BACKGROUND.match(prompt):
+            texts[-1], background = BACKGROUND_LINE, True
         in_run = "/.autopilot-runs/" in (cwd or "").rstrip("/") + "/"
-        workspace = None if FRESH.match(prompt) or in_run else session_workspace(cwd or "")
+        workspace = (None if FRESH.match(prompt) or in_run or background
+                     else session_workspace(cwd or ""))
         if workspace:
             ws, reason = workspace
             texts.append(workspace_reminder(ws, reason) if router_in_context(p, ws)
@@ -623,6 +631,10 @@ def on_stop(p: dict) -> dict:
     cleanup = PLUGIN_HOOKS / "cleanup-notify.py"
     if cleanup.is_file():
         reasons.append(block_of(*run_hook([sys.executable, "-I", str(cleanup)], payload, cwd)))
+    # a reply to a typed message must quote it (plugin/hooks/quote-check.py)
+    quote = PLUGIN_HOOKS / "quote-check.py"
+    if quote.is_file():
+        reasons.append(block_of(*run_hook([sys.executable, "-I", str(quote)], payload, cwd)))
     sync = PLUGIN_HOOKS / "autopilot-skill-sync.sh"
     if sync.is_file():
         run_hook(["bash", str(sync)], payload, cwd)
