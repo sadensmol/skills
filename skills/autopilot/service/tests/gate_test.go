@@ -2967,7 +2967,8 @@ def node_matches(case):
     pattern = option("--testNamePattern", "--test-name-pattern", "-t")
     if runner == "node" and pattern.startswith("/") and pattern.endswith("/"):
         pattern = pattern[1:-1]
-    full_name = case["Class"] + " " + case["Name"]
+    separator = " > " if runner == "vitest" else " "
+    full_name = case["Class"] + separator + case["Name"]
     return not pattern or re.search(pattern, full_name) or (runner == "node" and re.search(pattern, case["Name"]))
 
 suite = xml.Element("testsuite")
