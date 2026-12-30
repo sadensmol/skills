@@ -52,16 +52,29 @@ def widens(tokens: list[str]) -> bool:
 def tokenized(command: str, depth: int = 0) -> bool:
     """The shell's view of the command: line continuations removed, quotes undone, any absolute path to gh,
     and a quoted inner command (`ssh host '…'`, `sh -c '…'`) checked the same way."""
-    text = command.replace("\\\n", "").replace("\n", " ; ")
+    text = command.replace("\\\n", "")
+    # the whole text first; when its quotes do not balance (a heredoc with an apostrophe), each line alone
+    for part in [text.replace("\n", " ; ")] + text.split("\n"):
+        tokens = words(part)
+        if tokens is None:
+            continue
+        if widens(tokens):
+            return True
+        if depth < 3 and any(" " in t and "gh" in t and tokenized(t, depth + 1) for t in tokens):
+            return True
+    return False
+
+
+def words(text: str) -> list[str] | None:
+    """The shell words of text, quotes undone; `#` never drops text, so no comment hides a command.
+    None when the quotes do not balance."""
     try:
         lexer = shlex.shlex(text, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
-        tokens = list(lexer)
+        lexer.commenters = ""
+        return list(lexer)
     except ValueError:
-        return False
-    if widens(tokens):
-        return True
-    return depth < 3 and any(" " in t and "gh" in t and tokenized(t, depth + 1) for t in tokens)
+        return None
 
 
 def finding(command: str) -> str | None:

@@ -502,6 +502,61 @@ func TestCloseCard_RebuildsSlackNormalizedSectionsWithoutLosingText(t *testing.T
 	}
 }
 
+func TestCloseCard_ConfirmsStateThatSlackReturnsEscaped(t *testing.T) {
+	// fails when a closed card whose state holds a mention is retried forever because Slack escapes < and > on readback
+	t.Parallel()
+	const ts = "1700000000.000003"
+	const state = "Approved by <@U123> for abc1234"
+	var mu sync.Mutex
+	saved := []map[string]any{
+		{"type": "section", "text": map[string]any{"type": "mrkdwn", "text": "Review ready"}},
+		{"type": "actions", "elements": []map[string]any{{"type": "button", "action_id": "approve", "text": map[string]any{"type": "plain_text", "text": "Approve"}}}},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if err := r.ParseForm(); err != nil {
+			t.Error(err)
+			return
+		}
+		switch r.URL.Path {
+		case "/api/conversations.replies":
+			blocks, err := json.Marshal(saved)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			fmt.Fprintf(w, `{"ok":true,"messages":[{"ts":%q,"text":"Review ready","blocks":%s}]}`, ts, blocks)
+		case "/api/chat.update":
+			var blocks []map[string]any
+			if err := json.Unmarshal([]byte(r.Form.Get("blocks")), &blocks); err != nil {
+				t.Error(err)
+				return
+			}
+			escape := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+			for _, block := range blocks {
+				elements, _ := block["elements"].([]any)
+				for _, element := range elements {
+					if text, ok := element.(map[string]any); ok && text["type"] == "plain_text" {
+						text["text"] = escape.Replace(text["text"].(string))
+					}
+				}
+			}
+			saved = blocks
+			fmt.Fprintf(w, `{"ok":true,"channel":"C1","ts":%q}`, ts)
+		default:
+			t.Errorf("unexpected native card call: %s", r.URL.Path)
+		}
+	}))
+	t.Cleanup(server.Close)
+	p := slackpost.NewPoster(slack.New("fake-token", slack.OptionAPIURL(fmt.Sprintf("%s/api/", server.URL))))
+
+	err := p.CloseCard(t.Context(), slackpost.CardLocation{ChannelID: "C1", ThreadTS: "1700000000.000001", TS: ts}, state)
+
+	require.NoError(t, err)
+}
+
 func TestCloseCard_RetainsReturnedFieldsAndContextWithSafeValidationDiagnostics(t *testing.T) {
 	t.Parallel()
 	const privateText = "synthetic-private-card-marker"

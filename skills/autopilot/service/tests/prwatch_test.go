@@ -109,6 +109,13 @@ func (s *PRWatchTestSuite) view(state, extra string) {
 	s.writeGH("view-7.json", `{"state":"`+state+`","headRefOid":"abc","createdAt":"`+prCreated+`",`+extra+`}`)
 }
 
+// gated gives the PR's run a gate PASS at sha, the only head a wanted merge may merge.
+func (s *PRWatchTestSuite) gated(sha string) {
+	s.Require().NoError(s.verdicts.Save(s.Ctx, domain.Verdict{
+		IssueKey: statusRunKey, Repo: prRepo, SHA: sha, Checks: []domain.CheckResult{{Name: "tests", Status: domain.CheckPass}},
+	}, s.Clock.Now()))
+}
+
 func (s *PRWatchTestSuite) fakeBin(name string) string {
 	bin, err := filepath.Abs(filepath.Join("testdata", name))
 	s.Require().NoError(err)
@@ -126,6 +133,7 @@ func (s *PRWatchTestSuite) newWatchWithTimeout(ask *usecase.Ask, timeout time.Du
 		waker = s.waker
 	}
 	return usecase.NewPRWatch(usecase.PRWatchData{
+		Verdicts:   s.verdicts,
 		PostDeploy: s.postDeploy,
 		Tests:     s.tests,
 		Registry:  s.registry,
@@ -902,6 +910,7 @@ func (s *PRWatchTestSuite) TestPRWatch_WantedMergeHappensOnceThePRIsCleanAndGree
 	ask := s.newAsk()
 	s.openPR(ask)
 	s.writeGH("repo.json", `{"allow_merge_commit":false,"allow_squash_merge":true,"allow_rebase_merge":true}`)
+	s.gated("def")
 	s.Require().NoError(s.runs.SetMergeWanted(s.Ctx, statusRunKey, prRepo, true, s.Clock.Now()))
 	watch := s.newWatch(ask)
 	merge := "pr\tmerge\t" + prURL + "\t--squash\t--delete-branch\t--match-head-commit\tdef\n"
@@ -934,6 +943,7 @@ func (s *PRWatchTestSuite) TestPRWatch_FailedWantedMergeDropsTheWishAndTellsTheT
 	s.openPR(ask)
 	s.writeGH("repo.json", `{"allow_merge_commit":true,"allow_squash_merge":true,"allow_rebase_merge":true}`)
 	s.writeGH("merge-fails", "review required")
+	s.gated("abc")
 	s.Require().NoError(s.runs.SetMergeWanted(s.Ctx, statusRunKey, prRepo, true, s.Clock.Now()))
 	s.view("OPEN", `"mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[]`)
 
@@ -1020,6 +1030,7 @@ func (s *PRWatchTestSuite) failedAutoMerge() {
 	s.Require().NoError(os.Remove(filepath.Join(s.ghDir, "merge-fails")))
 	s.Require().NoError(os.Remove(filepath.Join(s.ghDir, "argv.log")))
 	s.Require().NoError(s.runs.SetPhase(s.Ctx, statusRunKey, "pr", s.Clock.Now()))
+	s.gated("abc")
 }
 
 func (s *PRWatchTestSuite) autoMergeWatch(autoMerge bool) *usecase.PRWatch {
@@ -1036,6 +1047,19 @@ func (s *PRWatchTestSuite) TestPRWatch_FailedAutoMergeIsTriedAgainAtTheSameHead(
 	s.Require().NoError(s.autoMergeWatch(true).Tick(s.Ctx))
 
 	s.Contains(s.ghLog(), "pr\tmerge\t"+prURL+"\t--squash\t--delete-branch\t--match-head-commit\tabc\n")
+}
+
+// fails when a wanted merge merges a head whose latest gate did not pass.
+func (s *PRWatchTestSuite) TestPRWatch_WantedMergeNeedsTheGatePassOfItsHead() {
+	s.failedAutoMerge()
+	s.Require().NoError(s.verdicts.Save(s.Ctx, domain.Verdict{
+		IssueKey: statusRunKey, Repo: prRepo, SHA: "abc", Checks: []domain.CheckResult{{Name: "tests", Status: domain.CheckFail}},
+	}, s.Clock.Now().Add(time.Second)))
+	s.view("OPEN", cleanPR+`]`)
+
+	s.Require().NoError(s.autoMergeWatch(true).Tick(s.Ctx))
+
+	s.NotContains(s.ghLog(), "pr\tmerge")
 }
 
 func (s *PRWatchTestSuite) TestPRWatch_FailedAutoMergeDoesNotMergeALaterCommit() {

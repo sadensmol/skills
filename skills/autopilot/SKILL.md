@@ -12,8 +12,8 @@ the hard gate. This skill tells a Claude Code, OpenCode or Antigravity session w
 **Choose the best harness and model per run, boundary, and control room (MUST FOLLOW).**
 Without `--harness`, `/autopilot remote` evaluates the best eligible harness and model across
 Claude Code, OpenCode (OpenAI and Google AI plan), and Antigravity using `harness/model_eval.py`
-(`harness: "auto"`, `task_domain: "control-room"`), defaulting to `shadow` mode (which keeps
-the caller's harness while logging picks) until promoted to `enforce`. Explicit `--harness`
+(`harness: "auto"`, `task_domain: "control-room"`), in `enforce` mode (`harness_routing.mode`:
+the winner runs and every pick is logged; `shadow` keeps the caller's harness). Explicit `--harness`
 (`claude`, `opencode`, `antigravity`) overrides it from any caller. Each new run evaluates its
 harness independently and keeps its stored harness across restarts: the service closes a live
 run session only when it differs from that run's stored harness, never because `auto main` runs
@@ -67,6 +67,11 @@ health of every active run, including its workers. Keep the service's periodic s
 running. Handle its health alerts through `references/control-room.md` → *Run health*.
 Run coordinators handle health nudges through `references/run.md` → *Recover a stalled mission*.
 A delivered ping, changing status line or waiting process does not prove recovery.
+
+**Set a stuck run aside; never grind on it (MUST FOLLOW).** A run that cannot finish now must not hold the
+device or the project barrier. The control room sets it aside (`autopilot aside`) for 8 to 24 hours when the cause
+looks temporary, or until the owner replies when only the owner can clear it, then takes the next task:
+`references/control-room.md` → *Set a run aside*, in Claude Code, OpenCode and Antigravity.
 
 **A run session is safe to close at any time (MUST FOLLOW).** Each mission keeps a checkpoint of its
 finished sub-steps, and a restart goes on from it, never from the start of a phase. `red` and `gate`
@@ -143,7 +148,7 @@ The arguments are the text after `/autopilot`, or the message that loaded this s
 
 **A run worktree never enters the control room (MUST FOLLOW).** Check this before you use
 the table. When a part of the cwd path is `.autopilot-runs`, refuse every control-room
-mode (empty, `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `pr-test …`, `test-stop`, `priority <KEY> <level>`, `project-priority …`, `cancel <KEY>`, `resume <KEY>`, `remote …`).
+mode (empty, `status`, `runs`, `logs`, `pull`, `stop`, `restart`, `start <KEY>`, `pr-test …`, `test-stop`, `priority <KEY> <level>`, `aside …`, `aside-end <KEY>`, `project-priority …`, `cancel <KEY>`, `resume <KEY>`, `remote …`).
 Say in one line: "Control-room verbs run only in the `auto main` session, not in a run
 worktree." Then stop and do nothing else.
 
@@ -152,7 +157,7 @@ The same run-worktree restriction applies to `manual-policy-refresh`.
 | Arguments or message | Mode | Read |
 |---|---|---|
 | empty | control room: start | `references/control-room.md` → *Start* |
-| `status`, `runs`, `logs`, `stop`, `restart`, `start <KEY>`, `switch-harness <KEY\|auto-main> …`, `priority <KEY> <level>`, `relate <KEY> <blocked-by\|related> <KEY>`, `project-priority [<project> <level>]`, `cancel <KEY>`, `resume <KEY>` | control room: verb | `references/control-room.md` → *Verbs* |
+| `status`, `runs`, `logs`, `pull`, `stop`, `restart`, `start <KEY>`, `switch-harness <KEY\|auto-main> …`, `priority <KEY> <level>`, `aside <KEY> (--for <time> \| --owner) "<cause>"`, `aside-end <KEY>`, `relate <KEY> <blocked-by\|related> <KEY>`, `project-priority [<project> <level>]`, `cancel <KEY>`, `resume <KEY>` | control room: verb | `references/control-room.md` → *Verbs* |
 | `pr-test <KEY> --repo <repo>`, `test-stop` | control room: test control | `references/control-room.md` → *PR preview and test stop* |
 | `manual-policy-refresh …` | control room: audited obligation-text correction | `references/testing.md` → *Source-bound obligation-text correction* |
 | `channel-post <project> --thread <ts> --file <path>` | control room: deliver a thread follow-up, including after run closure | `references/control-room.md` → *Deliver after a run ends* |

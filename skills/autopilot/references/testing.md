@@ -128,7 +128,10 @@ The service freezes classes, test/criterion identities, known input-bearing stat
 requirements in optional fields of the existing JSON proof entries. No schema migration
 is needed. Removing a pending label without a new service proof still fails the gate.
 Source-backed obligation-text corrections use the owner-controlled protocol below; they never replace automated proof.
-Stored red tests cannot downgrade to retained/manual. Retained tests may promote to red
+Stored red tests cannot downgrade to retained/manual. After an actual default-branch merge, a stored red
+ref that passes on the merged red base, on the merged default-branch commit alone and on the head is
+`satisfied-by-upstream`: the service records it apart, keeps its red proof row, and needs no test edit.
+Retained tests may promote to red
 only while preserving their identities and proving actual assertion failures on the base.
 Move promoted files into red inputs only through QA, outside an active merge handoff.
 
@@ -665,14 +668,18 @@ gate by itself when all of these are true:
 
 - HEAD is a merge commit with two parents.
 - The first parent has a gate `PASS` and the reviewer's `PASS` in this run.
-- The second parent comes from `origin/<default_branch>` or from the PR's base branch.
+- The second parent comes from `origin/<default_branch>`, or it is a commit with a gate `PASS` and
+  a reviewer `PASS` in the active run whose open PR this PR is stacked on.
+- The merge differs from git's own merge of its parents only in files that git reported as
+  conflicted. Any other changed file means the full gate.
 - The merge resolved no QA-owned proof file.
 
 The light gate builds the repo and runs only the tests of the packages that hold the files the
 merge resolved. It runs no full suite, repeat, test count, diff coverage or mutation. Its checks
 are `merge-gate`, `build` and `resolved-tests`. Its `PASS` and the reviewer's `PASS` at the
 first parent let the run move to `pr`. Any condition false → the full gate above. GitHub
-checks on the PR still must pass before the merge.
+checks on the PR still must pass before the merge. The PR watch merges a wanted PR only at a head
+whose latest gate passed.
 
 - **Exit 0 (`PASS`)**: the verdict is stored for that SHA. Save the output to
   `<base>/run/gate-<repo>.txt` for the PR body and the reviewer. A later commit needs a

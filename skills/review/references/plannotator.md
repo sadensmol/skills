@@ -78,18 +78,17 @@ bash <sadensmol-review-skill-dir>/scripts/plannotator-update.sh check
 
 - `UP_TO_DATE` or `SKIPPED` → launch. `SKIPPED` means the workspace skips `LATEST`.
 - `UPDATE_AVAILABLE` → ask the user, with the `CURRENT` and `LATEST` versions in the
-  question. Give three options:
+  question. Give two options:
   1. **Update now** → run
      `bash <sadensmol-review-skill-dir>/scripts/plannotator-update.sh install`, wait for it,
      and launch after `INSTALLED <v>`. On `INSTALL_FAILED`, report it in one line, then
      launch the installed version.
-  2. **Keep `CURRENT`** → launch the installed version. Do not ask again for the same
-     `LATEST` version in this session.
-  3. **Skip `LATEST` (workspace-wide)** → run
+  2. **Keep `CURRENT`** → run
      `bash <sadensmol-review-skill-dir>/scripts/plannotator-update.sh skip <LATEST>`, then
      launch the installed version. It writes `plannotator.skip_version` to the workspace's
      `.workspace/workspace.json`, so no session of this workspace asks for that version
-     again. A newer release asks again. On `SKIP_FAILED`, report it in one line and launch.
+     again (retro 2026-12-27: a keep for one session asked 13 times for 2 releases). A newer
+     release asks again. On `SKIP_FAILED`, report it in one line and launch.
 - `CHECK_FAILED` → report it in one line and launch. A failed check never blocks a gate.
 - The main session asks, never a runner subagent. A relaunch for a stale `annotate`
   needs no second check in the same turn.
@@ -129,6 +128,13 @@ need not contain the literal word `Approve`. For a saved older plaintext result,
 annotation set. Consume that result without reopening the review or asking again.
 `Review session closed without feedback.`, `REVIEW_SESSION_CLOSED`, empty output and an
 exit code alone never mean approval.
+
+**Report the gate's decision as the gate's, with its times (MUST FOLLOW).** Write "the
+Plannotator gate (opened 16:39) returned approved at 16:47", from the output's
+`PLANNOTATOR_GATE_INSTANCE` and `PLANNOTATOR_GATE_DECIDED` lines; never "you approved". Accept
+a decision only from the run you started for the current gate: after you close and reopen a
+gate, the earlier run's result counts for nothing. The user can then catch a decision they did
+not make before the next step runs.
 
 - **With notifications:** retain the run id and output location. Handle its completion
   as task work, even when the user has sent another question meanwhile.

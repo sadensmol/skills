@@ -73,6 +73,10 @@ type ResourceWatchData struct {
 	Sessions    ISessionCloser
 	Guard       IRunGuard
 	Status      *Status
+	// Asides stores the asides of runs; nil turns the aside off.
+	Asides IAsideRuns
+	// Location is the owner's timezone, for the times in a thread line; UTC when nil.
+	Location *time.Location
 	Now         func() time.Time
 	// Sleep pauses between two ticks; it returns the context's error when the context ends.
 	Sleep func(ctx context.Context, d time.Duration) error
@@ -87,10 +91,12 @@ type ResourceWatch struct {
 	// grants are the runs the lane woke for their QA step, with the time and phase; their memory counts until they start it or leave that phase
 	grants map[domain.IssueKey]laneGrant
 	meters map[meterKey]*meter
+	// idleSince is when each run in phase qa was first seen with no local execution
+	idleSince map[domain.IssueKey]time.Time
 }
 
 func NewResourceWatch(d ResourceWatchData) *ResourceWatch {
-	return &ResourceWatch{d: d, grants: map[domain.IssueKey]laneGrant{}, meters: map[meterKey]*meter{}}
+	return &ResourceWatch{d: d, grants: map[domain.IssueKey]laneGrant{}, meters: map[meterKey]*meter{}, idleSince: map[domain.IssueKey]time.Time{}}
 }
 
 func (w *ResourceWatch) MovePlanning(ctx context.Context, key domain.IssueKey) error {
@@ -99,6 +105,9 @@ func (w *ResourceWatch) MovePlanning(ctx context.Context, key domain.IssueKey) e
 	run, err := w.d.Runs.FindByKey(ctx, key)
 	if err != nil {
 		return fmt.Errorf("cannot find the planning run %s: %w", key, err)
+	}
+	if run.Aside.Set() {
+		return fmt.Errorf("%w: run %s is set aside: %s", ErrLaneBusy, key, run.Aside.Reason)
 	}
 	if w.d.Status == nil {
 		return fmt.Errorf("cannot move run %s to planning without status transitions", key)
@@ -227,6 +236,9 @@ func (w *ResourceWatch) Tick(ctx context.Context) error {
 	if err := w.releaseEnded(ctx); err != nil {
 		return err
 	}
+	if err := w.expireAsides(ctx); err != nil {
+		return err
+	}
 	if acted, err := w.balanceLane(ctx); err != nil || acted {
 		w.calm = 0
 		return err
@@ -240,7 +252,7 @@ func (w *ResourceWatch) Tick(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("cannot list runs: %w", err)
 	}
-	active := w.inOrder(all)
+	active := w.inOrder(withoutAside(all))
 	sample, err := w.d.Sampler.Sample(ctx)
 	if err != nil {
 		return fmt.Errorf("cannot read the resources: %w", err)
@@ -411,7 +423,8 @@ func (w *ResourceWatch) resume(ctx context.Context, key domain.IssueKey, why str
 	if err != nil {
 		return fmt.Errorf("cannot find run %s: %w", key, err)
 	}
-	if !run.EndedAt.IsZero() || run.Pause == domain.PauseNone {
+	// a run set aside goes on only when its aside ends
+	if !run.EndedAt.IsZero() || run.Pause == domain.PauseNone || run.Aside.Set() {
 		return nil
 	}
 	if run.Phase != "planning" && run.Phase != "todo" {

@@ -393,9 +393,14 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Sessions:    agtermClient,
 		Guard:       asks,
 		Status:      status,
+		Asides:      repository.NewRun(db),
+		Location:    registry.Timezone,
 		Now:         timeNow,
 		Sleep:       sleepContext,
 	})
+	asks.UseAsides(resourceWatch)
+	mux.Register(socket.VerbAside, socket.NewAsideHandler(resourceWatch, timeNow))
+	mux.Register(socket.VerbAsideEnd, socket.NewAsideEndHandler(resourceWatch))
 	mux.Register(socket.VerbStatus, socket.PlanningStatus(resourceWatch,
 		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewStatusHandler(status))))
 	steps.OnCalledOff(func(keys []domain.IssueKey) {
@@ -595,6 +600,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbCardsReconcile, socket.NewCardReconciliationHandler(cards))
 	prWatch := usecase.NewPRWatch(usecase.PRWatchData{
+		Verdicts:   repository.NewVerdict(db),
 		Channels:   router,
 		Cards:      cards,
 		PostDeploy: postDeploy,

@@ -77,6 +77,66 @@ func TestExecutionProtectsForegroundCommandsAcrossHarnesses(t *testing.T) {
 	}
 }
 
+func TestExecutionLeavesOutTheItemViewerOfATerminalHost(t *testing.T) {
+	// fails when a sidebar item viewer counts as the run's local execution and keeps an idle run on the QA lane
+	t.Parallel()
+	dir := t.TempDir()
+	bin := t.TempDir()
+	for name, from := range map[string]string{"zmx": "/bin/sh", "autopilot": "/bin/sh"} {
+		if out, err := exec.Command("cp", from, filepath.Join(bin, name)).CombinedOutput(); err != nil {
+			t.Fatalf("cannot copy %s: %v: %s", name, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(dir, "item"), []byte("read line\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	host := exec.Command(filepath.Join(bin, "zmx"), "-c", fmt.Sprintf("%s item view %s red-1; true", filepath.Join(bin, "autopilot"), dir))
+	host.Dir = dir
+	input, err := host.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := host.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		all, err := proc.New().Under(context.Background(), dir)
+		if err != nil {
+			t.Logf("cannot list the test host: %v", err)
+		}
+		if err := proc.New().Kill(all); err != nil {
+			t.Logf("cannot kill the test host: %v", err)
+		}
+		if err := input.Close(); err != nil {
+			t.Logf("cannot close the test host input: %v", err)
+		}
+		if err := host.Wait(); err != nil {
+			t.Logf("test host exited: %v", err)
+		}
+	})
+	sys := proc.New()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		all, err := sys.Under(context.Background(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(all) >= 2 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	execution, err := sys.Execution(context.Background(), dir)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(execution) != 0 {
+		t.Fatalf("execution = %v, want none: an item viewer is no local execution", execution)
+	}
+}
+
 func TestToolsLeavesASessionUnderADetachedTerminalHost(t *testing.T) {
 	dir := t.TempDir()
 	host := fmt.Sprintf("%s/zmx", t.TempDir())
