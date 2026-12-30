@@ -744,4 +744,24 @@ func (s *PRWatchTestSuite) TestMergeOrder_AHeldRequestDoesNotMergeAHeadPushedWhi
 	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
 
 	s.Empty(s.mergesOf(prURL), "only the authorized head abc may merge")
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.False(repos[0].MergeWanted, "a moved head needs a new click")
+	s.Contains(s.lastPost(), "its head changed after the merge was authorized")
+}
+
+func (s *PRWatchTestSuite) TestMergeOrder_AHeldRequestMergesItsAuthorizedHeadOnceTheLowerPRIsGone() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.registerPR(lowerKey, lowerURL, lowerBranch)
+	s.gated("abc")
+	s.Require().NoError(s.batchMerger(nil, nil).Request(s.Ctx, statusRunKey, prRepo, "abc"))
+	s.Require().Empty(s.mergesOf(prURL), "the request waits for the lower PR")
+	s.view("OPEN", `"mergeable":"MERGEABLE","baseRefName":"main","reviews":[],"comments":[],"statusCheckRollup":[]`)
+	s.Require().NoError(s.runs.End(s.Ctx, lowerKey, s.Clock.Now()))
+
+	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
+
+	s.Equal([]string{mergeCall(prURL, "--merge", "abc", false)}, s.mergesOf(prURL))
 }
