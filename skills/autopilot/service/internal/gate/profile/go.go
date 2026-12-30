@@ -8,12 +8,14 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/rs/zerolog/log"
+	"golang.org/x/mod/modfile"
 )
 
 // goMutantCap is the most mutants one gate mutates: with --integration each mutant runs the whole suite, so a
@@ -79,6 +81,48 @@ func goProfile() Profile {
 
 // goCrash is the output of a test that panicked or crashed the runtime; t.Error and testify failures are assertions.
 var goCrash = regexp.MustCompile(`(?m)^(panic: |fatal error: )`)
+
+var goTestRoot = regexp.MustCompile(`^(?:Test|Example|Fuzz)[\pL\pN_]*$`)
+
+func goAssertionBatches(repo string, selection []AssertionCase) ([][]string, error) {
+	body, err := os.ReadFile(filepath.Join(repo, "go.mod"))
+	if err != nil {
+		return nil, fmt.Errorf("cannot read the module for assertion tests: %w", err)
+	}
+	module := modfile.ModulePath(body)
+	if module == "" {
+		return nil, fmt.Errorf("cannot scope assertion tests without a Go module path")
+	}
+	patterns := map[string][]string{}
+	var packages []string
+	for _, ref := range selection {
+		folder := path.Dir(ref.File)
+		pkg, class := ".", module
+		if folder != "." {
+			pkg, class = fmt.Sprintf("./%s", folder), path.Join(module, folder)
+		}
+		name, ok := strings.CutPrefix(ref.JUnitName, fmt.Sprintf("%s.", class))
+		segments := strings.Split(name, "/")
+		if !ok || !goTestRoot.MatchString(segments[0]) || strings.Contains(pkg, "...") {
+			return nil, fmt.Errorf("cannot map Go identity %q to package %q of %q", ref.JUnitName, class, ref.File)
+		}
+		for i, segment := range segments {
+			if segment == "" {
+				return nil, fmt.Errorf("empty Go test path segment in %q", ref.JUnitName)
+			}
+			segments[i] = fmt.Sprintf("^%s$", regexp.QuoteMeta(segment))
+		}
+		if _, ok := patterns[pkg]; !ok {
+			packages = append(packages, pkg)
+		}
+		patterns[pkg] = append(patterns[pkg], strings.Join(segments, "/"))
+	}
+	batches := make([][]string, 0, len(packages))
+	for _, pkg := range packages {
+		batches = append(batches, []string{"-run", strings.Join(patterns[pkg], "|"), pkg})
+	}
+	return batches, nil
+}
 
 // gitRelativeBin writes a git wrapper that turns diff.relative on, into a folder under out, and returns the folder.
 // The wrapper runs git by its full path: go run puts folders in front of it on PATH, and a lookup would find the
