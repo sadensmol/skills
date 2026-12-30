@@ -335,6 +335,9 @@ type RunRepo struct {
 	// MergeWantedByOwner marks a MergeWantedSHA that the owner authorized (a Merge click or a merge request that
 	// waits a batch window), so the PR watch merges it at that head with auto merge off too.
 	MergeWantedByOwner bool
+	// MergeWantedCatchUp marks an owner's MergeWantedSHA from a Merge click: a catch-up merge of that head that
+	// passed the light merge gate may merge for it too. A merge request keeps its exact head.
+	MergeWantedCatchUp bool
 	Merge       Merge
 	// Stack is the PR whose head branch is the base of this PR; zero when the base is the default branch.
 	Stack StackParent

@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -91,7 +92,7 @@ type PRWatchData struct {
 	Slack    IPRWatchSlack
 	Runs     IPRWatchRuns
 	// Verdicts confirms the gate PASS of the head a wanted merge merges; nil merges no wish.
-	Verdicts IPROpenVerdicts
+	Verdicts IVerdictHistory
 	Asks     IPRAsks
 	Sessions IPRSessions
 	Waker    IRunWaker
@@ -253,7 +254,8 @@ func (w *PRWatch) pollPR(ctx context.Context, run domain.Run, repo domain.RunRep
 // followUp sends the pointer line when the PR has feedback newer than the last one pointed at, or conflicts with its
 // base branch at a head commit not pointed at yet. A PR whose merge is wanted is merged once it merges cleanly and its
 // checks passed; new reviews or comments drop the wish, and the wish of an auto merge or a pinned owner's wish counts
-// for its head commit only; a newer head drops the owner's pinned wish. Both wait for the next poll while the run reworks the PR. The status of the session does not
+// for its head commit only (a Merge click also for a gated catch-up merge of it); a newer head drops the owner's
+// pinned wish. Both wait for the next poll while the run reworks the PR. The status of the session does not
 // count: the inbox waiter of a run keeps it active, and the pointer goes to the inbox.
 func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunRepo, ref gh.PRRef, pr gh.PullRequest) error {
 	inline, err := w.d.GH.ReviewComments(ctx, ref)
@@ -270,9 +272,9 @@ func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunR
 		if err != nil {
 			return err
 		}
-		merge = (project.AutoMerge || repo.MergeWantedByOwner) && repo.MergeWantedSHA == pr.HeadRefOID
+		merge = (project.AutoMerge || repo.MergeWantedByOwner) && w.pinnedHead(ctx, run, repo, pr.HeadRefOID) == headAuthorized
 	}
-	if repo.MergeWanted && repo.MergeWantedByOwner && pr.HeadRefOID != "" && pr.HeadRefOID != repo.MergeWantedSHA && run.Phase == prPhase {
+	if repo.MergeWanted && repo.MergeWantedByOwner && pr.HeadRefOID != "" && run.Phase == prPhase && w.pinnedHead(ctx, run, repo, pr.HeadRefOID) == headRefused {
 		if err := w.dropWish(ctx, run, repo, fmt.Sprintf("did not merge %s: its head changed after the merge was authorized; click Merge again", repo.PRURL)); err != nil {
 			return err
 		}
@@ -328,6 +330,48 @@ func (w *PRWatch) gatePassedAt(ctx context.Context, key domain.IssueKey, repo, s
 		return false
 	}
 	return verdict.SHA == sha && verdict.Passed()
+}
+
+// headAuth says whether a pinned merge wish covers a head.
+type headAuth int
+
+const (
+	// headRefused is a head the wish does not cover: the wish drops.
+	headRefused headAuth = iota
+	// headAuthorized is the pinned head, or for a Merge click a catch-up merge of it that passed the light merge gate.
+	headAuthorized
+	// headPending is a new head of a Merge click with no gate verdict yet: the wish waits for its gate.
+	headPending
+)
+
+// pinnedHead says whether the pinned wish of repo covers head: the pinned head always, and for a Merge click also a
+// chain of catch-up merges back to the pinned head whose light merge gates passed.
+func (w *PRWatch) pinnedHead(ctx context.Context, run domain.Run, repo domain.RunRepo, head string) headAuth {
+	if head == repo.MergeWantedSHA {
+		return headAuthorized
+	}
+	if !repo.MergeWantedCatchUp || w.d.Verdicts == nil {
+		return headRefused
+	}
+	verdict, err := w.d.Verdicts.FindBySHA(ctx, run.IssueKey, repo.Repo, head)
+	if err != nil {
+		if !errors.Is(err, domain.ErrNotFound) {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the gate of %s in run %s at %s", repo.Repo, run.IssueKey, domain.ShortSHA(head))
+		}
+		return headPending
+	}
+	for range maxCatchUpMerges {
+		if !verdict.Passed() || verdict.MergeParent == "" {
+			return headRefused
+		}
+		if verdict.MergeParent == repo.MergeWantedSHA {
+			return headAuthorized
+		}
+		if verdict, err = w.d.Verdicts.FindBySHA(ctx, run.IssueKey, repo.Repo, verdict.MergeParent); err != nil {
+			return headRefused
+		}
+	}
+	return headRefused
 }
 
 // mergeWanted merges the PR whose merge the owner wanted; the next poll sees the merge and finishes the run. The merge

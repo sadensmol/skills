@@ -34,6 +34,7 @@ type IPRMergeRuns interface {
 	SetMergeWanted(ctx context.Context, key domain.IssueKey, repo string, wanted bool, now time.Time) error
 	SetAutoMergeWanted(ctx context.Context, key domain.IssueKey, repo, sha string, now time.Time) error
 	SetOwnerMergeWanted(ctx context.Context, key domain.IssueKey, repo, sha string, now time.Time) error
+	SetClickMergeWanted(ctx context.Context, key domain.IssueKey, repo, sha string, now time.Time) error
 	SetMergeAfter(ctx context.Context, key domain.IssueKey, repo, parent string, now time.Time) error
 	SetBuildSkipped(ctx context.Context, key domain.IssueKey, repo string, now time.Time) error
 }
@@ -108,8 +109,9 @@ func (m *PRMerge) Merge(ctx context.Context, click controllerslack.MergeClick) e
 		return nil
 	}
 	repo := repos[i]
-	// the owner wants the PR as it is now, whatever commit an auto merge waits for
+	// the owner wants the PR as it is now, whatever commit an auto merge waits for, and its catch-up merges too
 	repo.MergeWantedSHA = ""
+	repo.MergeWantedCatchUp = true
 	if click.MessageTS != "" {
 		repo.PRCard.TS = click.MessageTS
 	}
@@ -137,6 +139,7 @@ func (m *PRMerge) Request(ctx context.Context, key domain.IssueKey, name, sha st
 	if err != nil { return fmt.Errorf("cannot verify publication head: %w", err) }
 	if pr.State != "OPEN" || pr.HeadRefOID != sha { return errors.New("publication refuses a closed PR or a head different from the authorized SHA") }
 	repo.MergeWantedSHA = sha
+	repo.MergeWantedCatchUp = false
 	return m.MergeRepo(ctx, run, repo)
 }
 
@@ -302,8 +305,9 @@ func (m *PRMerge) endWindow(ctx context.Context, key domain.IssueKey, name, head
 	}
 }
 
-// pinWish stores the merge wish of a PR that waits a batch window, pinned to head, so the PR watch merges only that
-// head also after a restart: an auto merge as its own wish, any other merge as the owner's.
+// pinWish stores the merge wish of a PR that waits, pinned to head, so the PR watch merges only that head also after a
+// restart: an auto merge as its own wish, a Merge click as the owner's click, which also covers a catch-up merge of
+// head, and any other merge as the owner's exact head.
 func (m *PRMerge) pinWish(ctx context.Context, run domain.Run, repo domain.RunRepo, head string) error {
 	project, err := runProject(m.d.Registry, run)
 	if err != nil {
@@ -311,6 +315,9 @@ func (m *PRMerge) pinWish(ctx context.Context, run domain.Run, repo domain.RunRe
 	}
 	if repo.MergeWantedSHA != "" && project.AutoMerge {
 		return m.d.Runs.SetAutoMergeWanted(ctx, run.IssueKey, repo.Repo, head, m.d.Now())
+	}
+	if repo.MergeWantedCatchUp {
+		return m.d.Runs.SetClickMergeWanted(ctx, run.IssueKey, repo.Repo, head, m.d.Now())
 	}
 	return m.d.Runs.SetOwnerMergeWanted(ctx, run.IssueKey, repo.Repo, head, m.d.Now())
 }
