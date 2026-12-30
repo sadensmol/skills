@@ -120,7 +120,6 @@ func (s *Steps) PausedAnswers() map[domain.IssueKey]time.Time {
 	return notes
 }
 
-// ForgetPausedAnswer drops the exit-76 note of the run when it is not newer than at.
 func (s *Steps) ForgetPausedAnswer(key domain.IssueKey, at time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

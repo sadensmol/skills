@@ -32,6 +32,8 @@ const (
 	stallBlockerTTL    = 5 * time.Minute
 	hostWaitEscalate   = time.Hour
 	hostWaitLimit      = 24 * time.Hour
+	// stallResumeTimeout bounds one resume line: it can start a gone session again, which takes longer than a check.
+	stallResumeTimeout = 2 * time.Minute
 )
 
 type IStallRuns interface {
@@ -43,7 +45,6 @@ type IStallSteps interface {
 	Running() []domain.IssueKey
 }
 
-// IStallRefusals lists the runs whose last gate or red answer was exit 76, and forgets one once it is resumed.
 type IStallRefusals interface {
 	PausedAnswers() map[domain.IssueKey]time.Time
 	ForgetPausedAnswer(key domain.IssueKey, at time.Time)
@@ -247,9 +248,9 @@ func (w *StallWatch) Tick(ctx context.Context) error {
 		lookChecks.Add(1)
 		go func() {
 			defer lookChecks.Done()
-			checkCtx, stop := context.WithTimeout(ctx, w.d.CheckTimeout)
-			defer stop()
 			if item.run.Phase == blockedPhase {
+				checkCtx, stop := context.WithTimeout(ctx, w.d.CheckTimeout)
+				defer stop()
 				waiting, err := w.lookBlocked(checkCtx, item.run, item.last, now)
 				if err != nil {
 					summary[item.index] = fmt.Sprintf("%s:failed", item.run.IssueKey)
@@ -265,9 +266,9 @@ func (w *StallWatch) Tick(ctx context.Context) error {
 				return
 			}
 			summary[item.index] = fmt.Sprintf("%s:checked", item.run.IssueKey)
-			if err := w.look(checkCtx, item.run, item.last, now); err != nil {
+			if err := w.look(ctx, item.run, item.last, now); err != nil {
 				summary[item.index] = fmt.Sprintf("%s:failed", item.run.IssueKey)
-				log.Warn().Ctx(checkCtx).Err(err).Msgf("cannot watch the progress of run %s", item.run.IssueKey)
+				log.Warn().Ctx(ctx).Err(err).Msgf("cannot watch the progress of run %s", item.run.IssueKey)
 				w.failed(ctx, item.run, item.last, now)
 			} else {
 				item.last.failedSince = time.Time{}
@@ -466,7 +467,9 @@ func (w *StallWatch) lookBlocked(ctx context.Context, run domain.Run, last *stal
 	return false, nil
 }
 
-func (w *StallWatch) look(ctx context.Context, run domain.Run, last *stallState, now time.Time) error {
+func (w *StallWatch) look(tickCtx context.Context, run domain.Run, last *stallState, now time.Time) error {
+	ctx, stop := context.WithTimeout(tickCtx, w.d.CheckTimeout)
+	defer stop()
 	files, reports, err := workFiles(ctx, run.WorktreeBase)
 	if err != nil {
 		return fmt.Errorf("cannot read the files of the run base: %w", err)
@@ -509,7 +512,7 @@ func (w *StallWatch) look(ctx context.Context, run domain.Run, last *stallState,
 		*last = stallState{files: files, reports: last.reports, activity: progress.At, since: now, initialized: true, cpu: last.cpu, sampled: last.sampled}
 		return nil
 	}
-	if resumed, err := w.resumeRefused(ctx, run, last, now); resumed || err != nil {
+	if resumed, err := w.resumeRefused(tickCtx, run, last, now); resumed || err != nil {
 		return err
 	}
 	if !last.escalatedAt.IsZero() && now.Sub(last.escalatedAt) < max(stallFaultReminder, w.d.Recovery) {
@@ -555,7 +558,8 @@ func (w *StallWatch) look(ctx context.Context, run domain.Run, last *stallState,
 }
 
 // resumeRefused sends the resume line to a quiet run whose last gate or red answer was exit 76: the waits check
-// already found no pause on its row, so no other resume line would come.
+// already found no pause on its row, so no other resume line would come. A failed line waits for the recovery
+// cooldown, because each one can start the session again and ask the owner for help.
 func (w *StallWatch) resumeRefused(ctx context.Context, run domain.Run, last *stallState, now time.Time) (bool, error) {
 	if w.d.Refusals == nil || w.d.Waker == nil || now.Sub(last.since) < w.d.Quiet {
 		return false, nil
@@ -564,6 +568,12 @@ func (w *StallWatch) resumeRefused(ctx context.Context, run domain.Run, last *st
 	if !ok {
 		return false, nil
 	}
+	if !last.attempted.IsZero() && now.Sub(last.attempted) < w.d.Recovery {
+		return true, nil
+	}
+	last.attempted = now
+	ctx, cancel := context.WithTimeout(ctx, stallResumeTimeout)
+	defer cancel()
 	if err := w.d.Waker.Deliver(ctx, run.IssueKey, fmt.Sprintf(resumedLine, run.IssueKey)); err != nil {
 		return false, fmt.Errorf("cannot resume run %s after its exit 76: %w", run.IssueKey, err)
 	}
