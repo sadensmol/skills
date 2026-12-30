@@ -66,6 +66,7 @@ type StallWatchData struct {
 	Inbox        IRunLines
 	Control      IControlRoom
 	Processes    IStallProcesses
+	RepairStopped func(context.Context, domain.IssueKey) (bool, error)
 	Progress     func(context.Context, domain.Run) (transcript.Progress, error)
 	Waiting      func(domain.Run) (bool, error)
 	Blockers     func(context.Context, []string) (map[string][]linear.IssueRef, error)

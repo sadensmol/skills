@@ -66,6 +66,8 @@ type ResourceWatchData struct {
 	Projects  IProjects
 	Sampler     IResourceSampler
 	Processes   IRunProcesses
+	ProcessControl IProcessControl
+	StopJournal IStopJournal
 	Runs        IResourceRuns
 	Waker       IRunWaker
 	Tests       ITestHolder
