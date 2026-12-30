@@ -262,9 +262,7 @@ func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunR
 	seen, _ := time.Parse(time.RFC3339, repo.Watch.LastCommentID)
 	newest := newestFeedback(pr, inline, seen)
 	conflict := pr.Conflicting() && pr.HeadRefOID != repo.Watch.ConflictSHA
-	unchecked := pr
-	unchecked.Checks = nil
-	feedback := !newestFeedback(unchecked, inline, seen).IsZero()
+	feedback := newReviewFeedback(pr, inline, seen)
 	merge := repo.MergeWanted && pr.ReadyToMerge() && !feedback && w.gatePassedAt(ctx, run.IssueKey, repo.Repo, pr.HeadRefOID)
 	if merge && repo.MergeWantedSHA != "" {
 		project, err := runProject(w.d.Registry, run)
@@ -448,6 +446,13 @@ func feedbackCauses(pr gh.PullRequest, inline []gh.ReviewComment, since time.Tim
 		causes = append(causes, fmt.Sprintf("new reviews or comments: %d", feedback))
 	}
 	return causes
+}
+
+// newReviewFeedback reports whether the PR has a review or comment after since; a failed check does not count. A
+// wanted merge waits while it has one.
+func newReviewFeedback(pr gh.PullRequest, inline []gh.ReviewComment, since time.Time) bool {
+	pr.Checks = nil
+	return !newestFeedback(pr, inline, since).IsZero()
 }
 
 func newestFeedback(pr gh.PullRequest, inline []gh.ReviewComment, since time.Time) time.Time {

@@ -3955,6 +3955,8 @@ func (f *fixturePublicationGit) View(context.Context, string) (gh.PullRequest, e
 
 func (f *fixturePublicationGit) MergeMethod(context.Context, gh.PRRef) (string, error) { return "squash", nil }
 
+func (f *fixturePublicationGit) ReviewComments(context.Context, gh.PRRef) ([]gh.ReviewComment, error) { return nil, nil }
+
 func (f *fixturePublicationGit) Merge(_ context.Context, d gh.MergeData) error {
 	if d.HeadSHA == "" || d.HeadSHA != f.head { return fmt.Errorf("publication head differs from the authorized commit") }
 	f.merges++

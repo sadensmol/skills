@@ -121,12 +121,18 @@ func (o mergeOrder) hold(ctx context.Context, run domain.Run, repo domain.RunRep
 	return true, nil
 }
 
+// IBatchGit reads the PR above a merge and its inline review comments.
+type IBatchGit interface {
+	View(ctx context.Context, prURL string) (gh.PullRequest, error)
+	ReviewComments(ctx context.Context, ref gh.PRRef) ([]gh.ReviewComment, error)
+}
+
 // mergeBatch decides whether a merge is one of a batch of ready PRs of one GitHub repo: every merge of a batch but
 // the last skips the post-merge build, so the build runs once, after the last merge.
 type mergeBatch struct {
 	registry config.Registry
 	runs     IOpenPRRuns
-	gh       IPROpenGit
+	gh       IBatchGit
 	verdicts IPROpenVerdicts
 	reviews  IReviewApproval
 }
@@ -144,11 +150,12 @@ func (b mergeBatch) above(ctx context.Context, run domain.Run, ref gh.PRRef) (op
 	return prs[i], true, nil
 }
 
-// joins reports whether next merges right after the PR ref, so the merge of ref may skip its build: next waits with
-// a merge wish, is stacked on nothing or on ref, is open, and passed the gate at its current head, which its wish
-// pins when it is an auto merge. A PR that needs a document approval does not join.
+// joins reports whether next merges right after the PR ref, so the merge of ref may skip its build. next must pass
+// what the PR watch checks before a wanted merge: its run is in the PR phase, it waits with a merge wish, merges
+// cleanly with every check passed, has no new review feedback and passed the gate at its current head, which its wish
+// pins when it is an auto merge. It is stacked on nothing or on ref, and needs no document approval.
 func (b mergeBatch) joins(ctx context.Context, next openPR, ref gh.PRRef) (bool, error) {
-	if !next.repo.MergeWanted || (next.repo.Stack.ID() != "" && next.repo.Stack.PRURL != ref.URL()) || b.verdicts == nil {
+	if next.run.Phase != prPhase || !next.repo.MergeWanted || (next.repo.Stack.ID() != "" && next.repo.Stack.PRURL != ref.URL()) || b.verdicts == nil {
 		return false, nil
 	}
 	if b.reviews != nil && b.reviews.Enabled(next.run, next.repo.Repo) {
@@ -158,7 +165,15 @@ func (b mergeBatch) joins(ctx context.Context, next openPR, ref gh.PRRef) (bool,
 	if err != nil {
 		return false, fmt.Errorf("cannot read the PR %s above %s: %w", next.ref.URL(), ref.URL(), err)
 	}
-	if strings.ToLower(pr.State) != prOpen || pr.HeadRefOID == "" {
+	if strings.ToLower(pr.State) != prOpen || pr.HeadRefOID == "" || !pr.ReadyToMerge() {
+		return false, nil
+	}
+	inline, err := b.gh.ReviewComments(ctx, next.ref)
+	if err != nil {
+		return false, fmt.Errorf("cannot read the review comments of %s: %w", next.ref.URL(), err)
+	}
+	seen, _ := time.Parse(time.RFC3339, next.repo.Watch.LastCommentID)
+	if newReviewFeedback(pr, inline, seen) {
 		return false, nil
 	}
 	if next.repo.MergeWantedSHA != "" {

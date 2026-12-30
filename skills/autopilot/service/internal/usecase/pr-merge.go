@@ -20,6 +20,7 @@ import (
 // IPRMergeGit reads and merges pull requests.
 type IPRMergeGit interface {
 	View(ctx context.Context, prURL string) (gh.PullRequest, error)
+	ReviewComments(ctx context.Context, ref gh.PRRef) ([]gh.ReviewComment, error)
 	MergeMethod(ctx context.Context, ref gh.PRRef) (string, error)
 	Merge(ctx context.Context, d gh.MergeData) error
 }
@@ -194,7 +195,11 @@ func (m *PRMerge) mergeRepo(ctx context.Context, run domain.Run, repo domain.Run
 		var open bool
 		skip, open = batch.plan(ctx, run, ref, method)
 		if open && !skip && !windowDone && m.d.After != nil {
-			return m.waitForBatch(ctx, run, repo, cards)
+			head, headErr := m.authorizedHead(ctx, repo)
+			if headErr == nil {
+				return m.waitForBatch(ctx, run, repo, head, cards)
+			}
+			log.Warn().Ctx(ctx).Err(headErr).Msgf("merging %s of run %s without a batch window", prURL, run.IssueKey)
 		}
 	}
 	cards.redraw(ctx, run, repo, prCardMerging, "")
@@ -233,22 +238,39 @@ func (m *PRMerge) mergeRepo(ctx context.Context, run domain.Run, repo domain.Run
 	return nil
 }
 
-// waitForBatch keeps the merge wish of a PR and merges it when the batch window ends, so that a click on a PR above
-// it in the window makes both merge as one batch.
-func (m *PRMerge) waitForBatch(ctx context.Context, run domain.Run, repo domain.RunRepo, cards prCards) error {
+// authorizedHead is the head commit that the merge of repo may merge: the head a request or an auto merge pinned, else
+// the head the PR has at the click.
+func (m *PRMerge) authorizedHead(ctx context.Context, repo domain.RunRepo) (string, error) {
+	if repo.MergeWantedSHA != "" {
+		return repo.MergeWantedSHA, nil
+	}
+	pr, err := m.d.GH.View(ctx, repo.PRURL)
+	if err != nil {
+		return "", fmt.Errorf("cannot read the head of %s: %w", repo.PRURL, err)
+	}
+	if strings.ToLower(pr.State) != prOpen || pr.HeadRefOID == "" {
+		return "", fmt.Errorf("%s is not open with a known head", repo.PRURL)
+	}
+	return pr.HeadRefOID, nil
+}
+
+// waitForBatch keeps the merge wish of a PR and merges it at head when the batch window ends, so that a click on a PR
+// above it in the window makes both merge as one batch, and a head pushed during the window never merges.
+func (m *PRMerge) waitForBatch(ctx context.Context, run domain.Run, repo domain.RunRepo, head string, cards prCards) error {
 	if err := m.keepWish(ctx, run, repo); err != nil {
 		return err
 	}
 	cards.redraw(ctx, run, repo, fmt.Sprintf("Merging in %d minutes, together with any other ready PR of this repo…", int(MergeBatchWindow.Minutes())), "")
 	key, name := run.IssueKey, repo.Repo
 	ctx = context.WithoutCancel(ctx)
-	m.d.After(MergeBatchWindow, func() { m.endWindow(ctx, key, name) })
+	m.d.After(MergeBatchWindow, func() { m.endWindow(ctx, key, name, head) })
 	log.Info().Ctx(ctx).Msgf("%s of run %s waits the batch window before its merge", repo.PRURL, key)
 	return nil
 }
 
-// endWindow merges a PR whose batch window ended, when its run is still active and its merge is still wanted.
-func (m *PRMerge) endWindow(ctx context.Context, key domain.IssueKey, name string) {
+// endWindow merges a PR whose batch window ended, pinned to head, when its run is still active and its merge is still
+// wanted.
+func (m *PRMerge) endWindow(ctx context.Context, key domain.IssueKey, name, head string) {
 	run, err := m.d.Runs.FindByKey(ctx, key)
 	if err != nil {
 		log.Error().Ctx(ctx).Err(err).Msgf("cannot find run %s at the end of its batch window", key)
@@ -264,7 +286,9 @@ func (m *PRMerge) endWindow(ctx context.Context, key domain.IssueKey, name strin
 		log.Info().Ctx(ctx).Msgf("the batch window of %s in run %s ended with no merge to make", name, key)
 		return
 	}
-	if err := m.mergeRepo(ctx, run, repos[i], true); err != nil {
+	repo := repos[i]
+	repo.MergeWantedSHA = head
+	if err := m.mergeRepo(ctx, run, repo, true); err != nil {
 		log.Error().Ctx(ctx).Err(err).Msgf("cannot merge %s of run %s after its batch window", name, key)
 	}
 }
