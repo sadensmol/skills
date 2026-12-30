@@ -4543,6 +4543,31 @@ func TestDetachedGate_ARerunRefusedAgainAnswersItsOwnRefusalNotTheStoredOne(t *t
 	require.Equal(t, int32(2), step.Starts())
 }
 
+// fails when the step keeper starts the same gate a second time for a session that asks while it still runs
+func TestDetachedGate_ARequestWhileTheStepRunsJoinsItAndTakesItsFreshPausedAnswer(t *testing.T) {
+	var starts atomic.Int32
+	release := make(chan struct{})
+	handler := socket.NewDetached(context.Background(), &detachedRuns{}, time.Hour).Wrap(func(context.Context, socket.Request) socket.Response {
+		starts.Add(1)
+		<-release
+		return socket.Response{Code: socket.CodePaused, Error: tests.FreshPausedAnswer}
+	})
+	waiting := make(chan socket.Response, 1)
+	go func() { waiting <- handler(context.Background(), detachedGateRequest("abc1234")) }()
+	require.Eventually(t, func() bool { return starts.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+	restarted, leave := context.WithCancel(context.Background())
+	leave()
+
+	require.Equal(t, socket.CodeError, handler(restarted, detachedGateRequest("abc1234")).Code)
+	require.Never(t, func() bool { return starts.Load() != 1 }, 300*time.Millisecond, 10*time.Millisecond)
+	close(release)
+	resp := <-waiting
+
+	require.Equal(t, socket.CodePaused, resp.Code)
+	require.Equal(t, tests.FreshPausedAnswer, resp.Error)
+	require.Equal(t, int32(1), starts.Load())
+}
+
 func TestPausedAnswers_AnExit76AnswerIsNotedUntilTheNextAnswerOfItsRun(t *testing.T) {
 	const otherKey = domain.IssueKey("ACM-12")
 	for _, later := range []socket.Response{
