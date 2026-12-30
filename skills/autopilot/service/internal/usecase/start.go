@@ -310,14 +310,16 @@ type startState struct {
 	resume bool
 }
 
-// Start makes one worktree per repo on the issue's branch, then the run session. On a failure it undoes what it made
-// and asks the owner for help; the run stays active, so a retry reply or a restart starts it again.
+// Start makes one worktree per repo on the issue's branch, then the run session, and announces the run to the other
+// active runs. On a failure it undoes what it made and asks the owner for help; the run stays active, so a retry reply
+// or a restart starts it again.
 func (s *RunStarter) Start(ctx context.Context, run domain.Run, product config.Project) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var made startState
 	err := s.launch(ctx, run, product, &made)
 	if err == nil {
+		s.announce(ctx, run.IssueKey)
 		return nil
 	}
 	if errors.Is(err, ErrLaneBusy) { return err }

@@ -570,6 +570,9 @@ of the project (`autopilot runs`, `request-issues`, `autopilot issue <KEY>` for 
   Preserve busy proofs through cleanup and result storage. Defer lower next steps at native safe checkpoints.
   Keep model-only planning active across Claude Code, OpenCode and Antigravity without QA reservations.
   Pause newer eligible local execution first and start or resume older eligible work first.
+- A run's fault `needs <OTHER>: …` (`run.md` → *Other runs*) is decided with the table above. Run
+  `autopilot relate <KEY> blocked-by <OTHER>` only when the run cannot work without the result of the other run.
+  Else `autopilot tell <KEY>` that it goes on.
 - `autopilot relate <KEY> blocked-by <KEY>` corrects an issue that waits already. A run that works goes on: never
   stop it to change the order.
 - A blocker that ends, or an issue that is canceled, changes the plan too: look again.
