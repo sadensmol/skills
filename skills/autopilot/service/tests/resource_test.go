@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -859,6 +860,296 @@ func (s *ResourceTestSuite) TestCriticalMemoryFreezesARunThatAlreadyWaitsAtItsNe
 
 	s.Equal(domain.PauseFrozen, s.pauses()[newRunKey])
 	s.Equal(domain.PauseNone, s.pauses()[midRunKey], "one run per tick")
+}
+
+type stopTestMachine struct {
+	instances map[int]domain.ProcessStatus
+	owned     map[string][]int
+	before    func(context.Context, domain.ProcessIdentity, syscall.Signal) error
+	signals   []domain.ProcessIdentity
+}
+
+func newStopTestMachine() *stopTestMachine {
+	return &stopTestMachine{instances: map[int]domain.ProcessStatus{}, owned: map[string][]int{}}
+}
+
+func (m *stopTestMachine) add(pid int, state byte, dir string) domain.ProcessIdentity {
+	id := domain.ProcessIdentity{PID: pid, StartTicks: uint64(pid) * 20, BootID: "boot-a", PIDNamespace: 7}
+	m.instances[pid] = domain.ProcessStatus{Identity: id, State: state}
+	if dir != "" {
+		m.owned[dir] = append(m.owned[dir], pid)
+	}
+	return id
+}
+
+func (m *stopTestMachine) FreezeCandidates(_ context.Context, dir string, _ []string) ([]domain.ProcessStatus, error) {
+	var candidates []domain.ProcessStatus
+	for _, pid := range m.owned[dir] {
+		if status, ok := m.instances[pid]; ok {
+			candidates = append(candidates, status)
+		}
+	}
+	return candidates, nil
+}
+
+func (m *stopTestMachine) InspectInstance(_ context.Context, id domain.ProcessIdentity) (domain.ProcessStatus, bool, error) {
+	status, ok := m.instances[id.PID]
+	if !ok || status.Identity != id {
+		return domain.ProcessStatus{}, false, nil
+	}
+	return status, true, nil
+}
+
+func (m *stopTestMachine) SignalInstance(ctx context.Context, id domain.ProcessIdentity, signal syscall.Signal) (bool, error) {
+	status, exists, err := m.InspectInstance(ctx, id)
+	if err != nil || !exists {
+		return false, err
+	}
+	m.signals = append(m.signals, id)
+	if m.before != nil {
+		if err := m.before(ctx, id, signal); err != nil {
+			return false, err
+		}
+	}
+	switch signal {
+	case syscall.SIGSTOP:
+		status.State = 'T'
+	case syscall.SIGCONT:
+		status.State = 'S'
+	default:
+		return false, fmt.Errorf("unexpected test signal %v", signal)
+	}
+	m.instances[id.PID] = status
+	return true, nil
+}
+
+type unwritableStopJournal struct {
+	*repository.StopJournal
+	err error
+}
+
+func (j unwritableStopJournal) SaveStops(context.Context, domain.IssueKey, []domain.ProcessIdentity) error {
+	return j.err
+}
+
+func (s *ResourceTestSuite) stopRecoveryWatch(machine *stopTestMachine, journal usecase.IStopJournal) *usecase.ResourceWatch {
+	return usecase.NewResourceWatch(usecase.ResourceWatchData{
+		Limits: testLimits, ResumeTicks: 2, Projects: s.projects, Sampler: s.device, Processes: s.device,
+		ProcessControl: machine, StopJournal: journal, Runs: s.runs, Guard: s.guard,
+		Waker: s.waker, Tests: s.tests, Steps: s.steps, Sessions: s.closer, Asides: s.runs, Now: s.Clock.Now,
+	})
+}
+
+func (s *ResourceTestSuite) TestFreezeRefusesToStopWhenTheJournalCannotWrite() {
+	journalErr := errors.New("cannot write stop intent")
+	journal := unwritableStopJournal{StopJournal: repository.NewStopJournal(s.T().TempDir()), err: journalErr}
+	machine := newStopTestMachine()
+	id := machine.add(301, 'S', fmt.Sprintf("/runs/%s", newRunKey))
+	s.device.sample = criticalDevice
+
+	err := s.stopRecoveryWatch(machine, journal).Tick(s.Ctx)
+
+	s.ErrorIs(err, journalErr)
+	s.Equal(byte('S'), machine.instances[id.PID].State)
+	s.Empty(machine.signals)
+	s.Empty(s.device.stopped, "freeze must not fall back to numeric STOP")
+}
+
+func (s *ResourceTestSuite) TestFreezeRecordsEachStopBeforeSignalAndRecoversAfterInterruption() {
+	interrupted := errors.New("interrupted during STOP")
+	dir := s.T().TempDir()
+	machine := newStopTestMachine()
+	base := fmt.Sprintf("/runs/%s", newRunKey)
+	first, second := machine.add(301, 'S', base), machine.add(302, 'S', base)
+	observed := map[domain.ProcessIdentity][]domain.ProcessIdentity{}
+	machine.before = func(ctx context.Context, id domain.ProcessIdentity, sig syscall.Signal) error {
+		if sig != syscall.SIGSTOP {
+			return nil
+		}
+		durable, err := repository.NewStopJournal(dir).LoadStops(ctx, newRunKey)
+		if err != nil {
+			return err
+		}
+		observed[id] = durable
+		if len(observed) == 2 {
+			return interrupted
+		}
+		return nil
+	}
+	s.device.sample = criticalDevice
+
+	err := s.stopRecoveryWatch(machine, repository.NewStopJournal(dir)).Tick(s.Ctx)
+
+	s.Require().ErrorIs(err, interrupted)
+	for _, id := range []domain.ProcessIdentity{first, second} {
+		s.Contains(observed[id], id, "this identity must survive reopening before the STOP")
+	}
+	s.ElementsMatch([]byte{'S', 'T'}, []byte{machine.instances[first.PID].State, machine.instances[second.PID].State})
+	s.Require().NoError(s.runs.SetPause(s.Ctx, newRunKey, domain.PauseNone, nil, s.Clock.Now()))
+	s.Require().NoError(s.stopRecoveryWatch(machine, repository.NewStopJournal(dir)).RecoverStopped(s.Ctx))
+	s.Equal(byte('S'), machine.instances[first.PID].State)
+	s.Equal(byte('S'), machine.instances[second.PID].State)
+}
+
+func (s *ResourceTestSuite) TestFreezeRecordsAndCalmThawsTheLateChild() {
+	journal := repository.NewStopJournal(s.T().TempDir())
+	machine := newStopTestMachine()
+	base := fmt.Sprintf("/runs/%s", newRunKey)
+	parent := machine.add(301, 'S', base)
+	var late domain.ProcessIdentity
+	machine.before = func(_ context.Context, id domain.ProcessIdentity, sig syscall.Signal) error {
+		if id == parent && sig == syscall.SIGSTOP {
+			late = machine.add(303, 'S', base)
+		}
+		return nil
+	}
+	s.watch = s.stopRecoveryWatch(machine, journal)
+
+	s.tick(criticalDevice)
+
+	s.Require().NotZero(late.PID, "the fake parent must create the child as it stops")
+	s.Equal(byte('T'), machine.instances[late.PID].State)
+	stops, err := journal.LoadStops(s.Ctx, newRunKey)
+	s.Require().NoError(err)
+	s.ElementsMatch([]domain.ProcessIdentity{parent, late}, stops)
+
+	s.tick(calmDevice)
+	s.tick(calmDevice)
+
+	s.Equal(byte('S'), machine.instances[parent.PID].State)
+	s.Equal(byte('S'), machine.instances[late.PID].State)
+	s.Equal(domain.PauseNone, s.pauses()[newRunKey])
+}
+
+func (s *ResourceTestSuite) TestStartupRecoversRecordedStopWithoutLiveRun() {
+	const missing = domain.IssueKey("ACM-99")
+	dir := s.T().TempDir()
+	journal := repository.NewStopJournal(dir)
+	machine := newStopTestMachine()
+	ended := machine.add(401, 'T', "")
+	removed := machine.add(402, 'T', "")
+	s.Require().NoError(s.runs.End(s.Ctx, oldRunKey, s.Clock.Now()))
+	s.Require().NoError(journal.SaveStops(s.Ctx, oldRunKey, []domain.ProcessIdentity{ended}))
+	s.Require().NoError(journal.SaveStops(s.Ctx, missing, []domain.ProcessIdentity{removed}))
+
+	s.Require().NoError(s.stopRecoveryWatch(machine, repository.NewStopJournal(dir)).RecoverStopped(s.Ctx))
+
+	s.Equal(byte('S'), machine.instances[ended.PID].State)
+	s.Equal(byte('S'), machine.instances[removed.PID].State)
+	s.ElementsMatch([]domain.ProcessIdentity{ended, removed}, machine.signals)
+}
+
+func (s *ResourceTestSuite) TestStartupRecoversUncoveredRecordButPreservesLiveFreeze() {
+	dir := s.T().TempDir()
+	journal := repository.NewStopJournal(dir)
+	machine := newStopTestMachine()
+	orphan := machine.add(411, 'T', "")
+	frozen := machine.add(412, 'T', fmt.Sprintf("/runs/%s", midRunKey))
+	s.Require().NoError(journal.SaveStops(s.Ctx, oldRunKey, []domain.ProcessIdentity{orphan}))
+	s.Require().NoError(journal.SaveStops(s.Ctx, midRunKey, []domain.ProcessIdentity{frozen}))
+	s.Require().NoError(s.runs.SetPause(s.Ctx, midRunKey, domain.PauseFrozen, []int{frozen.PID}, s.Clock.Now()))
+
+	reopened := repository.NewStopJournal(dir)
+	s.Require().NoError(s.stopRecoveryWatch(machine, reopened).RecoverStopped(s.Ctx))
+
+	s.Equal(byte('S'), machine.instances[orphan.PID].State)
+	s.Equal(byte('T'), machine.instances[frozen.PID].State)
+	s.Equal([]domain.ProcessIdentity{orphan}, machine.signals)
+	s.Equal(domain.PauseFrozen, s.pauses()[midRunKey])
+	retained, err := reopened.LoadStops(s.Ctx, midRunKey)
+	s.Require().NoError(err)
+	s.Equal([]domain.ProcessIdentity{frozen}, retained)
+}
+
+func (s *ResourceTestSuite) TestStartupRefusesAReusedPIDFromTheJournal() {
+	journal := repository.NewStopJournal(s.T().TempDir())
+	machine := newStopTestMachine()
+	replacement := machine.add(413, 'T', "")
+	stale := replacement
+	stale.StartTicks--
+	orphan := machine.add(414, 'T', "")
+	s.Require().NoError(journal.SaveStops(s.Ctx, oldRunKey, []domain.ProcessIdentity{stale, orphan}))
+
+	s.Require().NoError(s.stopRecoveryWatch(machine, journal).RecoverStopped(s.Ctx))
+
+	s.Equal(byte('T'), machine.instances[replacement.PID].State)
+	s.Equal(byte('S'), machine.instances[orphan.PID].State)
+	s.Equal([]domain.ProcessIdentity{orphan}, machine.signals)
+	s.Empty(s.device.continued, "a numeric continue may target the replacement")
+}
+
+func (s *ResourceTestSuite) TestStartupRecoversUnrecordedOwnedStop() {
+	machine := newStopTestMachine()
+	orphan := machine.add(421, 'T', fmt.Sprintf("/runs/%s", oldRunKey))
+	journal := repository.NewStopJournal(s.T().TempDir())
+
+	s.Require().NoError(s.stopRecoveryWatch(machine, journal).RecoverStopped(s.Ctx))
+
+	s.Equal(byte('S'), machine.instances[orphan.PID].State)
+	s.Equal([]domain.ProcessIdentity{orphan}, machine.signals)
+}
+
+func (s *ResourceTestSuite) TestStartupRefusesUnrelatedTracingAndRunningLegacyProcesses() {
+	machine := newStopTestMachine()
+	base := fmt.Sprintf("/runs/%s", oldRunKey)
+	orphan := machine.add(431, 'T', base)
+	traced := machine.add(432, 't', base)
+	running := machine.add(433, 'S', base)
+	unrelated := machine.add(434, 'T', "")
+	journal := repository.NewStopJournal(s.T().TempDir())
+
+	s.Require().NoError(s.stopRecoveryWatch(machine, journal).RecoverStopped(s.Ctx))
+
+	s.Equal(byte('S'), machine.instances[orphan.PID].State)
+	s.Equal(byte('t'), machine.instances[traced.PID].State)
+	s.Equal(byte('S'), machine.instances[running.PID].State)
+	s.Equal(byte('T'), machine.instances[unrelated.PID].State)
+	s.Equal([]domain.ProcessIdentity{orphan}, machine.signals)
+}
+
+func (s *ResourceTestSuite) TestStartupRetriesFailedContinueFromTheReopenedJournal() {
+	dir := s.T().TempDir()
+	journal := repository.NewStopJournal(dir)
+	machine := newStopTestMachine()
+	orphan := machine.add(441, 'T', "")
+	s.Require().NoError(journal.SaveStops(s.Ctx, oldRunKey, []domain.ProcessIdentity{orphan}))
+	failed := errors.New("continue temporarily unavailable")
+	machine.before = func(context.Context, domain.ProcessIdentity, syscall.Signal) error { return failed }
+
+	err := s.stopRecoveryWatch(machine, journal).RecoverStopped(s.Ctx)
+
+	s.ErrorContains(err, failed.Error())
+	s.Equal(byte('T'), machine.instances[orphan.PID].State)
+	reopened := repository.NewStopJournal(dir)
+	remaining, err := reopened.LoadStops(s.Ctx, oldRunKey)
+	s.Require().NoError(err)
+	s.Equal([]domain.ProcessIdentity{orphan}, remaining)
+	machine.before = nil
+	s.Require().NoError(s.stopRecoveryWatch(machine, reopened).RecoverStopped(s.Ctx))
+	s.Equal(byte('S'), machine.instances[orphan.PID].State)
+}
+
+func (s *ResourceTestSuite) TestStartupContinuesOtherProcessesAfterAContinueFailure() {
+	journal := repository.NewStopJournal(s.T().TempDir())
+	machine := newStopTestMachine()
+	failed, other := machine.add(451, 'T', ""), machine.add(452, 'T', "")
+	s.Require().NoError(journal.SaveStops(s.Ctx, oldRunKey, []domain.ProcessIdentity{failed, other}))
+	refusal := errors.New("continue blocked for one process")
+	machine.before = func(_ context.Context, id domain.ProcessIdentity, _ syscall.Signal) error {
+		if id == failed {
+			return refusal
+		}
+		return nil
+	}
+
+	err := s.stopRecoveryWatch(machine, journal).RecoverStopped(s.Ctx)
+
+	s.ErrorContains(err, refusal.Error())
+	s.Equal(byte('T'), machine.instances[failed.PID].State)
+	s.Equal(byte('S'), machine.instances[other.PID].State)
+	remaining, err := journal.LoadStops(s.Ctx, oldRunKey)
+	s.Require().NoError(err)
+	s.Equal([]domain.ProcessIdentity{failed}, remaining)
 }
 
 func (s *ResourceTestSuite) TestACalmDeviceResumesTheOldestPausedRunAfterTheCalmTicks() {

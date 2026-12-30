@@ -12,9 +12,13 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
+	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/proc"
 )
 
@@ -176,5 +180,179 @@ func TestToolsLeavesASessionUnderADetachedTerminalHost(t *testing.T) {
 
 	if len(tools) != 0 {
 		t.Fatalf("tools = %v, want none: the tree of a terminal host is a session", tools)
+	}
+}
+
+type freezeObservations map[int]proc.ProcessInfo
+
+func (o freezeObservations) List(context.Context) ([]proc.ProcessInfo, error) {
+	all := make([]proc.ProcessInfo, 0, len(o))
+	for _, candidate := range o {
+		all = append(all, candidate)
+	}
+	return all, nil
+}
+
+func (o freezeObservations) Inspect(_ context.Context, pid int) (proc.ProcessInfo, error) {
+	if candidate, ok := o[pid]; ok {
+		return candidate, nil
+	}
+	return proc.ProcessInfo{}, os.ErrNotExist
+}
+
+const freezeTestUID = 1200
+
+func fakeFreezeProcess(pid, parent int, name, dir string) proc.ProcessInfo {
+	return proc.ProcessInfo{
+		Status: domain.ProcessStatus{
+			Identity: domain.ProcessIdentity{PID: pid, StartTicks: uint64(pid) * 20, BootID: "boot-a", PIDNamespace: 7},
+			State: 'S',
+		},
+		ParentPID: parent, EffectiveUID: freezeTestUID, WorkingDir: dir,
+		Name: name, Executable: filepath.Join("/usr/bin", name), Args: []string{name},
+	}
+}
+
+func TestFreezeCandidatesFollowOwnedExecutionOutsideItsWorktree(t *testing.T) {
+	t.Parallel()
+	const own = "/runs/ABC-1"
+	agent := fakeFreezeProcess(10, 1, "opencode", own)
+	command := fakeFreezeProcess(11, 10, "go", own)
+	child := fakeFreezeProcess(12, 11, "compile", "/cache/build")
+	control := proc.NewProcessControl(proc.ProcessControlData{
+		Inspector: freezeObservations{10: agent, 11: command, 12: child}, EffectiveUID: freezeTestUID,
+	})
+
+	got, err := control.FreezeCandidates(t.Context(), own, nil)
+
+	require.NoError(t, err)
+	require.ElementsMatch(t, []domain.ProcessStatus{command.Status, child.Status}, got)
+}
+
+func TestFreezeCandidatesRejectProtectedAndAmbiguousProcesses(t *testing.T) {
+	t.Parallel()
+	const own, sibling, servicePID = "/runs/ABC-1", "/runs/ABC-10", 20
+	observations := freezeObservations{
+		1:  fakeFreezeProcess(1, 0, "init", "/"),
+		19: fakeFreezeProcess(19, 1, "sh", own),
+		servicePID: fakeFreezeProcess(servicePID, 19, "autopilot", own),
+		21: fakeFreezeProcess(21, 1, "claude", own),
+		22: fakeFreezeProcess(22, 1, "opencode", own),
+		23: fakeFreezeProcess(23, 1, "agy", own),
+		24: fakeFreezeProcess(24, 22, "opencode-pty", own),
+		25: fakeFreezeProcess(25, 1, "zmx", own),
+		26: fakeFreezeProcess(26, 1, "opencode", sibling),
+		27: fakeFreezeProcess(27, 26, "python", own),
+		28: fakeFreezeProcess(28, 22, "go", sibling),
+		29: fakeFreezeProcess(29, 1, "python", own),
+		30: fakeFreezeProcess(30, 22, "gotestsum", own),
+		32: fakeFreezeProcess(32, 999, "python", own),
+	}
+	waiter := fakeFreezeProcess(31, 23, "autopilot", own)
+	waiter.Args = []string{"autopilot", "inbox", "wait", "--run", "ABC-1"}
+	observations[31] = waiter
+	foreign := fakeFreezeProcess(33, 22, "go", own)
+	foreign.EffectiveUID++
+	observations[33] = foreign
+	control := proc.NewProcessControl(proc.ProcessControlData{
+		Inspector: observations, ServicePID: servicePID, EffectiveUID: freezeTestUID,
+	})
+
+	got, err := control.FreezeCandidates(t.Context(), own, []string{sibling})
+
+	require.NoError(t, err)
+	require.Equal(t, []domain.ProcessStatus{observations[30].Status}, got)
+}
+
+type fakeProcessHandle struct {
+	instance     domain.ProcessIdentity
+	exitOnSignal func()
+	signals      map[domain.ProcessIdentity][]syscall.Signal
+}
+
+func (h *fakeProcessHandle) Signal(signal syscall.Signal) error {
+	if h.exitOnSignal != nil {
+		h.exitOnSignal()
+		return syscall.ESRCH
+	}
+	h.signals[h.instance] = append(h.signals[h.instance], signal)
+	return nil
+}
+
+func (h *fakeProcessHandle) Close() error { return nil }
+
+func TestSignalInstanceSendsToTheMatchingHandle(t *testing.T) {
+	t.Parallel()
+	command := fakeFreezeProcess(41, 1, "go", "/runs/ABC-1")
+	identity := command.Status.Identity
+	signals := map[domain.ProcessIdentity][]syscall.Signal{}
+	control := proc.NewProcessControl(proc.ProcessControlData{
+		Inspector: freezeObservations{identity.PID: command}, EffectiveUID: freezeTestUID,
+		OpenHandle: func(pid int) (proc.IProcessHandle, error) {
+			if pid != identity.PID {
+				return nil, syscall.ESRCH
+			}
+			return &fakeProcessHandle{instance: identity, signals: signals}, nil
+		},
+	})
+
+	sent, err := control.SignalInstance(t.Context(), identity, syscall.SIGSTOP)
+
+	require.NoError(t, err)
+	require.True(t, sent)
+	require.Equal(t, map[domain.ProcessIdentity][]syscall.Signal{identity: {syscall.SIGSTOP}}, signals)
+}
+
+func TestSignalInstanceRefusesReusedAndUnverifiedIdentities(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{
+		"ReusedAtOpen", "ExitedAfterOpen", "OtherBoot", "OtherNamespace", "IncompleteIdentity", "OpenDenied",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			command := fakeFreezeProcess(51, 1, "go", "/runs/ABC-1")
+			stable := fakeFreezeProcess(52, 1, "tee", "/runs/ABC-1")
+			expected := command.Status.Identity
+			pid := expected.PID
+			replacement := command
+			replacement.Status.Identity.StartTicks++
+			observations := freezeObservations{pid: command, stable.Status.Identity.PID: stable}
+			signals := map[domain.ProcessIdentity][]syscall.Signal{}
+			switch name {
+			case "OtherBoot":
+				expected.BootID = "boot-b"
+			case "OtherNamespace":
+				expected.PIDNamespace++
+			case "IncompleteIdentity":
+				expected.StartTicks = 0
+			}
+			control := proc.NewProcessControl(proc.ProcessControlData{
+				Inspector: observations, EffectiveUID: freezeTestUID,
+				OpenHandle: func(openPID int) (proc.IProcessHandle, error) {
+					if openPID == pid && name == "OpenDenied" {
+						return nil, syscall.EACCES
+					}
+					if openPID == pid && name == "ReusedAtOpen" {
+						observations[pid] = replacement
+					}
+					h := &fakeProcessHandle{instance: observations[openPID].Status.Identity, signals: signals}
+					if openPID == pid && name == "ExitedAfterOpen" {
+						h.exitOnSignal = func() { observations[pid] = replacement }
+					}
+					return h, nil
+				},
+			})
+
+			sent, err := control.SignalInstance(t.Context(), expected, syscall.SIGCONT)
+			controlSent, controlErr := control.SignalInstance(t.Context(), stable.Status.Identity, syscall.SIGCONT)
+
+			require.False(t, sent)
+			if name == "OpenDenied" {
+				require.ErrorIs(t, err, syscall.EACCES)
+			}
+			require.NoError(t, controlErr)
+			require.True(t, controlSent)
+			require.Equal(t, map[domain.ProcessIdentity][]syscall.Signal{stable.Status.Identity: {syscall.SIGCONT}}, signals)
+		})
 	}
 }
