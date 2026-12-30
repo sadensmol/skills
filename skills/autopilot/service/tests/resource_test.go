@@ -2194,6 +2194,35 @@ func (s *ResourceTestSuite) TestAWaitingRunGoesOnWithTheResumeLineOnceTheMemoryI
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
 }
 
+func (s *ResourceTestSuite) TestAnIdleRunInQAYieldsTheLaneToAWaitingRun() {
+	// fails when a qa run that waits on the control room with no live process holds the lane for hours
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+	s.tick(calmDevice)
+	s.Clock.Advance(31 * time.Minute)
+
+	s.tick(calmDevice)
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: ""}, s.pauses())
+	s.Equal([]string{"ACM-3: autopilot resumed ACM-3: continue the run"}, s.waker.lines)
+	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code, "the idle run takes its place in the lane order again")
+}
+
+func (s *ResourceTestSuite) TestARunInQAWithALiveProcessKeepsTheLane() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
+	s.device.execution = map[string][]int{fmt.Sprintf("/runs/%s", oldRunKey): {105}}
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+	s.tick(calmDevice)
+	s.Clock.Advance(31 * time.Minute)
+
+	s.tick(calmDevice)
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: domain.PauseLane}, s.pauses())
+	s.Empty(s.waker.lines)
+}
+
 func (s *ResourceTestSuite) TestTheMemoryGoesToTheOldestWaitingRunAndTheNextKeepsWaiting() {
 	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
 	s.Equal(socket.CodeOK, s.enterQA(midRunKey).Code)

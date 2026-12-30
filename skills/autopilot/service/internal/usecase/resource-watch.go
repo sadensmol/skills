@@ -87,10 +87,12 @@ type ResourceWatch struct {
 	// grants are the runs the lane woke for their QA step, with the time and phase; their memory counts until they start it or leave that phase
 	grants map[domain.IssueKey]laneGrant
 	meters map[meterKey]*meter
+	// idleSince is when each run in phase qa was first seen with no local execution
+	idleSince map[domain.IssueKey]time.Time
 }
 
 func NewResourceWatch(d ResourceWatchData) *ResourceWatch {
-	return &ResourceWatch{d: d, grants: map[domain.IssueKey]laneGrant{}, meters: map[meterKey]*meter{}}
+	return &ResourceWatch{d: d, grants: map[domain.IssueKey]laneGrant{}, meters: map[meterKey]*meter{}, idleSince: map[domain.IssueKey]time.Time{}}
 }
 
 func (w *ResourceWatch) MovePlanning(ctx context.Context, key domain.IssueKey) error {

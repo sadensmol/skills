@@ -30,6 +30,9 @@ type IProjects interface {
 // grantTimeout is how long a run that the lane woke keeps its memory before it starts its QA step.
 const grantTimeout = 30 * time.Minute
 
+// qaIdleTimeout is how long a run in phase qa with no local execution keeps the lane before it yields it.
+const qaIdleTimeout = 30 * time.Minute
+
 // mib is one MiB in bytes; the figures are in MiB, written MB.
 const mib = 1 << 20
 
@@ -389,11 +392,38 @@ func (w *ResourceWatch) plan(ctx context.Context) (lanePlan, error) {
 			delete(w.grants, run.IssueKey)
 			ok = false
 		}
-		if slices.Contains(running, run.IssueKey) || ok || (!run.Pause.WaitsForLane() && run.Phase == qaPhase) {
+		if run.Phase != qaPhase || run.Pause.WaitsForLane() || slices.Contains(running, run.IssueKey) || ok {
+			delete(w.idleSince, run.IssueKey)
+		}
+		if slices.Contains(running, run.IssueKey) || ok || (!run.Pause.WaitsForLane() && run.Phase == qaPhase && !w.idleInQA(ctx, run, now)) {
 			p.holders = append(p.holders, run)
 		}
 	}
 	return p, nil
+}
+
+// idleInQA reports whether a run in phase qa has shown no local execution for qaIdleTimeout, such as a run that waits
+// for the control room: it then holds no QA memory. A run whose execution cannot be read keeps the lane.
+func (w *ResourceWatch) idleInQA(ctx context.Context, run domain.Run, now time.Time) bool {
+	if run.WorktreeBase == "" {
+		return false
+	}
+	executing, err := w.d.Processes.Execution(ctx, run.WorktreeBase)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the local execution of run %s: it keeps the QA lane", run.IssueKey)
+		delete(w.idleSince, run.IssueKey)
+		return false
+	}
+	if len(executing) > 0 {
+		delete(w.idleSince, run.IssueKey)
+		return false
+	}
+	since, seen := w.idleSince[run.IssueKey]
+	if !seen {
+		w.idleSince[run.IssueKey] = now
+		return false
+	}
+	return now.Sub(since) >= qaIdleTimeout
 }
 
 func (w *ResourceWatch) inOrder(active []domain.Run) []domain.Run {

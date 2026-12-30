@@ -276,6 +276,7 @@ type claudeAuditRecord struct {
 	Timestamp time.Time `json:"timestamp"`
 	ParentUUID string `json:"parentUuid"`
 	SourceAssistantUUID string `json:"sourceToolAssistantUUID"`
+	SourceToolUseID string `json:"sourceToolUseID"`
 	IsMeta bool `json:"isMeta"`
 	Type string `json:"type"`
 	UUID string `json:"uuid"`
@@ -389,12 +390,23 @@ func claudeAuditMission(records []claudeAuditRecord, d claudeAuditMissionData) (
 	writeID, final, prompted := "", false, false
 	var evidence []claudeAuditRecord
 	previous := time.Time{}
+	issued := map[string]time.Time{}
 	for _, row := range records {
 		if row.Type != "assistant" && row.Type != "user" { continue }
 		if !row.Sidechain || row.AgentID != d.child || row.SessionID != d.session { return "",nil,errors.New("native child transcript ancestry mismatch") }
 		if row.Timestamp.IsZero() || row.UUID == "" { return "",nil,errors.New("native child mission timing or identity is missing") }
-		if !previous.IsZero() && row.Timestamp.Before(previous) { return "",nil,errors.New("native child mission chronology is ambiguous") }
-		previous = row.Timestamp
+		// claude code stamps the content a tool adds (a loaded skill) before it writes that tool's result
+		if row.IsMeta && row.SourceToolUseID != "" {
+			at, ok := issued[row.SourceToolUseID]
+			if !ok || row.Timestamp.Before(at) { return "",nil,errors.New("native child mission chronology is ambiguous") }
+		} else {
+			if !previous.IsZero() && row.Timestamp.Before(previous) { return "",nil,errors.New("native child mission chronology is ambiguous") }
+			previous = row.Timestamp
+		}
+		if row.Type == "assistant" {
+			var calls []claudeAuditBlock
+			if json.Unmarshal(row.Message.Content,&calls) == nil { for _, block := range calls { if block.Type == "tool_use" && block.ID != "" { issued[block.ID] = row.Timestamp } } }
+		}
 		if row.Timestamp.Before(d.start) { continue }
 		if row.Timestamp.After(d.end) { return "",nil,errors.New("native child has work after the selected completion") }
 		evidence = append(evidence,row)

@@ -746,7 +746,8 @@ in that order first. Nothing of this is the run's choice: never check the device
    Those waits keep their place and resume only when memory admission permits execution.
   A step that does not fit (`autopilot status <KEY> qa`, `autopilot red`, `autopilot gate`)
   exits `76`: end the turn, and run the same command again after the resume line. A run
-   that waits keeps its session open. Within the selected project tier, use
+   that waits keeps its session open. A run in `qa` with no local execution for 30 minutes (it waits for the
+   control room) stops holding the lane; its next step takes its normal place in the lane again. Within the selected project tier, use
   priority (`highest`, `high`, `normal`, `low`), then issue priority, then the tracker issue creation timestamp.
   Issue numbers, run-start time, restart time and phase never replace that timestamp. Apply oldest-first within the highest tier too.
    A waiting run never loses its memory to a later one.

@@ -201,14 +201,18 @@ func (p Pause) WaitsForLane() bool {
 // QAFiles and CriteriaTests are frozen at the proof, so a later edit of the run's files cannot move what the
 // gate compares. ReProofs lists every re-proof with the QA test files it changed, for the PR.
 // manual-only records use BaseSHA for the initial clean checkpoint and TestsSHA for the latest acceptance checkpoint, not a tests commit.
+// UpstreamTestIDs are TestIDs that an earlier proof proved red but that pass on a red base after a merge, because
+// the merged default branch commit UpstreamSHA already delivers them; their CriteriaTests rows keep the red proof.
 type RedBase struct {
-	Repo          string
-	BaseSHA       string
-	TestsSHA      string
-	TestIDs       []string
-	QAFiles       []string
-	CriteriaTests []CriterionTest
-	ReProofs      []string
+	Repo            string
+	BaseSHA         string
+	TestsSHA        string
+	TestIDs         []string
+	QAFiles         []string
+	CriteriaTests   []CriterionTest
+	ReProofs        []string
+	UpstreamSHA     string
+	UpstreamTestIDs []string
 }
 
 func (r RedBase) ManualOnly() bool {
@@ -322,6 +326,8 @@ type RunRepo struct {
 	RedQAFiles       []string
 	RedCriteriaTests []CriterionTest
 	RedReProofs      []string
+	RedUpstreamSHA     string
+	RedUpstreamTestIDs []string
 	PRURL            string
 	PRCard           PRCard
 	Watch            PRWatch

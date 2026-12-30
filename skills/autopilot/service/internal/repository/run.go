@@ -295,8 +295,8 @@ func (r *Run) SetRedBase(ctx context.Context, key domain.IssueKey, red domain.Re
 	if generations != 0 { return errors.New("fixture generations require their explicit acceptance command") }
 	if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM proof_migration WHERE issue_key = ? AND repo = ?`, key, red.Repo).Scan(&generations); err != nil { return fmt.Errorf("cannot check ordinary migration proof mode: %w", err) }
 	if generations != 0 { return errors.New("ordinary migrations preserve their original proof and require explicit acceptance") }
-	lists := make([]string, 4)
-	for i, list := range []any{red.TestIDs, red.QAFiles, red.CriteriaTests, red.ReProofs} {
+	lists := make([]string, 5)
+	for i, list := range []any{red.TestIDs, red.QAFiles, red.CriteriaTests, red.ReProofs, red.UpstreamTestIDs} {
 		encoded, err := encodeList(list)
 		if err != nil {
 			return fmt.Errorf("cannot encode the red proof of %s in run %s: %w", red.Repo, key, err)
@@ -305,13 +305,14 @@ func (r *Run) SetRedBase(ctx context.Context, key domain.IssueKey, red domain.Re
 	}
 	_, err := r.db.ExecContext(ctx, `
 INSERT INTO run_repo (issue_key, repo, red_base_sha, red_tests_sha, red_test_ids, red_qa_files, red_criteria_tests, red_reproofs,
-    created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    red_upstream_sha, red_upstream_test_ids, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (issue_key, repo) DO UPDATE SET
     red_base_sha = excluded.red_base_sha, red_tests_sha = excluded.red_tests_sha, red_test_ids = excluded.red_test_ids,
     red_qa_files = excluded.red_qa_files, red_criteria_tests = excluded.red_criteria_tests, red_reproofs = excluded.red_reproofs,
+    red_upstream_sha = excluded.red_upstream_sha, red_upstream_test_ids = excluded.red_upstream_test_ids,
     updated_at = excluded.updated_at`,
-		key, red.Repo, red.BaseSHA, red.TestsSHA, lists[0], lists[1], lists[2], lists[3], formatTime(now), formatTime(now))
+		key, red.Repo, red.BaseSHA, red.TestsSHA, lists[0], lists[1], lists[2], lists[3], red.UpstreamSHA, lists[4], formatTime(now), formatTime(now))
 	if err != nil {
 		return fmt.Errorf("cannot store red base of %s in run %s: %w", red.Repo, key, err)
 	}
@@ -478,7 +479,7 @@ func (r *Run) pendingDeployKeys(ctx context.Context) ([]domain.IssueKey, error) 
 
 func (r *Run) Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error) {
 	rows, err := r.db.QueryContext(ctx, `
-SELECT repo, red_base_sha, red_tests_sha, red_test_ids, red_qa_files, red_criteria_tests, red_reproofs, pr_url, pr_card_ts, pr_card_text, pr_state, pr_last_comment_id, pr_conflict_sha, pr_checked_at,
+SELECT repo, red_base_sha, red_tests_sha, red_test_ids, red_qa_files, red_criteria_tests, red_reproofs, red_upstream_sha, red_upstream_test_ids, pr_url, pr_card_ts, pr_card_text, pr_state, pr_last_comment_id, pr_conflict_sha, pr_checked_at,
     merge_wanted, merge_wanted_sha, branch, merge_sha, deploy_state, merged_at, deploy_retried_at, stack_key, stack_pr_url, stack_branch, merge_after
 FROM run_repo WHERE issue_key = ? ORDER BY repo`, key)
 	if err != nil {
@@ -489,8 +490,8 @@ FROM run_repo WHERE issue_key = ? ORDER BY repo`, key)
 	for rows.Next() {
 		var repo domain.RunRepo
 		var checkedAt, mergedAt, retriedAt sql.NullString
-		var ids, qaFiles, criteriaTests, reProofs string
-		if err := rows.Scan(&repo.Repo, &repo.RedBaseSHA, &repo.RedTestsSHA, &ids, &qaFiles, &criteriaTests, &reProofs,
+		var ids, qaFiles, criteriaTests, reProofs, upstreamIDs string
+		if err := rows.Scan(&repo.Repo, &repo.RedBaseSHA, &repo.RedTestsSHA, &ids, &qaFiles, &criteriaTests, &reProofs, &repo.RedUpstreamSHA, &upstreamIDs,
 			&repo.PRURL, &repo.PRCard.TS, &repo.PRCard.Text, &repo.Watch.State, &repo.Watch.LastCommentID, &repo.Watch.ConflictSHA, &checkedAt,
 			&repo.MergeWanted, &repo.MergeWantedSHA, &repo.Merge.Branch, &repo.Merge.SHA, &repo.Merge.DeployState, &mergedAt, &retriedAt,
 			&repo.Stack.IssueKey, &repo.Stack.PRURL, &repo.Stack.Branch, &repo.MergeAfter); err != nil {
@@ -504,6 +505,9 @@ FROM run_repo WHERE issue_key = ? ORDER BY repo`, key)
 		}
 		if repo.RedReProofs, err = decodeStrings(reProofs); err != nil {
 			return nil, fmt.Errorf("cannot read red re-proofs of run %s: %w", key, err)
+		}
+		if repo.RedUpstreamTestIDs, err = decodeStrings(upstreamIDs); err != nil {
+			return nil, fmt.Errorf("cannot read red tests satisfied by upstream of run %s: %w", key, err)
 		}
 		if err := json.Unmarshal([]byte(criteriaTests), &repo.RedCriteriaTests); err != nil {
 			return nil, fmt.Errorf("cannot read red criteria tests of run %s: %w", key, err)
