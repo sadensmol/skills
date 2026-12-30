@@ -332,6 +332,9 @@ type RunRepo struct {
 	MergeWanted bool
 	// MergeWantedSHA is the one head commit that an auto merge may merge; "" when the owner wanted the merge.
 	MergeWantedSHA string
+	// MergeWantedByOwner marks a MergeWantedSHA that the owner authorized (a Merge click or a merge request that
+	// waits a batch window), so the PR watch merges it at that head with auto merge off too.
+	MergeWantedByOwner bool
 	Merge       Merge
 	// Stack is the PR whose head branch is the base of this PR; zero when the base is the default branch.
 	Stack StackParent

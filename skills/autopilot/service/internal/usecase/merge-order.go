@@ -181,7 +181,7 @@ func (b mergeBatch) joins(ctx context.Context, next openPR, ref gh.PRRef) (bool,
 		if err != nil {
 			return false, err
 		}
-		if !project.AutoMerge || next.repo.MergeWantedSHA != pr.HeadRefOID {
+		if !(project.AutoMerge || next.repo.MergeWantedByOwner) || next.repo.MergeWantedSHA != pr.HeadRefOID {
 			return false, nil
 		}
 	}

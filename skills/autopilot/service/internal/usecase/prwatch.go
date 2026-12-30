@@ -252,7 +252,8 @@ func (w *PRWatch) pollPR(ctx context.Context, run domain.Run, repo domain.RunRep
 
 // followUp sends the pointer line when the PR has feedback newer than the last one pointed at, or conflicts with its
 // base branch at a head commit not pointed at yet. A PR whose merge is wanted is merged once it merges cleanly and its
-// checks passed; new reviews or comments drop the wish, and the wish of an auto merge counts for its head commit only. Both wait for the next poll while the run reworks the PR. The status of the session does not
+// checks passed; new reviews or comments drop the wish, and the wish of an auto merge or a pinned owner's wish counts
+// for its head commit only; a newer head drops the owner's pinned wish. Both wait for the next poll while the run reworks the PR. The status of the session does not
 // count: the inbox waiter of a run keeps it active, and the pointer goes to the inbox.
 func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunRepo, ref gh.PRRef, pr gh.PullRequest) error {
 	inline, err := w.d.GH.ReviewComments(ctx, ref)
@@ -269,7 +270,13 @@ func (w *PRWatch) followUp(ctx context.Context, run domain.Run, repo domain.RunR
 		if err != nil {
 			return err
 		}
-		merge = project.AutoMerge && repo.MergeWantedSHA == pr.HeadRefOID
+		merge = (project.AutoMerge || repo.MergeWantedByOwner) && repo.MergeWantedSHA == pr.HeadRefOID
+	}
+	if repo.MergeWanted && repo.MergeWantedByOwner && pr.HeadRefOID != "" && pr.HeadRefOID != repo.MergeWantedSHA && run.Phase == prPhase {
+		if err := w.dropWish(ctx, run, repo, fmt.Sprintf("did not merge %s: its head changed after the merge was authorized; click Merge again", repo.PRURL)); err != nil {
+			return err
+		}
+		repo.MergeWanted = false
 	}
 	if merge && run.Phase == prPhase {
 		cards := prCards{slack: w.d.Slack, ownerID: w.d.OwnerID, runs: w.d.Runs, gh: w.d.GH}
