@@ -33,9 +33,8 @@ func withoutAside(runs []domain.Run) []domain.Run {
 	return slices.DeleteFunc(slices.Clone(runs), func(r domain.Run) bool { return r.Aside.Set() })
 }
 
-// SetAside takes a run that cannot finish now out of the schedule: it holds no project barrier and no QA lane place,
-// its session closes and its processes end. A zero until waits for the owner's reply in the run's thread; else the
-// run goes on at until. A running red proof or gate is never stopped: the call is refused until it ends.
+// SetAside releases a run's QA lane place and closes its session. A zero until requires an open owner question.
+// A running red proof or gate is never stopped.
 func (w *ResourceWatch) SetAside(ctx context.Context, key domain.IssueKey, until time.Time, reason string) error {
 	if w.d.Asides == nil {
 		return errors.New("the service cannot set runs aside")
@@ -60,6 +59,17 @@ func (w *ResourceWatch) SetAside(ctx context.Context, key domain.IssueKey, until
 		unlock()
 		return fmt.Errorf("cannot set run %s aside: %w; try again when it ends", key, ErrAsideStep)
 	}
+	if until.IsZero() {
+		open, err := w.ownerQuestionOpen(ctx, key)
+		if err != nil {
+			unlock()
+			return err
+		}
+		if !open {
+			unlock()
+			return fmt.Errorf("run %s cannot wait for the owner without an open owner question; handle the blocker in the control room or use a timed aside", key)
+		}
+	}
 	if err := w.d.Asides.SetAside(ctx, key, domain.Aside{At: now, Until: until, Reason: reason}, now); err != nil {
 		unlock()
 		return fmt.Errorf("cannot set run %s aside: %w", key, err)
@@ -75,6 +85,13 @@ func (w *ResourceWatch) SetAside(ctx context.Context, key domain.IssueKey, until
 	w.post(ctx, run, fmt.Sprintf("⏸️ %s is set aside: %s. Other work goes first. %s", key, reason, when))
 	log.Info().Ctx(ctx).Msgf("run %s set aside until %v: %s", key, until, reason)
 	return nil
+}
+
+func (w *ResourceWatch) ownerQuestionOpen(ctx context.Context, key domain.IssueKey) (bool, error) {
+	if w.d.Status == nil {
+		return false, fmt.Errorf("cannot check for an open owner question on run %s", key)
+	}
+	return w.d.Status.askOpen(ctx, key)
 }
 
 // closeAside ends the session and the processes of a run set aside, so it holds no memory.
@@ -134,7 +151,24 @@ func (w *ResourceWatch) endAside(ctx context.Context, key domain.IssueKey, why s
 		unlock()
 		return false, nil
 	}
-	if err := w.d.Asides.EndAside(ctx, key, w.d.Now()); err != nil {
+	now := w.d.Now()
+	if why == "" {
+		switch {
+		case run.Aside.Due(now):
+			why = "its aside time ended, so it is tried again"
+		case run.Aside.ForOwner():
+			open, err := w.ownerQuestionOpen(ctx, key)
+			if err != nil || open {
+				unlock()
+				return false, err
+			}
+			why = "no owner question is open, so Autopilot will handle the blocker"
+		default:
+			unlock()
+			return false, nil
+		}
+	}
+	if err := w.d.Asides.EndAside(ctx, key, now); err != nil {
 		unlock()
 		return false, fmt.Errorf("cannot end the aside of run %s: %w", key, err)
 	}
@@ -166,7 +200,7 @@ func (w *ResourceWatch) endAside(ctx context.Context, key domain.IssueKey, why s
 	return true, nil
 }
 
-// expireAsides takes back every run whose aside time ended.
+// expireAsides takes back expired timed asides and owner asides without an open question.
 func (w *ResourceWatch) expireAsides(ctx context.Context) error {
 	if w.d.Asides == nil {
 		return nil
@@ -179,10 +213,10 @@ func (w *ResourceWatch) expireAsides(ctx context.Context) error {
 	w.lane.Lock()
 	defer w.lane.Unlock()
 	for _, run := range active {
-		if !run.Aside.Due(now) {
+		if !run.Aside.Due(now) && !run.Aside.ForOwner() {
 			continue
 		}
-		if _, err := w.endAside(ctx, run.IssueKey, "its aside time ended, so it is tried again", true); err != nil {
+		if _, err := w.endAside(ctx, run.IssueKey, "", true); err != nil {
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot take run %s back from its aside", run.IssueKey)
 		}
 	}

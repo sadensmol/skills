@@ -878,7 +878,7 @@ eligible work waits. Never grind on it. Set it aside, take the next task, and tr
   flaky host, an external service or CI outage, a provider quota, a permission that a host request did not grant yet.
 - A loop reached `loop_cap` (the most rounds a loop may run), and *Resume a blocked run*, step 1, found no fix that
   you can make now.
-- Only the owner can clear the cause: a product decision, an access, data or an account.
+- Only the owner can clear a critical product decision, and `autopilot ask` has an open question on the run.
 - The run has made no meaningful progress for one hour (*Run health*) while it holds the barrier or the lane and
   other eligible work waits.
 
@@ -890,10 +890,11 @@ normal work. Never set one aside to get past an owner test, a proof or a guard.
 - The cause looks temporary (an outage, a flaky host, a quota, a rate limit, an open host request, a prerequisite
   PR that is about to merge): `autopilot aside <KEY> --for <8h to 24h> "<cause>"`. Use 8h for a cause that usually
   clears within a working day, 24h for an unknown or external one. The service tries the run again at that time.
-- Only the owner can clear it: `autopilot aside <KEY> --owner "<cause>"`. Then tell the owner once, in the run's
-  thread, what they must decide or give (`autopilot ask` for a real business-logic question, else `autopilot post`).
-  The owner's next reply in the thread ends the aside.
-- The same cause after two timed asides: set it aside with `--owner`. Never loop on timed asides.
+- For a critical product decision, open the question with `autopilot ask` first, then use
+  `autopilot aside <KEY> --owner "<cause>"`. The service refuses an owner wait without an open question
+  and returns older waits without one to the queue. A text post does not create an owner wait.
+- Repair test setup and renew proof with the same assertions and acceptance criteria through normal QA.
+  If a technical cause survives two timed asides, route it to the control room as a tooling fault.
 
 **What the service does.** It refuses while a red proof or gate of the run runs: try again when the step ends.
 It closes the run session and ends the run's processes, and posts `⏸️ <KEY> is set aside: <cause>. …` in the
