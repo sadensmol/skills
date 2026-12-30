@@ -12,7 +12,7 @@ import (
 )
 
 const runColumns = `issue_key, product, channel_id, request_ts, thread_ts, card_ts, session_id, agent_session, worktree_base,
-phase, previous_phase, last_post_at, ended_at, created_at, updated_at, pause, pause_hit, paused_pids, priority, issue_created_at, provider, model, harness`
+phase, previous_phase, last_post_at, ended_at, created_at, updated_at, pause, pause_hit, paused_pids, priority, issue_created_at, provider, model, harness, aside_at, aside_until, aside_reason`
 
 type Run struct {
 	db *sql.DB
@@ -155,6 +155,18 @@ func (r *Run) SetPause(ctx context.Context, key domain.IssueKey, pause domain.Pa
 		pause, string(encoded), formatTime(now), key)
 }
 
+// SetAside sets the run aside: the scheduler skips it until aside.Until, or until the owner replies when it is zero.
+func (r *Run) SetAside(ctx context.Context, key domain.IssueKey, aside domain.Aside, now time.Time) error {
+	return r.exec(ctx, key, `UPDATE run SET aside_at = ?, aside_until = ?, aside_reason = ?, updated_at = ? WHERE issue_key = ?`,
+		formatTime(aside.At), formatOptionalTime(aside.Until), aside.Reason, formatTime(now), key)
+}
+
+// EndAside takes the run back into the schedule; the pause stays for the caller to clear.
+func (r *Run) EndAside(ctx context.Context, key domain.IssueKey, now time.Time) error {
+	return r.exec(ctx, key, `UPDATE run SET aside_at = NULL, aside_until = NULL, aside_reason = '', updated_at = ? WHERE issue_key = ?`,
+		formatTime(now), key)
+}
+
 // SetPauseHit records that a step of the paused run was refused.
 func (r *Run) SetPauseHit(ctx context.Context, key domain.IssueKey, now time.Time) error {
 	return r.exec(ctx, key, `UPDATE run SET pause_hit = 1, updated_at = ? WHERE issue_key = ? AND pause != ''`, formatTime(now), key)
@@ -197,6 +209,7 @@ func (r *Run) Reopen(ctx context.Context, key domain.IssueKey, phase domain.Phas
 	res, err := tx.ExecContext(ctx, `
 UPDATE run SET ended_at = NULL, phase = ?, previous_phase = '', card_ts = '', session_id = '', worktree_base = '',
     agent_session = '', pause = '', pause_hit = 0, paused_pids = '[]', last_post_at = NULL,
+    aside_at = NULL, aside_until = NULL, aside_reason = '',
     cards_reconciled_at = NULL, cards_reconciliation_requested_at = NULL, updated_at = ?
 WHERE issue_key = ?`, phase, formatTime(now), key)
 	if err != nil {
@@ -561,11 +574,12 @@ type rowScanner interface {
 
 func scanRun(row rowScanner) (domain.Run, error) {
 	var run domain.Run
-	var lastPostAt, endedAt, issueCreatedAt sql.NullString
+	var lastPostAt, endedAt, issueCreatedAt, asideAt, asideUntil sql.NullString
 	var createdAt, updatedAt, pausedPIDs string
 	err := row.Scan(&run.IssueKey, &run.Product, &run.ChannelID, &run.RequestTS, &run.ThreadTS, &run.CardTS, &run.SessionID,
 		&run.AgentSession, &run.WorktreeBase, &run.Phase, &run.PreviousPhase, &lastPostAt, &endedAt, &createdAt, &updatedAt,
-		&run.Pause, &run.PauseHit, &pausedPIDs, &run.Priority, &issueCreatedAt, &run.Provider, &run.Model, &run.Harness)
+		&run.Pause, &run.PauseHit, &pausedPIDs, &run.Priority, &issueCreatedAt, &run.Provider, &run.Model, &run.Harness,
+		&asideAt, &asideUntil, &run.Aside.Reason)
 	if err != nil {
 		return domain.Run{}, err
 	}
@@ -588,6 +602,12 @@ func scanRun(row rowScanner) (domain.Run, error) {
 		return domain.Run{}, err
 	}
 	if run.IssueCreatedAt, err = parseOptionalTime(issueCreatedAt); err != nil {
+		return domain.Run{}, err
+	}
+	if run.Aside.At, err = parseOptionalTime(asideAt); err != nil {
+		return domain.Run{}, err
+	}
+	if run.Aside.Until, err = parseOptionalTime(asideUntil); err != nil {
 		return domain.Run{}, err
 	}
 	return run, nil

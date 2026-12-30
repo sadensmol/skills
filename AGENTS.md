@@ -48,3 +48,4 @@
 - Resolve and merge Autopilot PRs of one repo from the lower PR number to the higher one; stack a new PR on the newest open PR's branch by a merge (never a rebase), and say in Slack which PR merges first.
 - Resolve an Autopilot conflict with a smart catch-up merge only: no implementation round, no full test suite and no new review; the light merge gate (build plus the tests of the resolved packages) is enough, then push, merge and deploy.
 - Keep the Autopilot service test suite under 5 minutes in total: prefer fast unit tests, delete slow or duplicate integration tests, and check other behaviour by hand before adding it and in the retro.
+- Never grind on an Autopilot run that cannot finish now: set it aside (`autopilot aside`) for 8 to 24 hours when the cause looks temporary, or until the owner replies when only the owner can clear it; a run set aside holds no project barrier, QA lane place or session, and the next eligible task goes on.

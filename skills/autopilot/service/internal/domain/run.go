@@ -86,6 +86,31 @@ type Run struct {
 	PausedPIDs []int
 	// Priority is the Linear priority of the issue: a run with a higher one gets the QA lane first.
 	Priority Priority
+	// Aside is set when the run cannot finish now: the scheduler skips it until the aside ends.
+	Aside Aside
+}
+
+// Aside records a run set aside: it holds no project barrier, no QA lane place and no session until Until, or until
+// the owner replies in its thread when Until is zero.
+type Aside struct {
+	At     time.Time
+	Until  time.Time
+	Reason string
+}
+
+// Set reports whether the run is set aside.
+func (a Aside) Set() bool {
+	return !a.At.IsZero()
+}
+
+// ForOwner reports whether only the owner's reply ends the aside.
+func (a Aside) ForOwner() bool {
+	return a.Set() && a.Until.IsZero()
+}
+
+// Due reports whether the aside time ended at now.
+func (a Aside) Due(now time.Time) bool {
+	return a.Set() && !a.Until.IsZero() && !now.Before(a.Until)
 }
 
 // AntigravitySessionFile is the file of the run folder that the hook of an agy run session writes the conversation id
@@ -179,6 +204,8 @@ const (
 	PauseParked Pause = "parked"
 	// active work resumes beside confirmed runtime capacity or after the test; inactive phases keep their normal trigger.
 	PauseTest Pause = "test"
+	// PauseAside is a run set aside (Run.Aside): its session is closed and its processes ended until the aside ends.
+	PauseAside Pause = "aside"
 )
 
 // Frozen reports whether the processes of the run are stopped.
@@ -188,7 +215,7 @@ func (p Pause) Frozen() bool {
 
 // SessionClosed reports whether the pause closed the run's session; the resume starts it again.
 func (p Pause) SessionClosed() bool {
-	return p == PauseParked || p == PauseTest
+	return p == PauseParked || p == PauseTest || p == PauseAside
 }
 
 // WaitsForLane reports whether the run waits for the QA lane.

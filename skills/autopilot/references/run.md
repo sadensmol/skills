@@ -967,4 +967,10 @@ and no change inside the run gets past it (one retry showed the same failure):
    sends `control room: <what changed>; continue the run` to this session's inbox. Then go
    on from the step that failed.
 
+**A run that cannot finish now says so (MUST FOLLOW).** The same failure came back after one real fix, and its
+cause is outside the run (an outage, a flaky host, a quota, a missing access or owner decision): never retry it
+again. Send `autopilot fault <KEY> "<what fails>; proof: <evidence>; aside: temporary"` (or `aside: owner`), write
+it in the run log and end the turn. The control room decides whether to set the run aside
+(`control-room.md` → *Set a run aside*). After an aside, the run starts again from its checkpoint.
+
 Sending a fault is not a control-room verb: it is the one message a run sends there.

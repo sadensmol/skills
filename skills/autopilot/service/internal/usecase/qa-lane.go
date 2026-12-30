@@ -367,6 +367,8 @@ func (w *ResourceWatch) plan(ctx context.Context) (lanePlan, error) {
 	if err != nil {
 		return lanePlan{}, fmt.Errorf("cannot list runs: %w", err)
 	}
+	// a run set aside takes no part in the lane: nothing parks, wakes or waits for it
+	active = withoutAside(active)
 	p := lanePlan{active: w.inOrder(active)}
 	if p.test, p.testing, err = w.d.Tests.Current(); err != nil {
 		return lanePlan{}, fmt.Errorf("cannot read the test slot: %w", err)
@@ -461,8 +463,12 @@ func runOrder(active []domain.Run, projects IControlProjects) func(a, b domain.R
 	}
 }
 
+// projectBarrier says which unfinished higher-priority run must finish before run goes on, or "". A run set aside
+// holds no barrier: it cannot finish now, so it must not hold the device.
 func projectBarrier(active []domain.Run, projects IControlProjects, run domain.Run) string {
-	unfinished := slices.DeleteFunc(slices.Clone(active), func(candidate domain.Run) bool { return !candidate.EndedAt.IsZero() })
+	unfinished := slices.DeleteFunc(slices.Clone(active), func(candidate domain.Run) bool {
+		return !candidate.EndedAt.IsZero() || candidate.Aside.Set()
+	})
 	if len(unfinished) == 0 { return "" }
 	first := slices.MinFunc(unfinished, runOrder(unfinished, projects))
 	current, _ := projects.Project(run.Product)

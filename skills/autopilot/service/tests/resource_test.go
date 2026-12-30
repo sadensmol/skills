@@ -316,6 +316,7 @@ func (s *ResourceTestSuite) SetupTest() {
 		Sessions:    s.closer,
 		Guard:       s.guard,
 		Status:      s.newStatus(s.guard, 3),
+		Asides:      s.runs,
 		Now:         s.Clock.Now,
 		Sleep: func(ctx context.Context, d time.Duration) error {
 			s.Clock.Advance(d)

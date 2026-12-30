@@ -82,7 +82,14 @@ type IReviewPrompt interface {
 	Prompt(ctx context.Context, run domain.Run, replyTS string) (bool, error)
 }
 
+// IAsideEnder takes a run set aside back into the schedule.
+type IAsideEnder interface {
+	EndAside(ctx context.Context, key domain.IssueKey, why string, wake bool) (bool, error)
+}
+
 type AskData struct {
+	// Asides ends the aside of a run when the owner replies in its thread; nil leaves asides alone.
+	Asides IAsideEnder
 	// Channels copies the general run events to the project's other channels; nil means Slack only.
 	Channels IBroadcast
 	OwnerID  string
@@ -118,6 +125,11 @@ func (a *Ask) lockRun(key domain.IssueKey) func() {
 	mu := m.(*sync.Mutex)
 	mu.Lock()
 	return mu.Unlock
+}
+
+// UseAsides sets the aside store after the resource watch exists: the watch takes the run locks of this Ask.
+func (a *Ask) UseAsides(asides IAsideEnder) {
+	a.d.Asides = asides
 }
 
 // LockRun takes the run's mutex and returns the unlock function. Status moves take it too,
@@ -298,6 +310,12 @@ func (a *Ask) ThreadReply(ctx context.Context, m controllerslack.Message) error 
 	// the reaction only tells the owner the reply was read, so a failure is logged
 	if err := a.d.Slack.React(ctx, m.ChannelID, m.TS, slackpost.ReactionSeen); err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("cannot mark thread reply %s of run %s as seen", m.TS, run.IssueKey)
+	}
+	// the owner's reply ends an aside: the run is back in the queue, and the reply itself wakes its session
+	if run.Aside.Set() && a.d.Asides != nil {
+		if _, err := a.d.Asides.EndAside(ctx, run.IssueKey, "you replied", false); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot end the aside of run %s on the owner's reply", run.IssueKey)
+		}
 	}
 	attached := a.saveRunFiles(ctx, run, m.TS, files)
 	reviewNote := ""
