@@ -628,3 +628,103 @@ func (s *PRWatchTestSuite) TestBatchMerge_AnUnreadableNextPRMergesWithoutTheMark
 	s.Require().NoError(err)
 	s.False(repos[0].Merge.BuildSkipped)
 }
+
+func (s *PRWatchTestSuite) TestBatchWindow_AFailedPinnedMergeAtAMovedHeadIsNotRetriedAtTheNewHead() {
+	timer := s.windowOpen()
+	s.view("OPEN", `"headRefOid":"def","mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[]`)
+	s.gated("def")
+	s.writeGH("merge-fails", "Head branch was modified")
+
+	timer.ends[0]()
+	s.Require().Equal([]string{mergeCall(prURL, "--merge", "abc", false)}, s.mergesOf(prURL))
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.False(repos[0].MergeWanted, "a refused merge at a moved head needs a new click")
+
+	s.Require().NoError(s.runs.End(s.Ctx, higherKey, s.Clock.Now()))
+	s.Require().NoError(s.newWatch(s.newAsk()).Tick(s.Ctx))
+	for _, line := range s.mergesOf(prURL) {
+		s.NotContains(line, "\t--match-head-commit\tdef", "the PR watch must not merge a head the owner never authorized")
+	}
+}
+
+func (s *PRWatchTestSuite) TestBatchWindow_AWindowPinSurvivesARestartAndThePRWatchMergesItsHead() {
+	s.windowOpen()
+	s.view("OPEN", `"mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[]`)
+	s.gated("abc")
+	s.Require().NoError(s.runs.End(s.Ctx, higherKey, s.Clock.Now()))
+
+	s.Require().NoError(s.newWatch(s.newAsk()).Tick(s.Ctx))
+
+	s.Equal([]string{mergeCall(prURL, "--merge", "abc", false)}, s.mergesOf(prURL))
+}
+
+func (s *PRWatchTestSuite) TestBatchWindow_AfterARestartAMovedHeadDropsTheWindowWishAndAsksForANewClick() {
+	s.windowOpen()
+	s.view("OPEN", `"headRefOid":"def","mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[]`)
+	s.gated("def")
+	s.Require().NoError(s.runs.End(s.Ctx, higherKey, s.Clock.Now()))
+
+	s.Require().NoError(s.newWatch(s.newAsk()).Tick(s.Ctx))
+
+	s.Empty(s.mergesOf(prURL), "a restart lost the timer, not the pin")
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.False(repos[0].MergeWanted)
+	s.Contains(s.lastPost(), "its head changed after the merge was authorized")
+}
+
+func (s *PRWatchTestSuite) TestBatchWindow_TheWindowEndChecksTheGateAtThePinnedHeadBeforeItMerges() {
+	s.openPR(s.newAsk())
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.registerPR(higherKey, higherURL, higherBranch)
+	timer := &batchTimer{}
+	var checked []string
+	refuse := false
+	s.T().Setenv("FAKE_GH_DIR", s.ghDir)
+	merger := usecase.NewPRMerge(usecase.PRMergeData{
+		Registry: s.registry, GH: gh.New(s.fakeBin("fake-gh.sh"), time.Second), OwnerID: statusOwnerID,
+		Slack: slackpost.NewPoster(s.slack.API()), Runs: s.runs, Verdicts: s.verdicts, After: timer.after, Now: s.Clock.Now,
+		FixtureCheck: func(_ context.Context, _ domain.IssueKey, _, sha string) error {
+			checked = append(checked, sha)
+			if refuse {
+				return fmt.Errorf("publication needs actual gate PASS at current HEAD")
+			}
+			return nil
+		},
+	})
+	s.clickMerge(merger, statusRunKey, prURL)
+	s.Require().Len(timer.ends, 1)
+	refuse = true
+
+	timer.ends[0]()
+
+	s.Equal([]string{"abc", "abc"}, checked, "the window end checks the gate again, at the pinned head")
+	s.Empty(s.mergesOf(prURL), "a head whose gate no longer passes never merges after the window")
+}
+
+func (s *PRWatchTestSuite) TestBatchWindow_AnUnreadableHeadAtTheClickMergesAtOnceWithoutAnUnpinnedWindow() {
+	s.openPR(s.newAsk())
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.registerPR(higherKey, higherURL, higherBranch)
+	s.writeGH("view-fails", "")
+	timer := &batchTimer{}
+
+	s.clickMerge(s.batchMerger(timer.after, nil), statusRunKey, prURL)
+
+	s.Empty(timer.waits, "a window needs a known head to pin")
+	s.Equal([]string{mergeCall(prURL, "--merge", "", false)}, s.mergesOf(prURL))
+}
+
+func (s *PRWatchTestSuite) TestBatchWindow_AnOldWindowDoesNotMergeForAHeadANewerClickPinned() {
+	timer := s.windowOpen()
+	s.view("OPEN", `"headRefOid":"def","mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[]`)
+	s.Require().NoError(s.runs.SetOwnerMergeWanted(s.Ctx, statusRunKey, prRepo, "def", s.Clock.Now()))
+
+	timer.ends[0]()
+
+	s.Empty(s.mergesOf(prURL), "the window of the abc click must not merge for the def pin")
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	s.True(repos[0].MergeWanted, "the newer pin keeps its own wish")
+}
