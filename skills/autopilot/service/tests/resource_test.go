@@ -1089,6 +1089,27 @@ func (s *ResourceTestSuite) TestStartupRecoversUnrecordedOwnedStop() {
 	s.Equal([]domain.ProcessIdentity{orphan}, machine.signals)
 }
 
+// a damaged stop record must not block recovery based on independent live ownership.
+func (s *ResourceTestSuite) TestStartupRecoversOwnedStopWithAMalformedRecord() {
+	const damaged = "{"
+	dir := s.T().TempDir()
+	path := filepath.Join(dir, fmt.Sprintf("run-stops-%s.json", oldRunKey))
+	s.Require().NoError(os.WriteFile(path, []byte(damaged), 0o600))
+	machine := newStopTestMachine()
+	orphan := machine.add(425, 'T', fmt.Sprintf("/runs/%s", oldRunKey))
+	unrelated := machine.add(426, 'T', "")
+
+	err := s.stopRecoveryWatch(machine, repository.NewStopJournal(dir)).RecoverStopped(s.Ctx)
+
+	s.ErrorContains(err, "cannot decode stop record")
+	s.Equal(byte('S'), machine.instances[orphan.PID].State)
+	s.Equal(byte('T'), machine.instances[unrelated.PID].State)
+	s.Equal([]domain.ProcessIdentity{orphan}, machine.signals)
+	record, err := os.ReadFile(path)
+	s.Require().NoError(err)
+	s.Equal(damaged, string(record))
+}
+
 func (s *ResourceTestSuite) TestStartupRefusesUnrelatedTracingAndRunningLegacyProcesses() {
 	machine := newStopTestMachine()
 	base := fmt.Sprintf("/runs/%s", oldRunKey)
