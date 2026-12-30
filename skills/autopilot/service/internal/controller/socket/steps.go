@@ -24,6 +24,8 @@ type Steps struct {
 	// refused holds the runs whose step a drain refused; a drain that ends with no restart resumes them.
 	refused map[domain.IssueKey]struct{}
 	resume  func([]domain.IssueKey)
+	// paused holds the time of each run's last gate or red answer when that answer was exit 76.
+	paused map[domain.IssueKey]time.Time
 }
 
 // OnCalledOff sets what resumes the runs whose step a drain refused, when the drain ends with no restart.
@@ -103,16 +105,48 @@ func (s *Steps) Undrain() {
 // PausedAnswers lists the runs whose last gate or red answer was exit 76, with its time; runs whose step runs now
 // or that a restart drain refused are left out.
 func (s *Steps) PausedAnswers() map[domain.IssueKey]time.Time {
-	return map[domain.IssueKey]time.Time{}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	notes := make(map[domain.IssueKey]time.Time, len(s.paused))
+	for key, at := range s.paused {
+		if _, running := s.running[key]; running {
+			continue
+		}
+		if _, refused := s.refused[key]; refused {
+			continue
+		}
+		notes[key] = at
+	}
+	return notes
 }
 
 // ForgetPausedAnswer drops the exit-76 note of the run when it is not newer than at.
-func (s *Steps) ForgetPausedAnswer(key domain.IssueKey, at time.Time) {}
+func (s *Steps) ForgetPausedAnswer(key domain.IssueKey, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if noted, ok := s.paused[key]; ok && !noted.After(at) {
+		delete(s.paused, key)
+	}
+}
 
 // RecordPausedAnswers notes each exit-76 answer of a gate or red proof for its run, and drops the note on any
 // other answer.
 func RecordPausedAnswers(steps *Steps, now func() time.Time, next HandlerFunc) HandlerFunc {
-	return next
+	return func(ctx context.Context, req Request) Response {
+		resp := next(ctx, req)
+		key := domain.IssueKey(req.Key)
+		steps.mu.Lock()
+		defer steps.mu.Unlock()
+		if resp.Code != CodePaused {
+			delete(steps.paused, key)
+			return resp
+		}
+		if steps.paused == nil {
+			steps.paused = map[domain.IssueKey]time.Time{}
+		}
+		steps.paused[key] = now()
+		return resp
+	}
 }
 
 // track registers a step; it refuses one while a restart drains the steps.

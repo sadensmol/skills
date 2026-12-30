@@ -509,6 +509,9 @@ func (w *StallWatch) look(ctx context.Context, run domain.Run, last *stallState,
 		*last = stallState{files: files, reports: last.reports, activity: progress.At, since: now, initialized: true, cpu: last.cpu, sampled: last.sampled}
 		return nil
 	}
+	if resumed, err := w.resumeRefused(ctx, run, last, now); resumed || err != nil {
+		return err
+	}
 	if !last.escalatedAt.IsZero() && now.Sub(last.escalatedAt) < max(stallFaultReminder, w.d.Recovery) {
 		return nil
 	}
@@ -549,6 +552,25 @@ func (w *StallWatch) look(ctx context.Context, run domain.Run, last *stallState,
 	}
 	log.Warn().Ctx(ctx).Msgf("run %s stalled: queued health nudge %d, awaiting meaningful work", run.IssueKey, last.nudges)
 	return nil
+}
+
+// resumeRefused sends the resume line to a quiet run whose last gate or red answer was exit 76: the waits check
+// already found no pause on its row, so no other resume line would come.
+func (w *StallWatch) resumeRefused(ctx context.Context, run domain.Run, last *stallState, now time.Time) (bool, error) {
+	if w.d.Refusals == nil || w.d.Waker == nil || now.Sub(last.since) < w.d.Quiet {
+		return false, nil
+	}
+	at, ok := w.d.Refusals.PausedAnswers()[run.IssueKey]
+	if !ok {
+		return false, nil
+	}
+	if err := w.d.Waker.Deliver(ctx, run.IssueKey, fmt.Sprintf(resumedLine, run.IssueKey)); err != nil {
+		return false, fmt.Errorf("cannot resume run %s after its exit 76: %w", run.IssueKey, err)
+	}
+	w.d.Refusals.ForgetPausedAnswer(run.IssueKey, at)
+	*last = stallState{files: last.files, reports: last.reports, activity: last.activity, since: now, initialized: true, cpu: last.cpu, sampled: last.sampled}
+	log.Warn().Ctx(ctx).Msgf("run %s got exit 76 at %s but has no pause: sent the resume line", run.IssueKey, at.Format(time.RFC3339))
+	return true, nil
 }
 
 func (w *StallWatch) cpuGrew(ctx context.Context, run domain.Run, last *stallState, now time.Time) bool {

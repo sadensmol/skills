@@ -48,3 +48,4 @@
 - Resolve and merge Autopilot PRs of one repo from the lower PR number to the higher one; stack a new PR on the newest open PR's branch by a merge (never a rebase), and say in Slack which PR merges first.
 - Resolve an Autopilot conflict with a smart catch-up merge only: no implementation round, no full test suite and no new review; the light merge gate (build plus the tests of the resolved packages) is enough, then push, merge and deploy.
 - Keep the Autopilot service test suite under 5 minutes in total: prefer fast unit tests, delete slow or duplicate integration tests, and check other behaviour by hand before adding it and in the retro.
+- A gate or red proof refused with exit 76 always leaves a recorded pause that the service resumes, also across an owner test; the stall watch resumes a run whose last step got exit 76 with no pause.
