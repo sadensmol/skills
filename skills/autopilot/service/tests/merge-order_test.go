@@ -458,7 +458,7 @@ func (s *PRWatchTestSuite) TestBatchWindow_AClickWaitsTwoMinutesAndAHigherClickI
 	s.Require().Len(timer.ends, 1)
 	timer.ends[0]()
 
-	s.Equal([]string{mergeCall(prURL, "--merge", "", true)}, s.mergesOf(prURL))
+	s.Equal([]string{mergeCall(prURL, "--merge", "abc", true)}, s.mergesOf(prURL))
 	s.Empty(s.mergesOf(higherURL), "the higher PR waits for the lower one")
 	s.Len(timer.waits, 1)
 }
@@ -475,7 +475,7 @@ func (s *PRWatchTestSuite) TestBatchWindow_AWindowThatEndsAloneMergesOnceWithout
 	s.Require().Len(timer.ends, 1)
 	timer.ends[0]()
 
-	s.Equal([]string{mergeCall(prURL, "--merge", "", false)}, s.mergesOf(prURL))
+	s.Equal([]string{mergeCall(prURL, "--merge", "abc", false)}, s.mergesOf(prURL))
 	s.Len(timer.waits, 1, "a PR waits at most one window")
 }
 
