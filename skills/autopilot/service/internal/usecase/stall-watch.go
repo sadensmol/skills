@@ -204,6 +204,20 @@ func (w *StallWatch) Tick(ctx context.Context) error {
 			defer waitChecks.Done()
 			checkCtx, stop := context.WithTimeout(ctx, w.d.CheckTimeout)
 			defer stop()
+			if w.d.RepairStopped != nil {
+				repaired, err := w.d.RepairStopped(checkCtx, item.run.IssueKey)
+				if err != nil {
+					summary[item.index] = fmt.Sprintf("%s:failed", item.run.IssueKey)
+					log.Warn().Ctx(checkCtx).Err(err).Msgf("cannot repair unexpected stops of run %s", item.run.IssueKey)
+					w.failed(ctx, item.run, item.last, now)
+					return
+				}
+				if repaired {
+					summary[item.index] = fmt.Sprintf("%s:repaired-stop", item.run.IssueKey)
+					item.last.failedSince = time.Time{}
+					return
+				}
+			}
 			waits, err := w.waits(checkCtx, item.run, running)
 			if err != nil {
 				summary[item.index] = fmt.Sprintf("%s:failed", item.run.IssueKey)

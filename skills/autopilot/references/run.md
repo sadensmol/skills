@@ -720,10 +720,13 @@ in that order first. Nothing of this is the run's choice: never check the device
   Ordinary pressure does not pause model-only `todo` or `planning` work.
   The watch clears old step pauses in those phases without reserving QA memory.
   Owner-test priority defers actual local execution, not model-only planning.
-- **Freeze.** When memory is critically low, the service stops every process of the run
-  at once (SIGSTOP) and continues them later (SIGCONT). The session does nothing: it goes
-  on where it stopped. A test or a gate that ran over its timeout meanwhile fails; run it
-  again once.
+- **Freeze.** When memory is critically low, the service stops only verified local execution
+  of the affected run. The agent, harness daemons, terminal hosts and other runs' tools keep running.
+  The service records each process identity on disk before it sends a stop signal.
+  During startup and health checks, it repairs verified stops that no current freeze covers.
+  A bare process ID, an ambiguous owner or an unsupported platform is not enough to send a signal.
+  A failed repair stays eligible for retry. Repair does not change the run's wait or restart its session.
+  A test or gate may exceed its timeout during a freeze. If that happens, run it again once.
 - **QA lane: project completion before memory (MUST FOLLOW for the service).** Each repo has a measured peak
   memory of its QA steps (`qa_memory_mb`: a run in phase `qa`, `autopilot red`, `autopilot
   gate`) and of the owner's test (`test_memory_mb`), in its project file. A QA step starts

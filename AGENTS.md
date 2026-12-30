@@ -49,3 +49,5 @@
 - Resolve an Autopilot conflict with a smart catch-up merge only: no implementation round, no full test suite and no new review; the light merge gate (build plus the tests of the resolved packages) is enough, then push, merge and deploy.
 - Keep the Autopilot service test suite under 5 minutes in total: prefer fast unit tests, delete slow or duplicate integration tests, and check other behaviour by hand before adding it and in the retro.
 - Never grind on an Autopilot run that cannot finish now: set it aside (`autopilot aside`) for 8 to 24 hours when the cause looks temporary, or until the owner replies when only the owner can clear it; a run set aside holds no project barrier, QA lane place or session, and the next eligible task goes on.
+- Autopilot freezes stop only the affected run's verified execution processes, never harness daemons, agent programs, or another run's tools.
+- Autopilot records each process before stopping it; startup and health resume verified stops that no current freeze covers, without signaling a reused process ID.

@@ -60,6 +60,10 @@ func (w *ResourceWatch) SetAside(ctx context.Context, key domain.IssueKey, until
 		unlock()
 		return fmt.Errorf("cannot set run %s aside: %w; try again when it ends", key, ErrAsideStep)
 	}
+	if err := w.unfreeze(ctx, run); err != nil {
+		unlock()
+		return err
+	}
 	if err := w.d.Asides.SetAside(ctx, key, domain.Aside{At: now, Until: until, Reason: reason}, now); err != nil {
 		unlock()
 		return fmt.Errorf("cannot set run %s aside: %w", key, err)
@@ -101,9 +105,6 @@ func (w *ResourceWatch) closeAside(ctx context.Context, run domain.Run) error {
 		return fmt.Errorf("cannot find the tools of run %s: %w", run.IssueKey, err)
 	}
 	pids = slices.DeleteFunc(pids, func(pid int) bool { return slices.Contains(tools, pid) })
-	if run.Pause.Frozen() {
-		pids = append(pids, run.PausedPIDs...)
-	}
 	slices.Sort(pids)
 	if err := w.d.Processes.Kill(slices.Compact(pids)); err != nil {
 		return fmt.Errorf("cannot end the processes of run %s: %w", run.IssueKey, err)

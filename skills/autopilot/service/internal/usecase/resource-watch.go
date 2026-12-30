@@ -88,6 +88,8 @@ type ResourceWatchData struct {
 type ResourceWatch struct {
 	d    ResourceWatchData
 	calm int
+	// stops serializes cross-run freeze membership checks; acquire it after the run guard.
+	stops sync.Mutex
 	// lane serializes every decision about the QA lane and guards grants and meters
 	lane sync.Mutex
 	// grants are the runs the lane woke for their QA step, with the time and phase; their memory counts until they start it or leave that phase
@@ -235,6 +237,9 @@ func (w *ResourceWatch) runMeters(ctx context.Context) {
 
 // Tick checks the device once and pauses or resumes at most one run.
 func (w *ResourceWatch) Tick(ctx context.Context) error {
+	if err := w.recoverStops(ctx, retryRecordedStops); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msg("recorded stops need another recovery attempt")
+	}
 	if err := w.releaseEnded(ctx); err != nil {
 		return err
 	}
@@ -334,11 +339,11 @@ func (w *ResourceWatch) Release(ctx context.Context, key domain.IssueKey) error 
 	if err != nil {
 		return fmt.Errorf("cannot find run %s: %w", key, err)
 	}
-	if run.Pause == domain.PauseNone {
-		return nil
-	}
 	if err := w.unfreeze(ctx, run); err != nil {
 		return err
+	}
+	if run.Pause == domain.PauseNone {
+		return nil
 	}
 	if err := w.d.Runs.SetPause(ctx, key, domain.PauseNone, nil, w.d.Now()); err != nil {
 		return fmt.Errorf("cannot clear the pause of run %s: %w", key, err)
@@ -381,15 +386,22 @@ func (w *ResourceWatch) pauseStep(ctx context.Context, key domain.IssueKey, samp
 	return nil
 }
 
-// freeze stops every process of the run and stores pause; line goes to the thread. Each process is stored before it
-// stops, so none stays stopped unknown.
 func (w *ResourceWatch) freeze(ctx context.Context, key domain.IssueKey, pause domain.Pause, line string) error {
 	defer w.d.Guard.LockRun(key)()
 	run, err := w.d.Runs.FindByKey(ctx, key)
 	if err != nil {
 		return fmt.Errorf("cannot find run %s: %w", key, err)
 	}
-	if !run.EndedAt.IsZero() || run.Pause == pause {
+	if !run.EndedAt.IsZero() || run.Aside.Set() || run.Pause == pause {
+		return nil
+	}
+	if w.d.ProcessControl != nil || w.d.StopJournal != nil {
+		stopped, err := w.freezeExecution(ctx, run, pause)
+		if err != nil {
+			return err
+		}
+		log.Info().Ctx(ctx).Msgf("run %s frozen (%s), %d process(es)", key, pause, stopped)
+		w.say(ctx, run, line)
 		return nil
 	}
 	var stopped []int
@@ -469,22 +481,40 @@ func (w *ResourceWatch) unfreezeAll(ctx context.Context) {
 		log.Error().Ctx(ctx).Err(err).Msg("cannot list paused runs: frozen runs may stay stopped")
 		return
 	}
-	for _, run := range paused {
-		if !run.Pause.Frozen() {
-			continue
-		}
-		if err := w.unfreeze(ctx, run); err != nil {
-			log.Error().Ctx(ctx).Err(err).Msgf("cannot let run %s go on", run.IssueKey)
-			continue
-		}
-		if err := w.d.Runs.SetPause(ctx, run.IssueKey, domain.PauseStep, nil, w.d.Now()); err != nil {
-			log.Error().Ctx(ctx).Err(err).Msgf("cannot store the pause of run %s", run.IssueKey)
+	for _, pausedRun := range paused {
+		if pausedRun.Pause.Frozen() {
+			if err := w.releaseForShutdown(ctx, pausedRun.IssueKey); err != nil {
+				log.Error().Ctx(ctx).Err(err).Msgf("cannot let run %s go on at shutdown", pausedRun.IssueKey)
+			}
 		}
 	}
 }
 
-// unfreeze continues the stored processes of a frozen run and any process in its worktrees.
+func (w *ResourceWatch) releaseForShutdown(ctx context.Context, key domain.IssueKey) error {
+	defer w.d.Guard.LockRun(key)()
+	run, err := w.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return fmt.Errorf("cannot check freeze of %s: %w", key, err)
+	}
+	if !run.Pause.Frozen() {
+		return nil
+	}
+	if err := w.unfreeze(ctx, run); err != nil {
+		return err
+	}
+	if err := w.d.Runs.SetPause(ctx, key, domain.PauseStep, nil, w.d.Now()); err != nil {
+		return fmt.Errorf("cannot store the step pause of %s: %w", key, err)
+	}
+	return nil
+}
+
 func (w *ResourceWatch) unfreeze(ctx context.Context, run domain.Run) error {
+	if w.d.ProcessControl != nil || w.d.StopJournal != nil {
+		w.stops.Lock()
+		defer w.stops.Unlock()
+		_, err := w.reconcileStops(ctx, run, releaseStops)
+		return err
+	}
 	if !run.Pause.Frozen() {
 		return nil
 	}

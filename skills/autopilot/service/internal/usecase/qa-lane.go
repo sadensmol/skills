@@ -938,6 +938,9 @@ func (w *ResourceWatch) park(ctx context.Context, key domain.IssueKey, pause dom
 	if !run.EndedAt.IsZero() || run.Pause == domain.PauseParked || run.Pause == domain.PauseTest {
 		return nil
 	}
+	if err := w.unfreeze(ctx, run); err != nil {
+		return err
+	}
 	if err := w.d.Runs.SetPause(ctx, key, pause, nil, w.d.Now()); err != nil {
 		return fmt.Errorf("cannot park run %s: %w", key, err)
 	}
@@ -959,9 +962,6 @@ func (w *ResourceWatch) park(ctx context.Context, key domain.IssueKey, pause dom
 		return fmt.Errorf("cannot find the tools of run %s: %w", key, err)
 	}
 	pids = slices.DeleteFunc(pids, func(pid int) bool { return slices.Contains(tools, pid) })
-	if run.Pause.Frozen() {
-		pids = append(pids, run.PausedPIDs...)
-	}
 	slices.Sort(pids)
 	if err := w.d.Processes.Kill(slices.Compact(pids)); err != nil {
 		return fmt.Errorf("cannot end the processes of run %s: %w", key, err)
