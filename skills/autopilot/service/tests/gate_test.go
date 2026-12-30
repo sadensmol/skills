@@ -2810,6 +2810,270 @@ func (s *GateTestSuite) TestGateHandler_PassAnswersOKAndFailAnswersError() {
 	s.Contains(failed.Output, gate.CheckTestCount)
 }
 
+// fails when assertion proof executes tests outside its selected cases or starts coverage tools.
+func TestRed_BaseSelection(t *testing.T) {
+	type runnerCase struct {
+		File     string
+		Class    string
+		Name     string
+		Selected bool `json:"-"`
+		Skipped  bool `json:",omitempty"`
+	}
+	goMarker := "module example.test/app\n"
+	pyMarker := "[project]\nname = 'app'\nversion = '1.0'\n"
+	const (
+		goA = "a/calc_test.go"
+		goB = "b/calc_test.go"
+		goC = "c/calc_test.go"
+		pkgA = "example.test/app/a"
+		pkgB = "example.test/app/b"
+		pkgC = "example.test/app/c"
+	)
+	goCases := []runnerCase{
+		{File: goA, Class: pkgA, Name: "TestAdd", Selected: true},
+		{File: goA, Class: pkgA, Name: "TestAddMore"},
+		{File: goB, Class: pkgB, Name: "TestSubtract", Selected: true},
+		{File: goB, Class: pkgB, Name: "TestAdd"},
+		{File: goC, Class: pkgC, Name: "TestAdd"},
+	}
+	nodeCases := []runnerCase{
+		{File: "a.test.js", Class: "math", Name: "adds [x].", Selected: true},
+		{File: "a.test.js", Class: "math", Name: "adds xZ"},
+		{File: "a.test.js", Class: "other math", Name: "adds [x]."},
+		{File: "a.test.js", Class: "math", Name: "subtracts (y)?"},
+		{File: "b.test.js", Class: "math", Name: "adds [x]."},
+		{File: "b.test.js", Class: "math", Name: "subtracts (y)?", Selected: true},
+		{File: "extra/a.test.js", Class: "math", Name: "adds [x]."},
+	}
+	for _, tc := range []struct {
+		name     string
+		runner   string
+		marker   string
+		content  string
+		cases    []runnerCase
+		override bool
+	}{
+		{name: "GoPackages", runner: "go", marker: "go.mod", content: goMarker, cases: goCases},
+		{name: "GoSubtests", runner: "go", marker: "go.mod", content: goMarker, cases: []runnerCase{
+			{File: goA, Class: pkgA, Name: "TestTree/alpha[1]/leaf.a", Selected: true},
+			{File: goA, Class: pkgA, Name: "TestTree/alpha[1]/leaf.b"},
+			{File: goA, Class: pkgA, Name: "TestTree/beta/leaf.a"},
+			{File: goA, Class: pkgA, Name: "TestTree/beta/leaf.b", Selected: true},
+			{File: goA, Class: pkgA, Name: "TestTree/alpha1/leaf.a"},
+			{File: goA, Class: pkgA, Name: "TestTree/alpha[1]/leafZa"},
+		}},
+		{name: "Pytest", runner: "uv", marker: "pyproject.toml", content: pyMarker, cases: []runnerCase{
+			{File: "test_a.py", Class: "test_a.TestMath", Name: "test_add[x+1]", Selected: true},
+			{File: "test_a.py", Class: "test_a.TestMath", Name: "test_add[x+2]"},
+			{File: "test_a.py", Class: "test_a.TestOtherMath", Name: "test_add[x+1]"},
+			{File: "test_b.py", Class: "test_b.TestMath", Name: "test_add[x+1]"},
+			{File: "test_b.py", Class: "test_b.TestMath", Name: "test_subtract", Selected: true},
+		}},
+		{name: "Vitest", runner: "vitest", marker: "package.json", content: `{"devDependencies":{"vitest":"5.1.0"}}`, cases: nodeCases},
+		{name: "NodeTest", runner: "node", marker: "package.json", content: `{}`, cases: nodeCases},
+		{name: "SkippedCase", runner: "go", marker: "go.mod", content: goMarker, cases: []runnerCase{
+			{File: goA, Class: pkgA, Name: "TestAdd", Selected: true, Skipped: true},
+			{File: goA, Class: pkgA, Name: "TestAddMore"},
+		}},
+		{name: "CustomOverride", runner: "go", marker: "go.mod", content: goMarker, cases: goCases, override: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := new(GateTestSuite)
+			s.SetT(t)
+			s.SetupTest()
+			defer s.TearDownTest()
+
+			tools := t.TempDir()
+			trace := filepath.Join(tools, "executed")
+			require.NoError(t, os.WriteFile(trace, nil, 0o600))
+			body, err := json.Marshal(tc.cases)
+			require.NoError(t, err)
+			runner := fmt.Sprintf(`#!/usr/bin/env python3
+import json
+import pathlib
+import re
+import sys
+import xml.etree.ElementTree as xml
+
+tools = pathlib.Path(__file__).parent
+tool = pathlib.Path(__file__).name
+args = sys.argv[1:]
+cases = json.loads(%q)
+runner = %q
+cwd = pathlib.Path.cwd()
+
+def trace(line):
+    with (tools / "executed").open("a") as f:
+        print(line, file=f)
+
+def option(*names):
+    for i, arg in enumerate(args):
+        for name in names:
+            if arg == name and i + 1 < len(args):
+                return args[i + 1]
+            if arg.startswith(name + "="):
+                return arg[len(name) + 1:]
+    return ""
+
+if any("gocover-cobertura" in arg or "pytest-cov" in arg or "c8@" in arg
+       or arg.startswith(("-cover", "--cov")) for arg in args):
+    trace("coverage")
+
+junit = option("--junitfile", "--junitxml", "--outputFile.junit")
+if not junit:
+    destinations = []
+    for i, arg in enumerate(args):
+        if arg == "--test-reporter-destination":
+            destinations.append(args[i + 1])
+        elif arg.startswith("--test-reporter-destination="):
+            destinations.append(arg.split("=", 1)[1])
+    junit = next((d for d in destinations if d not in ("stdout", "stderr")), "")
+if not junit:
+    sys.exit(0)
+if tool == "owner-test":
+    trace("custom override")
+
+def go_matches(case):
+    if not any(arg == "./..." or arg == case["Class"]
+               or (arg.startswith("./") and (cwd / arg).resolve() == (cwd / case["File"]).parent)
+               for arg in args):
+        return False
+    pattern = option("-run", "--run")
+    actual = case["Name"].split("/")
+    for branch in re.split(r"(?<!\\)\|", pattern):
+        parts = re.split(r"(?<!\\)/", branch)
+        if len(parts) <= len(actual) and all(re.search(p, a) for p, a in zip(parts, actual)):
+            return True
+    return False
+
+def pytest_matches(case):
+    nodes = [arg for arg in args if ".py" in arg and (arg.endswith(".py") or ".py::" in arg)]
+    file = (cwd / case["File"]).resolve()
+    class_name = case["Class"].split(".")[1:]
+    case_path = "::".join(class_name + [case["Name"]])
+    for node in nodes:
+        filename, _, selected = node.partition("::")
+        if (cwd / filename).resolve() == file and (
+            not selected or case_path == selected or case_path.startswith((selected + "[", selected + "::"))
+        ):
+            return True
+    return not nodes
+
+def node_matches(case):
+    files = [a for a in args if a.endswith(".js")]
+    absolute = str((cwd / case["File"]).resolve())
+    if files and not any((f in absolute if runner == "vitest" else absolute == str((cwd / f).resolve())) for f in files):
+        return False
+    pattern = option("--testNamePattern", "--test-name-pattern", "-t")
+    if runner == "node" and pattern.startswith("/") and pattern.endswith("/"):
+        pattern = pattern[1:-1]
+    full_name = case["Class"] + " " + case["Name"]
+    return not pattern or re.search(pattern, full_name) or (runner == "node" and re.search(pattern, case["Name"]))
+
+suite = xml.Element("testsuite")
+failed = False
+for case in cases:
+    file, classname, name = case["File"], case["Class"], case["Name"]
+    if not (cwd / file).is_file():
+        continue
+    matches = {"go": go_matches, "uv": pytest_matches}.get(runner, node_matches)
+    if tool != "owner-test" and not matches(case):
+        continue
+    trace(file + ": " + classname + " " + name)
+    if runner == "vitest":
+        element = xml.SubElement(suite, "testcase", classname=file, name=classname + " > " + name)
+    elif runner == "node":
+        element = xml.SubElement(suite, "testcase", file=str(cwd / file), classname=classname, name=name)
+    else:
+        element = xml.SubElement(suite, "testcase", classname=classname, name=name)
+    if case.get("Skipped"):
+        xml.SubElement(element, "skipped")
+    else:
+        xml.SubElement(element, "failure", type="AssertionError", message="AssertionError: wrong total")
+        failed = True
+xml.ElementTree(suite).write(junit, encoding="utf-8")
+sys.exit(int(failed))
+`, string(body), tc.runner)
+			for _, tool := range []string{"go", "uv", "node", "npm", "npx", "owner-test"} {
+				require.NoError(t, os.WriteFile(filepath.Join(tools, tool), []byte(runner), 0o700))
+			}
+			t.Setenv("PATH", fmt.Sprintf("%s%c%s", tools, os.PathListSeparator, os.Getenv("PATH")))
+
+			const folder = "app"
+			overrides := map[string]string{"dir": folder}
+			if tc.override {
+				overrides["test"] = "owner-test --junitfile {junit}"
+			}
+			s.registry.Projects[0].Repos[0].ProfileOverrides = overrides
+			s.uc = usecase.NewGate(usecase.GateData{
+				Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts,
+				Checker: gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: gateTimeout}), Now: s.Clock.Now,
+			})
+			baseline := s.commit("nested test project", map[string]string{filepath.Join(folder, tc.marker): tc.content})
+			files := make(map[string]string)
+			var owned, executed, ids []string
+			var refs []engine.TestRef
+			var skipped string
+			for _, c := range tc.cases {
+				file := filepath.Join(folder, c.File)
+				if _, exists := files[file]; !exists {
+					files[file] = "\n"
+					owned = append(owned, file)
+				}
+				if !c.Selected {
+					continue
+				}
+				id := fmt.Sprintf("%s.%s", c.Class, c.Name)
+				if tc.marker == "package.json" {
+					id = fmt.Sprintf("%s > %s > %s", c.File, c.Class, c.Name)
+				}
+				kind := engine.KindHappy
+				if len(refs) > 0 {
+					kind = engine.KindEdge
+				}
+				refs = append(refs, engine.TestRef{
+					ID: fmt.Sprintf("T%d", len(refs)+1), File: file, JUnitName: id,
+					Kind: kind, Level: engine.LevelIntegration,
+				})
+				ids = append(ids, id)
+				executed = append(executed, fmt.Sprintf("%s: %s %s", c.File, c.Class, c.Name))
+				if c.Skipped {
+					skipped = id
+				}
+			}
+			s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
+				{ID: "AC1", Text: "scoped assertions", HasInputs: len(refs) > 1, Tests: refs},
+			}})
+			s.writeQATests(owned...)
+			head := s.commit("owned tests and decoys", files)
+
+			proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
+
+			output, readErr := os.ReadFile(trace)
+			require.NoError(t, readErr)
+			stored, storeErr := s.runs.Repos(s.Ctx, gateKey)
+			require.NoError(t, storeErr)
+			if tc.override {
+				require.ErrorContains(t, err, "override")
+				require.NotContains(t, string(output), "custom override")
+				require.Empty(t, stored)
+				return
+			}
+			if skipped != "" {
+				s.requireNotRed(err, skipped, "skipped")
+			} else {
+				require.NoError(t, err, "executed:\n%s", output)
+				require.ElementsMatch(t, ids, proof.TestIDs)
+				require.Len(t, stored, 1)
+				require.ElementsMatch(t, ids, stored[0].RedTestIDs)
+				require.Equal(t, baseline, stored[0].RedBaseSHA)
+				require.Equal(t, head, stored[0].RedTestsSHA)
+			}
+			require.ElementsMatch(t, executed, strings.FieldsFunc(string(output), func(r rune) bool { return r == '\n' }))
+		})
+	}
+}
+
 func (s *GateTestSuite) TestRed_AssertionFailuresProveRed() {
 	qa := s.commitQA(qaTestsAdded, nil)
 
