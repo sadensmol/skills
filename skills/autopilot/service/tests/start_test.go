@@ -920,3 +920,14 @@ func (s *StartRunTestSuite) TestDeliver_ADeadSessionStartsAgainWithoutASecondAnn
 	s.Equal([]string{newRunAnnounced}, inboxLines(s.T(), login))
 	s.Equal([]string{bothListed, "owner message"}, inboxLines(s.T(), s.base()))
 }
+
+func (s *StartRunTestSuite) TestStart_AnUnwritableInboxOfTheNewRunDoesNotStopTheStart() {
+	login := addPeer(&s.Suite, s.runs, loginPeer)
+	s.Require().NoError(os.MkdirAll(s.inbox(), 0o755))
+
+	s.Require().NoError(s.start())
+
+	s.Equal("sess-1", s.stored().SessionID)
+	s.Empty(s.slack.Posts())
+	s.Equal([]string{newRunAnnounced}, inboxLines(s.T(), login))
+}
