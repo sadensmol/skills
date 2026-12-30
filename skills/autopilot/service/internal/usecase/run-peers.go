@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/rs/zerolog/log"
 
@@ -65,7 +66,8 @@ func (s *RunStarter) announce(ctx context.Context, key domain.IssueKey) {
 }
 
 // runTitle reads the issue title from the heading of the run's issue file; only the first line is read, as the rest
-// is issue data. A missing or unreadable file gives an empty title.
+// is issue data. A missing or unreadable file gives an empty title. The title is tracker text that goes into the inbox
+// lines of other runs, so it loses every line break, control character and field separator, and it is shortened.
 func runTitle(run domain.Run) string {
 	f, err := os.Open(filepath.Join(run.WorktreeBase, runFolder, issueFile))
 	if err != nil {
@@ -80,7 +82,13 @@ func runTitle(run domain.Run) string {
 	if !found {
 		return ""
 	}
-	return strings.TrimSpace(title)
+	clean := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || r == ';' {
+			return ' '
+		}
+		return r
+	}, title)
+	return shortTitle(strings.Join(strings.Fields(clean), " "))
 }
 
 func runSessionName(key domain.IssueKey, title string) string {
