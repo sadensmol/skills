@@ -356,3 +356,129 @@ func TestSignalInstanceRefusesReusedAndUnverifiedIdentities(t *testing.T) {
 		})
 	}
 }
+
+func TestFreezeCandidatesVerifyWrappedAgentsAndAncestry(t *testing.T) {
+	t.Parallel()
+	const own = "/runs/ABC-1"
+	for _, tc := range []struct {
+		name   string
+		change func(map[int]proc.ProcessInfo)
+		owned  bool
+	}{
+		{name: "NodeClaudeUnderTerminal", owned: true},
+		{name: "ShellWrappedAntigravity", owned: true, change: func(all map[int]proc.ProcessInfo) {
+			agent := fakeFreezeProcess(10, 5, "sh", own)
+			agent.Args = []string{"/bin/sh", "/bin/antigravity"}
+			all[10] = agent
+		}},
+		{name: "TerminalInAnotherRun", change: func(all map[int]proc.ProcessInfo) {
+			host := all[5]
+			host.WorkingDir = "/runs/ABC-10"
+			all[5] = host
+		}},
+		{name: "DeletedAgentDirectory", change: func(all map[int]proc.ProcessInfo) {
+			agent := all[10]
+			agent.WorkingDir = "/runs/ABC-1 (deleted)"
+			all[10] = agent
+		}},
+		{name: "ParentNamespaceMismatch", change: func(all map[int]proc.ProcessInfo) {
+			agent := all[10]
+			agent.Status.Identity.PIDNamespace++
+			all[10] = agent
+		}},
+		{name: "ReusedParent", change: func(all map[int]proc.ProcessInfo) {
+			agent := all[10]
+			agent.Status.Identity.StartTicks = all[11].Status.Identity.StartTicks + 1
+			all[10] = agent
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			host := fakeFreezeProcess(5, 1, "opencode-pty", "/host")
+			agent := fakeFreezeProcess(10, 5, "node", own)
+			agent.Args = []string{"node", "/lib/@anthropic-ai/claude-code/cli.js"}
+			command := fakeFreezeProcess(11, 10, "go", own)
+			all := freezeObservations{5: host, 10: agent, 11: command}
+			if tc.change != nil {
+				tc.change(all)
+			}
+			control := proc.NewProcessControl(proc.ProcessControlData{Inspector: all, EffectiveUID: freezeTestUID})
+
+			got, err := control.FreezeCandidates(t.Context(), own, []string{"/runs/ABC-10"})
+
+			require.NoError(t, err)
+			if tc.owned {
+				require.Equal(t, []domain.ProcessStatus{command.Status}, got)
+			} else {
+				require.Empty(t, got)
+			}
+		})
+	}
+}
+
+func TestSignalInstanceRechecksProcessRoleAndStopStateAfterOpeningHandle(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		change  func(*proc.ProcessInfo)
+		refused bool
+	}{
+		{name: "ExecBecameHarness", refused: true, change: func(p *proc.ProcessInfo) {
+			p.Executable = "/usr/bin/opencode-pty"
+		}},
+		{name: "EffectiveUIDChanged", refused: true, change: func(p *proc.ProcessInfo) {
+			p.EffectiveUID++
+		}},
+		{name: "TracerAttached", refused: true, change: func(p *proc.ProcessInfo) {
+			p.Status.State = 't'
+		}},
+		{name: "AlreadyStopped", change: func(p *proc.ProcessInfo) {
+			p.Status.State = 'T'
+		}},
+		{name: "StopAlreadyPending", change: func(p *proc.ProcessInfo) {
+			p.Status.StopPending = true
+		}},
+		{name: "ProcessExited", change: func(p *proc.ProcessInfo) {
+			p.Status.State = 'Z'
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			command := fakeFreezeProcess(61, 1, "go", "/runs/ABC-1")
+			id := command.Status.Identity
+			all := freezeObservations{id.PID: command}
+			signals := map[domain.ProcessIdentity][]syscall.Signal{}
+			control := proc.NewProcessControl(proc.ProcessControlData{
+				Inspector: all, EffectiveUID: freezeTestUID,
+				OpenHandle: func(pid int) (proc.IProcessHandle, error) {
+					tc.change(&command)
+					all[pid] = command
+					return &fakeProcessHandle{instance: id, signals: signals}, nil
+				},
+			})
+
+			sent, err := control.SignalInstance(t.Context(), id, syscall.SIGSTOP)
+
+			require.False(t, sent)
+			require.Empty(t, signals)
+			if tc.refused {
+				require.ErrorContains(t, err, "not safe to signal")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestSignalInstanceNeverFallsBackWhenPlatformHasNoHandle(t *testing.T) {
+	t.Parallel()
+	command := fakeFreezeProcess(71, 1, "go", "/runs/ABC-1")
+	control := proc.NewProcessControl(proc.ProcessControlData{
+		Inspector: freezeObservations{71: command}, EffectiveUID: freezeTestUID,
+	})
+
+	sent, err := control.SignalInstance(t.Context(), command.Status.Identity, syscall.SIGCONT)
+
+	require.ErrorContains(t, err, "identity-bound process signaling is unavailable")
+	require.False(t, sent)
+}

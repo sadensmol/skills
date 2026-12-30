@@ -1173,6 +1173,138 @@ func (s *ResourceTestSuite) TestStartupContinuesOtherProcessesAfterAContinueFail
 	s.Equal([]domain.ProcessIdentity{failed}, remaining)
 }
 
+func (s *ResourceTestSuite) TestStopRecoveryRetriesOnResourceTickWithoutReleasingAnUnrecordedStop() {
+	const missing = domain.IssueKey("ACM-99")
+	dir := s.T().TempDir()
+	machine := newStopTestMachine()
+	recorded := machine.add(461, 'T', "")
+	unrecorded := machine.add(462, 'T', fmt.Sprintf("/runs/%s", oldRunKey))
+	journal := repository.NewStopJournal(dir)
+	s.Require().NoError(journal.SaveStops(s.Ctx, missing, []domain.ProcessIdentity{recorded}))
+	refusal := errors.New("continue temporarily refused")
+	machine.before = func(context.Context, domain.ProcessIdentity, syscall.Signal) error { return refusal }
+	s.watch = s.stopRecoveryWatch(machine, journal)
+
+	s.tick(calmDevice)
+
+	remaining, err := repository.NewStopJournal(dir).LoadStops(s.Ctx, missing)
+	s.Require().NoError(err)
+	s.Equal([]domain.ProcessIdentity{recorded}, remaining)
+	s.Equal(byte('T'), machine.instances[recorded.PID].State)
+	machine.before = nil
+	s.tick(calmDevice)
+
+	s.Equal(byte('S'), machine.instances[recorded.PID].State)
+	s.Equal(byte('T'), machine.instances[unrecorded.PID].State)
+	s.Equal([]domain.ProcessIdentity{recorded, recorded}, machine.signals)
+	remaining, err = journal.LoadStops(s.Ctx, missing)
+	s.Require().NoError(err)
+	s.Empty(remaining)
+}
+
+func (s *ResourceTestSuite) TestStopRecoveryReleaseKeepsFreezeAndIntentAfterContinueFailure() {
+	dir := s.T().TempDir()
+	journal := repository.NewStopJournal(dir)
+	machine := newStopTestMachine()
+	id := machine.add(471, 'T', "")
+	s.Require().NoError(journal.SaveStops(s.Ctx, oldRunKey, []domain.ProcessIdentity{id}))
+	s.Require().NoError(s.runs.SetPause(s.Ctx, oldRunKey, domain.PauseFrozen, []int{id.PID}, s.Clock.Now()))
+	refusal := errors.New("handle not available for continue")
+	machine.before = func(context.Context, domain.ProcessIdentity, syscall.Signal) error { return refusal }
+	watch := s.stopRecoveryWatch(machine, journal)
+
+	s.ErrorIs(watch.Release(s.Ctx, oldRunKey), refusal)
+
+	run, err := s.runs.FindByKey(s.Ctx, oldRunKey)
+	s.Require().NoError(err)
+	s.Equal(domain.PauseFrozen, run.Pause)
+	s.Equal([]int{id.PID}, run.PausedPIDs)
+	current, err := repository.NewStopJournal(dir).LoadStops(s.Ctx, oldRunKey)
+	s.Require().NoError(err)
+	s.Equal([]domain.ProcessIdentity{id}, current)
+	s.Equal(byte('T'), machine.instances[id.PID].State)
+	s.Empty(s.waker.lines)
+
+	machine.before = nil
+	s.Require().NoError(watch.Release(s.Ctx, oldRunKey))
+	s.Equal(byte('S'), machine.instances[id.PID].State)
+	s.Equal(domain.PauseNone, s.pauses()[oldRunKey])
+}
+
+func (s *ResourceTestSuite) TestStopRecoveryReleaseUsesLegacyOwnershipNotNumericMembership() {
+	machine := newStopTestMachine()
+	owned := machine.add(481, 'T', fmt.Sprintf("/runs/%s", oldRunKey))
+	reused := machine.add(482, 'T', fmt.Sprintf("/runs/%s", midRunKey))
+	s.Require().NoError(s.runs.SetPause(s.Ctx, oldRunKey, domain.PauseFrozen, []int{reused.PID}, s.Clock.Now()))
+	journal := repository.NewStopJournal(s.T().TempDir())
+
+	s.Require().NoError(s.stopRecoveryWatch(machine, journal).Release(s.Ctx, oldRunKey))
+
+	s.Equal([]domain.ProcessIdentity{owned}, machine.signals)
+	s.Equal(byte('S'), machine.instances[owned.PID].State)
+	s.Equal(byte('T'), machine.instances[reused.PID].State)
+	s.Empty(s.device.continued)
+	s.Equal(domain.PauseNone, s.pauses()[oldRunKey])
+}
+
+func (s *ResourceTestSuite) TestStopRecoveryShutdownKeepsFailedFreezeAndThawsTheNextRun() {
+	dir := s.T().TempDir()
+	journal := repository.NewStopJournal(dir)
+	machine := newStopTestMachine()
+	failed, other := machine.add(491, 'T', ""), machine.add(492, 'T', "")
+	for key, id := range map[domain.IssueKey]domain.ProcessIdentity{oldRunKey: failed, midRunKey: other} {
+		s.Require().NoError(journal.SaveStops(s.Ctx, key, []domain.ProcessIdentity{id}))
+		s.Require().NoError(s.runs.SetPause(s.Ctx, key, domain.PauseFrozen, []int{id.PID}, s.Clock.Now()))
+	}
+	machine.before = func(_ context.Context, id domain.ProcessIdentity, _ syscall.Signal) error {
+		if id == failed {
+			return errors.New("cannot reach process handle")
+		}
+		return nil
+	}
+	watch := usecase.NewResourceWatch(usecase.ResourceWatchData{
+		MeterTick: time.Hour, ProcessControl: machine, StopJournal: journal, Runs: s.runs, Guard: s.guard,
+		Now: s.Clock.Now, Sleep: func(ctx context.Context, _ time.Duration) error { return ctx.Err() },
+	})
+	ctx, cancel := context.WithCancel(s.Ctx)
+	cancel()
+
+	s.Require().ErrorIs(watch.Run(ctx), context.Canceled)
+
+	s.Equal(byte('T'), machine.instances[failed.PID].State)
+	s.Equal(byte('S'), machine.instances[other.PID].State)
+	s.Equal(domain.PauseFrozen, s.pauses()[oldRunKey])
+	s.Equal(domain.PauseStep, s.pauses()[midRunKey])
+	remaining, err := repository.NewStopJournal(dir).LoadStops(s.Ctx, oldRunKey)
+	s.Require().NoError(err)
+	s.Equal([]domain.ProcessIdentity{failed}, remaining)
+}
+
+func (s *ResourceTestSuite) TestStopRecoveryLeavesTracedIntentUntilTracerDetaches() {
+	journal := repository.NewStopJournal(s.T().TempDir())
+	machine := newStopTestMachine()
+	id := machine.add(493, 't', "")
+	s.Require().NoError(journal.SaveStops(s.Ctx, oldRunKey, []domain.ProcessIdentity{id}))
+	watch := s.stopRecoveryWatch(machine, journal)
+
+	repaired, err := watch.RepairStopped(s.Ctx, oldRunKey)
+
+	s.ErrorContains(err, "traced")
+	s.False(repaired)
+	s.Empty(machine.signals)
+	remaining, err := journal.LoadStops(s.Ctx, oldRunKey)
+	s.Require().NoError(err)
+	s.Equal([]domain.ProcessIdentity{id}, remaining)
+	machine.add(id.PID, 'T', "")
+
+	repaired, err = watch.RepairStopped(s.Ctx, oldRunKey)
+
+	s.Require().NoError(err)
+	s.True(repaired)
+	s.Equal([]domain.ProcessIdentity{id}, machine.signals)
+	s.Equal(byte('S'), machine.instances[id.PID].State)
+}
+
 func (s *ResourceTestSuite) TestACalmDeviceResumesTheOldestPausedRunAfterTheCalmTicks() {
 	s.tick(busyDevice)
 	s.tick(busyDevice)
