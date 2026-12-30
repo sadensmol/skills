@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -14,41 +15,52 @@ import (
 )
 
 type procInspector struct {
-	uid int
+	root string
+	uid  int
 }
 
 func NewSystemProcessControl() *ProcessControl {
 	uid := os.Geteuid()
+	pidfds := pidfdOps{open: unix.PidfdOpen, sendSignal: unix.PidfdSendSignal, close: unix.Close}
 	return NewProcessControl(ProcessControlData{
-		Inspector: procInspector{uid: uid}, OpenHandle: openPIDHandle,
+		Inspector: procInspector{root: "/proc", uid: uid}, OpenHandle: pidfds.openHandle,
 		ServicePID: os.Getpid(), EffectiveUID: uid,
 	})
 }
 
-type pidHandle int
+type pidfdOps struct {
+	open       func(pid, flags int) (int, error)
+	sendSignal func(fd int, sig syscall.Signal, info *unix.Siginfo, flags int) error
+	close      func(fd int) error
+}
 
-func openPIDHandle(pid int) (IProcessHandle, error) {
-	fd, err := unix.PidfdOpen(pid, 0)
+type pidHandle struct {
+	fd  int
+	ops pidfdOps
+}
+
+func (ops pidfdOps) openHandle(pid int) (IProcessHandle, error) {
+	fd, err := ops.open(pid, 0)
 	if err != nil {
 		return nil, fmt.Errorf("cannot acquire pidfd: %w", err)
 	}
-	return pidHandle(fd), nil
+	return pidHandle{fd: fd, ops: ops}, nil
 }
 
 func (h pidHandle) Signal(sig syscall.Signal) error {
-	return unix.PidfdSendSignal(int(h), sig, nil, 0)
+	return h.ops.sendSignal(h.fd, sig, nil, 0)
 }
 
 func (h pidHandle) Close() error {
-	return unix.Close(int(h))
+	return h.ops.close(h.fd)
 }
 
 func (i procInspector) List(ctx context.Context) ([]ProcessInfo, error) {
-	scope, err := readProcessScope()
+	scope, err := i.readProcessScope()
 	if err != nil {
 		return nil, err
 	}
-	entries, err := os.ReadDir("/proc")
+	entries, err := os.ReadDir(i.root)
 	if err != nil {
 		return nil, fmt.Errorf("cannot list procfs: %w", err)
 	}
@@ -73,7 +85,7 @@ func (i procInspector) Inspect(ctx context.Context, pid int) (ProcessInfo, error
 	if err := ctx.Err(); err != nil {
 		return ProcessInfo{}, err
 	}
-	scope, err := readProcessScope()
+	scope, err := i.readProcessScope()
 	if err != nil {
 		return ProcessInfo{}, err
 	}
@@ -85,15 +97,15 @@ type processScope struct {
 	namespace uint64
 }
 
-func readProcessScope() (processScope, error) {
-	self, err := os.Readlink("/proc/self")
+func (i procInspector) readProcessScope() (processScope, error) {
+	self, err := os.Readlink(filepath.Join(i.root, "self"))
 	if err != nil {
 		return processScope{}, fmt.Errorf("cannot identify the procfs PID view: %w", err)
 	}
 	if self != strconv.Itoa(os.Getpid()) {
 		return processScope{}, fmt.Errorf("procfs and pidfd use different PID views")
 	}
-	status, err := os.ReadFile("/proc/self/status")
+	status, err := os.ReadFile(filepath.Join(i.root, "self", "status"))
 	if err != nil {
 		return processScope{}, fmt.Errorf("cannot verify the local PID view: %w", err)
 	}
@@ -108,24 +120,25 @@ func readProcessScope() (processScope, error) {
 	if !localView {
 		return processScope{}, fmt.Errorf("procfs does not expose the local PID namespace")
 	}
-	raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	raw, err := os.ReadFile(filepath.Join(i.root, "sys", "kernel", "random", "boot_id"))
 	if err != nil {
 		return processScope{}, fmt.Errorf("cannot read boot identity: %w", err)
 	}
 	var ns unix.Stat_t
-	if err := unix.Stat("/proc/self/ns/pid", &ns); err != nil {
+	if err := unix.Stat(filepath.Join(i.root, "self", "ns", "pid"), &ns); err != nil {
 		return processScope{}, fmt.Errorf("cannot read the local PID namespace: %w", err)
 	}
 	return processScope{bootID: strings.TrimSpace(string(raw)), namespace: ns.Ino}, nil
 }
 
 func (i procInspector) read(pid int, scope processScope, localUIDOnly bool) (ProcessInfo, error) {
-	dir, err := os.Open(fmt.Sprintf("/proc/%d", pid))
+	dir, err := os.Open(filepath.Join(i.root, strconv.Itoa(pid)))
 	if err != nil {
 		return ProcessInfo{}, fmt.Errorf("cannot open procfs entry: %w", err)
 	}
 	defer dir.Close() //nolint:errcheck // read-only procfs descriptor
 	// an open procfs directory prevents mixing metadata from two processes that reused a PID.
+	// the descriptor belongs to the reader, not to the procfs tree being inspected.
 	path := fmt.Sprintf("/proc/self/fd/%d", dir.Fd())
 	raw, err := os.ReadFile(fmt.Sprintf("%s/status", path))
 	if err != nil {
