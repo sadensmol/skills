@@ -765,3 +765,90 @@ func (s *PRWatchTestSuite) TestMergeOrder_AHeldRequestMergesItsAuthorizedHeadOnc
 
 	s.Equal([]string{mergeCall(prURL, "--merge", "abc", false)}, s.mergesOf(prURL))
 }
+
+// fails when a clicked higher PR, pinned by the production gate check, loses its wish at the catch-up merge that the
+// light merge gate passed, so the lower batch merge never gets its build.
+func (s *PRWatchTestSuite) TestBatchMerge_AClickedHigherPRMergesAtItsLightGatedCatchUpHeadWithTheBuild() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.waker = &recordedLines{}
+	s.registerPR(higherKey, higherURL, higherBranch)
+	s.gated("abc")
+	s.gateOf(higherKey, nextHead, domain.CheckPass)
+	s.T().Setenv("FAKE_GH_DIR", s.ghDir)
+	merger := usecase.NewPRMerge(usecase.PRMergeData{
+		Registry: s.registry, GH: gh.New(s.fakeBin("fake-gh.sh"), time.Second), OwnerID: statusOwnerID,
+		Slack: slackpost.NewPoster(s.slack.API()), Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
+		FixtureCheck: func(ctx context.Context, key domain.IssueKey, repo, sha string) error {
+			verdict, err := s.verdicts.FindBySHA(ctx, key, repo, sha)
+			if err != nil || !verdict.Passed() {
+				return fmt.Errorf("publication needs actual gate PASS at %s", sha)
+			}
+			return nil
+		},
+	})
+	s.clickMerge(merger, higherKey, higherURL)
+	s.Require().Empty(s.mergesOf(higherURL), "the higher PR waits for the lower one")
+	s.clickMerge(merger, statusRunKey, prURL)
+	s.Require().Equal([]string{mergeCall(prURL, "--merge", "abc", true)}, s.mergesOf(prURL), "the lower merge skips its build for the batch")
+	s.view("MERGED", mergedView)
+	s.nextHeadIs("CONFLICTING", nextHead)
+	watch := s.newWatch(ask)
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.Require().Empty(s.mergesOf(higherURL))
+
+	const caughtUp = "caught"
+	s.nextHeadIs("MERGEABLE", caughtUp)
+	s.Require().NoError(s.verdicts.Save(s.Ctx, domain.Verdict{
+		IssueKey: higherKey, Repo: prRepo, SHA: caughtUp, MergeParent: nextHead,
+		Checks: []domain.CheckResult{{Name: "merge-gate", Status: domain.CheckPass}, {Name: "tests", Status: domain.CheckPass}},
+	}, s.Clock.Now()))
+	s.tickUntil(watch, mergeCall(higherURL, "--merge", caughtUp, false))
+
+	s.Equal([]string{mergeCall(higherURL, "--merge", caughtUp, false)}, s.mergesOf(higherURL), "the caught-up head merges and carries the build")
+}
+
+// fails when a clicked wish follows a new head that is no light-gated catch-up of the pinned head.
+func (s *PRWatchTestSuite) TestBatchMerge_AClickedHigherPRDropsItsWishAtAPushedHeadThatIsNoCatchUp() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.waker = &recordedLines{}
+	s.registerPR(higherKey, higherURL, higherBranch)
+	s.gated("abc")
+	s.gateOf(higherKey, nextHead, domain.CheckPass)
+	s.T().Setenv("FAKE_GH_DIR", s.ghDir)
+	merger := usecase.NewPRMerge(usecase.PRMergeData{
+		Registry: s.registry, GH: gh.New(s.fakeBin("fake-gh.sh"), time.Second), OwnerID: statusOwnerID,
+		Slack: slackpost.NewPoster(s.slack.API()), Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
+		FixtureCheck: func(ctx context.Context, key domain.IssueKey, repo, sha string) error {
+			verdict, err := s.verdicts.FindBySHA(ctx, key, repo, sha)
+			if err != nil || !verdict.Passed() {
+				return fmt.Errorf("publication needs actual gate PASS at %s", sha)
+			}
+			return nil
+		},
+	})
+	s.clickMerge(merger, higherKey, higherURL)
+	s.clickMerge(merger, statusRunKey, prURL)
+	s.Require().Len(s.mergesOf(prURL), 1)
+	s.view("MERGED", mergedView)
+	s.nextHeadIs("CONFLICTING", nextHead)
+	watch := s.newWatch(ask)
+	s.Require().NoError(watch.Tick(s.Ctx))
+	s.Require().NoError(watch.Tick(s.Ctx))
+
+	const pushed = "pushed"
+	s.nextHeadIs("MERGEABLE", pushed)
+	s.gateOf(higherKey, pushed, domain.CheckPass)
+	for range 4 {
+		s.Require().NoError(watch.Tick(s.Ctx))
+	}
+
+	s.Empty(s.mergesOf(higherURL), "a full-gated push is no catch-up of the clicked head")
+	repos, err := s.runs.Repos(s.Ctx, higherKey)
+	s.Require().NoError(err)
+	s.False(repos[0].MergeWanted, "the owner must click again")
+}
