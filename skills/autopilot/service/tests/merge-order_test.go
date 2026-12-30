@@ -728,3 +728,20 @@ func (s *PRWatchTestSuite) TestBatchWindow_AnOldWindowDoesNotMergeForAHeadANewer
 	s.Require().NoError(err)
 	s.True(repos[0].MergeWanted, "the newer pin keeps its own wish")
 }
+
+// fails when a merge request held for a lower PR loses its authorized head, so the PR watch merges a newer head.
+func (s *PRWatchTestSuite) TestMergeOrder_AHeldRequestDoesNotMergeAHeadPushedWhileItWaits() {
+	ask := s.newAsk()
+	s.openPR(ask)
+	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
+	s.registerPR(lowerKey, lowerURL, lowerBranch)
+	s.gated("abc")
+	s.Require().NoError(s.batchMerger(nil, nil).Request(s.Ctx, statusRunKey, prRepo, "abc"))
+	s.view("OPEN", `"headRefOid":"def","mergeable":"MERGEABLE","baseRefName":"main","reviews":[],"comments":[],"statusCheckRollup":[]`)
+	s.gated("def")
+	s.Require().NoError(s.runs.End(s.Ctx, lowerKey, s.Clock.Now()))
+
+	s.Require().NoError(s.newWatch(ask).Tick(s.Ctx))
+
+	s.Empty(s.mergesOf(prURL), "only the authorized head abc may merge")
+}

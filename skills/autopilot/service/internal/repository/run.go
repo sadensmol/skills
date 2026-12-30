@@ -406,7 +406,8 @@ func (r *Run) SetMergeAfter(ctx context.Context, key domain.IssueKey, repo, pare
 	return requireAffected(result, fmt.Sprintf("repo %s of run %s", repo, key))
 }
 
-// SetMerge stores the merge of a repo's PR; a repo without a row gets one.
+// SetMerge stores the merge of a repo's PR; a repo without a row gets one. It never clears a skipped build that
+// SetBuildSkipped stored, so a poll that read the row before the flag cannot drop it.
 func (r *Run) SetMerge(ctx context.Context, key domain.IssueKey, repo string, m domain.Merge, now time.Time) error {
 	_, err := r.db.ExecContext(ctx, `
 INSERT INTO run_repo (issue_key, repo, branch, merge_sha, deploy_state, merged_at, deploy_retried_at, merge_build_skipped, created_at, updated_at)
@@ -414,7 +415,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (issue_key, repo) DO UPDATE SET
     branch = excluded.branch, merge_sha = excluded.merge_sha, deploy_state = excluded.deploy_state,
     merged_at = excluded.merged_at, deploy_retried_at = excluded.deploy_retried_at,
-    merge_build_skipped = excluded.merge_build_skipped, updated_at = excluded.updated_at`,
+    merge_build_skipped = MAX(run_repo.merge_build_skipped, excluded.merge_build_skipped), updated_at = excluded.updated_at`,
 		key, repo, m.Branch, m.SHA, m.DeployState, formatOptionalTime(m.At), formatOptionalTime(m.RetriedAt), m.BuildSkipped, formatTime(now), formatTime(now))
 	if err != nil {
 		return fmt.Errorf("cannot store the merge of %s in run %s: %w", repo, key, err)

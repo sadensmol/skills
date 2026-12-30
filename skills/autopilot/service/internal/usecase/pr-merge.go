@@ -315,17 +315,13 @@ func (m *PRMerge) pinWish(ctx context.Context, run domain.Run, repo domain.RunRe
 	return m.d.Runs.SetOwnerMergeWanted(ctx, run.IssueKey, repo.Repo, head, m.d.Now())
 }
 
-// keepWish stores the merge wish of a PR that waits for a lower PR, so the PR watch merges it once it may: an auto
-// merge for its head commit only, any other merge at the head it has then.
+// keepWish stores the merge wish of a PR that waits for a lower PR, so the PR watch merges it once it may: a merge
+// pinned to a head commit only at that head, any other merge at the head it has then.
 func (m *PRMerge) keepWish(ctx context.Context, run domain.Run, repo domain.RunRepo) error {
-	project, err := runProject(m.d.Registry, run)
-	if err != nil {
-		return err
+	if repo.MergeWantedSHA == "" {
+		return m.d.Runs.SetMergeWanted(ctx, run.IssueKey, repo.Repo, true, m.d.Now())
 	}
-	if repo.MergeWantedSHA != "" && project.AutoMerge {
-		return m.d.Runs.SetAutoMergeWanted(ctx, run.IssueKey, repo.Repo, repo.MergeWantedSHA, m.d.Now())
-	}
-	return m.d.Runs.SetMergeWanted(ctx, run.IssueKey, repo.Repo, true, m.d.Now())
+	return m.pinWish(ctx, run, repo, repo.MergeWantedSHA)
 }
 
 // RefreshCards draws the open PR cards of the active runs again, so a card posted by an older service shows the
