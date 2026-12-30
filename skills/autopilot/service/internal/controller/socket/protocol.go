@@ -90,6 +90,10 @@ const (
 	VerbWhatsAppGroup = "whatsapp-group"
 	// VerbSwitchHarness switches a run or auto-main cleanly to another harness.
 	VerbSwitchHarness = "switch-harness"
+	// VerbAside sets a run that cannot finish now aside: the scheduler skips it for a time, or until the owner replies.
+	VerbAside = "aside"
+	// VerbAsideEnd takes a run set aside back into the schedule.
+	VerbAsideEnd = "aside-end"
 )
 
 // Verbs lists every verb the service knows; a verb without a handler answers "not implemented yet".
@@ -107,7 +111,7 @@ var Verbs = []string{
 	VerbComment, VerbSubtask, VerbPR, VerbManual, VerbRework, VerbRuns, VerbCancel, VerbResume, VerbFinish, VerbFix,
 	VerbTestAnswer, VerbTestBug, VerbRequestAnswer, VerbRequestTest, VerbRequestIssue, VerbRequestIssues, VerbRequestReopen, VerbIssue, VerbStart, VerbPriority, VerbRelate, VerbIssueNew, VerbProjectPriority, VerbRestart,
 	VerbInbox, VerbFault, VerbTell, VerbHostWait, VerbChannelHistory, VerbPRTest, VerbTestStop, VerbPRReview, VerbPRReviewStatus, VerbPostDeploy, VerbPostDeployDone,
-	VerbWhatsAppGroup, VerbSwitchHarness, VerbStackBase,
+	VerbWhatsAppGroup, VerbSwitchHarness, VerbStackBase, VerbAside, VerbAsideEnd,
 }
 
 // response codes; the CLI uses them as exit codes.
@@ -166,6 +170,8 @@ type Request struct {
 	Model    string `json:"model,omitempty"`
 	Auto     bool   `json:"auto,omitempty"`
 	Trigger  string `json:"trigger,omitempty"`
+	// For is how long aside sets a run aside, a Go duration; empty waits for the owner's reply.
+	For string `json:"for,omitempty"`
 }
 
 type Response struct {

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/rs/zerolog/log"
 
@@ -111,16 +113,17 @@ func (g *Gate) catchUpMerge(ctx context.Context, t gateTarget, repo domain.RunRe
 	if !reviewPassed(ctx, g.d.Review, t.run, t.repo.Name, reviewed) {
 		return merge, parent, fmt.Sprintf("no reviewer PASS at %s", domain.ShortSHA(reviewed))
 	}
-	branches := []string{t.repo.DefaultBranch}
-	if repo.Stack.Branch != "" {
-		branches = append(branches, repo.Stack.Branch)
+	if len(merge.Unexplained) > 0 {
+		return merge, parent, fmt.Sprintf("the merge changed files that had no conflict: %s", strings.Join(merge.Unexplained, ", "))
 	}
-	onBase, err := gate.OnBranches(ctx, t.checkout, merge.Second, branches)
+	onDefault, err := gate.OnBranches(ctx, t.checkout, merge.Second, []string{t.repo.DefaultBranch})
 	if err != nil {
 		return merge, parent, err.Error()
 	}
-	if !onBase {
-		return merge, parent, fmt.Sprintf("the second parent %s is on none of the base branches %v", domain.ShortSHA(merge.Second), branches)
+	if !onDefault {
+		if why := g.stackParentPassed(ctx, t, repo, merge.Second); why != "" {
+			return merge, parent, why
+		}
 	}
 	owned, err := qaOwnedFiles(t.run, repo)
 	if err != nil {
@@ -134,6 +137,39 @@ func (g *Gate) catchUpMerge(ctx context.Context, t gateTarget, repo domain.RunRe
 		}
 	}
 	return merge, parent, ""
+}
+
+// stackParentPassed checks a second parent that is not on the default branch: it must be a commit that the stack
+// parent's run gated and reviewed, and that run must still own the open PR the stack names. A branch that a run
+// merely named as its PR base is no trust anchor. why is "" when all of that holds.
+func (g *Gate) stackParentPassed(ctx context.Context, t gateTarget, repo domain.RunRepo, second string) string {
+	short := domain.ShortSHA(second)
+	stack := repo.Stack
+	if stack.IssueKey == "" || stack.PRURL == "" {
+		return fmt.Sprintf("the second parent %s is not on %s and the PR is stacked on no registered PR", short, t.repo.DefaultBranch)
+	}
+	parentRun, err := g.d.Runs.FindByKey(ctx, stack.IssueKey)
+	if err != nil || !parentRun.EndedAt.IsZero() {
+		return fmt.Sprintf("the stack parent %s is no active run", stack.IssueKey)
+	}
+	repos, err := g.d.Runs.Repos(ctx, stack.IssueKey)
+	if err != nil || !slices.ContainsFunc(repos, func(r domain.RunRepo) bool {
+		return r.Repo == t.repo.Name && r.PRURL == stack.PRURL && r.Watch.State == prOpen
+	}) {
+		return fmt.Sprintf("the stack parent %s no longer has the open PR %s", stack.IssueKey, stack.PRURL)
+	}
+	verdict, err := g.d.Verdicts.FindBySHA(ctx, stack.IssueKey, t.repo.Name, second)
+	if err != nil || !verdict.Passed() {
+		return fmt.Sprintf("the second parent %s has no gate PASS in the stack parent %s", short, stack.IssueKey)
+	}
+	reviewed, err := reviewedSHA(ctx, g.d.Verdicts, verdict)
+	if err != nil {
+		return err.Error()
+	}
+	if !reviewPassed(ctx, g.d.Review, parentRun, t.repo.Name, reviewed) {
+		return fmt.Sprintf("the second parent %s has no reviewer PASS in the stack parent %s", short, stack.IssueKey)
+	}
+	return ""
 }
 
 // qaOwnedFiles are the QA proof files of the repo: those of its red proof and of the run's QA manifest.

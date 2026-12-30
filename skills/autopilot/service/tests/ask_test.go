@@ -363,16 +363,6 @@ func (s *AskTestSuite) TestOwnerReplyWhileAnAskIsOpenAnswersItAndTypesNothing() 
 	s.Equal(domain.AskAnswered, stored.Status)
 	s.Equal("status", stored.Answer)
 	s.Empty(s.agtermCalls("session type"))
-}
-
-func (s *AskTestSuite) TestOwnerReplyThatAnswersTheAskGetsTheSeenReaction() {
-	ask := s.open("Which database?")
-
-	s.Require().NoError(s.uc.ThreadReply(s.Ctx, s.ownerReply("pg")))
-
-	stored, err := s.asks.Find(s.Ctx, ask.ID)
-	s.Require().NoError(err)
-	s.Equal(domain.AskAnswered, stored.Status)
 	s.Equal([]SlackReaction{{Method: "add", Name: slackpost.ReactionSeen, Channel: askChannelID, TS: "1700001500.000100"}}, s.slack.Reactions())
 }
 
@@ -383,28 +373,6 @@ func (s *AskTestSuite) TestAReplyWithoutAUserGetsNoReaction() {
 	s.Require().NoError(s.uc.ThreadReply(s.Ctx, nobody))
 
 	s.Empty(s.slack.Reactions())
-}
-
-func (s *AskTestSuite) TestWaitEndsAfterEightMinutesThenWaitByIDReturnsLaterAnswer() {
-	ask := s.open("Which database?")
-	started := s.Clock.Now()
-
-	_, err := s.uc.Wait(s.Ctx, ask.ID)
-
-	s.ErrorIs(err, domain.ErrAskPending)
-	s.Equal(8*time.Minute, s.Clock.Now().Sub(started))
-	stored, findErr := s.asks.Find(s.Ctx, ask.ID)
-	s.Require().NoError(findErr)
-	s.Equal(domain.AskOpen, stored.Status)
-
-	s.answerInAgterm("dlg-1", `{"result":"answered","id":"ok","text":"late"}`)
-	got, err := s.uc.Wait(s.Ctx, ask.ID)
-	s.Require().NoError(err)
-	s.Equal("late", got.Answer)
-
-	again, err := s.uc.Wait(s.Ctx, ask.ID)
-	s.Require().NoError(err)
-	s.Equal("late", again.Answer)
 }
 
 func (s *AskTestSuite) TestSecondAskQueuesAndOpensWhenTheFirstCloses() {
@@ -472,18 +440,37 @@ func (s *AskTestSuite) TestDialogRefusalCarriesAgtermsReason() {
 
 func (s *AskTestSuite) TestAskVerbReturnsTheAnswerOrPendingWithTheID() {
 	handler := socket.NewAskHandler(s.uc)
-	req := socket.Request{Verb: socket.VerbAsk, Key: string(askRunKey), Text: "Which database?", Options: []socket.Option{{ID: "pg", Label: "Postgres"}}}
+	req := socket.Request{
+		Verb: socket.VerbAsk, Key: string(askRunKey), Text: "Which layout?",
+		Options: []socket.Option{{ID: "late", Label: "Choose later"}},
+	}
+	deadline := s.Clock.Now().Add(8 * time.Minute)
+	s.onSleep = func(polls int) {
+		s.Require().LessOrEqual(polls, 2, "the ask must end at its deadline")
+		if polls == 1 {
+			s.Clock.Set(deadline.Add(-time.Second))
+		} else {
+			s.Clock.Set(deadline)
+		}
+	}
 
 	pending := handler(s.Ctx, req)
 	s.Equal(socket.CodePending, pending.Code)
 	s.Equal("1", pending.Output)
+	s.Equal(deadline, s.Clock.Now())
+	stored, err := s.asks.Find(s.Ctx, 1)
+	s.Require().NoError(err)
+	s.Equal(domain.AskOpen, stored.Status)
 
-	s.answerInAgterm("dlg-1", `{"result":"answered","id":"ok","ids":["pg"]}`)
-	waited := socket.NewAskWaitHandler(s.uc)(s.Ctx, socket.Request{Verb: socket.VerbAskWait, ID: 1})
+	s.answerInAgterm("dlg-1", `{"result":"answered","id":"ok","ids":["late"]}`)
+	wait := socket.NewAskWaitHandler(s.uc)
+	waitReq := socket.Request{Verb: socket.VerbAskWait, ID: 1}
+	waited := wait(s.Ctx, waitReq)
 	s.Equal(socket.CodeOK, waited.Code)
-	s.Equal("pg", waited.Output)
+	s.Equal("late", waited.Output)
+	s.Equal(waited, wait(s.Ctx, waitReq))
 
-	missing := socket.NewAskWaitHandler(s.uc)(s.Ctx, socket.Request{Verb: socket.VerbAskWait, ID: 99})
+	missing := wait(s.Ctx, socket.Request{Verb: socket.VerbAskWait, ID: 99})
 	s.Equal(socket.CodeError, missing.Code)
 	s.Contains(missing.Error, "99")
 }

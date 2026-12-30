@@ -78,6 +78,7 @@ func (s *PRWatchTestSuite) TestMergeOrder_TheWatchMergesTheHigherPROnceTheLowerO
 	s.openPR(ask)
 	s.writeGH("repo.json", `{"allow_merge_commit":true}`)
 	s.registerPR(lowerKey, lowerURL, lowerBranch)
+	s.gated("abc")
 	s.Require().NoError(s.runs.SetMergeWanted(s.Ctx, statusRunKey, prRepo, true, s.Clock.Now()))
 	s.view("OPEN", `"mergeable":"MERGEABLE","baseRefName":"main","reviews":[],"comments":[],"statusCheckRollup":[]`)
 	watch := s.newWatch(ask)

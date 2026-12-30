@@ -30,6 +30,9 @@ type IProjects interface {
 // grantTimeout is how long a run that the lane woke keeps its memory before it starts its QA step.
 const grantTimeout = 30 * time.Minute
 
+// qaIdleTimeout is how long a run in phase qa with no local execution keeps the lane before it yields it.
+const qaIdleTimeout = 30 * time.Minute
+
 // mib is one MiB in bytes; the figures are in MiB, written MB.
 const mib = 1 << 20
 
@@ -364,6 +367,8 @@ func (w *ResourceWatch) plan(ctx context.Context) (lanePlan, error) {
 	if err != nil {
 		return lanePlan{}, fmt.Errorf("cannot list runs: %w", err)
 	}
+	// a run set aside takes no part in the lane: nothing parks, wakes or waits for it
+	active = withoutAside(active)
 	p := lanePlan{active: w.inOrder(active)}
 	if p.test, p.testing, err = w.d.Tests.Current(); err != nil {
 		return lanePlan{}, fmt.Errorf("cannot read the test slot: %w", err)
@@ -389,11 +394,38 @@ func (w *ResourceWatch) plan(ctx context.Context) (lanePlan, error) {
 			delete(w.grants, run.IssueKey)
 			ok = false
 		}
-		if slices.Contains(running, run.IssueKey) || ok || (!run.Pause.WaitsForLane() && run.Phase == qaPhase) {
+		if run.Phase != qaPhase || run.Pause.WaitsForLane() || slices.Contains(running, run.IssueKey) || ok {
+			delete(w.idleSince, run.IssueKey)
+		}
+		if slices.Contains(running, run.IssueKey) || ok || (!run.Pause.WaitsForLane() && run.Phase == qaPhase && !w.idleInQA(ctx, run, now)) {
 			p.holders = append(p.holders, run)
 		}
 	}
 	return p, nil
+}
+
+// idleInQA reports whether a run in phase qa has shown no local execution for qaIdleTimeout, such as a run that waits
+// for the control room: it then holds no QA memory. A run whose execution cannot be read keeps the lane.
+func (w *ResourceWatch) idleInQA(ctx context.Context, run domain.Run, now time.Time) bool {
+	if run.WorktreeBase == "" {
+		return false
+	}
+	executing, err := w.d.Processes.Execution(ctx, run.WorktreeBase)
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("cannot read the local execution of run %s: it keeps the QA lane", run.IssueKey)
+		delete(w.idleSince, run.IssueKey)
+		return false
+	}
+	if len(executing) > 0 {
+		delete(w.idleSince, run.IssueKey)
+		return false
+	}
+	since, seen := w.idleSince[run.IssueKey]
+	if !seen {
+		w.idleSince[run.IssueKey] = now
+		return false
+	}
+	return now.Sub(since) >= qaIdleTimeout
 }
 
 func (w *ResourceWatch) inOrder(active []domain.Run) []domain.Run {
@@ -431,8 +463,12 @@ func runOrder(active []domain.Run, projects IControlProjects) func(a, b domain.R
 	}
 }
 
+// projectBarrier says which unfinished higher-priority run must finish before run goes on, or "". A run set aside
+// holds no barrier: it cannot finish now, so it must not hold the device.
 func projectBarrier(active []domain.Run, projects IControlProjects, run domain.Run) string {
-	unfinished := slices.DeleteFunc(slices.Clone(active), func(candidate domain.Run) bool { return !candidate.EndedAt.IsZero() })
+	unfinished := slices.DeleteFunc(slices.Clone(active), func(candidate domain.Run) bool {
+		return !candidate.EndedAt.IsZero() || candidate.Aside.Set()
+	})
 	if len(unfinished) == 0 { return "" }
 	first := slices.MinFunc(unfinished, runOrder(unfinished, projects))
 	current, _ := projects.Project(run.Product)

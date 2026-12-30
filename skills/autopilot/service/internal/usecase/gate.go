@@ -124,6 +124,10 @@ func (g *Gate) Red(ctx context.Context, key domain.IssueKey, repo, sha string) (
 			reProof = fmt.Sprintf("%s: red proof of %s kept at %s: after the merge of %s some test packages build on no red base: the tests that build are red again, the others only adapt to the merged API, add no red test and keep the proof; QA test files changed since %s: %s",
 				repo, previous.TestsSHA, red.TestsSHA, t.repo.DefaultBranch, previous.TestsSHA, changed)
 		}
+		if len(red.UpstreamTestIDs) > 0 {
+			reProof = fmt.Sprintf("%s; stored red tests satisfied by the merged %s commit %s: %s",
+				reProof, t.repo.DefaultBranch, red.UpstreamSHA, strings.Join(red.UpstreamTestIDs, ", "))
+		}
 		red.ReProofs = append(append([]string(nil), previous.ReProofs...), reProof)
 	}
 	if err := g.d.Runs.SetRedBase(ctx, key, red, g.d.Now()); err != nil {
@@ -247,6 +251,7 @@ func redProof(r domain.RunRepo) domain.RedBase {
 	return domain.RedBase{
 		Repo: r.Repo, BaseSHA: r.RedBaseSHA, TestsSHA: r.RedTestsSHA, TestIDs: r.RedTestIDs,
 		QAFiles: r.RedQAFiles, CriteriaTests: r.RedCriteriaTests, ReProofs: r.RedReProofs,
+		UpstreamSHA: r.RedUpstreamSHA, UpstreamTestIDs: r.RedUpstreamTestIDs,
 	}
 }
 

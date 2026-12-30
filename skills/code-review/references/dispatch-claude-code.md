@@ -16,7 +16,7 @@ Use the `Workflow` tool with the script below. Do not launch the reviewers by ha
 - **Resolve reviewer models through `harness/model_eval.py` into `args.modelsByArea`**
   (`documentation`/`simplification` → `summarize`, `implementation`/`quality`/`testing` →
   medium-risk `critique`, `security` hunters and verifier → high-risk `critique`; default
-  baseline `model: 'claude-opus-5-5'`, `effort: 'medium'` when omitted or in shadow mode).
+  baseline `model: 'claude-opus-5-6'`, `effort: 'medium'` when omitted or in shadow mode).
   The six agent files in `agents/code-reviewer/` carry no `model`: they are **shared with
   OpenCode** (`~/.config/opencode/agents` symlinks to the same directory), and a frontmatter
   `model` overrides OpenCode's `opencode.jsonc`. Never write a `model` into those files.
@@ -222,7 +222,7 @@ const SECURITY_HUNTERS = [
 const SEVERITY_PRIORITY = { critical: 'P0', high: 'P0', medium: 'P1', low: 'P2', informational: 'P2' }
 
 const { filesCmd, diffCmd, branch, commits, skills = [], testReads = [], goal, security = 'review', docs = 'review', lintOwner = 'reviewer', checkLogs = [], modelsByArea = {} } = args
-const DEFAULT_MODEL = { model: 'claude-opus-5-5', effort: 'medium' }
+const DEFAULT_MODEL = { model: 'claude-opus-5-6', effort: 'medium' }
 const modelFor = (area) => ({
   model: modelsByArea?.[area]?.model || DEFAULT_MODEL.model,
   effort: modelsByArea?.[area]?.effort || DEFAULT_MODEL.effort,

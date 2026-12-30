@@ -1604,7 +1604,7 @@ def evaluate(
     pair_floor_applied = False
     if harness == "claude-code" and caller in ("task.reviewer", "pair.reviewer"):
         floor = (pol.get("constraints") or {}).get("claude_pair_reviewer_floor") or {}
-        floor_model = str(floor.get("model") or "claude-opus-5-5")
+        floor_model = str(floor.get("model") or "claude-opus-5-6")
         floor_effort = str(floor.get("effort") or "high")
         if model_unit_cost(prc, cur_model) < model_unit_cost(prc, floor_model):
             cur_model = floor_model
