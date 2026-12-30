@@ -57,14 +57,16 @@ func NewCardReconciliation(d CardReconciliationData) *CardReconciliation {
 }
 
 func (c *CardReconciliation) Reconcile(ctx context.Context, key domain.IssueKey) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.d.RepairTimeout)
-	defer cancel()
 	candidate, err := c.d.Runs.FindByKey(ctx, key)
 	if err != nil {
 		return "", fmt.Errorf("cannot find the card's run: %w", err)
 	}
 	if candidate.EndedAt.IsZero() {
-		if c.d.TestFix != nil { return c.d.TestFix(ctx, key, false) }
+		if c.d.TestFix != nil {
+			fixCtx, cancel := context.WithTimeout(ctx, c.d.RepairTimeout)
+			defer cancel()
+			return c.d.TestFix(fixCtx, key, false)
+		}
 		return "", fmt.Errorf("card reconciliation requires an ended run")
 	}
 	if err := c.d.Runs.RequestCardReconciliation(ctx, key, c.d.Now()); err != nil {
@@ -86,25 +88,28 @@ func (c *CardReconciliation) Reconcile(ctx context.Context, key domain.IssueKey)
 	if err != nil {
 		return "", fmt.Errorf("cannot read the run's PR cards: %w", err)
 	}
+	// the deadline bounds only the Slack and GitHub calls, so slow local reads and the receipt write never spend it
+	repairCtx, cancel := context.WithTimeout(ctx, c.d.RepairTimeout)
+	defer cancel()
 	count := 0
 	var firstErr error
 	if run.CardTS != "" {
-		if err := c.d.Slack.CloseCard(ctx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: run.CardTS}, "Run ended."); err != nil {
+		if err := c.d.Slack.CloseCard(repairCtx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: run.CardTS}, "Run ended."); err != nil {
 			firstErr = fmt.Errorf("cannot reconcile the run card: %w", err)
 		} else {
 			count++
 		}
 	}
 	for _, repo := range repos {
-		if err := ctx.Err(); err != nil {
+		if err := repairCtx.Err(); err != nil {
 			return "", fmt.Errorf("card reconciliation exceeded its deadline: %w", err)
 		}
 		if repo.PRCard.TS == "" {
 			continue
 		}
 		state := "Run ended. PR state unverified."
-		pr, err := c.d.GH.View(ctx, repo.PRURL)
-		if err := ctx.Err(); err != nil {
+		pr, err := c.d.GH.View(repairCtx, repo.PRURL)
+		if err := repairCtx.Err(); err != nil {
 			return "", fmt.Errorf("card reconciliation exceeded its deadline: %w", err)
 		}
 		if err != nil {
@@ -125,7 +130,7 @@ func (c *CardReconciliation) Reconcile(ctx context.Context, key domain.IssueKey)
 				}
 			}
 		}
-		if err := c.d.Slack.CloseCard(ctx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: repo.PRCard.TS}, state); err != nil {
+		if err := c.d.Slack.CloseCard(repairCtx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: repo.PRCard.TS}, state); err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("cannot reconcile the PR card of %s: %w", repo.Repo, err)
 			} else if errors.Is(err, ErrCardCloseHeld) {
@@ -167,8 +172,6 @@ func (c *CardReconciliation) Repair(ctx context.Context, key domain.IssueKey) (s
 }
 
 func (c *CardReconciliation) Tick(ctx context.Context) error {
-	ctx, cancel := context.WithTimeout(ctx, 2*c.d.RepairTimeout)
-	defer cancel()
 	keys, err := c.d.Runs.EndedWithUnreconciledCards(ctx)
 	if err != nil {
 		return fmt.Errorf("cannot read pending card reconciliation: %w", err)
