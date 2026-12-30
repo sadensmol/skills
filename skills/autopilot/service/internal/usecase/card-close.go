@@ -16,7 +16,7 @@ import (
 // ErrCardCloseHeld is the result of a card close that waits for its pause or was given up: Slack was not called.
 var ErrCardCloseHeld = errors.New("the card close is held")
 
-// cardCloseRecordTimeout bounds the failure record, which must outlive a close that ran out of its own deadline.
+// cardCloseRecordTimeout bounds the retry record write, which must outlive a close that ran out of its own deadline.
 const cardCloseRecordTimeout = 5 * time.Second
 
 type ICardCloseRetries interface {
@@ -73,9 +73,11 @@ func (c *CardCloses) Close(ctx context.Context, location slackpost.CardLocation,
 			location.ChannelID, record.Failures)
 	}
 	closeErr := close(ctx)
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cardCloseRecordTimeout)
+	defer cancel()
 	if closeErr == nil {
 		if found {
-			if err := c.d.Retries.Delete(ctx, location.ChannelID, location.TS); err != nil {
+			if err := c.d.Retries.Delete(recordCtx, location.ChannelID, location.TS); err != nil {
 				log.Error().Ctx(ctx).Err(err).Msgf("cannot clear the close retries of the closed card %s in channel %s", location.TS, location.ChannelID)
 			}
 		}
@@ -88,8 +90,6 @@ func (c *CardCloses) Close(ctx context.Context, location slackpost.CardLocation,
 		record = domain.CardCloseRetry{ChannelID: location.ChannelID, ThreadTS: location.ThreadTS, TS: location.TS}
 	}
 	record = record.Failed(now)
-	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cardCloseRecordTimeout)
-	defer cancel()
 	if err := c.d.Retries.Save(recordCtx, record, now); err != nil {
 		log.Error().Ctx(ctx).Err(err).Msgf("cannot record failure %d of the close of card %s in channel %s", record.Failures, location.TS, location.ChannelID)
 	}

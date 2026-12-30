@@ -1271,6 +1271,31 @@ func (s *PRWatchTestSuite) TestEndedCards_FailedUpdateRemainsDurableAcrossRecons
 	s.Equal(6, fake.reads)
 }
 
+func (s *PRWatchTestSuite) TestEndedCards_PendingReconciliationClosesAConfirmedPRCardOnce() {
+	// a closed PR card was rewritten on every PR watch tick while the run card failed to close
+	fake := s.endedCards()
+	run, err := s.runs.FindByKey(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
+	s.Require().NoError(err)
+	fake.mu.Lock()
+	delete(fake.cards, run.CardTS)
+	fake.mu.Unlock()
+	watch := usecase.NewPRWatch(usecase.PRWatchData{Runs: s.runs, Cards: s.reconciliation(s.newAsk(), fake)})
+
+	for range 3 {
+		s.Error(watch.Tick(s.Ctx))
+	}
+
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	s.Require().Len(fake.updates, 1)
+	s.Equal(repos[0].PRCard.TS, fake.updates[0].TS)
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Equal([]domain.IssueKey{statusRunKey}, keys)
+}
+
 func (s *PRWatchTestSuite) TestEndedCards_StaleReadbackRefusesAReceiptAndRemainsRetryable() {
 	fake := s.endedCards()
 	fake.stale = true

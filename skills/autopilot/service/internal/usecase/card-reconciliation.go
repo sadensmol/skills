@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -46,14 +47,23 @@ type CardReconciliationData struct {
 }
 
 type CardReconciliation struct {
-	d CardReconciliationData
+	d      CardReconciliationData
+	mu     sync.Mutex
+	closed map[reconciledCard]string
+}
+
+// reconciledCard is a card of one end of a run; a reopened run that ends again has new cards to close.
+type reconciledCard struct {
+	key     domain.IssueKey
+	endedAt int64
+	ts      string
 }
 
 func NewCardReconciliation(d CardReconciliationData) *CardReconciliation {
 	if d.RepairTimeout <= 0 {
 		d.RepairTimeout = 10 * time.Second
 	}
-	return &CardReconciliation{d: d}
+	return &CardReconciliation{d: d, closed: map[reconciledCard]string{}}
 }
 
 func (c *CardReconciliation) Reconcile(ctx context.Context, key domain.IssueKey) (string, error) {
@@ -94,7 +104,7 @@ func (c *CardReconciliation) Reconcile(ctx context.Context, key domain.IssueKey)
 	count := 0
 	var firstErr error
 	if run.CardTS != "" {
-		if err := c.d.Slack.CloseCard(repairCtx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: run.CardTS}, "Run ended."); err != nil {
+		if err := c.closeCard(repairCtx, run, run.CardTS, "Run ended."); err != nil {
 			firstErr = fmt.Errorf("cannot reconcile the run card: %w", err)
 		} else {
 			count++
@@ -130,7 +140,7 @@ func (c *CardReconciliation) Reconcile(ctx context.Context, key domain.IssueKey)
 				}
 			}
 		}
-		if err := c.d.Slack.CloseCard(repairCtx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: repo.PRCard.TS}, state); err != nil {
+		if err := c.closeCard(repairCtx, run, repo.PRCard.TS, state); err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("cannot reconcile the PR card of %s: %w", repo.Repo, err)
 			} else if errors.Is(err, ErrCardCloseHeld) {
@@ -148,11 +158,13 @@ func (c *CardReconciliation) Reconcile(ctx context.Context, key domain.IssueKey)
 	if err := c.d.Runs.SetCardsReconciled(ctx, key, c.d.Now()); err != nil {
 		return "", fmt.Errorf("cannot record verified card reconciliation: %w", err)
 	}
+	c.forget(key)
 	return fmt.Sprintf("reconciled %s: %d cards; readback verified final states, zero action buttons, and complete retained text", key, count), nil
 }
 
 // Repair releases the held card closes of the run's channel, then reconciles the run's cards.
 func (c *CardReconciliation) Repair(ctx context.Context, key domain.IssueKey) (string, error) {
+	c.forget(key)
 	if c.d.Closes == nil {
 		return c.Reconcile(ctx, key)
 	}
@@ -169,6 +181,35 @@ func (c *CardReconciliation) Repair(ctx context.Context, key domain.IssueKey) (s
 		return "", fmt.Errorf("released %d held card(s) in channel %s; %w", released, run.ChannelID, err)
 	}
 	return fmt.Sprintf("released %d held card(s) in channel %s; %s", released, run.ChannelID, output), nil
+}
+
+// closeCard closes a card of an ended run once per state: a confirmed card is not written to Slack again while
+// another card of the run keeps the reconciliation pending.
+func (c *CardReconciliation) closeCard(ctx context.Context, run domain.Run, ts, state string) error {
+	card := reconciledCard{key: run.IssueKey, endedAt: run.EndedAt.UnixNano(), ts: ts}
+	c.mu.Lock()
+	confirmed := c.closed[card] == state
+	c.mu.Unlock()
+	if confirmed {
+		return nil
+	}
+	if err := c.d.Slack.CloseCard(ctx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: ts}, state); err != nil {
+		return fmt.Errorf("cannot close card %s: %w", ts, err)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closed[card] = state
+	return nil
+}
+
+func (c *CardReconciliation) forget(key domain.IssueKey) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for card := range c.closed {
+		if card.key == key {
+			delete(c.closed, card)
+		}
+	}
 }
 
 func (c *CardReconciliation) Tick(ctx context.Context) error {
