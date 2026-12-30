@@ -666,7 +666,7 @@ Run each verb from this session only. Never run a control-room verb from a run w
 | `resume <KEY>` | See *Resume a blocked run*. |
 | `pr-test <KEY> --repo <repo>` | Start the registered, open PR head through the service. See *PR preview and test stop*. |
 | `test-stop` | Stop the current owner's test through the service and release its device slot. See *PR preview and test stop*. |
-| `cards-reconcile <KEY>` | Repair stored cards of an ended run through the service. Verify readback; do not reopen the issue or run. See *Ended-run card repair*. |
+| `cards-reconcile <KEY>` | Release the held card closes of the run's channel, then repair stored cards of an ended run through the service. Verify readback; do not reopen the issue or run. See *Ended-run card repair*. |
 | `manual-policy-refresh …` | Follow `testing.md` → *Source-bound obligation-text correction*. Use an existing answered owner source, exact QA proposal, preview/apply receipt and fresh gate; never rewrite stored proof directly. |
 | `stop` | See *Stop*. |
 | `restart` | Rebuild the binary when it is old (`make build`), then `autopilot restart`. It refuses while the owner tests an app of this workspace on the device, since `serve` would stop the test: report it and restart after the test ends. It waits until each owner message that is read now and each open test reply has its answer, because a restart loses them: answer them first. It also waits until no red proof or gate runs and starts none meanwhile, then `serve` exits and the supervisor starts the new binary at once. Wait for `autopilot ping`, then report. A `serve` that answers `unknown verb "restart"` predates the verb: use *Stop*, then *Start* from step 5. |
@@ -776,6 +776,14 @@ before repair. It changes neither cards nor reconciliation markers and prints no
 Treat a failed readback as pending repair, not success. Automatic retries process bounded
 batches after watching current PRs. Historical cards remain untouched unless explicitly
 requested; only successful readback creates a reconciliation receipt.
+
+Every card close backs off per card: a failed close pauses that card for 1 minute, doubling
+to at most 1 hour, and the pause survives a service restart. After 8 failures the service
+stops trying the card, logs one warning and sends one `autopilot fault: the Slack card …`
+line that names the card, its channel and thread. Find the run of that thread, run
+`--diagnose`, fix the cause, then run `autopilot cards-reconcile <KEY>`: it first releases
+every held card of the run's channel, also for an active run, and its output starts with
+`released <n> held card(s) in channel <channel>;`. Automatic retries never release a card.
 
 ### Deliver after a run ends
 

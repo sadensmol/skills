@@ -24,7 +24,6 @@ type IPublicationRequests interface {
 }
 
 type ICardReconciliation interface {
-	Reconcile(ctx context.Context, key domain.IssueKey) (string, error)
 	Repair(ctx context.Context, key domain.IssueKey) (string, error)
 	Diagnose(ctx context.Context, key domain.IssueKey) (string, error)
 }
@@ -41,7 +40,7 @@ func NewCardReconciliationHandler(cards ICardReconciliation) HandlerFunc {
 			}
 			return Response{Output: output}
 		}
-		output, err := cards.Reconcile(ctx, domain.IssueKey(req.Key))
+		output, err := cards.Repair(ctx, domain.IssueKey(req.Key))
 		if err != nil {
 			return Response{Code: CodeError, Error: err.Error()}
 		}

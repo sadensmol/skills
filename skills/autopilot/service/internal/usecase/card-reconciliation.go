@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -127,6 +128,8 @@ func (c *CardReconciliation) Reconcile(ctx context.Context, key domain.IssueKey)
 		if err := c.d.Slack.CloseCard(ctx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: repo.PRCard.TS}, state); err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("cannot reconcile the PR card of %s: %w", repo.Repo, err)
+			} else if errors.Is(err, ErrCardCloseHeld) {
+				log.Debug().Ctx(ctx).Err(err).Msgf("the PR card of %s waits for its close retry", repo.Repo)
 			} else {
 				log.Warn().Ctx(ctx).Err(err).Msgf("cannot reconcile the PR card of %s", repo.Repo)
 			}
@@ -145,7 +148,22 @@ func (c *CardReconciliation) Reconcile(ctx context.Context, key domain.IssueKey)
 
 // Repair releases the held card closes of the run's channel, then reconciles the run's cards.
 func (c *CardReconciliation) Repair(ctx context.Context, key domain.IssueKey) (string, error) {
-	return c.Reconcile(ctx, key)
+	if c.d.Closes == nil {
+		return c.Reconcile(ctx, key)
+	}
+	run, err := c.d.Runs.FindByKey(ctx, key)
+	if err != nil {
+		return "", fmt.Errorf("cannot find the card's run: %w", err)
+	}
+	released, err := c.d.Closes.Release(ctx, run.ChannelID)
+	if err != nil {
+		return "", fmt.Errorf("cannot release the held cards of run %s: %w", key, err)
+	}
+	output, err := c.Reconcile(ctx, key)
+	if err != nil {
+		return "", fmt.Errorf("released %d held card(s) in channel %s; %w", released, run.ChannelID, err)
+	}
+	return fmt.Sprintf("released %d held card(s) in channel %s; %s", released, run.ChannelID, output), nil
 }
 
 func (c *CardReconciliation) Tick(ctx context.Context) error {
@@ -161,6 +179,10 @@ func (c *CardReconciliation) Tick(ctx context.Context) error {
 			break
 		}
 		if _, err := c.Reconcile(ctx, key); err != nil {
+			if errors.Is(err, ErrCardCloseHeld) {
+				log.Debug().Ctx(ctx).Err(err).Msgf("card reconciliation of ended run %s waits for a held card close", key)
+				continue
+			}
 			log.Warn().Ctx(ctx).Err(err).Msgf("card reconciliation of ended run %s remains pending", key)
 			if firstErr == nil {
 				firstErr = err

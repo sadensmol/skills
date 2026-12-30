@@ -104,7 +104,7 @@ func (r *DocumentReviews) Decide(ctx context.Context, c controllerslack.ReviewCl
 		record.Messages = append(record.Messages, c.MessageTS)
 	}
 	if err := r.closeButtons(ctx, record); err != nil {
-		log.Warn().Ctx(ctx).Err(err).Msgf("the review buttons of %s stay until the next retry", record.IssueKey)
+		logButtonsKept(ctx, err, record.IssueKey)
 	}
 	return r.Deliver(ctx)
 }
@@ -230,6 +230,15 @@ func (r *DocumentReviews) Prompt(ctx context.Context, run domain.Run, replyTS st
 	return posted, nil
 }
 
+// logButtonsKept logs review buttons that stay open; a held close only waits for its pause, so it is not a warning.
+func logButtonsKept(ctx context.Context, err error, key domain.IssueKey) {
+	if errors.Is(err, ErrCardCloseHeld) {
+		log.Debug().Ctx(ctx).Err(err).Msgf("the review buttons of %s wait for their close retry", key)
+		return
+	}
+	log.Warn().Ctx(ctx).Err(err).Msgf("the review buttons of %s stay until the next retry", key)
+}
+
 // closeButtons removes the buttons of every message of a review and marks them closed once all are gone.
 func (r *DocumentReviews) closeButtons(ctx context.Context, record domain.DocumentReview) error {
 	run, err := r.d.Runs.FindByKey(ctx, record.IssueKey)
@@ -288,7 +297,7 @@ func (r *DocumentReviews) maintain(ctx context.Context) {
 		}
 		if !record.ButtonsClosed && len(record.Messages) > 0 {
 			if err := r.closeButtons(ctx, record); err != nil {
-				log.Warn().Err(err).Msgf("the review buttons of %s stay until the next retry", record.IssueKey)
+				logButtonsKept(ctx, err, record.IssueKey)
 			}
 		}
 	}

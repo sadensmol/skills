@@ -27,6 +27,15 @@ func (p *Poster) GateCardCloses(gate ICardCloseGate) {
 }
 
 func (p *Poster) CloseCard(ctx context.Context, location CardLocation, state string) error {
+	if p.gate == nil {
+		return p.closeCard(ctx, location, state)
+	}
+	return p.gate.Close(ctx, location, func(ctx context.Context) error {
+		return p.closeCard(ctx, location, state)
+	})
+}
+
+func (p *Poster) closeCard(ctx context.Context, location CardLocation, state string) error {
 	message, err := p.cardMessage(ctx, location)
 	if err != nil {
 		return fmt.Errorf("cannot read the card before closing: %w", err)
@@ -68,7 +77,7 @@ func (p *Poster) CloseCard(ctx context.Context, location CardLocation, state str
 			}
 		case *slack.ContextBlock:
 			for _, element := range b.ContextElements.Elements {
-				if text, ok := element.(*slack.TextBlockObject); ok && text.Text == state {
+				if text, ok := element.(*slack.TextBlockObject); ok && unescaper.Replace(text.Text) == state {
 					foundState = true
 				}
 			}

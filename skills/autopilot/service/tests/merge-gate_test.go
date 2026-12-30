@@ -45,7 +45,10 @@ func (s *GateTestSuite) gatedHead() string {
 func (s *GateTestSuite) mergeInto(from string, resolved map[string]string) string {
 	cmd := exec.Command("git", "merge", "--quiet", "--no-ff", "--no-commit", from)
 	cmd.Dir = s.checkout
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
+	cmd.Env = append(os.Environ(),
+		"GIT_AUTHOR_NAME=Kim Tester", "GIT_AUTHOR_EMAIL=kim@example.test",
+		"GIT_COMMITTER_NAME=Kim Tester", "GIT_COMMITTER_EMAIL=kim@example.test",
+		"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1")
 	if err := cmd.Run(); err != nil {
 		s.T().Logf("the merge of %s stopped for its resolution: %v", from, err)
 	}
