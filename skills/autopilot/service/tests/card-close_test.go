@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sync"
@@ -471,4 +472,88 @@ func (s *CardCloseTestSuite) TestCardsReconcileThatCannotReleaseHeldCardsLeavesT
 	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
 	s.Require().NoError(err)
 	s.Equal([]domain.IssueKey{cardCloseRunKey}, keys)
+}
+
+func (s *CardCloseTestSuite) TestReviewCardBesideAGivenUpCardIsClosedOnceOverManyTicks() {
+	// a confirmed review card was rewritten on every 2 s review tick while another card of the review was given up
+	const reviewState = "Approved on the review page"
+	_, err := s.runs.Create(s.Ctx, domain.Run{IssueKey: cardCloseRunKey, ChannelID: cardCloseChannel, ThreadTS: cardCloseThread,
+		RequestTS: cardCloseThread, Phase: "implement"}, s.Clock.Now())
+	s.Require().NoError(err)
+	s.breakCard(cardCloseChannel, cardCloseTS2)
+	s.giveUp(cardCloseChannel, cardCloseTS2, reviewState)
+	s.fixCard(cardCloseChannel, cardCloseTS, reviewState)
+	dir := s.T().TempDir()
+	store := repository.NewDocumentReview(dir)
+	record := domain.DocumentReview{ID: "review-two-cards", IssueKey: cardCloseRunKey, Repo: "acme-app", Local: true,
+		Dir: filepath.Join(dir, "review-two-cards"), Decision: "approved", Delivered: true, StatusReported: true,
+		Messages: []string{cardCloseTS, cardCloseTS2}}
+	s.Require().NoError(store.Save(record, true))
+	reviews := usecase.NewDocumentReviews(usecase.DocumentReviewsData{Dir: dir, Runs: s.runs, Slack: s.poster, Background: s.Ctx})
+	ctx, cancel := context.WithCancel(s.Ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		reviews.Run(ctx)
+	}()
+
+	s.Require().Eventually(func() bool { return s.updatesOf(cardCloseChannel, cardCloseTS) >= 1 }, 10*time.Second, 20*time.Millisecond)
+	time.Sleep(4500 * time.Millisecond)
+	cancel()
+	<-done
+
+	s.Equal(1, s.updatesOf(cardCloseChannel, cardCloseTS))
+	s.Equal(domain.CardCloseFailureCap, s.updatesOf(cardCloseChannel, cardCloseTS2))
+	stored, err := store.Find(record.ID)
+	s.Require().NoError(err)
+	s.False(stored.ButtonsClosed)
+}
+
+func (s *CardCloseTestSuite) TestEndedRunPRCardBesideAGivenUpRunCardIsClosedOnceOverManyTicks() {
+	// a confirmed PR card was rewritten on every PR watch tick while the run card was given up
+	const prState = "Run ended. PR remains open."
+	s.endedRun()
+	s.Require().NoError(s.runs.SetPR(s.Ctx, cardCloseRunKey, "acme-app", "https://github.com/acme/app/pull/7", s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPRCard(s.Ctx, cardCloseRunKey, "acme-app", domain.PRCard{TS: cardCloseTS2, Text: "PR ready"}, s.Clock.Now()))
+	s.breakCard(cardCloseChannel, cardCloseTS)
+	s.giveUp(cardCloseChannel, cardCloseTS, cardCloseRunEnd)
+	s.fixCard(cardCloseChannel, cardCloseTS2, prState)
+	cards := usecase.NewCardReconciliation(usecase.CardReconciliationData{
+		Runs: s.runs, Slack: s.poster, GH: &documentReviewGit{}, Guard: usecase.NewAsk(usecase.AskData{}), Now: s.Clock.Now, Closes: s.closes,
+	})
+
+	for range 5 {
+		s.Clock.Advance(5 * time.Minute)
+		s.Require().NoError(cards.Tick(s.Ctx))
+	}
+
+	s.Equal(1, s.updatesOf(cardCloseChannel, cardCloseTS2))
+	s.Equal(domain.CardCloseFailureCap, s.updatesOf(cardCloseChannel, cardCloseTS))
+	keys, err := s.runs.EndedWithUnreconciledCards(s.Ctx)
+	s.Require().NoError(err)
+	s.Equal([]domain.IssueKey{cardCloseRunKey}, keys)
+}
+
+func (s *CardCloseTestSuite) TestCloseThatSucceedsAsItsCallerStopsClearsTheRecord() {
+	// a success whose caller context ended at once kept the stale record, so the next failure continued the old count
+	card := slackpost.CardLocation{ChannelID: cardCloseChannel, ThreadTS: cardCloseThread, TS: cardCloseTS}
+	refused := func(context.Context) error { return errors.New("slack refused the update") }
+	s.Require().Error(s.closes.Close(s.Ctx, card, refused))
+	s.Clock.Advance(time.Minute)
+	ctx, cancel := context.WithCancel(s.Ctx)
+	s.Require().NoError(s.closes.Close(ctx, card, func(context.Context) error {
+		cancel()
+		return nil
+	}))
+	s.Require().Error(s.closes.Close(s.Ctx, card, refused))
+	s.Clock.Advance(time.Minute)
+	calls := 0
+
+	err := s.closes.Close(s.Ctx, card, func(context.Context) error {
+		calls++
+		return nil
+	})
+
+	s.Require().NoError(err)
+	s.Equal(1, calls)
 }
