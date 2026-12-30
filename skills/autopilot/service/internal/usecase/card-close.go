@@ -16,6 +16,9 @@ import (
 // ErrCardCloseHeld is the result of a card close that waits for its pause or was given up: Slack was not called.
 var ErrCardCloseHeld = errors.New("the card close is held")
 
+// cardCloseRecordTimeout bounds the failure record, which must outlive a close that ran out of its own deadline.
+const cardCloseRecordTimeout = 5 * time.Second
+
 type ICardCloseRetries interface {
 	Find(ctx context.Context, channelID, ts string) (domain.CardCloseRetry, error)
 	Save(ctx context.Context, r domain.CardCloseRetry, now time.Time) error
@@ -85,13 +88,15 @@ func (c *CardCloses) Close(ctx context.Context, location slackpost.CardLocation,
 		record = domain.CardCloseRetry{ChannelID: location.ChannelID, ThreadTS: location.ThreadTS, TS: location.TS}
 	}
 	record = record.Failed(now)
-	if err := c.d.Retries.Save(ctx, record, now); err != nil {
+	recordCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cardCloseRecordTimeout)
+	defer cancel()
+	if err := c.d.Retries.Save(recordCtx, record, now); err != nil {
 		log.Error().Ctx(ctx).Err(err).Msgf("cannot record failure %d of the close of card %s in channel %s", record.Failures, location.TS, location.ChannelID)
 	}
 	if record.Abandoned() {
 		log.Warn().Ctx(ctx).Err(closeErr).Msgf("the Slack card %s in channel %s (thread %s) failed to close %d times; the service stopped retrying it",
 			record.TS, record.ChannelID, record.ThreadTS, record.Failures)
-		c.report(ctx, record, now)
+		c.report(recordCtx, record, now)
 	}
 	return fmt.Errorf("card %s close failed %d time(s): %w", location.TS, record.Failures, closeErr)
 }
