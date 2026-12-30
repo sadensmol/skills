@@ -8,8 +8,8 @@ live on an encrypted disk inside the box, opened with a passphrase that only the
 
 **The harness of the box.** Without `--harness`, `remote` evaluates the control room harness
 and model via `harness/model_eval.py` (`harness: "auto"`, `task_domain: "control-room"`),
-falling back to the caller's harness (`scripts/harness.sh`) in `shadow` mode or on evaluator
-error. `remote --harness opencode`, `--harness antigravity`, or `--harness claude` overrides
+falling back to the caller's harness (`scripts/harness.sh`) on evaluator error, or when
+`harness_routing.mode` is set back to `shadow`. `remote --harness opencode`, `--harness antigravity`, or `--harness claude` overrides
 evaluation from any caller. The owner's words ("start the remote on OpenCode", "on Antigravity",
 "on Google") mean the option. The image includes all three harnesses, and box setup links and
 trusts `~/.claude`, `~/.config/opencode`, and `~/.gemini` up front so switching works without

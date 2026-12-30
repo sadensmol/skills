@@ -6,7 +6,7 @@
   "quota_downgrade_pct": 15,
   "quota_cache_ttl_seconds": 300,
   "harness_routing": {
-    "mode": "shadow",
+    "mode": "enforce",
     "soft_quota_pct": 10,
     "hard_quota_pct": 2,
     "switch_hysteresis": 0.15,

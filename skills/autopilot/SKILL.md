@@ -12,8 +12,8 @@ the hard gate. This skill tells a Claude Code, OpenCode or Antigravity session w
 **Choose the best harness and model per run, boundary, and control room (MUST FOLLOW).**
 Without `--harness`, `/autopilot remote` evaluates the best eligible harness and model across
 Claude Code, OpenCode (OpenAI and Google AI plan), and Antigravity using `harness/model_eval.py`
-(`harness: "auto"`, `task_domain: "control-room"`), defaulting to `shadow` mode (which keeps
-the caller's harness while logging picks) until promoted to `enforce`. Explicit `--harness`
+(`harness: "auto"`, `task_domain: "control-room"`), in `enforce` mode (`harness_routing.mode`:
+the winner runs and every pick is logged; `shadow` keeps the caller's harness). Explicit `--harness`
 (`claude`, `opencode`, `antigravity`) overrides it from any caller. Each new run evaluates its
 harness independently and keeps its stored harness across restarts: the service closes a live
 run session only when it differs from that run's stored harness, never because `auto main` runs
