@@ -42,6 +42,8 @@ Only a clear change or fix request enters the normal work decision. Completion a
 | `<KEY> does not start: its blocker <KEY> was canceled. …` in the waiting issue's thread | the service | a blocker of a waiting issue is canceled in Linear |
 | `Could not pass this message to the control room, so nothing was done: <error>. …` | the service | a top-level message, or a reply in its thread, while `auto main` is not there |
 | `⛔ <KEY> is stuck: <reason>. Resume it from the control room when it is fixed.` | the service | a loop passes its cap, or `autopilot status <KEY> blocked` (no reason then) |
+| `⏸️ <KEY> is set aside: <cause>. Other work goes first. It is tried again at <time>.` (or `It waits for your reply in this thread.`) | the service | `autopilot aside <KEY> …` (`control-room.md` → *Set a run aside*) |
+| `▶️ <KEY> is back in the queue: <why>.` | the service | the aside time ended, the owner replied in the thread, or `autopilot aside-end <KEY>` |
 | `<KEY> is stuck: <cause>. Fix it, then reply `+"`retry`"+` in this thread; a restart of the service retries it too.`, with an @mention and the same cause as an issue comment, when the run session cannot start, never gets a terminal or exits before it starts work. The run stays active | the service | — |
 | An answer or an explicitly classified follow-up work request in a completed thread | the control room through the service | Intent triage first; questions and reminders never mutate the completed issue or restart its run |
 | `❓ <KEY> needs you: <question>`, one `• <label>` line per option, then `Reply in this thread.`, with an @mention | the service | `autopilot ask` |

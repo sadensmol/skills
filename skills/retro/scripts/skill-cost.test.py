@@ -49,6 +49,21 @@ check("a load outside the window does not count", len(r.get("skills", {})), 1)
 check("a session of another workspace does not count", "other" not in r.get("skills", {}), True)
 check("a skill reference read counts", r.get("skill_references"), {"task/references/plan.md": {"reads": 1}})
 check("a failed call counts by tool", r.get("failed_tool_calls_by_tool"), {"Bash": 1})
-check("…and by the skill loaded last", r.get("failed_tool_calls_by_last_skill"), {"acme-task": 1})
+check("…and by error class", r.get("failed_tool_calls_by_class"), {"exit code 1": 1})
+import importlib.util  # noqa: E402
+spec = importlib.util.spec_from_file_location("skill_cost", HERE / "skill-cost.py")
+sc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sc)
+for text, want in [
+    ("PreToolUse:Bash hook error: [python3 \"/r/plugin/hooks/secret-output-guard.py\" --x]: ⛔ guard", "hook refusal: secret-output-guard.py"),
+    ("PreToolUse:Bash hook error: TASK BUDGET STOP (writer): used 6%", "hook refusal: task budget"),
+    ("### Error\nError: locator timed out", "browser tool error"),
+    ("The user doesn't want to proceed with this tool use.", "user rejected the call"),
+    ("<tool_use_error>Error: No such tool available: X</tool_use_error>", "unknown tool or skill"),
+    ("File does not exist. Note: your current working directory is /x", "file not found"),
+    ("MCP error -32602: Invalid input: unknown field parent", "tool input error"),
+    ([{"type": "text", "text": "secret-looking text abc123 that matches nothing"}], "other"),
+]:
+    check(f"class of {str(text)[:40]!r}", sc.error_class(text), want)
 check("a previewed hook output counts", r.get("prompt_hooks"), {"count": 1, "chars": 500, "previewed": 1})
 sys.exit(1 if failed else 0)

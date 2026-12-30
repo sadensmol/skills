@@ -835,6 +835,53 @@ func TestNativeReviewPASSBindsAnnotatedReportAndNonblockingExplanation(t *testin
 	}
 }
 
+func TestNativeClaudeReviewAcceptsSkillContentStampedBeforeItsToolResult(t *testing.T) {
+	// fails when the Skill content row that Claude Code stamps before its tool_result breaks the child chronology (TECH-272)
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	cases := map[string]struct {
+		metaAt time.Duration
+		meta   bool
+		valid  bool
+	}{
+		"skill content after its tool use":  {metaAt: 6 * time.Millisecond, meta: true, valid: true},
+		"skill content before its tool use": {metaAt: 4 * time.Millisecond, meta: true},
+		"plain row out of order":            {metaAt: 6 * time.Millisecond},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base := physicalTempDir(t)
+			fx := tests.NewNativeAuditFixture(t, tests.NativeAuditFixtureData{Base: base, Reports: []string{filepath.Join(base, "qa.json"), filepath.Join(base, "old.json")}, Bodies: []string{"QA", "Reviewer"}, Harness: "claude"})
+			path := filepath.Join(base, "reviewer.md")
+			body := fmt.Sprintf("### Status\ndone\n\n### Verdict\nPASS\n\nrepo at %s\n\n### Summary\nNo open findings.\n### Earlier findings\nnone\n### Blocking\nnone\n### Completion\nAC1 checked.\n### Follow-ups\nnone\n", sha)
+			final := fmt.Sprintf("Status: done  \nVerdict: **PASS**  \nReviewed SHA: `%s`  \nReport: `%s`", sha, path)
+			fx.Continue(t, tests.NativeMissionData{Role: 1, Report: path, Body: body, Final: final, Start: tests.StartTime})
+			at := func(d time.Duration) string { return tests.StartTime.Add(d).Format(time.RFC3339Nano) }
+			row := func(fields map[string]any) map[string]any {
+				fields["agentId"], fields["sessionId"], fields["isSidechain"] = "child-1", "coordinator", true
+				return fields
+			}
+			skill := []map[string]any{
+				row(map[string]any{"type": "assistant", "uuid": "skill-call", "timestamp": at(5 * time.Millisecond), "message": map[string]any{"content": []any{map[string]any{"type": "tool_use", "id": "skill-1", "name": "Skill", "input": map[string]any{"skill": "sadensmol-code-review"}}}}}),
+				row(map[string]any{"type": "user", "uuid": "skill-result", "timestamp": at(8 * time.Millisecond), "sourceToolAssistantUUID": "skill-call", "message": map[string]any{"content": []any{map[string]any{"type": "tool_result", "tool_use_id": "skill-1"}}}}),
+				row(map[string]any{"type": "user", "uuid": "skill-content", "timestamp": at(c.metaAt), "isMeta": c.meta, "sourceToolUseID": "skill-1", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "Base directory for this skill"}}}}),
+			}
+			rows := nativeAuditRows(t, fx.Children[1])
+			afterPrompt := len(rows) - 3
+			rows = append(rows[:afterPrompt], append(skill, rows[afterPrompt:]...)...)
+			writeNativeAuditRows(t, fx.Children[1], rows)
+
+			_, err := fx.Activity.VerifyReview(t.Context(), transcript.ReviewData{Run: fx.Run, Report: path, Repo: "repo", SHA: sha, Verdict: "PASS"})
+
+			if !c.valid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestNativeClaudeAuditsResolveSymlinkedProjectsRootAndRejectInnerSymlinks(t *testing.T) {
 	// fails when a symlinked home prefix before ClaudeProjects breaks auditBytes, or when symlinks inside projects bypass it
 	cases := map[string]struct {

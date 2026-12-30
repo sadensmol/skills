@@ -104,6 +104,10 @@ Keep them even when they look redundant. Merge duplicates, never delete the last
 - Rerun only the failed tests, never the whole suite.
 - A red or flaky suite is fixed, or the broken test is deleted with its reason. A suite
   that is skipped by habit protects nothing.
+- **A red run of a test the task delivers blocks "done" (MUST FOLLOW).** Also when the cause
+  looks like the environment (capacity, timeouts, a shared dev). Report `not done:` with the
+  pass and fail counts and the grouped causes, keep the ticket's state, and ask the user. Only
+  the user accepts a red delivered test.
 - When a test fails, read the logs first. Never guess. A green rerun is no diagnosis.
 
 ## Test discipline (MUST FOLLOW)

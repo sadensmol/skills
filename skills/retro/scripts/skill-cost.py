@@ -12,8 +12,8 @@ records have a `cwd` inside `--base`, and counts, over the records inside the wi
 - skill references: each Read of a file under a skill folder (`…/skills/<skill>/…`);
 - hooks: each UserPromptSubmit hook output: count, average and total chars, and how many
   were too large and reached the model only as a 2 KB preview (`<persisted-output>`);
-- failed tool calls: each tool result marked as an error, by tool, and by the skill loaded
-  last before it in that session (a hint for the reviewer, not proof of the cause).
+- failed tool calls: each tool result marked as an error, by tool, and by error class (from
+  the error's first line, in a fixed vocabulary: no error text reaches the output).
 
 Chars / 4 is a fair token estimate. The output holds no transcript text: names, counts and
 sizes only. OpenCode and Antigravity sessions are not read here; the Productivity reviewer
@@ -65,10 +65,10 @@ def scan(files, base, since, until):
     refs = defaultdict(lambda: {"reads": 0})
     hooks = {"count": 0, "chars": 0, "previewed": 0}
     errors_by_tool = defaultdict(int)
-    errors_by_skill = defaultdict(int)
+    errors_by_class = defaultdict(int)
     sessions = set()
     for f in files:
-        tool_names, last_skill, in_scope = {}, None, False
+        tool_names, in_scope = {}, False
         try:
             lines = f.open(encoding="utf-8", errors="replace")
         except OSError:
@@ -102,13 +102,12 @@ def scan(files, base, since, until):
                             name = skill_of(m.group(1))
                             skills[name]["loads"] += 1
                             skills[name]["chars"] += len(text)
-                            last_skill = name
                     if isinstance(content, list):
                         for c in content:
                             if isinstance(c, dict) and c.get("type") == "tool_result" and c.get("is_error"):
                                 tool = tool_names.get(c.get("tool_use_id"), "?")
                                 errors_by_tool[tool] += 1
-                                errors_by_skill[last_skill or "(none)"] += 1
+                                errors_by_class[error_class(c.get("content"))] += 1
                 if rec.get("type") == "assistant" and isinstance(content, list):
                     for c in content:
                         if not (isinstance(c, dict) and c.get("type") == "tool_use"):
@@ -124,8 +123,39 @@ def scan(files, base, since, until):
         "skill_references": dict(sorted(refs.items(), key=lambda kv: -kv[1]["reads"])),
         "prompt_hooks": hooks,
         "failed_tool_calls_by_tool": dict(sorted(errors_by_tool.items(), key=lambda kv: -kv[1])),
-        "failed_tool_calls_by_last_skill": dict(sorted(errors_by_skill.items(), key=lambda kv: -kv[1])),
+        "failed_tool_calls_by_class": dict(sorted(errors_by_class.items(), key=lambda kv: -kv[1])),
     }
+
+
+# a failed call's class, from the first line of its error text; the retro 2026-12-27 found the
+# "skill loaded last" count said nothing about the cause. Only these labels reach the output.
+ERROR_CLASSES = [
+    (re.compile(r"^Exit code (\d+)"), lambda m: f"exit code {m.group(1)}"),
+    (re.compile(r"^PreToolUse:\w+ hook error: \[[^\]]*?/hooks/([\w.-]+)"),
+     lambda m: f"hook refusal: {m.group(1)}"),
+    (re.compile(r"^PreToolUse:\w+ hook error: TASK BUDGET"), lambda m: "hook refusal: task budget"),
+    (re.compile(r"^PreToolUse"), lambda m: "hook refusal: other"),
+    (re.compile(r"^### Error"), lambda m: "browser tool error"),
+    (re.compile(r"^The user doesn't want"), lambda m: "user rejected the call"),
+    (re.compile(r"^Permission for this"), lambda m: "permission denied"),
+    (re.compile(r"^Invalid selection"), lambda m: "invalid choice in a question"),
+    (re.compile(r"No such tool available|^<tool_use_error>Unknown skill"), lambda m: "unknown tool or skill"),
+    (re.compile(r"^<tool_use_error>Blocked"), lambda m: "blocked by the harness"),
+    (re.compile(r"File does not exist|No such file"), lambda m: "file not found"),
+    (re.compile(r"InputValidationError|Invalid input|invalid_type|MCP error|Unknown field", re.I),
+     lambda m: "tool input error"),
+    (re.compile(r"timed out|timeout", re.I), lambda m: "timeout"),
+]
+
+
+def error_class(content) -> str:
+    text = content if isinstance(content, str) else "\n".join(texts(content))
+    first = text.strip().split("\n", 1)[0] if text.strip() else ""
+    for pattern, label in ERROR_CLASSES:
+        m = pattern.search(first)
+        if m:
+            return label(m)
+    return "other"
 
 
 def table(r: dict) -> str:
@@ -139,8 +169,8 @@ def table(r: dict) -> str:
     out += ["| Skill reference | Reads |", "|---|---|"] + [f"| {k} | {v['reads']} |" for k, v in r["skill_references"].items()]
     out += ["", "| Failed tool calls by tool | Count |", "|---|---|"]
     out += [f"| {k} | {v} |" for k, v in r["failed_tool_calls_by_tool"].items()]
-    out += ["", "| Failed tool calls by the skill loaded last | Count |", "|---|---|"]
-    out += [f"| {k} | {v} |" for k, v in r["failed_tool_calls_by_last_skill"].items()]
+    out += ["", "| Failed tool calls by error class | Count |", "|---|---|"]
+    out += [f"| {k} | {v} |" for k, v in r["failed_tool_calls_by_class"].items()]
     return "\n".join(out)
 
 

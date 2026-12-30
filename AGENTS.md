@@ -37,6 +37,7 @@
 - The Mac owns Autopilot remote row restoration; every `autopilot remote` start must restore and verify live run rows and companions before reporting success.
 - Keep every Autopilot run safe to close at any moment: each mission records a checkpoint per finished sub-step and a restart resumes from it, and red proofs and gates survive their session and answer the next request at the same SHA.
 - Autopilot is fully autonomous: no run or control-room session asks the owner to choose, approve or push; only a critical business-logic question goes through `autopilot ask`, and a hook refuses the harness question tool inside run worktrees in every harness.
+- Fix routine QA failures inside Autopilot; never wait for owner approval to repair test setup or renew proof without changing its assertions or acceptance criteria.
 - Record a local review approval only from a person for the exact reviewed commit and digests: an Approve click (the Slack button or the review page), or the owner's explicit approval reply in the run thread that the control room records with the owner-only `local-review-approve` verb after the service verifies it; never infer approval from a reaction or a vague reply, and never let a run session record it.
 - Keep a local review page open until a decision, a draft change or the run end; a closed tab never dismisses it, and a broken link is reposted once with its buttons.
 - Slack is the main channel of the Autopilot service; Telegram is a secondary text and voice channel, and adding to it never changes Slack behaviour.
@@ -48,4 +49,5 @@
 - Resolve and merge Autopilot PRs of one repo from the lower PR number to the higher one; stack a new PR on the newest open PR's branch by a merge (never a rebase), and say in Slack which PR merges first.
 - Merge ready Autopilot PRs of one repo as one batch, lower PR number first: every merge but the last carries `[skip ci]` in its merge commit, so the post-merge build runs once, after the last merge; a fresh merge waits at most a 2-minute batch window, and only while an open PR sits above it.
 - Resolve an Autopilot conflict with a smart catch-up merge only: no implementation round, no full test suite and no new review; the light merge gate (build plus the tests of the resolved packages) is enough, then push, merge and deploy.
-- Keep the Autopilot service test suite under 5 minutes in total: prefer fast unit tests, delete slow or duplicate integration tests, and check other behaviour by hand before adding it and in the retro.
+- Keep the full Autopilot service test suite within five minutes and code coverage at or above 80%; remove duplicate cases and use fast fakes.
+- Never grind on an Autopilot run that cannot finish now: set it aside (`autopilot aside`) for 8 to 24 hours when the cause looks temporary, or until the owner replies when only the owner can clear it; a run set aside holds no project barrier, QA lane place or session, and the next eligible task goes on.

@@ -58,7 +58,7 @@ func (p *Poster) CloseCard(ctx context.Context, location CardLocation, state str
 			}
 		case *slack.ContextBlock:
 			for _, element := range b.ContextElements.Elements {
-				if text, ok := element.(*slack.TextBlockObject); ok && text.Text == state {
+				if text, ok := element.(*slack.TextBlockObject); ok && unescaper.Replace(text.Text) == state {
 					foundState = true
 				}
 			}

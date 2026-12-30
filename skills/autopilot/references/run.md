@@ -748,7 +748,8 @@ in that order first. Nothing of this is the run's choice: never check the device
    Those waits keep their place and resume only when memory admission permits execution.
   A step that does not fit (`autopilot status <KEY> qa`, `autopilot red`, `autopilot gate`)
   exits `76`: end the turn, and run the same command again after the resume line. A run
-   that waits keeps its session open. Within the selected project tier, use
+   that waits keeps its session open. A run in `qa` with no local execution for 30 minutes (it waits for the
+   control room) stops holding the lane; its next step takes its normal place in the lane again. Within the selected project tier, use
   priority (`highest`, `high`, `normal`, `low`), then issue priority, then the tracker issue creation timestamp.
   Issue numbers, run-start time, restart time and phase never replace that timestamp. Apply oldest-first within the highest tier too.
    A waiting run never loses its memory to a later one.
@@ -967,5 +968,11 @@ and no change inside the run gets past it (one retry showed the same failure):
 2. Write the step in the run log, then end the turn. The control room fixes the fault and
    sends `control room: <what changed>; continue the run` to this session's inbox. Then go
    on from the step that failed.
+
+**A run that cannot finish now says so (MUST FOLLOW).** The same failure came back after one real fix, and its
+cause is outside the run (an outage, a flaky host, a quota, a missing access or owner decision): never retry it
+again. Send `autopilot fault <KEY> "<what fails>; proof: <evidence>; aside: temporary"` (or `aside: owner`), write
+it in the run log and end the turn. The control room decides whether to set the run aside
+(`control-room.md` → *Set a run aside*). After an aside, the run starts again from its checkpoint.
 
 Sending a fault is not a control-room verb: it is the one message a run sends there.

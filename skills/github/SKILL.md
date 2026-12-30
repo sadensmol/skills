@@ -80,7 +80,8 @@ minimum it needs. No other kind.
 - **Expiry:** the default 30 days, unless the user names another.
 - **Name and description** say which machine uses it and for what.
 
-Create it at `github.com/settings/personal-access-tokens/new` in the user's browser. GitHub
+Create it yourself with the browser tools, at `github.com/settings/personal-access-tokens/new` in the
+user's browser; the user acts only on a sign-in or 2FA prompt, never on the form. GitHub
 shows the token once:
 
 1. Click its copy button. Never read the token, and never snapshot or screenshot that page.

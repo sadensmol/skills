@@ -3,6 +3,7 @@ package socket
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/sadensmol/autopilot/internal/domain"
@@ -21,8 +22,14 @@ func NewRedHandler(g IGate) HandlerFunc {
 		if err != nil {
 			return Response{Code: CodeError, Error: err.Error()}
 		}
+		var proven []string
+		for _, id := range red.TestIDs {
+			if !slices.Contains(red.UpstreamTestIDs, id) {
+				proven = append(proven, id)
+			}
+		}
 		output := fmt.Sprintf("red proven at %s on base %s for %d tests:\n  %s",
-			red.TestsSHA, red.BaseSHA, len(red.TestIDs), strings.Join(red.TestIDs, "\n  "))
+			red.TestsSHA, red.BaseSHA, len(proven), strings.Join(proven, "\n  "))
 		if red.ManualOnly() {
 			output = fmt.Sprintf("manual-only acceptance checkpoint at %s on baseline %s; no automated red proof", red.TestsSHA, red.BaseSHA)
 		}
@@ -33,6 +40,9 @@ func NewRedHandler(g IGate) HandlerFunc {
 			if test.Requirement != "" {
 				output = fmt.Sprintf("%s\n%s\t%s", output, test.Requirement, test.CriterionID)
 			}
+		}
+		for _, id := range red.UpstreamTestIDs {
+			output = fmt.Sprintf("%s\nsatisfied-by-upstream\t%s\tupstream %s", output, id, red.UpstreamSHA)
 		}
 		return Response{Output: output}
 	}

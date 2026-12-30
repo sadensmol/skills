@@ -3196,6 +3196,118 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeOfMainKeepsTheContractOnTheMer
 	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckRedGreen).Status, checkOf(verdict, gate.CheckRedGreen).Detail)
 }
 
+// shipUpstream commits files on main, pushes it and merges main into the run branch, keeping the branch side of a
+// conflict; it returns the main commit and moves the run back to QA.
+func (s *GateTestSuite) shipUpstream(files map[string]string) string {
+	s.git(s.checkout, "checkout", "--quiet", "main")
+	upstream := s.commit("main ships the behaviour", files)
+	s.git(s.checkout, "push", "--quiet", "origin", "main")
+	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
+	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
+	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+	return upstream
+}
+
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeAcceptsAStoredRedTestThatTheMergedMainSatisfies() {
+	s.commit("contract stubs", map[string]string{"src/contract.txt": "stub\n"})
+	s.commitQA("acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative needs:src/neg.txt\n", nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+	s.Require().NoError(err)
+	s.commitImpl(map[string]string{"src/neg.txt": "neg\n"})
+	stored, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	upstream := s.shipUpstream(map[string]string{"src/add.txt": "add upstream\n"})
+	head := s.git(s.checkout, "rev-parse", "HEAD")
+	handler := socket.NewRedHandler(s.uc)
+
+	reply := handler(s.Ctx, socket.Request{Verb: socket.VerbRed, Key: string(gateKey), Repo: gateRepo, SHA: head})
+
+	s.Require().Equal(socket.CodeOK, reply.Code, reply.Error)
+	s.Contains(reply.Output, fmt.Sprintf("for 1 tests:\n  %s\n", testAddNeg))
+	s.Contains(reply.Output, fmt.Sprintf("satisfied-by-upstream\t%s\tupstream %s", testAdd, upstream))
+	repos, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Equal(stored[0].RedCriteriaTests, repos[0].RedCriteriaTests)
+	s.Equal([]string{testAdd, testAddNeg}, repos[0].RedTestIDs)
+	verdict := s.runGate(head)
+	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckRedGreen).Status, checkOf(verdict, gate.CheckRedGreen).Detail)
+	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckCriteria).Status, checkOf(verdict, gate.CheckCriteria).Detail)
+	again := s.commit("builder fix after the merge", map[string]string{"src/fix.txt": "fix\n"})
+
+	reply = handler(s.Ctx, socket.Request{Verb: socket.VerbRed, Key: string(gateKey), Repo: gateRepo, SHA: again})
+
+	s.Require().Equal(socket.CodeOK, reply.Code, reply.Error)
+	s.Contains(reply.Output, fmt.Sprintf("satisfied-by-upstream\t%s\tupstream %s", testAdd, upstream))
+}
+
+func (s *GateTestSuite) TestRed_ReProofRefusesAGreenStoredRedTestThatUpstreamDoesNotSatisfy() {
+	cases := []struct {
+		name  string
+		qa    string
+		ship  map[string]string
+		after  func(*GateTestSuite)
+		id     string
+		reason string
+	}{
+		{
+			name: "no stored red proof",
+			qa:   "acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative needs:src/neg.txt\n",
+			ship: map[string]string{"src/add.txt": "add upstream\n"},
+			after: func(s *GateTestSuite) {
+				s.commit("qa adds a test", map[string]string{addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative needs:src/neg.txt\nacme.add TestAddZero needs:src/add.txt\n"})
+				s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
+					{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
+					{ID: "T2", Level: engine.LevelUnit, Kind: engine.KindNegative, File: addTestFile, JUnitName: testAddNeg},
+					{ID: "T3", Level: engine.LevelUnit, Kind: engine.KindEdge, File: addTestFile, JUnitName: "acme.add.TestAddZero"},
+				}}}})
+			},
+			id: "acme.add.TestAddZero",
+		},
+		{
+			name: "no default branch merge",
+			qa:   "acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative needs:src/neg.txt\n",
+			after: func(s *GateTestSuite) {
+				s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+				s.commit("qa weakens a test", map[string]string{addTestFile: "acme.add TestAdd pass\nacme.add TestAddRejectsNegative needs:src/neg.txt\n"})
+			},
+			id: testAdd,
+		},
+		{
+			name: "red on the upstream commit",
+			qa:   "acme.add TestAdd needs:src/add.txt\nacme.add TestAdd needs:src/contract.txt\nacme.add TestAddRejectsNegative needs:src/neg.txt\n",
+			ship:   map[string]string{"src/add.txt": "add upstream\n"},
+			id:     testAdd,
+			reason: "so upstream",
+		},
+	}
+	for _, tt := range cases {
+		s.proofScenarioParallel(tt.name, func(s *GateTestSuite) {
+			s.commit("contract stubs", map[string]string{"src/contract.txt": "stub\n"})
+			s.commitQA(tt.qa, nil)
+			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+			s.Require().NoError(err)
+			s.commitImpl(map[string]string{"src/neg.txt": "neg\n"})
+			stored, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			if tt.ship != nil {
+				s.shipUpstream(tt.ship)
+			}
+			if tt.after != nil {
+				tt.after(s)
+			}
+
+			_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, s.git(s.checkout, "rev-parse", "HEAD"))
+
+			s.Require().ErrorIs(err, gate.ErrNotRed)
+			s.Contains(err.Error(), fmt.Sprintf("%s passes on the red base", tt.id))
+			s.Contains(err.Error(), tt.reason)
+			again, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(stored, again)
+		})
+	}
+}
+
 type compositionProfile struct {
 	*tests.StubProfile
 	validate func(profile.Dirs)
@@ -3273,6 +3385,9 @@ func (s *GateTestSuite) TestRed_ReProofCompositionRefusalPreservesProofAndRefs()
 			s.git(s.checkout, "push", "--quiet", "origin", "main")
 			s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
 			s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
+			if failure == "passing red" {
+				s.commit("the head drops the implementation", map[string]string{"src/add.txt": ""})
+			}
 			head := s.git(s.checkout, "rev-parse", "HEAD")
 			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
 			refs := s.git(s.checkout, "for-each-ref", "--format=%(refname) %(objectname)", "refs/autopilot/red-base/")

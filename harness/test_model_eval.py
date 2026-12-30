@@ -196,8 +196,8 @@ class ModelEvalTest(unittest.TestCase):
     def test_capability_routing_per_provider(self) -> None:
         cases = [
             ("claude-code", "anthropic", "execute", "low", "low", "claude-haiku-5-5", "low"),
-            ("claude-code", "anthropic", "plan", "high", "medium", "claude-opus-5-5", "high"),
-            ("claude-code", "anthropic", "critique", "high", "high", "claude-opus-5-5", "high"),
+            ("claude-code", "anthropic", "plan", "high", "medium", "claude-opus-5-6", "high"),
+            ("claude-code", "anthropic", "critique", "high", "high", "claude-opus-5-6", "high"),
             ("opencode", "openai", "execute", "low", "low", "openai/gpt-6-luna", "low"),
             ("opencode", "openai", "plan", "high", "medium", "openai/gpt-6.3-astra", "high"),
             ("opencode", "openai", "critique", "high", "high", "openai/gpt-6.3-astra", "high"),
@@ -268,7 +268,7 @@ class ModelEvalTest(unittest.TestCase):
                 "capability": "code",
                 "mode": "enforce",
             },
-            runner=make_runner("claude-opus-5-5", "high"),
+            runner=make_runner("claude-opus-5-6", "high"),
         )
         self.assertTrue(cross["effective"]["model"].startswith("openai/"))
         self.assertIn("provider_lock", cross["guardrail_overrides"])
@@ -286,9 +286,9 @@ class ModelEvalTest(unittest.TestCase):
                 "mode": "enforce",
                 "quota": {"five_hour_left_pct": 5, "week_left_pct": 5, "stale": False},
             },
-            runner=make_runner("claude-sonnet-5-5", "low"),
+            runner=make_runner("claude-sonnet-5-6", "low"),
         )
-        self.assertEqual(pair_rev["effective"]["model"], "claude-opus-5-5")
+        self.assertEqual(pair_rev["effective"]["model"], "claude-opus-5-6")
         self.assertEqual(pair_rev["effective"]["effort"], "high")
         self.assertIn("pair_floor", pair_rev["guardrail_overrides"])
         self.assertFalse(pair_rev["quota_adjusted"])
@@ -307,7 +307,7 @@ class ModelEvalTest(unittest.TestCase):
                 "engine": "rules",
                 "worker": {
                     "id": "w-1",
-                    "current_model": "claude-opus-5-5",
+                    "current_model": "claude-opus-5-6",
                     "warm": True,
                     "context_tokens": 120_000,
                     "expected_turns": 1,
@@ -315,7 +315,7 @@ class ModelEvalTest(unittest.TestCase):
             }
         )
         self.assertEqual(keep["cache_action"], "keep-warm")
-        self.assertEqual(keep["effective"]["model"], "claude-opus-5-5")
+        self.assertEqual(keep["effective"]["model"], "claude-opus-5-6")
         self.assertIn("warm_cache", keep["guardrail_overrides"])
 
         switch = model_eval.evaluate(
@@ -331,7 +331,7 @@ class ModelEvalTest(unittest.TestCase):
                 "engine": "rules",
                 "worker": {
                     "id": "w-2",
-                    "current_model": "claude-opus-5-5",
+                    "current_model": "claude-opus-5-6",
                     "warm": True,
                     "context_tokens": 2_000,
                     "expected_turns": 8,
@@ -356,7 +356,7 @@ class ModelEvalTest(unittest.TestCase):
                 "engine": "rules",
             }
         )
-        self.assertEqual(esc1["effective"]["model"], "claude-sonnet-5-5")
+        self.assertEqual(esc1["effective"]["model"], "claude-sonnet-5-6")
         self.assertEqual(esc1["effective"]["effort"], "medium")
         self.assertIn("failure_escalation", esc1["guardrail_overrides"])
 
@@ -374,7 +374,7 @@ class ModelEvalTest(unittest.TestCase):
                 "engine": "rules",
             }
         )
-        self.assertEqual(esc2["effective"]["model"], "claude-opus-5-5")
+        self.assertEqual(esc2["effective"]["model"], "claude-opus-5-6")
 
         cache_file = model_eval.quota_cache_path()
         cache_file.parent.mkdir(parents=True, exist_ok=True)
@@ -437,7 +437,7 @@ class ModelEvalTest(unittest.TestCase):
             now_ts=1100.0,
         )
         self.assertFalse(protected["quota_adjusted"])
-        self.assertEqual(protected["effective"]["model"], "claude-opus-5-5")
+        self.assertEqual(protected["effective"]["model"], "claude-opus-5-6")
         self.assertEqual(protected["effective"]["effort"], "high")
 
     def test_antigravity_subagent_aliases_vs_main_slugs(self) -> None:
@@ -517,10 +517,10 @@ class ModelEvalTest(unittest.TestCase):
                 "complexity": "high",
                 "risk": "high",
                 "task_summary": f"inspect {fake_sk} secret leak",
-                "baseline": {"model": "claude-opus-5-5", "effort": "medium"},
+                "baseline": {"model": "claude-opus-5-6", "effort": "medium"},
             },
             runner=make_runner(
-                "claude-sonnet-5-5",
+                "claude-sonnet-5-6",
                 "medium",
                 reason=f"reviewed {fake_ghp} token path",
             ),
@@ -541,9 +541,9 @@ class ModelEvalTest(unittest.TestCase):
         self.assertEqual(row["session_id"], "sess-9")
         self.assertEqual(row["run_id"], "ACM-7")
         self.assertEqual(row["evaluator_model"], "claude-haiku-5-5")
-        self.assertEqual(row["raw_pick"], "claude-sonnet-5-5#medium")
-        self.assertEqual(row["selected"], "claude-opus-5-5#high")
-        self.assertEqual(row["effective"], "claude-opus-5-5#medium")
+        self.assertEqual(row["raw_pick"], "claude-sonnet-5-6#medium")
+        self.assertEqual(row["selected"], "claude-opus-5-6#high")
+        self.assertEqual(row["effective"], "claude-opus-5-6#medium")
 
     def test_provider_models_json_stays_in_sync_with_model_policy(self) -> None:
         self.assertEqual(model_policy_sync.main(["--check"]), 0)
@@ -675,7 +675,7 @@ class ModelEvalTest(unittest.TestCase):
 
     def test_cross_harness_domain_bonus_google_tiebreaker_and_lineage_lock(self) -> None:
         pol = model_eval.load_json(model_eval.POLICY_FILE, "policy")
-        pol["domains"]["ui"]["model_bonus"] = {"claude-opus-5-5": 45}
+        pol["domains"]["ui"]["model_bonus"] = {"claude-opus-5-6": 45}
         res_bonus = model_eval.evaluate(
             {
                 "caller": "autopilot.run",
@@ -791,7 +791,7 @@ class ModelEvalTest(unittest.TestCase):
                 "run_id": "ACM-42",
                 "harness": "opencode",
                 "provider": "openai",
-                "model": "openai/gpt-6.1-sol",
+                "model": "openai/gpt-6.2-sol",
                 "task_domain": "ui",
                 "phase": "implementing",
                 "tokens_in": 180_000,

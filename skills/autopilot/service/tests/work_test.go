@@ -19,6 +19,8 @@ const qaFile = "src/a/qa_test.go"
 
 type WorkTestSuite struct {
 	suite.Suite
+	seed string
+	seedHead string
 	base string
 	repo string
 	head string
@@ -44,19 +46,26 @@ func (s *WorkTestSuite) runDir() string {
 	return filepath.Join(s.base, "run")
 }
 
-func (s *WorkTestSuite) SetupTest() {
+func (s *WorkTestSuite) SetupSuite() {
 	for k, v := range map[string]string{"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"} {
 		s.T().Setenv(k, v)
 	}
-	s.base = s.T().TempDir()
-	s.repo = filepath.Join(s.base, "api")
-	s.Require().NoError(os.MkdirAll(s.repo, 0o755))
+	s.seed = s.T().TempDir()
+	s.repo = s.seed
 	s.git("init", "-b", "main")
 	s.write(filepath.Join(s.repo, "src", "a", "x.go"), "package a\n// product\n")
 	s.write(filepath.Join(s.repo, qaFile), "package a\n")
 	s.git("add", ".")
 	s.git("commit", "-m", "first")
-	s.head = s.git("rev-parse", "HEAD")
+	s.seedHead = s.git("rev-parse", "HEAD")
+}
+
+func (s *WorkTestSuite) SetupTest() {
+	s.base = s.T().TempDir()
+	s.repo = filepath.Join(s.base, "api")
+	s.Require().NoError(os.CopyFS(s.repo, os.DirFS(s.seed)))
+	s.head = s.seedHead
+	s.incoming = ""
 	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["src/a/qa_test.go"]}`)
 }
 

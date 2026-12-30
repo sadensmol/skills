@@ -87,8 +87,30 @@ REFUSED = [
     # the credential table of OpenCode's database
     "sqlite3 ~/.local/share/opencode/opencode.db 'select value from credential'",
     "sqlite3 \"$(opencode debug paths db)\" 'select * from credential'",
+    # a dotenv file: a print that is not cut to key names
+    "git show origin/main:infra/prod/.env | grep -E '^(EXT_CID_X|INTEGRATION_Y)' | cut -c1-2000",
+    "cd repo && sed -n 45,52p infra/prod/.env | cut -c1-200",
+    "grep -E '^INTEGRATION_(BET|WIN)' infra/prod/.env",
+    "cat .env",
+    "head -5 .env.local 2>/dev/null",
+    "cut -c1-80 < infra/prod/.env",
+    "cat .env | cut -d= -f2",
+    "grep KEY .env | sed 's/=/ /' | cut -d= -f1",
 ]
 ALLOWED = [
+    # a dotenv file: key names only, a count, or a load that prints nothing
+    "git show origin/main:infra/prod/.env | grep -E '^(EXT_CID_X|INTEGRATION_Y)' | cut -d= -f1",
+    "cut -d= -f1 infra/prod/.env",
+    "grep -n '^EXT_' .env | sort | cut -d '=' -f1 | head",
+    "awk -F= '{print $1}' .env",
+    "grep -c KEY .env",
+    "wc -l .env",
+    "test -f .env && echo yes",
+    "ls -la .env 2>/dev/null",
+    "cat .env.example",
+    "docker compose --env-file .env up -d",
+    "set -a; source .env; set +a; make run",
+    "ls .venv .envrc",
     f"python3 -I {ME} --keys ~/.config/opencode/opencode.jsonc",
     f"opencode debug config | python3 -I {ME} --keys -",
     "grep -c provider opencode.json",
