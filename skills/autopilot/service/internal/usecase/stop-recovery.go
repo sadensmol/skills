@@ -82,24 +82,29 @@ func (w *ResourceWatch) reconcileStops(ctx context.Context, run domain.Run, mode
 	}
 	key := run.IssueKey
 	recorded, err := w.d.StopJournal.LoadStops(ctx, key)
+	var first error
 	if err != nil {
-		return false, fmt.Errorf("cannot load recorded stops of %s: %w", key, err)
+		first = fmt.Errorf("cannot load recorded stops of %s: %w", key, err)
+		if mode != repairUnexpectedStops {
+			return false, first
+		}
+		recorded = nil
 	}
 	frozen := run.EndedAt.IsZero() && run.Pause.Frozen() && mode != releaseStops
 	scanLegacy := !frozen && run.WorktreeBase != "" &&
 		(mode == repairUnexpectedStops && run.EndedAt.IsZero() ||
 			mode == releaseStops && run.Pause.Frozen() && len(recorded) == 0 && len(run.PausedPIDs) > 0)
 	if len(recorded) == 0 && !scanLegacy {
-		return false, nil
+		return false, first
 	}
 	otherFrozen, err := w.otherFrozenStops(ctx, key)
 	if err != nil {
-		return false, err
+		recordStopError(ctx, &first, err)
+		return false, first
 	}
 	keep := make([]domain.ProcessIdentity, 0, len(recorded))
 	known := make(map[int]bool, len(recorded))
 	repaired := false
-	var first error
 	for _, id := range recorded {
 		known[id.PID] = true
 		p, same, err := w.d.ProcessControl.InspectInstance(ctx, id)
