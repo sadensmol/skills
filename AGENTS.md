@@ -48,3 +48,4 @@
 - Resolve and merge Autopilot PRs of one repo from the lower PR number to the higher one; stack a new PR on the newest open PR's branch by a merge (never a rebase), and say in Slack which PR merges first.
 - Resolve an Autopilot conflict with a smart catch-up merge only: no implementation round, no full test suite and no new review; the light merge gate (build plus the tests of the resolved packages) is enough, then push, merge and deploy.
 - Keep the Autopilot service test suite under 5 minutes in total: prefer fast unit tests, delete slow or duplicate integration tests, and check other behaviour by hand before adding it and in the retro.
+- Announce every new Autopilot run (key, title, session, project) to every other active run session through its inbox, and give the new run the list of the other active runs; overlap alone never makes a run wait, only a missing result does, through the control room.
