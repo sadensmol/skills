@@ -14,7 +14,7 @@ Antigravity writer gets a Claude Code reviewer, unless `pair.py init --reviewer`
 `--provider claude` names another. Only Claude Code may run twice: a Claude Code writer with
 a Claude Code reviewer (`--provider claude`); each role keeps its own settings file and
 conversation. The reviewer runs on the model of the task stage, as the writer does, except a
-Claude Code reviewer: it runs `claude-opus-5-5`, effort `high`, in every stage (`references/task-session.md`
+Claude Code reviewer: it runs `claude-opus-5-6`, effort `high`, in every stage (`references/task-session.md`
 → *Stages*; the ids are in `MODELS` and `CLAUDE_REVIEWER_MODEL` in `scripts/pair.py`). Without `--pair` nothing changes. Apart from the decision loop it is
 the same task flow with two agents: the writer is seeded with `task plan` by the same
 rule as a solo session, every user gate is unchanged, and the plan gate opens only after

@@ -200,7 +200,7 @@ class PriceTableTests(unittest.TestCase):
 
 
 T0 = datetime(2026, 12, 19, 10, 0, tzinfo=UTC)
-OPUS = "claude-opus-5-5"
+OPUS = "claude-opus-5-6"
 
 
 def at(minutes: float) -> str:
@@ -800,10 +800,10 @@ class InitialBudgetTests(BudgetTestCase):
                  for key, task in self.history().items() for role, entry in task.items()}
         a, b = f"{TASK_A}#2026-12-19T10:01:00Z", f"{TASK_B}#2026-12-19T10:01:00Z"
         self.assertEqual(found, {
-            (a, "seed:claude:claude-opus-5-5"): (30, "2026-12-19T10:10:00Z"),
+            (a, "seed:claude:claude-opus-5-6"): (30, "2026-12-19T10:10:00Z"),
             (a, "seed:claude:claude-haiku-5-5"): (1, "2026-12-19T10:05:00Z"),
-            (a, "seed:antigravity:claude-opus-5-5"): (6, "2026-12-19T10:20:00Z"),
-            (b, "seed:claude:claude-opus-5-5"): (4, "2026-12-19T10:03:00Z"),
+            (a, "seed:antigravity:claude-opus-5-6"): (6, "2026-12-19T10:20:00Z"),
+            (b, "seed:claude:claude-opus-5-6"): (4, "2026-12-19T10:03:00Z"),
             (b, f"seed:opencode:{SOL}"): (12, "2026-12-19T10:31:00Z")})
 
     def test_seed_leaves_the_harness_records_unchanged(self):

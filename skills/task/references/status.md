@@ -202,7 +202,7 @@ The `.md` for the example task:
 
 **state:** code review — PR #1501 open, no review yet
 
-Budget single: $300 ≈ 235.2M tokens at claude-opus-5-5 API prices (spent $14.16, 5%: in 0.3M, out 0.4M, cache read 9.8M, cache write 0.6M)
+Budget single: $300 ≈ 235.2M tokens at claude-opus-5-6 API prices (spent $14.16, 5%: in 0.3M, out 0.4M, cache read 9.8M, cache write 0.6M)
 
 | repo      | dirty | ahead | behind | PR                 | checks      |
 |-----------|------:|------:|-------:|--------------------|-------------|

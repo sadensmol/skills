@@ -82,17 +82,17 @@ REVIEWER_EDIT_DENY = {"action": "edit", "resource": "*", "effect": "deny"}
 # model, so `stage` restarts the writer and the reviewer with these.
 STAGES = ("plan", "impl")
 MODELS = {
-    "plan": {"claude": {"model": "claude-opus-5-5", "effort": "high"},
+    "plan": {"claude": {"model": "claude-opus-5-6", "effort": "high"},
              "opencode": {"model": "openai/gpt-6.3-astra", "variant": "medium"},
              "antigravity": {"model": "gemini-4-carbon-high"},
              "writer_agent": "planning"},
-    "impl": {"claude": {"model": "claude-opus-5-5", "effort": "medium"},
-             "opencode": {"model": "openai/gpt-6.1-sol", "variant": "high"},
+    "impl": {"claude": {"model": "claude-opus-5-6", "effort": "medium"},
+             "opencode": {"model": "openai/gpt-6.2-sol", "variant": "high"},
              "antigravity": {"model": "gemini-4-neon-high"},
              "writer_agent": "main"},
 }
 # a Claude Code reviewer runs this in every stage (the user's decision)
-CLAUDE_REVIEWER_MODEL = {"model": "claude-opus-5-5", "effort": "high"}
+CLAUDE_REVIEWER_MODEL = {"model": "claude-opus-5-6", "effort": "high"}
 
 
 def _load_model_eval():

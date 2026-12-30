@@ -39,8 +39,8 @@ stage model (`references/task-session.md` → *Stages*):
 
 | Stage | Claude Code | Antigravity (`agy`) | OpenCode, OpenAI (default) | OpenCode, Google (`google-opencode`) |
 |---|---|---|---|---|
-| PLAN | `claude-opus-5-5`, effort `high` | `gemini-4-carbon-high` | `openai/gpt-6.3-astra`, variant `medium` (agent `planning`; reviewer `review`) | writer `google-ai-plan/gemini-4-carbon`, variant `high` (agent `planning`); reviewer `google-ai-plan/gemini-4-neon`, variant `high` |
-| IMPL | `claude-opus-5-5`, effort `medium` | `gemini-4-neon-high` | `openai/gpt-6.1-sol`, variant `high` (agent `main`; reviewer `review`) | `google-ai-plan/gemini-4-neon`, variant `high` (agent `main`; reviewer `review`) |
+| PLAN | `claude-opus-5-6`, effort `high` | `gemini-4-carbon-high` | `openai/gpt-6.3-astra`, variant `medium` (agent `planning`; reviewer `review`) | writer `google-ai-plan/gemini-4-carbon`, variant `high` (agent `planning`); reviewer `google-ai-plan/gemini-4-neon`, variant `high` |
+| IMPL | `claude-opus-5-6`, effort `medium` | `gemini-4-neon-high` | `openai/gpt-6.2-sol`, variant `high` (agent `main`; reviewer `review`) | `google-ai-plan/gemini-4-neon`, variant `high` (agent `main`; reviewer `review`) |
 
 A task session, a pair writer and a pair reviewer each run in Claude Code, Antigravity
 (`agy`) or OpenCode. An `agy` session gets its model from `--model` at start, and resumes
@@ -58,7 +58,7 @@ uses it. **Google runs on Antigravity (the user's decision):** `--provider googl
 the role in `agy` instead of OpenCode, so a Claude Code writer gets an Antigravity
 reviewer. OpenCode on Google stays reachable only by name: `--provider google-opencode`.
 `--provider claude` makes the reviewer Claude Code, also beside a Claude Code writer. **A
-Claude Code reviewer runs `claude-opus-5-5`, effort `high`, in every stage (the user's
+Claude Code reviewer runs `claude-opus-5-6`, effort `high`, in every stage (the user's
 decision)**; the Claude Code column above is for the writer and the single session.
 Before an OpenCode Google session is created, `pair.py` checks that `opencode auth list`
 has a `google-ai-plan` sign-in; without one it stops with the `opencode auth login
@@ -69,7 +69,7 @@ The Google models come from `harness/opencode/provider-models.json`, which is ge
 `harness/model-policy.json` (`harness/model_policy_sync.py --check`). Task launches and stage
 restarts consult `harness/model_eval.py` (baseline = the table above; default mode `shadow`
 logs decisions without altering live choices until promoted to `enforce`), keeping the Claude
-pair reviewer hard floor (`claude-opus-5-5`, effort `high`) and never auto-restarting an active
+pair reviewer hard floor (`claude-opus-5-6`, effort `high`) and never auto-restarting an active
 main session mid-turn. OpenAI task sessions run the stage models of `pair.py`, and their
 subagents keep the user's config. A subagent of any OpenCode session runs on its parent's
 provider: the `provider-follow` server plugin picks its model from that table. Known limits: a
