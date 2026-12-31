@@ -483,16 +483,6 @@ func TestSignalInstanceNeverFallsBackWhenPlatformHasNoHandle(t *testing.T) {
 	require.False(t, sent)
 }
 
-type trackedProcessHandle struct {
-	fakeProcessHandle
-	closes int
-}
-
-func (h *trackedProcessHandle) Close() error {
-	h.closes++
-	return nil
-}
-
 // a process that enters another run during handle acquisition must not receive STOP.
 func TestStopOwnedInstanceRechecksScopeAfterOpeningHandle(t *testing.T) {
 	t.Parallel()

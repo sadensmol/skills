@@ -1305,29 +1305,6 @@ func (s *ResourceTestSuite) TestStopRecoveryLeavesTracedIntentUntilTracerDetache
 	s.Equal(byte('S'), machine.instances[id.PID].State)
 }
 
-type fakeStopScope map[int]proc.ProcessInfo
-
-func (p fakeStopScope) List(context.Context) ([]proc.ProcessInfo, error) {
-	all := make([]proc.ProcessInfo, 0, len(p))
-	for _, process := range p {
-		all = append(all, process)
-	}
-	return all, nil
-}
-
-func (p fakeStopScope) Inspect(_ context.Context, pid int) (proc.ProcessInfo, error) {
-	if process, ok := p[pid]; ok {
-		return process, nil
-	}
-	return proc.ProcessInfo{}, os.ErrNotExist
-}
-
-type fakeStopScopeHandle func(syscall.Signal) error
-
-func (h fakeStopScopeHandle) Signal(sig syscall.Signal) error { return h(sig) }
-
-func (h fakeStopScopeHandle) Close() error { return nil }
-
 // final scope refusal must discard only the refused intent, not the unresolved intent.
 func (s *ResourceTestSuite) TestFreezeDropsMovedIntentButKeepsUnresolvedIntent() {
 	const agentPID, ownedPID, movedPID, unresolvedPID = 510, 511, 512, 513
