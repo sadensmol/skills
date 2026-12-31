@@ -104,7 +104,7 @@ func (r *DocumentReviews) Decide(ctx context.Context, c controllerslack.ReviewCl
 		record.Messages = append(record.Messages, c.MessageTS)
 	}
 	if err := r.closeButtons(ctx, record); err != nil {
-		log.Warn().Ctx(ctx).Err(err).Msgf("the review buttons of %s stay until the next retry", record.IssueKey)
+		logButtonsKept(ctx, err, record.IssueKey)
 	}
 	return r.Deliver(ctx)
 }
@@ -230,17 +230,40 @@ func (r *DocumentReviews) Prompt(ctx context.Context, run domain.Run, replyTS st
 	return posted, nil
 }
 
-// closeButtons removes the buttons of every message of a review and marks them closed once all are gone.
+// logButtonsKept logs review buttons that stay open; a held close only waits for its pause, so it is not a warning.
+func logButtonsKept(ctx context.Context, err error, key domain.IssueKey) {
+	if errors.Is(err, ErrCardCloseHeld) {
+		log.Debug().Ctx(ctx).Err(err).Msgf("the review buttons of %s wait for their close retry", key)
+		return
+	}
+	log.Warn().Ctx(ctx).Err(err).Msgf("the review buttons of %s stay until the next retry", key)
+}
+
+// closeButtons removes the buttons of every message of a review that still has them, and marks the review closed
+// once all are gone. A message that lost its buttons is never closed again, so one held message cannot make the
+// others be rewritten on every retry.
 func (r *DocumentReviews) closeButtons(ctx context.Context, record domain.DocumentReview) error {
 	run, err := r.d.Runs.FindByKey(ctx, record.IssueKey)
 	if err != nil {
 		return fmt.Errorf("cannot find the run of the review buttons: %w", err)
 	}
 	state := closeState(record)
+	var closed []string
+	var firstErr error
 	for _, ts := range record.Messages {
-		if err := r.d.Slack.CloseCard(ctx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: ts}, state); err != nil {
-			return fmt.Errorf("cannot remove the buttons of review message %s: %w", ts, err)
+		if slices.Contains(record.ClosedMessages, ts) {
+			continue
 		}
+		if err := r.d.Slack.CloseCard(ctx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: ts}, state); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("cannot remove the buttons of review message %s: %w", ts, err)
+			}
+			continue
+		}
+		closed = append(closed, ts)
+	}
+	if firstErr != nil && len(closed) == 0 {
+		return firstErr
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -248,11 +271,19 @@ func (r *DocumentReviews) closeButtons(ctx context.Context, record domain.Docume
 	if err != nil {
 		return err
 	}
-	if len(stored.Messages) != len(record.Messages) || stored.Decision != record.Decision {
-		return nil
+	if stored.Decision != record.Decision {
+		return firstErr
 	}
-	stored.ButtonsClosed = true
-	return r.keep(stored)
+	for _, ts := range closed {
+		if slices.Contains(stored.Messages, ts) && !slices.Contains(stored.ClosedMessages, ts) {
+			stored.ClosedMessages = append(stored.ClosedMessages, ts)
+		}
+	}
+	stored.ButtonsClosed = !slices.ContainsFunc(stored.Messages, func(ts string) bool { return !slices.Contains(stored.ClosedMessages, ts) })
+	if err := r.keep(stored); err != nil {
+		return err
+	}
+	return firstErr
 }
 
 // maintain closes the reviews of ended runs, opens again an open local review that has no page, and retries the
@@ -288,7 +319,7 @@ func (r *DocumentReviews) maintain(ctx context.Context) {
 		}
 		if !record.ButtonsClosed && len(record.Messages) > 0 {
 			if err := r.closeButtons(ctx, record); err != nil {
-				log.Warn().Err(err).Msgf("the review buttons of %s stay until the next retry", record.IssueKey)
+				logButtonsKept(ctx, err, record.IssueKey)
 			}
 		}
 	}

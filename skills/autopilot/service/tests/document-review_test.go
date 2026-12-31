@@ -62,9 +62,9 @@ func (g *documentReviewGit) SetDocumentReviewStatus(_ context.Context, _, sha, s
 }
 
 func (g *documentReviewGit) MergeMethod(context.Context, gh.PRRef) (string, error) { return "--merge", nil }
-func (g *documentReviewGit) Merge(_ context.Context, _, _, head string) error {
-	if head != g.head { return fmt.Errorf("PR head changed") }
-	g.merges = append(g.merges, head)
+func (g *documentReviewGit) Merge(_ context.Context, d gh.MergeData) error {
+	if d.HeadSHA != g.head { return fmt.Errorf("PR head changed") }
+	g.merges = append(g.merges, d.HeadSHA)
 	return nil
 }
 func (g *documentReviewGit) ReviewComments(context.Context, gh.PRRef) ([]gh.ReviewComment, error) { return nil, nil }
@@ -645,6 +645,39 @@ func (s *DocumentReviewTestSuite) TestSlackApproveClickApprovesTheExactReviewedC
 		inbox := s.inboxText()
 		return strings.Contains(inbox, fmt.Sprintf("Local review feedback on %s", statusRunKey)) && strings.Contains(inbox, "approved") && strings.Contains(inbox, head)
 	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func (s *DocumentReviewTestSuite) TestDecidedReviewClosesEachCardOnceWhileAnotherCardStaysOpen() {
+	// a closed card of a review was rewritten on every maintain tick while another card of the review failed to close
+	const brokenTS = "1700009999.000001"
+	_, head, _ := s.localDraft(false)
+	record := s.startLocalReview(head)
+	click := s.reviewClick(record, true)
+	stored := s.localState()
+	stored.Messages = append(stored.Messages, brokenTS)
+	s.storeReview(stored)
+	s.slack.AddReply(statusChannelID, statusThreadTS, brokenTS, fmt.Sprintf(`{"type":"message","user":"UBOT","ts":%q,"text":"Review ready","blocks":[`+
+		`{"type":"section","text":{"type":"mrkdwn","text":"Review ready"}},`+
+		`{"type":"actions","elements":[{"type":"button","action_id":"approve","text":{"type":"plain_text","text":"Approve"}}]}]}`, brokenTS))
+	updatesOf := func(ts string) int {
+		n := 0
+		for _, update := range s.slack.Updates() {
+			if update.TS == ts { n++ }
+		}
+		return n
+	}
+	s.Require().NoError(s.reviews.Decide(s.Ctx, click))
+	ctx, cancel := context.WithCancel(s.Ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); s.reviews.Run(ctx) }()
+
+	s.Eventually(func() bool { return updatesOf(brokenTS) >= 2 }, 10*time.Second, 20*time.Millisecond)
+	cancel()
+	<-done
+
+	s.True(s.closedWith(click.MessageTS, "Approved by", reviewMember))
+	s.Equal(1, updatesOf(click.MessageTS))
+	s.False(s.localState().ButtonsClosed)
 }
 
 func (s *DocumentReviewTestSuite) TestClickFromAnotherChannelRunOrReviewRecordsNothingAndKeepsTheButtons() {
