@@ -90,7 +90,8 @@ one small step of work, never a whole phase:
   worktree before it: the uncommitted files are the mission's work.
 - **`red` and `gate`** run in the service. When the session dies, they go on. After the restart,
   run the same command with the same SHA: it joins the running step, or prints its stored answer.
-  Never change the SHA to start a new one.
+  A stored exit 76 is never printed again: the step goes through admission again. Never change the
+  SHA to start a new one.
 
 ## Recover a stalled mission (MUST FOLLOW)
 

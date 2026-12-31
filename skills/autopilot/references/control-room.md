@@ -230,7 +230,10 @@ nudge. Two attempts, five minutes apart, precede control-room escalation. A live
 the run's worktree whose CPU time grew by at least one CPU-second per minute since the last scan
 is meaningful progress in every harness; the session program and the inbox waiter never count.
 Unchanged native shell records of commands whose CPU time does not grow trigger a read-only
-liveness audit after thirty minutes; they never justify killing a command. Unresolved faults receive reminders at least thirty minutes apart;
+liveness audit after thirty minutes; they never justify killing a command. A run whose last gate or red
+answer was exit 76, with no pause on its row and ten minutes without progress, gets the line
+`autopilot resumed <KEY>: continue the run` once per refusal in place of the nudge or audit; a failed
+delivery retries on the next scan. Unresolved faults receive reminders at least thirty minutes apart;
 failed delivery retries use the recovery cooldown. A `blocked` run with no open ask, no open
 Linear blocker, and resumes below the cap also re-escalates to the control room every thirty
 minutes until investigated and resumed, set aside (*Set a run aside*) or canceled. A run set aside is a valid
