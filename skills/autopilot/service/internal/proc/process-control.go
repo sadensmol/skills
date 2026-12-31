@@ -55,30 +55,16 @@ func (c *ProcessControl) FreezeCandidates(ctx context.Context, dir string, other
 		return result, nil
 	}
 	dir = canonicalDir(dir)
-	others := make([]string, 0, len(otherRunDirs))
-	for _, other := range otherRunDirs {
-		if filepath.IsAbs(other) {
-			others = append(others, canonicalDir(other))
-		}
-	}
+	others := canonicalRunDirs(otherRunDirs)
 	all, err := c.d.Inspector.List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("cannot list execution candidates: %w", err)
 	}
 	byPID := make(map[int]ProcessInfo, len(all))
-	protected := map[int]bool{}
 	for _, process := range all {
 		byPID[process.Status.Identity.PID] = process
 	}
-	for _, p := range all {
-		pid := p.Status.Identity.PID
-		if pid == c.d.ServicePID || sessionAnchor(p) || autopilotWaiter(p) {
-			for pid > 1 && !protected[pid] {
-				protected[pid] = true
-				pid = byPID[pid].ParentPID
-			}
-		}
-	}
+	protected := c.protectedExecution(byPID)
 	for _, p := range all {
 		id := p.Status.Identity
 		if !id.Valid() || protected[id.PID] || protectedProgram(p) ||
@@ -91,6 +77,29 @@ func (c *ProcessControl) FreezeCandidates(ctx context.Context, dir string, other
 	}
 	slices.SortFunc(result, func(a, b domain.ProcessStatus) int { return a.Identity.PID - b.Identity.PID })
 	return result, nil
+}
+
+func (c *ProcessControl) protectedExecution(byPID map[int]ProcessInfo) map[int]bool {
+	protected := map[int]bool{}
+	for pid, p := range byPID {
+		if pid == c.d.ServicePID || sessionAnchor(p) || autopilotWaiter(p) {
+			for pid > 1 && !protected[pid] {
+				protected[pid] = true
+				pid = byPID[pid].ParentPID
+			}
+		}
+	}
+	return protected
+}
+
+func canonicalRunDirs(dirs []string) []string {
+	result := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		if filepath.IsAbs(dir) {
+			result = append(result, canonicalDir(dir))
+		}
+	}
+	return result
 }
 
 func canonicalDir(dir string) string {
@@ -218,6 +227,24 @@ func (c *ProcessControl) inspect(ctx context.Context, identity domain.ProcessIde
 }
 
 func (c *ProcessControl) SignalInstance(ctx context.Context, identity domain.ProcessIdentity, sig syscall.Signal) (bool, error) {
+	return c.signalInstance(ctx, identity, sig, nil)
+}
+
+type stopScope struct {
+	dir    string
+	others []string
+}
+
+func (c *ProcessControl) StopOwnedInstance(ctx context.Context, identity domain.ProcessIdentity, dir string, otherRunDirs []string) (bool, error) {
+	if !filepath.IsAbs(dir) {
+		return false, nil
+	}
+	return c.signalInstance(ctx, identity, syscall.SIGSTOP, &stopScope{
+		dir: canonicalDir(dir), others: canonicalRunDirs(otherRunDirs),
+	})
+}
+
+func (c *ProcessControl) signalInstance(ctx context.Context, identity domain.ProcessIdentity, sig syscall.Signal, scope *stopScope) (bool, error) {
 	if !identity.Valid() {
 		return false, nil
 	}
@@ -236,6 +263,17 @@ func (c *ProcessControl) SignalInstance(ctx context.Context, identity domain.Pro
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot close process handle for %d", identity.PID)
 		}
 	}()
+	var byPID map[int]ProcessInfo
+	if scope != nil && c.d.Inspector != nil {
+		all, err := c.d.Inspector.List(ctx)
+		if err != nil {
+			return false, fmt.Errorf("cannot verify current execution scope for %d: %w", identity.PID, err)
+		}
+		byPID = make(map[int]ProcessInfo, len(all))
+		for _, process := range all {
+			byPID[process.Status.Identity.PID] = process
+		}
+	}
 	p, same, err := c.inspect(ctx, identity)
 	if err != nil || !same {
 		return false, err
@@ -245,6 +283,12 @@ func (c *ProcessControl) SignalInstance(ctx context.Context, identity domain.Pro
 	}
 	if sig == syscall.SIGSTOP && (p.Status.State == 'T' || p.Status.StopPending) {
 		return false, nil
+	}
+	if scope != nil {
+		byPID[identity.PID] = p
+		if c.protectedExecution(byPID)[identity.PID] || !c.ownedExecution(p, byPID, scope.dir, scope.others) {
+			return false, nil
+		}
 	}
 	if err := h.Signal(sig); err != nil {
 		if errors.Is(err, syscall.ESRCH) {

@@ -17,6 +17,10 @@ type IProcessControl interface {
 	SignalInstance(ctx context.Context, identity domain.ProcessIdentity, sig syscall.Signal) (bool, error)
 }
 
+type IOwnedProcessStopper interface {
+	StopOwnedInstance(ctx context.Context, identity domain.ProcessIdentity, dir string, otherRunDirs []string) (bool, error)
+}
+
 type IStopJournal interface {
 	RunsWithStops(ctx context.Context) ([]domain.IssueKey, error)
 	LoadStops(ctx context.Context, key domain.IssueKey) ([]domain.ProcessIdentity, error)
@@ -116,7 +120,7 @@ func (w *ResourceWatch) reconcileStops(ctx context.Context, run domain.Run, mode
 		if !same {
 			continue
 		}
-		if frozen && slices.Contains(run.PausedPIDs, id.PID) || otherFrozen.covers(id) {
+		if frozen && slices.Contains(run.PausedPIDs, id.PID) || otherFrozen[id] {
 			keep = append(keep, id)
 			continue
 		}
@@ -145,7 +149,7 @@ func (w *ResourceWatch) reconcileStops(ctx context.Context, run domain.Run, mode
 		return repaired, first
 	}
 	for _, p := range candidates {
-		if p.State != 'T' || known[p.Identity.PID] || otherFrozen.covers(p.Identity) {
+		if p.State != 'T' || known[p.Identity.PID] || otherFrozen[p.Identity] {
 			continue
 		}
 		sent, err := w.continueStopped(ctx, key, p.Identity)
@@ -177,21 +181,12 @@ func recordStopError(ctx context.Context, first *error, err error) {
 	log.Warn().Ctx(ctx).Err(err).Msg("another stop recovery operation failed")
 }
 
-type freezeCoverage struct {
-	verified map[domain.ProcessIdentity]bool
-	legacy   map[int]bool
-}
-
-func (c freezeCoverage) covers(id domain.ProcessIdentity) bool {
-	return c.verified[id] || c.legacy[id.PID]
-}
-
-func (w *ResourceWatch) otherFrozenStops(ctx context.Context, key domain.IssueKey) (freezeCoverage, error) {
+func (w *ResourceWatch) otherFrozenStops(ctx context.Context, key domain.IssueKey) (map[domain.ProcessIdentity]bool, error) {
 	paused, err := w.d.Runs.ListPaused(ctx)
 	if err != nil {
-		return freezeCoverage{}, fmt.Errorf("cannot check other current freezes: %w", err)
+		return nil, fmt.Errorf("cannot check other current freezes: %w", err)
 	}
-	covered := freezeCoverage{verified: map[domain.ProcessIdentity]bool{}, legacy: map[int]bool{}}
+	covered := map[domain.ProcessIdentity]bool{}
 	for _, run := range paused {
 		if run.IssueKey == key || !run.EndedAt.IsZero() || !run.Pause.Frozen() || len(run.PausedPIDs) == 0 {
 			continue
@@ -200,16 +195,27 @@ func (w *ResourceWatch) otherFrozenStops(ctx context.Context, key domain.IssueKe
 		if err != nil {
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot verify freeze membership of %s", run.IssueKey)
 		}
+		legacyPIDs := make(map[int]bool, len(run.PausedPIDs))
 		for _, pid := range run.PausedPIDs {
-			known := false
-			for _, id := range recorded {
-				if pid == id.PID {
-					covered.verified[id] = true
-					known = true
-				}
+			legacyPIDs[pid] = true
+		}
+		for _, id := range recorded {
+			if slices.Contains(run.PausedPIDs, id.PID) {
+				covered[id] = true
+				delete(legacyPIDs, id.PID)
 			}
-			if !known {
-				covered.legacy[pid] = true
+		}
+		if len(legacyPIDs) == 0 {
+			continue
+		}
+		candidates, err := w.freezeCandidates(ctx, run)
+		if err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot verify legacy freeze ownership of %s", run.IssueKey)
+			continue
+		}
+		for _, p := range candidates {
+			if p.Identity.Valid() && legacyPIDs[p.Identity.PID] {
+				covered[p.Identity] = true
 			}
 		}
 	}
@@ -220,21 +226,50 @@ func (w *ResourceWatch) freezeCandidates(ctx context.Context, run domain.Run) ([
 	if run.WorktreeBase == "" {
 		return nil, nil
 	}
-	active, err := w.d.Runs.ListActive(ctx)
+	otherDirs, err := w.otherRunDirs(ctx, run.IssueKey)
 	if err != nil {
-		return nil, fmt.Errorf("cannot check other run worktrees: %w", err)
-	}
-	var otherDirs []string
-	for _, other := range active {
-		if other.IssueKey != run.IssueKey && other.WorktreeBase != "" {
-			otherDirs = append(otherDirs, other.WorktreeBase)
-		}
+		return nil, err
 	}
 	candidates, err := w.d.ProcessControl.FreezeCandidates(ctx, run.WorktreeBase, otherDirs)
 	if err != nil {
 		return nil, fmt.Errorf("cannot discover execution of run %s: %w", run.IssueKey, err)
 	}
 	return candidates, nil
+}
+
+func (w *ResourceWatch) otherRunDirs(ctx context.Context, key domain.IssueKey) ([]string, error) {
+	active, err := w.d.Runs.ListActive(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("cannot check other run worktrees: %w", err)
+	}
+	var otherDirs []string
+	for _, other := range active {
+		if other.IssueKey != key && other.WorktreeBase != "" {
+			otherDirs = append(otherDirs, other.WorktreeBase)
+		}
+	}
+	return otherDirs, nil
+}
+
+func (w *ResourceWatch) stopOwnedInstance(ctx context.Context, run domain.Run, id domain.ProcessIdentity) (bool, error) {
+	otherDirs, err := w.otherRunDirs(ctx, run.IssueKey)
+	if err != nil {
+		return false, err
+	}
+	if stopper, ok := w.d.ProcessControl.(IOwnedProcessStopper); ok {
+		return stopper.StopOwnedInstance(ctx, id, run.WorktreeBase, otherDirs)
+	}
+	// older injected controls implement selection and signaling separately.
+	candidates, err := w.d.ProcessControl.FreezeCandidates(ctx, run.WorktreeBase, otherDirs)
+	if err != nil {
+		return false, err
+	}
+	if !slices.ContainsFunc(candidates, func(p domain.ProcessStatus) bool {
+		return p.Identity == id && p.State != 'T' && p.State != 't' && !p.StopPending
+	}) {
+		return false, nil
+	}
+	return w.d.ProcessControl.SignalInstance(ctx, id, syscall.SIGSTOP)
 }
 
 func (w *ResourceWatch) freezeExecution(ctx context.Context, run domain.Run, pause domain.Pause) (int, error) {
@@ -263,7 +298,7 @@ func (w *ResourceWatch) freezeExecution(ctx context.Context, run domain.Run, pau
 		}
 		fresh := slices.DeleteFunc(candidates, func(p domain.ProcessStatus) bool {
 			return !p.Identity.Valid() || p.State == 'T' || p.State == 't' || p.StopPending ||
-				otherFrozen.covers(p.Identity) || slices.Contains(pids, p.Identity.PID)
+				otherFrozen[p.Identity] || slices.Contains(pids, p.Identity.PID)
 		})
 		if pass > 0 && len(fresh) == 0 {
 			break
@@ -281,7 +316,7 @@ func (w *ResourceWatch) freezeExecution(ctx context.Context, run domain.Run, pau
 			return 0, fmt.Errorf("cannot publish freeze of %s: %w", run.IssueKey, err)
 		}
 		for _, p := range fresh {
-			sent, err := w.d.ProcessControl.SignalInstance(ctx, p.Identity, syscall.SIGSTOP)
+			sent, err := w.stopOwnedInstance(ctx, run, p.Identity)
 			if err != nil {
 				return 0, fmt.Errorf("cannot stop process %d of run %s: %w", p.Identity.PID, run.IssueKey, err)
 			}

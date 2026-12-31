@@ -2,6 +2,7 @@ package usecase
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -240,9 +241,12 @@ func (w *ResourceWatch) Tick(ctx context.Context) error {
 	if err := w.recoverStops(ctx, retryRecordedStops); err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msg("recorded stops need another recovery attempt")
 	}
-	if err := w.releaseEnded(ctx); err != nil {
-		return err
-	}
+	releaseErr := w.releaseEnded(ctx)
+	policyErr := w.tickPolicy(ctx)
+	return errors.Join(releaseErr, policyErr)
+}
+
+func (w *ResourceWatch) tickPolicy(ctx context.Context) error {
 	if err := w.expireAsides(ctx); err != nil {
 		return err
 	}
@@ -356,16 +360,18 @@ func (w *ResourceWatch) releaseEnded(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("cannot list paused runs: %w", err)
 	}
+	var failures []error
 	for _, run := range paused {
 		if run.EndedAt.IsZero() {
 			continue
 		}
 		if err := w.Release(ctx, run.IssueKey); err != nil {
-			return err
+			failures = append(failures, fmt.Errorf("cannot release ended run %s: %w", run.IssueKey, err))
+			continue
 		}
 		log.Info().Ctx(ctx).Msgf("run %s ended while paused: its processes go on", run.IssueKey)
 	}
-	return nil
+	return errors.Join(failures...)
 }
 
 // pauseStep makes the run's next step wait.
