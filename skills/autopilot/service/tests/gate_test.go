@@ -2828,6 +2828,7 @@ func (s *GateTestSuite) lockedWorktreeCancelCheck(removeDir bool) {
       done
       case "$wt" in */head) rm -rf "$wt" ;; esac`
 	}
+	ready := filepath.Join(s.T().TempDir(), "ready")
 	body := fmt.Sprintf(`is_head=0
 for a in "$@"; do
   case "$a" in */head) is_head=1 ;; esac
@@ -2838,6 +2839,7 @@ if [ "$sub" = "add" ] && [ "$is_head" = 1 ]; then
   printf 'worktree %%s\t%%s\texit=%%d\n' "$sub" "$*" "$code" >> "$log"
   if [ "$code" -eq 0 ]; then
     printf 'initializing\n' > %q%s
+    : > %q
     exec sleep 30
   fi
   exit "$code"
@@ -2848,14 +2850,34 @@ if [ "$sub" = "remove" ] || [ "$sub" = "prune" ]; then
   printf 'worktree %%s\t%%s\texit=%%d\n' "$sub" "$*" "$code" >> "$log"
   exit "$code"
 fi
-exec "$real_git" "$@"`, locked, extraAction)
+exec "$real_git" "$@"`, locked, extraAction, ready)
 	_, logPath := s.installGitWrapper(body)
-	ctx, cancel := context.WithTimeout(s.Ctx, 1500*time.Millisecond)
+	ctx, cancel := context.WithCancel(s.Ctx)
 	defer cancel()
 
-	_, err := s.uc.Run(ctx, gateKey, gateRepo, head)
+	errCh := make(chan error, 1)
+	go func() {
+		_, runErr := s.uc.Run(ctx, gateKey, gateRepo, head)
+		errCh <- runErr
+	}()
+	waitDeadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if _, statErr := os.Stat(ready); statErr == nil {
+			break
+		}
+		select {
+		case runErr := <-errCh:
+			s.Require().FailNowf("gate exited before ready marker appeared", "err=%v", runErr)
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	_, statErr := os.Stat(ready)
+	s.Require().NoError(statErr, "ready marker did not appear within 30s")
+	cancel()
+	err := <-errCh
 
-	s.Require().ErrorIs(err, context.DeadlineExceeded)
+	s.Require().ErrorIs(err, context.Canceled)
 	s.Equal(0, s.CountRows("verdict"))
 	raw, readErr := os.ReadFile(logPath)
 	s.Require().NoError(readErr)
