@@ -578,7 +578,8 @@ func (s *scratch) remove(ctx context.Context) {
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	for _, tree := range s.trees {
-		if _, err := git(cleanCtx, s.checkout, "worktree", "remove", "--force", "--", tree); err != nil {
+		// a second --force also removes a tree that a cancelled worktree add left locked
+		if _, err := git(cleanCtx, s.checkout, "worktree", "remove", "--force", "--force", "--", tree); err != nil {
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot remove the gate worktree %s", tree)
 		}
 	}
