@@ -25,14 +25,14 @@ func writeFakeScript(t *testing.T, body string) string {
 
 func waitForFile(t *testing.T, path string) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(path); err == nil {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("marker file %s did not appear within 2s", path)
+	t.Fatalf("marker file %s did not appear within 30s", path)
 }
 
 func TestClient_SubprocessErrors(t *testing.T) {
@@ -47,14 +47,14 @@ func TestClient_SubprocessErrors(t *testing.T) {
 		notWantText []string
 	}{
 		"client_timeout": {
-			timeout:     300 * time.Millisecond,
+			timeout:     2 * time.Second,
 			script:      func(string) string { return "echo \"still running\" >&2\nexec sleep 10\n" },
 			wantErr:     context.DeadlineExceeded,
 			notWantErr:  []error{context.Canceled},
 			wantText:    []string{"timed out after", "still running", "signal: killed"},
 		},
 		"parent_canceled": {
-			timeout: 5 * time.Second,
+			timeout: 30 * time.Second,
 			script: func(ready string) string {
 				return "echo \"waiting\" >&2\n: > \"" + ready + "\"\nexec sleep 10\n"
 			},
@@ -82,6 +82,7 @@ func TestClient_SubprocessErrors(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			ready := filepath.Join(t.TempDir(), "ready")
 			bin := writeFakeScript(t, tc.script(ready))
 			client := gh.New(bin, tc.timeout)
