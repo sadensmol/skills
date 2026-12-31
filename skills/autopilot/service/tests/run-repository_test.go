@@ -200,3 +200,18 @@ func (s *RunRepositoryTestSuite) TestMergeAndDeployStatePerRepo() {
 	s.Equal(domain.DeployDeployed, repos[0].Merge.DeployState)
 	s.Empty(repos[1].Merge.DeployState)
 }
+
+// fails when a PR watch poll that read the row before the skipped build was stored writes the flag back to false.
+func (s *RunRepositoryTestSuite) TestAStaleMergeDoesNotClearASkippedBuild() {
+	s.create("ACM-1", "C1", "10.1")
+	merged := domain.Merge{Branch: "acm-1-x", SHA: "abc", DeployState: domain.DeployPending, At: s.Clock.Now()}
+	s.Require().NoError(s.runs.SetMerge(s.Ctx, "ACM-1", "acme-api", merged, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetBuildSkipped(s.Ctx, "ACM-1", "acme-api", s.Clock.Now()))
+
+	s.Require().NoError(s.runs.SetMerge(s.Ctx, "ACM-1", "acme-api", merged, s.Clock.Now()))
+
+	repos, err := s.runs.Repos(s.Ctx, "ACM-1")
+	s.Require().NoError(err)
+	s.Require().Len(repos, 1)
+	s.True(repos[0].Merge.BuildSkipped)
+}

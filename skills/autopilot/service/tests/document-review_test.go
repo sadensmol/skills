@@ -62,9 +62,9 @@ func (g *documentReviewGit) SetDocumentReviewStatus(_ context.Context, _, sha, s
 }
 
 func (g *documentReviewGit) MergeMethod(context.Context, gh.PRRef) (string, error) { return "--merge", nil }
-func (g *documentReviewGit) Merge(_ context.Context, _, _, head string) error {
-	if head != g.head { return fmt.Errorf("PR head changed") }
-	g.merges = append(g.merges, head)
+func (g *documentReviewGit) Merge(_ context.Context, d gh.MergeData) error {
+	if d.HeadSHA != g.head { return fmt.Errorf("PR head changed") }
+	g.merges = append(g.merges, d.HeadSHA)
 	return nil
 }
 func (g *documentReviewGit) ReviewComments(context.Context, gh.PRRef) ([]gh.ReviewComment, error) { return nil, nil }

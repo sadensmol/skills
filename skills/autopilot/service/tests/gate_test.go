@@ -2794,8 +2794,20 @@ func (s *GateTestSuite) TestGate_TimeBoxFailsAndRemovesWorktrees() {
 
 func (s *GateTestSuite) TestGate_CancelRemovesWorktrees() {
 	head := s.provenRed(map[string]string{".stub/sleep": "x\n"})
-	ctx, cancel := context.WithTimeout(s.Ctx, 500*time.Millisecond)
-	defer cancel()
+	// The deadline fires once the gate starts its test run, which the stub's sleep holds: a fixed deadline can fire
+	// in the gate's pre-checks under load, before any worktree exists.
+	ctx := &firedDeadline{Context: s.Ctx, done: make(chan struct{})}
+	defer ctx.fire()
+	testRun := filepath.Join(engine.RunFolder(s.base), "gate", gateRepo, "head")
+	go func() {
+		defer ctx.fire()
+		for range 600 {
+			if _, err := os.Stat(testRun); err == nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
 
 	_, err := s.uc.Run(ctx, gateKey, gateRepo, head)
 
@@ -2803,6 +2815,26 @@ func (s *GateTestSuite) TestGate_CancelRemovesWorktrees() {
 	s.Equal(0, s.CountRows("verdict"))
 }
 
+// firedDeadline is a context whose deadline the test fires: after fire, Done is closed and Err is
+// context.DeadlineExceeded, as when a real deadline passes.
+type firedDeadline struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *firedDeadline) Done() <-chan struct{} { return c.done }
+
+func (c *firedDeadline) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *firedDeadline) fire() { c.once.Do(func() { close(c.done) }) }
 func (s *GateTestSuite) installGitWrapper(body string) (string, string) {
 	realGit, err := exec.LookPath("git")
 	s.Require().NoError(err)
@@ -4264,8 +4296,10 @@ func (f *fixturePublicationGit) View(context.Context, string) (gh.PullRequest, e
 
 func (f *fixturePublicationGit) MergeMethod(context.Context, gh.PRRef) (string, error) { return "squash", nil }
 
-func (f *fixturePublicationGit) Merge(_ context.Context, _, _, head string) error {
-	if head == "" || head != f.head { return fmt.Errorf("publication head differs from the authorized commit") }
+func (f *fixturePublicationGit) ReviewComments(context.Context, gh.PRRef) ([]gh.ReviewComment, error) { return nil, nil }
+
+func (f *fixturePublicationGit) Merge(_ context.Context, d gh.MergeData) error {
+	if d.HeadSHA == "" || d.HeadSHA != f.head { return fmt.Errorf("publication head differs from the authorized commit") }
 	f.merges++
 	return nil
 }

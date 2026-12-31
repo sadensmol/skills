@@ -515,6 +515,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Slack:     poster,
 		Runs:      repository.NewRun(db),
 		TestPages: testPages,
+		After:     func(d time.Duration, f func()) { time.AfterFunc(d, f) },
 		Now:       timeNow,
 	})
 	mux.Register(socket.VerbMerge, socket.NewMergeRequestHandler(prMerge))

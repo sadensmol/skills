@@ -524,3 +524,81 @@ func (s *DeployWatchTestSuite) TestLiveLineOfARepoWithoutATestHasNoButton() {
 	s.Equal([]string{liveLine}, s.texts())
 	s.NotContains(s.slack.Posts()[0].Blocks, slackpost.StartMainTestAction)
 }
+
+func (s *DeployWatchTestSuite) TestMarkedMergeGoesLiveWithTheNewerCommitThatContainsIt() {
+	s.registry = deployRegistry(config.RepoDeploy{Job: deployJob, Check: "test {sha} = " + fixSHA, Timeout: time.Hour})
+	s.Require().NoError(s.runs.SetMerge(s.Ctx, statusRunKey, prRepo, domain.Merge{
+		Branch: prBranch, SHA: mergeSHA, DeployState: domain.DeployPending, At: s.Clock.Now(), BuildSkipped: true,
+	}, s.Clock.Now()))
+	s.writeGH("head.json", `{"object":{"sha":"`+fixSHA+`"}}`)
+	s.writeGH("compare.json", `{"status":"ahead"}`)
+	s.writeGH("runs-"+fixSHA+".json", `[{"databaseId":12}]`)
+	s.writeGH("run-12.json", `{"url":"https://x/12","jobs":[{"name":"`+deployJob+`","status":"completed","conclusion":"success","url":"https://x/12/1"}]}`)
+
+	s.tick()
+
+	s.Equal([]string{liveLine}, s.texts())
+	s.Equal(domain.DeployDeployed, s.deployState())
+	s.Empty(s.calls(s.ghDir, "run", "rerun"))
+}
+
+func (s *DeployWatchTestSuite) TestMarkedMergeFollowingANewerCommitWaitsPastTheTimeoutForItsCheck() {
+	marker := filepath.Join(s.T().TempDir(), "live")
+	s.registry = deployRegistry(config.RepoDeploy{Job: deployJob, Check: "test -f " + marker + " && test {sha} = " + fixSHA, Timeout: time.Hour})
+	s.Require().NoError(s.runs.SetMerge(s.Ctx, statusRunKey, prRepo, domain.Merge{
+		Branch: prBranch, SHA: mergeSHA, DeployState: domain.DeployPending, At: s.Clock.Now(), BuildSkipped: true,
+	}, s.Clock.Now()))
+	s.writeGH("head.json", `{"object":{"sha":"`+fixSHA+`"}}`)
+	s.writeGH("compare.json", `{"status":"ahead"}`)
+	s.writeGH("runs-"+fixSHA+".json", `[{"databaseId":12}]`)
+	s.writeGH("run-12.json", `{"url":"https://x/12","jobs":[{"name":"`+deployJob+`","status":"completed","conclusion":"success","url":"https://x/12/1"}]}`)
+	s.Clock.Advance(2 * time.Hour)
+
+	s.tick()
+
+	s.Empty(s.slack.Posts(), "a marked merge that follows a newer commit is not stuck")
+	s.Equal(domain.DeployPending, s.deployState())
+
+	s.Require().NoError(os.WriteFile(marker, nil, 0o644))
+	s.tick()
+
+	s.Equal([]string{liveLine}, s.texts())
+	s.Equal(domain.DeployDeployed, s.deployState())
+}
+
+func (s *DeployWatchTestSuite) TestMarkedMergeReRunsNoCIRunWhenTheNewerCommitFails() {
+	s.Require().NoError(s.runs.SetMerge(s.Ctx, statusRunKey, prRepo, domain.Merge{
+		Branch: prBranch, SHA: mergeSHA, DeployState: domain.DeployPending, At: s.Clock.Now(), BuildSkipped: true,
+	}, s.Clock.Now()))
+	s.writeGH("head.json", `{"object":{"sha":"`+fixSHA+`"}}`)
+	s.writeGH("compare.json", `{"status":"ahead"}`)
+	s.writeGH("runs-"+fixSHA+".json", `[{"databaseId":12}]`)
+	s.writeGH("run-12.json", `{"url":"https://x/12","jobs":[{"name":"`+deployJob+`","status":"completed","conclusion":"failure","url":"https://x/12/1"}]}`)
+	s.Clock.Advance(2 * time.Hour)
+
+	s.tick()
+	s.tick()
+
+	s.Empty(s.calls(s.ghDir, "run", "rerun"), "the merge that owns the newer commit reruns it")
+	s.Empty(s.slack.Posts())
+	s.Empty(s.typed())
+	s.Equal(domain.DeployPending, s.deployState())
+}
+
+// fails when a merge that skipped its build loses the deploy timeout while no newer commit contains it.
+func (s *DeployWatchTestSuite) TestMarkedMergeWithNoNewerCommitIsStuckAfterTheTimeout() {
+	s.Require().NoError(s.runs.SetMerge(s.Ctx, statusRunKey, prRepo, domain.Merge{
+		Branch: prBranch, SHA: mergeSHA, DeployState: domain.DeployPending, At: s.Clock.Now(), BuildSkipped: true,
+	}, s.Clock.Now()))
+	s.writeGH("head.json", `{"object":{"sha":"`+mergeSHA+`"}}`)
+	s.Clock.Advance(59 * time.Minute)
+	s.tick()
+	s.Empty(s.slack.Posts())
+
+	s.Clock.Advance(2 * time.Minute)
+	s.tick()
+
+	s.requireStuck("⛔ ACM-9 is stuck: deploy of acme-api not live after 60 minutes.", domain.DeployFaulted)
+	s.Len(s.typed(), 2, "the fault goes to the control room")
+	s.Empty(s.calls(s.ghDir, "run", "rerun"))
+}
