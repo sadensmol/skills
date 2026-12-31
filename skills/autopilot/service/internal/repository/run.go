@@ -371,7 +371,7 @@ ON CONFLICT (issue_key, repo) DO UPDATE SET
 
 // SetMergeWanted stores whether the PR watch merges a repo's PR once it can.
 func (r *Run) SetMergeWanted(ctx context.Context, key domain.IssueKey, repo string, wanted bool, now time.Time) error {
-	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET merge_wanted = ?, merge_wanted_sha = '', updated_at = ? WHERE issue_key = ? AND repo = ?`,
+	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET merge_wanted = ?, merge_wanted_sha = '', merge_wanted_by_owner = 0, merge_wanted_catch_up = 0, updated_at = ? WHERE issue_key = ? AND repo = ?`,
 		wanted, formatTime(now), key, repo)
 	if err != nil {
 		return fmt.Errorf("cannot store the merge wish of %s in run %s: %w", repo, key, err)
@@ -381,10 +381,32 @@ func (r *Run) SetMergeWanted(ctx context.Context, key domain.IssueKey, repo stri
 
 // SetAutoMergeWanted makes the PR watch merge a repo's PR once it can, but only at the head commit sha.
 func (r *Run) SetAutoMergeWanted(ctx context.Context, key domain.IssueKey, repo, sha string, now time.Time) error {
-	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET merge_wanted = 1, merge_wanted_sha = ?, updated_at = ? WHERE issue_key = ? AND repo = ?`,
+	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET merge_wanted = 1, merge_wanted_sha = ?, merge_wanted_by_owner = 0, merge_wanted_catch_up = 0, updated_at = ? WHERE issue_key = ? AND repo = ?`,
 		sha, formatTime(now), key, repo)
 	if err != nil {
 		return fmt.Errorf("cannot store the auto merge wish of %s in run %s: %w", repo, key, err)
+	}
+	return requireAffected(result, fmt.Sprintf("repo %s of run %s", repo, key))
+}
+
+// SetOwnerMergeWanted makes the PR watch merge a repo's PR once it can, but only at the head commit sha that the
+// owner authorized.
+func (r *Run) SetOwnerMergeWanted(ctx context.Context, key domain.IssueKey, repo, sha string, now time.Time) error {
+	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET merge_wanted = 1, merge_wanted_sha = ?, merge_wanted_by_owner = 1, merge_wanted_catch_up = 0, updated_at = ? WHERE issue_key = ? AND repo = ?`,
+		sha, formatTime(now), key, repo)
+	if err != nil {
+		return fmt.Errorf("cannot store the owner's merge wish of %s in run %s: %w", repo, key, err)
+	}
+	return requireAffected(result, fmt.Sprintf("repo %s of run %s", repo, key))
+}
+
+// SetClickMergeWanted makes the PR watch merge a repo's PR once it can, at the head commit sha of the owner's Merge
+// click or at a catch-up merge of sha that passed the light merge gate.
+func (r *Run) SetClickMergeWanted(ctx context.Context, key domain.IssueKey, repo, sha string, now time.Time) error {
+	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET merge_wanted = 1, merge_wanted_sha = ?, merge_wanted_by_owner = 1, merge_wanted_catch_up = 1, updated_at = ? WHERE issue_key = ? AND repo = ?`,
+		sha, formatTime(now), key, repo)
+	if err != nil {
+		return fmt.Errorf("cannot store the owner's merge click of %s in run %s: %w", repo, key, err)
 	}
 	return requireAffected(result, fmt.Sprintf("repo %s of run %s", repo, key))
 }
@@ -409,19 +431,31 @@ func (r *Run) SetMergeAfter(ctx context.Context, key domain.IssueKey, repo, pare
 	return requireAffected(result, fmt.Sprintf("repo %s of run %s", repo, key))
 }
 
-// SetMerge stores the merge of a repo's PR; a repo without a row gets one.
+// SetMerge stores the merge of a repo's PR; a repo without a row gets one. It never clears a skipped build that
+// SetBuildSkipped stored, so a poll that read the row before the flag cannot drop it.
 func (r *Run) SetMerge(ctx context.Context, key domain.IssueKey, repo string, m domain.Merge, now time.Time) error {
 	_, err := r.db.ExecContext(ctx, `
-INSERT INTO run_repo (issue_key, repo, branch, merge_sha, deploy_state, merged_at, deploy_retried_at, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+INSERT INTO run_repo (issue_key, repo, branch, merge_sha, deploy_state, merged_at, deploy_retried_at, merge_build_skipped, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT (issue_key, repo) DO UPDATE SET
     branch = excluded.branch, merge_sha = excluded.merge_sha, deploy_state = excluded.deploy_state,
-    merged_at = excluded.merged_at, deploy_retried_at = excluded.deploy_retried_at, updated_at = excluded.updated_at`,
-		key, repo, m.Branch, m.SHA, m.DeployState, formatOptionalTime(m.At), formatOptionalTime(m.RetriedAt), formatTime(now), formatTime(now))
+    merged_at = excluded.merged_at, deploy_retried_at = excluded.deploy_retried_at,
+    merge_build_skipped = MAX(run_repo.merge_build_skipped, excluded.merge_build_skipped), updated_at = excluded.updated_at`,
+		key, repo, m.Branch, m.SHA, m.DeployState, formatOptionalTime(m.At), formatOptionalTime(m.RetriedAt), m.BuildSkipped, formatTime(now), formatTime(now))
 	if err != nil {
 		return fmt.Errorf("cannot store the merge of %s in run %s: %w", repo, key, err)
 	}
 	return nil
+}
+
+// SetBuildSkipped stores that the merge of a repo carried the skip-build marker of a batch merge.
+func (r *Run) SetBuildSkipped(ctx context.Context, key domain.IssueKey, repo string, now time.Time) error {
+	result, err := r.db.ExecContext(ctx, `UPDATE run_repo SET merge_build_skipped = 1, updated_at = ? WHERE issue_key = ? AND repo = ?`,
+		formatTime(now), key, repo)
+	if err != nil {
+		return fmt.Errorf("cannot store the skipped build of %s in run %s: %w", repo, key, err)
+	}
+	return requireAffected(result, fmt.Sprintf("repo %s of run %s", repo, key))
 }
 
 // SetDeployState stores where the deploy of a merged repo stands.
@@ -493,7 +527,7 @@ func (r *Run) pendingDeployKeys(ctx context.Context) ([]domain.IssueKey, error) 
 func (r *Run) Repos(ctx context.Context, key domain.IssueKey) ([]domain.RunRepo, error) {
 	rows, err := r.db.QueryContext(ctx, `
 SELECT repo, red_base_sha, red_tests_sha, red_test_ids, red_qa_files, red_criteria_tests, red_reproofs, red_upstream_sha, red_upstream_test_ids, pr_url, pr_card_ts, pr_card_text, pr_state, pr_last_comment_id, pr_conflict_sha, pr_checked_at,
-    merge_wanted, merge_wanted_sha, branch, merge_sha, deploy_state, merged_at, deploy_retried_at, stack_key, stack_pr_url, stack_branch, merge_after
+    merge_wanted, merge_wanted_sha, merge_wanted_by_owner, merge_wanted_catch_up, branch, merge_sha, deploy_state, merged_at, deploy_retried_at, merge_build_skipped, stack_key, stack_pr_url, stack_branch, merge_after
 FROM run_repo WHERE issue_key = ? ORDER BY repo`, key)
 	if err != nil {
 		return nil, fmt.Errorf("cannot list repos of run %s: %w", key, err)
@@ -506,7 +540,7 @@ FROM run_repo WHERE issue_key = ? ORDER BY repo`, key)
 		var ids, qaFiles, criteriaTests, reProofs, upstreamIDs string
 		if err := rows.Scan(&repo.Repo, &repo.RedBaseSHA, &repo.RedTestsSHA, &ids, &qaFiles, &criteriaTests, &reProofs, &repo.RedUpstreamSHA, &upstreamIDs,
 			&repo.PRURL, &repo.PRCard.TS, &repo.PRCard.Text, &repo.Watch.State, &repo.Watch.LastCommentID, &repo.Watch.ConflictSHA, &checkedAt,
-			&repo.MergeWanted, &repo.MergeWantedSHA, &repo.Merge.Branch, &repo.Merge.SHA, &repo.Merge.DeployState, &mergedAt, &retriedAt,
+			&repo.MergeWanted, &repo.MergeWantedSHA, &repo.MergeWantedByOwner, &repo.MergeWantedCatchUp, &repo.Merge.Branch, &repo.Merge.SHA, &repo.Merge.DeployState, &mergedAt, &retriedAt, &repo.Merge.BuildSkipped,
 			&repo.Stack.IssueKey, &repo.Stack.PRURL, &repo.Stack.Branch, &repo.MergeAfter); err != nil {
 			return nil, fmt.Errorf("cannot read repo of run %s: %w", key, err)
 		}

@@ -557,6 +557,27 @@ func TestCloseCard_ConfirmsStateThatSlackReturnsEscaped(t *testing.T) {
 	require.NoError(t, err)
 }
 
+
+func TestCloseCard_ConfirmsAmpersandStateThatSlackReturnsEscaped(t *testing.T) {
+	// fails when a closed state with & or > is never confirmed because Slack returns it as &amp; and &gt;
+	t.Parallel()
+	const channel = "C1"
+	const thread = "1700000000.000001"
+	const ts = "1700000000.000004"
+	const state = "Merged & live -> prod by <@U7>"
+	fake := tests.NewFakeSlack(t)
+	fake.AddReply(channel, thread, ts, fmt.Sprintf(`{"type":"message","user":"UBOT","ts":%q,"text":"Review ready","blocks":[`+
+		`{"type":"section","text":{"type":"mrkdwn","text":"Review ready"}},`+
+		`{"type":"context","block_id":"card-closed","elements":[{"type":"plain_text","text":%q}]}]}`,
+		ts, "Merged &amp; live -&gt; prod by &lt;@U7&gt;"))
+	p := slackpost.NewPoster(fake.API())
+
+	err := p.CloseCard(t.Context(), slackpost.CardLocation{ChannelID: channel, ThreadTS: thread, TS: ts}, state)
+
+	require.NoError(t, err)
+	require.Len(t, fake.Updates(), 1)
+}
+
 func TestCloseCard_RetainsReturnedFieldsAndContextWithSafeValidationDiagnostics(t *testing.T) {
 	t.Parallel()
 	const privateText = "synthetic-private-card-marker"

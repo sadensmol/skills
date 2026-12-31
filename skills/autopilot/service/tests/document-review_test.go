@@ -62,9 +62,9 @@ func (g *documentReviewGit) SetDocumentReviewStatus(_ context.Context, _, sha, s
 }
 
 func (g *documentReviewGit) MergeMethod(context.Context, gh.PRRef) (string, error) { return "--merge", nil }
-func (g *documentReviewGit) Merge(_ context.Context, _, _, head string) error {
-	if head != g.head { return fmt.Errorf("PR head changed") }
-	g.merges = append(g.merges, head)
+func (g *documentReviewGit) Merge(_ context.Context, d gh.MergeData) error {
+	if d.HeadSHA != g.head { return fmt.Errorf("PR head changed") }
+	g.merges = append(g.merges, d.HeadSHA)
 	return nil
 }
 func (g *documentReviewGit) ReviewComments(context.Context, gh.PRRef) ([]gh.ReviewComment, error) { return nil, nil }
@@ -75,7 +75,6 @@ type DocumentReviewTestSuite struct {
 	*statusBase
 	fixture *PRTestTestSuite
 	reviews *usecase.DocumentReviews
-	tester *usecase.PRTest
 	reviewDir string
 	reviewConfig config.Registry
 	reviewGit *documentReviewGit
@@ -133,12 +132,15 @@ func (s *DocumentReviewTestSuite) SetupTest() {
 	s.links = nil
 	s.linkMu.Unlock()
 	s.reviews = s.newReviews()
+}
+
+func (s *DocumentReviewTestSuite) startPRPreview() {
 	d := s.fixture.testerData("acme", s.reviewConfig)
 	d.GH, d.Reviews = s.reviewGit, s.reviews
-	s.tester = usecase.NewPRTest(d)
-	s.fixture.click(s.tester)
-	s.tester.Wait()
-	s.Require().Equal(usecase.TestReady, s.fixture.settled(s.tester).Phase)
+	tester := usecase.NewPRTest(d)
+	s.fixture.click(tester)
+	tester.Wait()
+	s.Require().Equal(usecase.TestReady, s.fixture.settled(tester).Phase)
 }
 
 func (s *DocumentReviewTestSuite) newReviews() *usecase.DocumentReviews {
@@ -163,8 +165,6 @@ func (s *DocumentReviewTestSuite) reviewsData() usecase.DocumentReviewsData {
 }
 
 func (s *DocumentReviewTestSuite) localDraft(withImage bool) (string, string, []byte) {
-	_, err := s.tester.StopCurrent(s.Ctx)
-	s.Require().NoError(err)
 	s.Require().NoError(s.runs.SetPR(s.Ctx, statusRunKey, prRepo, "", s.Clock.Now()))
 	origin, err := exec.Command("git", "-C", filepath.Join(s.fixture.workspace, prRepo), "remote", "get-url", "origin").Output()
 	s.Require().NoError(err)
@@ -452,6 +452,7 @@ func (s *DocumentReviewTestSuite) decide(decision, feedback string) {
 }
 
 func (s *DocumentReviewTestSuite) TestApprovalIsRequiredAndBindsToExactPreviewPathAndHead() {
+	s.startPRPreview()
 	s.Require().Error(s.approval(s.reviewGit.head))
 	record, err := s.reviews.Start(s.Ctx, statusRunKey, prRepo)
 	s.Require().NoError(err)
@@ -476,6 +477,7 @@ func (s *DocumentReviewTestSuite) TestApprovalIsRequiredAndBindsToExactPreviewPa
 }
 
 func (s *DocumentReviewTestSuite) TestDismissalAndEditedSnapshotNeverApprove() {
+	s.startPRPreview()
 	record, err := s.reviews.Start(s.Ctx, statusRunKey, prRepo)
 	s.Require().NoError(err)
 	s.decide("dismissed", "")
@@ -488,6 +490,7 @@ func (s *DocumentReviewTestSuite) TestDismissalAndEditedSnapshotNeverApprove() {
 }
 
 func (s *DocumentReviewTestSuite) TestMergeCannotBypassApprovalOrMergeANewerHead() {
+	s.startPRPreview()
 	merger := usecase.NewPRMerge(usecase.PRMergeData{
 		GH: s.reviewGit, OwnerID: statusOwnerID, Slack: slackpost.NewPoster(s.slack.API()), Runs: s.runs,
 		Reviews: s.reviews, Now: s.Clock.Now,
@@ -508,6 +511,7 @@ func (s *DocumentReviewTestSuite) TestMergeCannotBypassApprovalOrMergeANewerHead
 }
 
 func (s *DocumentReviewTestSuite) TestAutoMergeRegistrationDefersToDocumentReview() {
+	s.startPRPreview()
 	registry := s.reviewConfig
 	registry.Projects[0].AutoMerge = true
 	merger := usecase.NewPRMerge(usecase.PRMergeData{
@@ -641,6 +645,39 @@ func (s *DocumentReviewTestSuite) TestSlackApproveClickApprovesTheExactReviewedC
 		inbox := s.inboxText()
 		return strings.Contains(inbox, fmt.Sprintf("Local review feedback on %s", statusRunKey)) && strings.Contains(inbox, "approved") && strings.Contains(inbox, head)
 	}, 5*time.Second, 20*time.Millisecond)
+}
+
+func (s *DocumentReviewTestSuite) TestDecidedReviewClosesEachCardOnceWhileAnotherCardStaysOpen() {
+	// a closed card of a review was rewritten on every maintain tick while another card of the review failed to close
+	const brokenTS = "1700009999.000001"
+	_, head, _ := s.localDraft(false)
+	record := s.startLocalReview(head)
+	click := s.reviewClick(record, true)
+	stored := s.localState()
+	stored.Messages = append(stored.Messages, brokenTS)
+	s.storeReview(stored)
+	s.slack.AddReply(statusChannelID, statusThreadTS, brokenTS, fmt.Sprintf(`{"type":"message","user":"UBOT","ts":%q,"text":"Review ready","blocks":[`+
+		`{"type":"section","text":{"type":"mrkdwn","text":"Review ready"}},`+
+		`{"type":"actions","elements":[{"type":"button","action_id":"approve","text":{"type":"plain_text","text":"Approve"}}]}]}`, brokenTS))
+	updatesOf := func(ts string) int {
+		n := 0
+		for _, update := range s.slack.Updates() {
+			if update.TS == ts { n++ }
+		}
+		return n
+	}
+	s.Require().NoError(s.reviews.Decide(s.Ctx, click))
+	ctx, cancel := context.WithCancel(s.Ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); s.reviews.Run(ctx) }()
+
+	s.Eventually(func() bool { return updatesOf(brokenTS) >= 2 }, 10*time.Second, 20*time.Millisecond)
+	cancel()
+	<-done
+
+	s.True(s.closedWith(click.MessageTS, "Approved by", reviewMember))
+	s.Equal(1, updatesOf(click.MessageTS))
+	s.False(s.localState().ButtonsClosed)
 }
 
 func (s *DocumentReviewTestSuite) TestClickFromAnotherChannelRunOrReviewRecordsNothingAndKeepsTheButtons() {
@@ -875,6 +912,7 @@ func (s *DocumentReviewTestSuite) prMerger(reviews *usecase.DocumentReviews) *us
 }
 
 func (s *DocumentReviewTestSuite) TestStoreOnlyPRApprovalIsRefusedAtMerge() {
+	s.startPRPreview()
 	s.forgePRApproval("approved")
 	click := controllerslack.MergeClick{IssueKey: string(statusRunKey), PRURL: prURL, ChannelID: statusChannelID}
 
@@ -886,6 +924,7 @@ func (s *DocumentReviewTestSuite) TestStoreOnlyPRApprovalIsRefusedAtMerge() {
 }
 
 func (s *DocumentReviewTestSuite) TestPRReviewEditedToApprovedInTheStoreIsRefusedAtMerge() {
+	s.startPRPreview()
 	record, err := s.reviews.Start(s.Ctx, statusRunKey, prRepo)
 	s.Require().NoError(err)
 	stored := s.localState()

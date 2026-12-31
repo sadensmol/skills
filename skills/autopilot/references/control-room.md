@@ -570,6 +570,9 @@ of the project (`autopilot runs`, `request-issues`, `autopilot issue <KEY>` for 
   Preserve busy proofs through cleanup and result storage. Defer lower next steps at native safe checkpoints.
   Keep model-only planning active across Claude Code, OpenCode and Antigravity without QA reservations.
   Pause newer eligible local execution first and start or resume older eligible work first.
+- A run's fault `needs <OTHER>: …` (`run.md` → *Other runs*) is decided with the table above. Run
+  `autopilot relate <KEY> blocked-by <OTHER>` only when the run cannot work without the result of the other run.
+  Else `autopilot tell <KEY>` that it goes on.
 - `autopilot relate <KEY> blocked-by <KEY>` corrects an issue that waits already. A run that works goes on: never
   stop it to change the order.
 - A blocker that ends, or an issue that is canceled, changes the plan too: look again.
@@ -670,7 +673,7 @@ Run each verb from this session only. Never run a control-room verb from a run w
 | `resume <KEY>` | See *Resume a blocked run*. |
 | `pr-test <KEY> --repo <repo>` | Start the registered, open PR head through the service. See *PR preview and test stop*. |
 | `test-stop` | Stop the current owner's test through the service and release its device slot. See *PR preview and test stop*. |
-| `cards-reconcile <KEY>` | Repair stored cards of an ended run through the service. Verify readback; do not reopen the issue or run. See *Ended-run card repair*. |
+| `cards-reconcile <KEY>` | Release the held card closes of the run's channel, then repair stored cards of an ended run through the service. Verify readback; do not reopen the issue or run. See *Ended-run card repair*. |
 | `manual-policy-refresh …` | Follow `testing.md` → *Source-bound obligation-text correction*. Use an existing answered owner source, exact QA proposal, preview/apply receipt and fresh gate; never rewrite stored proof directly. |
 | `stop` | See *Stop*. |
 | `restart` | Rebuild the binary when it is old (`make build`), then `autopilot restart`. It refuses while the owner tests an app of this workspace on the device, since `serve` would stop the test: report it and restart after the test ends. It waits until each owner message that is read now and each open test reply has its answer, because a restart loses them: answer them first. It also waits until no red proof or gate runs and starts none meanwhile, then `serve` exits and the supervisor starts the new binary at once. Wait for `autopilot ping`, then report. A `serve` that answers `unknown verb "restart"` predates the verb: use *Stop*, then *Start* from step 5. |
@@ -781,6 +784,14 @@ Treat a failed readback as pending repair, not success. Automatic retries proces
 batches after watching current PRs. Historical cards remain untouched unless explicitly
 requested; only successful readback creates a reconciliation receipt.
 
+Every card close backs off per card: a failed close pauses that card for 1 minute, doubling
+to at most 1 hour, and the pause survives a service restart. After 8 failures the service
+stops trying the card, logs one warning and sends one `autopilot fault: the Slack card …`
+line that names the card, its channel and thread. Find the run of that thread, run
+`--diagnose`, fix the cause, then run `autopilot cards-reconcile <KEY>`: it first releases
+every held card of the run's channel, also for an active run, and its output starts with
+`released <n> held card(s) in channel <channel>;`. Automatic retries never release a card.
+
 ### Deliver after a run ends
 
 Completion does not cancel a promised follow-up. A request for that follow-up is not a product bug.
@@ -878,7 +889,7 @@ eligible work waits. Never grind on it. Set it aside, take the next task, and tr
   flaky host, an external service or CI outage, a provider quota, a permission that a host request did not grant yet.
 - A loop reached `loop_cap` (the most rounds a loop may run), and *Resume a blocked run*, step 1, found no fix that
   you can make now.
-- Only the owner can clear the cause: a product decision, an access, data or an account.
+- Only the owner can clear a critical product decision, and `autopilot ask` has an open question on the run.
 - The run has made no meaningful progress for one hour (*Run health*) while it holds the barrier or the lane and
   other eligible work waits.
 
@@ -890,10 +901,11 @@ normal work. Never set one aside to get past an owner test, a proof or a guard.
 - The cause looks temporary (an outage, a flaky host, a quota, a rate limit, an open host request, a prerequisite
   PR that is about to merge): `autopilot aside <KEY> --for <8h to 24h> "<cause>"`. Use 8h for a cause that usually
   clears within a working day, 24h for an unknown or external one. The service tries the run again at that time.
-- Only the owner can clear it: `autopilot aside <KEY> --owner "<cause>"`. Then tell the owner once, in the run's
-  thread, what they must decide or give (`autopilot ask` for a real business-logic question, else `autopilot post`).
-  The owner's next reply in the thread ends the aside.
-- The same cause after two timed asides: set it aside with `--owner`. Never loop on timed asides.
+- For a critical product decision, open the question with `autopilot ask` first, then use
+  `autopilot aside <KEY> --owner "<cause>"`. The service refuses an owner wait without an open question
+  and returns older waits without one to the queue. A text post does not create an owner wait.
+- Repair test setup and renew proof with the same assertions and acceptance criteria through normal QA.
+  If a technical cause survives two timed asides, route it to the control room as a tooling fault.
 
 **What the service does.** It refuses while a red proof or gate of the run runs: try again when the step ends.
 It closes the run session and ends the run's processes, and posts `⏸️ <KEY> is set aside: <cause>. …` in the
