@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/controller/cli"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
@@ -89,6 +91,10 @@ func TestGateTestSuite(t *testing.T) {
 		"TestFixtureAcceptanceRefusesEveryTrustBoundaryChange":                   true,
 		"TestGate_TimeBoxFailsAndRemovesWorktrees":                               true,
 		"TestGate_ACancelDuringAWorktreeAddRemovesTheLockedWorktree":             true,
+		"TestGate_CancelDuringLockedWorktreeAddRemovesWorktree":                  true,
+		"TestGate_CancelDuringLockedWorktreeWithoutDirectoryRemovesWorktree":     true,
+		"TestGate_WorktreeFailureLabelsSubcommand":                               true,
+		"TestGate_WorktreeCleanupFailureAfterAddLabelsSubcommands":               true,
 	}
 	canParallel := os.Getenv("GOFLAGS") == "" && os.Getenv("PYTEST_ADDOPTS") == "" && os.Getenv("NODE_OPTIONS") == ""
 	suiteType := reflect.TypeOf((*GateTestSuite)(nil))
@@ -199,7 +205,8 @@ func (s *GateTestSuite) SetupTest() {
 }
 
 func (s *GateTestSuite) TearDownTest() {
-	s.Equal(1, s.worktreeCount(), "the gate left a temporary worktree behind")
+	out := s.git(s.checkout, "worktree", "list", "--porcelain")
+	s.Equal(1, strings.Count(out, "worktree "), "the gate left a temporary worktree behind:\n%s", out)
 	s.Suite.TearDownTest()
 }
 
@@ -2869,6 +2876,192 @@ func (c *firedDeadline) Err() error {
 }
 
 func (c *firedDeadline) fire() { c.once.Do(func() { close(c.done) }) }
+func (s *GateTestSuite) installGitWrapper(body string) (string, string) {
+	realGit, err := exec.LookPath("git")
+	s.Require().NoError(err)
+	binDir := s.T().TempDir()
+	logPath := filepath.Join(binDir, "git.log")
+	script := fmt.Sprintf("#!/bin/sh\nreal_git=%q\nlog=%q\nsub=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"worktree\" ] && [ -z \"$sub\" ]; then sub=\"$a\"; fi\n  prev=\"$a\"\ndone\n%s\n", realGit, logPath, body)
+	s.Require().NoError(os.WriteFile(filepath.Join(binDir, "git"), []byte(script), 0o755))
+	s.T().Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return realGit, logPath
+}
+
+func (s *GateTestSuite) lockedWorktreeCancelCheck(removeDir bool) {
+	head := s.provenRed(nil)
+	locked := filepath.Join(s.checkout, ".git", "worktrees", "head", "locked")
+	extraAction := ""
+	if removeDir {
+		extraAction = `
+      wt=""
+      after_dash=0
+      for a in "$@"; do
+        if [ "$after_dash" = 1 ] && [ -z "$wt" ]; then wt="$a"; fi
+        if [ "$a" = "--" ]; then after_dash=1; fi
+      done
+      case "$wt" in */head) rm -rf "$wt" ;; esac`
+	}
+	ready := filepath.Join(s.T().TempDir(), "ready")
+	body := fmt.Sprintf(`is_head=0
+for a in "$@"; do
+  case "$a" in */head) is_head=1 ;; esac
+done
+if [ "$sub" = "add" ] && [ "$is_head" = 1 ]; then
+  "$real_git" "$@"
+  code=$?
+  printf 'worktree %%s\t%%s\texit=%%d\n' "$sub" "$*" "$code" >> "$log"
+  if [ "$code" -eq 0 ]; then
+    printf 'initializing\n' > %q%s
+    : > %q
+    exec sleep 30
+  fi
+  exit "$code"
+fi
+if [ "$sub" = "remove" ] || [ "$sub" = "prune" ]; then
+  "$real_git" "$@"
+  code=$?
+  printf 'worktree %%s\t%%s\texit=%%d\n' "$sub" "$*" "$code" >> "$log"
+  exit "$code"
+fi
+exec "$real_git" "$@"`, locked, extraAction, ready)
+	_, logPath := s.installGitWrapper(body)
+	ctx, cancel := context.WithCancel(s.Ctx)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, runErr := s.uc.Run(ctx, gateKey, gateRepo, head)
+		errCh <- runErr
+	}()
+	waitDeadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if _, statErr := os.Stat(ready); statErr == nil {
+			break
+		}
+		select {
+		case runErr := <-errCh:
+			s.Require().FailNowf("gate exited before ready marker appeared", "err=%v", runErr)
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	_, statErr := os.Stat(ready)
+	s.Require().NoError(statErr, "ready marker did not appear within 30s")
+	cancel()
+	err := <-errCh
+
+	s.Require().ErrorIs(err, context.Canceled)
+	s.Equal(0, s.CountRows("verdict"))
+	raw, readErr := os.ReadFile(logPath)
+	s.Require().NoError(readErr)
+	logLines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	var addOK, doubleForceRemoveOK, pruneOK bool
+	for _, line := range logLines {
+		if strings.HasPrefix(line, "worktree add\t") && strings.HasSuffix(line, "\texit=0") {
+			addOK = true
+		}
+		if strings.HasPrefix(line, "worktree remove\t") && strings.Contains(line, "worktree remove --force --force") && strings.HasSuffix(line, "\texit=0") {
+			doubleForceRemoveOK = true
+		}
+		if strings.HasPrefix(line, "worktree prune\t") && strings.HasSuffix(line, "\texit=0") {
+			pruneOK = true
+		}
+	}
+	s.True(addOK, "wrapper did not log a completed head worktree add:\n%s", string(raw))
+	s.True(doubleForceRemoveOK, "wrapper did not log worktree remove --force --force exiting 0:\n%s", string(raw))
+	s.True(pruneOK, "wrapper did not log worktree prune exiting 0:\n%s", string(raw))
+	s.NoFileExists(locked)
+	out := s.git(s.checkout, "worktree", "list", "--porcelain")
+	s.Equal(1, strings.Count(out, "worktree "), "the gate left a temporary worktree behind:\n%s", out)
+}
+
+func (s *GateTestSuite) TestGate_CancelDuringLockedWorktreeAddRemovesWorktree() {
+	// prevents single --force removal from leaving locked initializing gate worktrees behind
+	s.lockedWorktreeCancelCheck(false)
+}
+
+func (s *GateTestSuite) TestGate_CancelDuringLockedWorktreeWithoutDirectoryRemovesWorktree() {
+	// prevents locked worktree entries whose checkout folder is already gone from surviving cleanup
+	s.lockedWorktreeCancelCheck(true)
+}
+
+func (s *GateTestSuite) TestGate_WorktreeFailureLabelsSubcommand() {
+	// prevents git worktree errors from hiding whether add, remove or prune failed
+	head := s.provenRed(nil)
+	s.installGitWrapper(`case "$sub" in
+  add) echo "add boom" >&2; exit 128 ;;
+  remove) echo "remove boom" >&2; exit 128 ;;
+  prune) echo "prune boom" >&2; exit 128 ;;
+esac
+exec "$real_git" "$@"`)
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf).Level(zerolog.TraceLevel)
+	previous := log.Logger
+	log.Logger = logger
+	defer func() { log.Logger = previous }()
+
+	verdict := s.runGate(head)
+
+	check := checkOf(verdict, gate.CheckTestsPass)
+	s.Equal(domain.CheckCouldNotRun, check.Status)
+	s.Contains(check.Detail, "git worktree add:")
+	s.Contains(check.Detail, "add boom")
+	logs := buf.String()
+	s.Contains(logs, "git worktree remove:")
+	s.Contains(logs, "remove boom")
+	s.Contains(logs, "git worktree prune:")
+	s.Contains(logs, "prune boom")
+}
+
+func (s *GateTestSuite) TestGate_WorktreeCleanupFailureAfterAddLabelsSubcommands() {
+	// prevents cleanup warning logs from hiding remove or prune subcommands after a real worktree add
+	head := s.provenRed(nil)
+	wtFile := filepath.Join(s.T().TempDir(), "wt.path")
+	body := fmt.Sprintf(`if [ "$sub" = "add" ]; then
+  after_dash=0
+  wt=""
+  for a in "$@"; do
+    if [ "$after_dash" = 1 ] && [ -z "$wt" ]; then wt="$a"; fi
+    if [ "$a" = "--" ]; then after_dash=1; fi
+  done
+  printf '%%s\n' "$wt" >> %q
+  exec "$real_git" "$@"
+fi
+case "$sub" in
+  remove) echo "remove boom" >&2; exit 128 ;;
+  prune) echo "prune boom" >&2; exit 128 ;;
+esac
+exec "$real_git" "$@"`, wtFile)
+	realGit, _ := s.installGitWrapper(body)
+	defer func() {
+		raw, err := os.ReadFile(wtFile)
+		if err == nil {
+			for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+				if line == "" {
+					continue
+				}
+				clean := exec.Command(realGit, "-C", s.checkout, "worktree", "remove", "--force", "--force", "--", line)
+				s.NoError(clean.Run())
+			}
+		}
+		prune := exec.Command(realGit, "-C", s.checkout, "worktree", "prune")
+		s.NoError(prune.Run())
+	}()
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf).Level(zerolog.TraceLevel)
+	previous := log.Logger
+	log.Logger = logger
+	defer func() { log.Logger = previous }()
+
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	logs := buf.String()
+	s.Contains(logs, "git worktree remove:")
+	s.Contains(logs, "remove boom")
+	s.Contains(logs, "git worktree prune:")
+	s.Contains(logs, "prune boom")
+}
 
 func (s *GateTestSuite) TestGateHandler_PassAnswersOKAndFailAnswersError() {
 	head := s.provenRed(nil)

@@ -79,7 +79,7 @@ func (s *FixMergeTestSuite) mergeFix(url string) error {
 	s.Require().NoError(err)
 	m := usecase.NewFixMerge(usecase.FixMergeData{
 		Registry: testRegistry(),
-		GH:       gh.New(bin, time.Second),
+		GH:       gh.New(bin, 30*time.Second),
 		Slack:    slackpost.NewPoster(s.slack.API()),
 		Runs:     s.runs,
 		Now:      s.Clock.Now,
@@ -148,9 +148,23 @@ func (s *FixMergeTestSuite) TestChecksNotGreenInThirtyMinutesEndWithoutMerge() {
 	s.fixView("OPEN", "main", testRunning)
 	started := s.Clock.Now()
 
-	s.Require().Error(s.mergeFix(fixURL))
+	err := s.mergeFix(fixURL)
 
+	s.Require().ErrorContains(err, "not green after 30 minutes")
 	s.Equal(30*time.Minute, s.Clock.Now().Sub(started))
+	s.requireNoMerge()
+}
+
+func (s *FixMergeTestSuite) TestPollErrorSurfacesCauseBeforeThirtyMinutes() {
+	s.fixView("OPEN", "main", testRunning)
+	s.onSleep = func() { s.writeGH("view-fails", "") }
+	started := s.Clock.Now()
+
+	err := s.mergeFix(fixURL)
+
+	s.Require().ErrorContains(err, "cannot read")
+	s.Require().ErrorContains(err, "boom")
+	s.Less(s.Clock.Now().Sub(started), 30*time.Minute)
 	s.requireNoMerge()
 }
 
