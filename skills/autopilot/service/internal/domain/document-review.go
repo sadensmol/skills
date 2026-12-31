@@ -50,6 +50,7 @@ type DocumentReview struct {
 	DecidedAt time.Time `json:"decided_at,omitzero"`
 	DecidedIn string `json:"decided_in,omitempty"`
 	Messages []string `json:"messages,omitempty"`
+	ClosedMessages []string `json:"closed_messages,omitempty"`
 	PromptedReplies []string `json:"prompted_replies,omitempty"`
 	ButtonsClosed bool `json:"buttons_closed,omitempty"`
 }
