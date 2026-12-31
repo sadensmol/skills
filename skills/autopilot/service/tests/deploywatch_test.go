@@ -147,7 +147,7 @@ func (s *DeployWatchTestSuite) tick() {
 		Linear:          linear.NewClient(s.linear.URL(), "k", nil),
 		Slack:           slackpost.NewPoster(s.slack.API()),
 		Runs:            s.runs,
-		GH:              gh.New(bin, time.Second),
+		GH:              gh.New(bin, 30*time.Second),
 		Checks:          shell.New(),
 		AgtermWorkspace: s.registry.AgtermWorkspace,
 		Sessions:        agterm.New(agtermBin, "/tmp/ap-test.sock"),

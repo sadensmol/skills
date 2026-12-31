@@ -181,6 +181,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Tick:            controlQueueTick,
 		Now:             timeNow,
 	})
+	closes := usecase.NewCardCloses(usecase.CardClosesData{Retries: repository.NewCardCloseRetry(db), Control: controlQueue, Now: timeNow})
+	poster.GateCardCloses(closes)
 	controlCtx, stopControl := context.WithCancel(ctx)
 	controlDone := make(chan struct{})
 	go func() { controlQueue.Run(controlCtx); close(controlDone) }()
@@ -593,11 +595,12 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			if intake == nil { return "", errors.New("test intake is still starting") }
 			return intake.ReconcileTestFix(ctx, key, diagnose)
 		},
-		Runs:  repository.NewRun(db),
-		Slack: poster,
-		GH:    ghClient,
-		Guard: asks,
-		Now:   timeNow,
+		Runs:   repository.NewRun(db),
+		Slack:  poster,
+		GH:     ghClient,
+		Guard:  asks,
+		Now:    timeNow,
+		Closes: closes,
 	})
 	mux.Register(socket.VerbCardsReconcile, socket.NewCardReconciliationHandler(cards))
 	prWatch := usecase.NewPRWatch(usecase.PRWatchData{
