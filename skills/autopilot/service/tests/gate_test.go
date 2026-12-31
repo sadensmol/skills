@@ -90,7 +90,6 @@ func TestGateTestSuite(t *testing.T) {
 	sequential := map[string]bool{
 		"TestFixtureAcceptanceRefusesEveryTrustBoundaryChange":                   true,
 		"TestGate_TimeBoxFailsAndRemovesWorktrees":                               true,
-		"TestGate_ACancelDuringAWorktreeAddRemovesTheLockedWorktree":             true,
 		"TestGate_CancelDuringLockedWorktreeAddRemovesWorktree":                  true,
 		"TestGate_CancelDuringLockedWorktreeWithoutDirectoryRemovesWorktree":     true,
 		"TestGate_WorktreeFailureLabelsSubcommand":                               true,
@@ -2814,46 +2813,6 @@ func (s *GateTestSuite) TestGate_CancelRemovesWorktrees() {
 
 	s.Require().ErrorIs(err, context.DeadlineExceeded)
 	s.Equal(0, s.CountRows("verdict"))
-}
-
-// fails when the gate's cleanup cannot remove a worktree that a cancel left locked in the middle of git worktree add.
-// It sets PATH, so it runs sequentially.
-func (s *GateTestSuite) TestGate_ACancelDuringAWorktreeAddRemovesTheLockedWorktree() {
-	head := s.provenRed(map[string]string{".stub/sleep": "x\n"})
-	realGit, err := exec.LookPath("git")
-	s.Require().NoError(err)
-	bin := s.T().TempDir()
-	stalled := filepath.Join(bin, "stalled")
-	// A git killed while it adds a worktree leaves the tree locked "initializing"; the wrapper makes that state, says
-	// so in the stalled file and waits for the gate's cancel to kill it.
-	wrapper := "#!/bin/sh\n" +
-		"case \" $* \" in *\" worktree add \"*)\n" +
-		"  \"" + realGit + "\" \"$@\" || exit $?\n" +
-		"  eval \"tree=\\${$(($#-1))}\"\n" +
-		"  echo initializing > \"$(\"" + realGit + "\" -C \"$tree\" rev-parse --absolute-git-dir)/locked\"\n" +
-		"  : > \"" + stalled + "\"\n" +
-		"  exec sleep 30 ;;\n" +
-		"esac\n" +
-		"exec \"" + realGit + "\" \"$@\"\n"
-	s.Require().NoError(os.WriteFile(filepath.Join(bin, "git"), []byte(wrapper), 0o755))
-	s.T().Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	ctx, cancel := context.WithCancel(s.Ctx)
-	defer cancel()
-	go func() {
-		for range 600 {
-			if _, err := os.Stat(stalled); err == nil {
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		cancel()
-	}()
-
-	_, err = s.uc.Run(ctx, gateKey, gateRepo, head)
-
-	s.Require().ErrorIs(err, context.Canceled)
-	s.Require().FileExists(stalled, "the cancel came while git added a worktree")
-	s.NotContains(s.git(s.checkout, "worktree", "list", "--porcelain"), "locked", "the locked half-made worktree is gone")
 }
 
 // firedDeadline is a context whose deadline the test fires: after fire, Done is closed and Err is
