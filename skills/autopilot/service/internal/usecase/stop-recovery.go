@@ -120,8 +120,13 @@ func (w *ResourceWatch) reconcileStops(ctx context.Context, run domain.Run, mode
 		if !same {
 			continue
 		}
-		if frozen && slices.Contains(run.PausedPIDs, id.PID) || otherFrozen[id] {
+		if frozen && slices.Contains(run.PausedPIDs, id.PID) || otherFrozen.covered[id] {
 			keep = append(keep, id)
+			continue
+		}
+		if err := otherFrozen.unresolvedLegacy[id.PID]; err != nil {
+			keep = append(keep, id)
+			recordStopError(ctx, &first, err)
 			continue
 		}
 		if p.State == 't' {
@@ -149,7 +154,11 @@ func (w *ResourceWatch) reconcileStops(ctx context.Context, run domain.Run, mode
 		return repaired, first
 	}
 	for _, p := range candidates {
-		if p.State != 'T' || known[p.Identity.PID] || otherFrozen[p.Identity] {
+		if p.State != 'T' || known[p.Identity.PID] || otherFrozen.covered[p.Identity] {
+			continue
+		}
+		if err := otherFrozen.unresolvedLegacy[p.Identity.PID]; err != nil {
+			recordStopError(ctx, &first, err)
 			continue
 		}
 		sent, err := w.continueStopped(ctx, key, p.Identity)
@@ -181,12 +190,20 @@ func recordStopError(ctx context.Context, first *error, err error) {
 	log.Warn().Ctx(ctx).Err(err).Msg("another stop recovery operation failed")
 }
 
-func (w *ResourceWatch) otherFrozenStops(ctx context.Context, key domain.IssueKey) (map[domain.ProcessIdentity]bool, error) {
+type frozenStopCoverage struct {
+	covered          map[domain.ProcessIdentity]bool
+	unresolvedLegacy map[int]error
+}
+
+func (w *ResourceWatch) otherFrozenStops(ctx context.Context, key domain.IssueKey) (frozenStopCoverage, error) {
 	paused, err := w.d.Runs.ListPaused(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("cannot check other current freezes: %w", err)
+		return frozenStopCoverage{}, fmt.Errorf("cannot check other current freezes: %w", err)
 	}
-	covered := map[domain.ProcessIdentity]bool{}
+	coverage := frozenStopCoverage{
+		covered:          map[domain.ProcessIdentity]bool{},
+		unresolvedLegacy: map[int]error{},
+	}
 	for _, run := range paused {
 		if run.IssueKey == key || !run.EndedAt.IsZero() || !run.Pause.Frozen() || len(run.PausedPIDs) == 0 {
 			continue
@@ -201,7 +218,7 @@ func (w *ResourceWatch) otherFrozenStops(ctx context.Context, key domain.IssueKe
 		}
 		for _, id := range recorded {
 			if slices.Contains(run.PausedPIDs, id.PID) {
-				covered[id] = true
+				coverage.covered[id] = true
 				delete(legacyPIDs, id.PID)
 			}
 		}
@@ -210,16 +227,18 @@ func (w *ResourceWatch) otherFrozenStops(ctx context.Context, key domain.IssueKe
 		}
 		candidates, err := w.freezeCandidates(ctx, run)
 		if err != nil {
-			log.Warn().Ctx(ctx).Err(err).Msgf("cannot verify legacy freeze ownership of %s", run.IssueKey)
+			for pid := range legacyPIDs {
+				coverage.unresolvedLegacy[pid] = fmt.Errorf("cannot verify legacy freeze ownership of process %d in run %s: %w", pid, run.IssueKey, err)
+			}
 			continue
 		}
 		for _, p := range candidates {
 			if p.Identity.Valid() && legacyPIDs[p.Identity.PID] {
-				covered[p.Identity] = true
+				coverage.covered[p.Identity] = true
 			}
 		}
 	}
-	return covered, nil
+	return coverage, nil
 }
 
 func (w *ResourceWatch) freezeCandidates(ctx context.Context, run domain.Run) ([]domain.ProcessStatus, error) {
@@ -298,7 +317,7 @@ func (w *ResourceWatch) freezeExecution(ctx context.Context, run domain.Run, pau
 		}
 		fresh := slices.DeleteFunc(candidates, func(p domain.ProcessStatus) bool {
 			return !p.Identity.Valid() || p.State == 'T' || p.State == 't' || p.StopPending ||
-				otherFrozen[p.Identity] || slices.Contains(pids, p.Identity.PID)
+				otherFrozen.covered[p.Identity] || slices.Contains(pids, p.Identity.PID)
 		})
 		if pass > 0 && len(fresh) == 0 {
 			break
