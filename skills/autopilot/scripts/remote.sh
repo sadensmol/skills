@@ -63,11 +63,35 @@ if [ -f "$remote_file" ]; then
   alias="$had"
   host="$(yaml_value ssh_host)"
 fi
-[ -n "$harness" ] || harness="$(bash "$here/harness.sh")" || exit 1
-provider="" model=""
-if [ "$harness" = opencode ] && [ -n "${OPENCODE_SESSION_ID:-}" ]; then
+caller_harness=""
+explicit_harness="$harness"
+if [ -z "$harness" ]; then
+  caller_harness="$(bash "$here/harness.sh")" || exit 1
+  harness="$caller_harness"
+  eval_py="${AUTOPILOT_MODEL_EVAL:-$(cd "$here/../../.." 2>/dev/null && pwd)/harness/model_eval.py}"
+  if [ -f "$eval_py" ] && command -v python3 >/dev/null 2>&1; then
+    eval_out="$(python3 -I "$eval_py" eval 2>/dev/null <<JSON || true
+{"workspace_base":"$W","caller":"autopilot.remote","scope":"main","harness":"auto","provider":"auto","task_domain":"control-room","capability":"execute","complexity":"medium","risk":"medium","baseline":{"harness":"$caller_harness"}}
+JSON
+)"
+    if [ -n "$eval_out" ]; then
+      eval_h="$(jq -r '.effective_harness // empty' <<<"$eval_out" 2>/dev/null || true)"
+      eval_mode="$(jq -r '.mode // empty' <<<"$eval_out" 2>/dev/null || true)"
+      [ "$eval_h" != claude-code ] || eval_h=claude
+      case "$eval_h" in claude|opencode|antigravity) harness="$eval_h" ;; esac
+      if [ "$eval_mode" = enforce ]; then
+        eval_p="$(jq -r '.effective_provider // empty' <<<"$eval_out" 2>/dev/null || true)"
+        eval_m="$(jq -r '(.effective.agy_model // (if .effective.model then (.effective.model + (if .effective.effort then "#" + .effective.effort else "" end)) else "" end)) // empty' <<<"$eval_out" 2>/dev/null || true)"
+        [ -z "$eval_p" ] || [ "$harness" != opencode ] || provider="$eval_p"
+        [ -z "$eval_m" ] || model="$eval_m"
+      fi
+    fi
+  fi
+fi
+provider="${provider:-}" model="${model:-}"
+if [ -z "$provider" ] && [ "$harness" = opencode ] && [ -n "${OPENCODE_SESSION_ID:-}" ]; then
   provider="$(bash "$here/provider.sh")" || exit 1
-  model="$(bash "$here/provider.sh" --model)" || exit 1
+  model="${model:-$(bash "$here/provider.sh" --model)}" || exit 1
 fi
 agent_home="$HOME/.claude" skills_source="$HOME/.claude/skills"
 case "$harness" in
@@ -263,8 +287,9 @@ installer=claude-code
 if [ -n "$skills_top" ] && [ -x "$skills_top/harness/$installer/install.sh" ]; then
   if add_mirror "$skills_top"; then
     put harness "$(box_path "$skills_top")/harness/$installer/install.sh"
-    # the box installs and updates agy, and checks its sign-in, with the CLI script of the same repo
-    [ "$harness" != antigravity ] || put ensure_agy "$(box_path "$skills_top")/skills/antigravity/scripts/ensure-agy.sh"
+    if [ -f "$skills_top/skills/antigravity/scripts/ensure-agy.sh" ]; then
+      put ensure_agy "$(box_path "$skills_top")/skills/antigravity/scripts/ensure-agy.sh"
+    fi
   else warn "the skills repo $skills_top has no github.com origin: the box cannot set its $harness settings"; fi
 fi
 projects=0 project_rels=" "

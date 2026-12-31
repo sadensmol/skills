@@ -11,6 +11,11 @@ runs*). The task, the worktree, the agterm session and the pair stay the same. R
 python3 <sadensmol-task-skill-dir>/scripts/pair.py fresh --base <worktree-base> [--then impl|finish|reviews] [--single]
 ```
 
+**Run it as the last tool call of the turn, then end the turn (MUST FOLLOW).** It replaces
+this conversation, so a later call (a `sleep`, a `tail` of `stage.log`, a wait loop) is
+killed with exit 137 (retro 2026-12-27: 6 of 15 runs). Before the call, tell the user in one
+line what restarts. The new conversation reports its own start.
+
 **Resolve the live session mode first.** A `.pair/` directory does not prove this session
 is paired. Check `pair.py inspect --base <base> --session <current-session-id> --get paired`
 and confirm the session's worktree in the terminal tree. For a single session beside a
@@ -72,9 +77,10 @@ If the record is stale, recover the task session through the task helper. Use on
 verified session for this worktree; never guess an id or repeatedly use the stale one.
 Preserve the approval and decision logs throughout recovery.
 
-Observe the restart through the harness's completion path. A `restart: started` response
-only confirms a launch request. Read its log and confirm the replacement writer received
-the `Implementation:` prompt. If startup fails, diagnose and recover in this continuation.
+Read the result of `pair.py fresh` in the same tool call. A refusal, a non-zero exit or a
+failed restart line: diagnose and recover in this continuation. `restart: started` only
+confirms a launch request, and this conversation is replaced next, so end the turn there (a
+later check is killed). The replacement writer's `Implementation:` start is the handoff.
 Do not return a successful handoff report or require the user to run another command.
 Keep the required implementation model and explicit approval guards.
 If recovery genuinely needs user action, name that specific blocker instead of going idle.

@@ -24,6 +24,8 @@ const (
 	quotaWakeCooldown    = 5 * time.Minute
 	// quotaUnknownResetHold holds the wake lines of a session whose limit has no readable reset time.
 	quotaUnknownResetHold = time.Hour
+	// quotaUnconfirmedHold marks a lane whose provider cannot confirm the limit a screen shows: briefly, as a guess.
+	quotaUnconfirmedHold = 10 * time.Minute
 	quotaMonthlyAlert     = "autopilot: the monthly Google AI plan allowance of OpenCode is used up. Runs and the control room on it are held until its estimated reset at %s."
 	quotaControlWakeLine = "autopilot quota reset: resume interrupted work, continue any interrupted subagents by their existing IDs, and audit all active runs"
 	quotaRunWakeLine     = "autopilot quota reset %s: continue the run; continue any interrupted subagent by its existing ID and check pending work"
@@ -54,20 +56,28 @@ type QuotaWatchData struct {
 	Alert func(ctx context.Context, text string) error
 	// Location is the owner's timezone, for the times in an alert; UTC when nil.
 	Location *time.Location
-	Tick            time.Duration
-	Now             func() time.Time
-	Sleep           func(context.Context, time.Duration) error
+	// MarkExhausted marks a provider lane exhausted in quota-cache.json; nil skips cache update.
+	MarkExhausted func(ctx context.Context, lane string, resetAt time.Time) error
+	// AutoSwitch tries to switch a quota-stopped run or auto-main to another healthy harness; returns true when switched.
+	AutoSwitch func(ctx context.Context, key domain.IssueKey, reason string) (bool, error)
+	Tick       time.Duration
+	Now        func() time.Time
+	Sleep      func(context.Context, time.Duration) error
 }
 
 type quotaEntry struct {
 	fingerprint [sha256.Size]byte
 	wokeAt      time.Time
+	// marked is set once the stop of this fingerprint was marked and offered to the harness switch.
+	marked bool
 }
 
 type quotaTarget struct {
 	sessionID string
 	control   bool
 	run       domain.Run
+	harness   string
+	limit     agterm.QuotaLimit
 	family    string
 }
 
@@ -192,7 +202,7 @@ func (w *QuotaWatch) alertOnce(ctx context.Context, limit agterm.QuotaLimit, tex
 }
 
 func (w *QuotaWatch) Tick(ctx context.Context) error {
-	if w.d.Usage == nil {
+	if w.d.Usage == nil && w.d.AutoSwitch == nil {
 		return nil
 	}
 	candidates, err := w.candidates(ctx)
@@ -209,32 +219,46 @@ func (w *QuotaWatch) Tick(ctx context.Context) error {
 	}
 	now := w.d.Now()
 	var exhausted []quotaTarget
+	var fetched *antigravity.Quota
 	for _, c := range candidates {
 		screen, err := w.d.Sessions.Text(ctx, c.sessionID)
 		if err != nil {
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot read screen of session %s for quota check", c.sessionID)
 			continue
 		}
-		if !agterm.AntigravityQuotaExhausted(screen) {
+		limit, isExhausted := agterm.QuotaExhausted(screen)
+		if !isExhausted {
 			w.clearSeen(c.sessionID)
 			continue
 		}
-		fp := sha256.Sum256([]byte(agterm.AntigravityLastTurn(screen)))
+		c.limit = limit
+		fpInput := agterm.AntigravityLastTurn(screen)
+		if limit != agterm.QuotaAntigravity {
+			fpInput = string(limit) + ":" + screen[max(0, len(screen)-400):]
+		}
+		fp := sha256.Sum256([]byte(fpInput))
 		if !w.trackAndAllow(c.sessionID, fp, now) {
 			continue
 		}
-		model := c.run.Model
-		if model == "" {
-			lines := strings.Split(strings.TrimRight(screen, " \n"), "\n")
-			model = strings.TrimSpace(lines[len(lines)-1])
+		if limit == agterm.QuotaAntigravity {
+			model := c.run.Model
+			if model == "" {
+				lines := strings.Split(strings.TrimRight(screen, " \n"), "\n")
+				model = strings.TrimSpace(lines[len(lines)-1])
+			}
+			c.family = antigravity.QuotaFamily(model)
 		}
-		c.family = antigravity.QuotaFamily(model)
-		exhausted = append(exhausted, c)
+		if w.firstSight(c.sessionID, fp) && w.markAndSwitch(ctx, c, now, &fetched) {
+			w.markWoken(c.sessionID, fp, now)
+			continue
+		}
+		if limit == agterm.QuotaAntigravity {
+			exhausted = append(exhausted, c)
+		}
 	}
-	if len(exhausted) == 0 {
+	if len(exhausted) == 0 || w.d.Usage == nil {
 		return nil
 	}
-	var fetched *antigravity.Quota
 	for _, target := range exhausted {
 		ok, err := w.available(ctx, target.family, now, &fetched)
 		if err != nil {
@@ -282,12 +306,110 @@ func (w *QuotaWatch) Tick(ctx context.Context) error {
 	return nil
 }
 
+// markAndSwitch handles a quota stop the watch sees for the first time. The screen is the session's text, so only
+// the provider confirms the limit: a confirmed one marks its lane until the reset and may switch the session's
+// harness; an unconfirmed one marks the lane briefly and switches nothing; a refuted one does neither. It reports
+// whether the session moved to another harness.
+func (w *QuotaWatch) markAndSwitch(ctx context.Context, c quotaTarget, now time.Time, fetched **antigravity.Quota) bool {
+	resetAt, proof := w.confirmExhausted(ctx, c, now, fetched)
+	if proof == quotaRefuted {
+		log.Info().Ctx(ctx).Msgf("session %s shows the %s quota error, but the provider reports quota left: no mark, no switch", c.sessionID, c.limit)
+		return false
+	}
+	if proof == quotaUnconfirmed {
+		resetAt = now.Add(quotaUnconfirmedHold)
+	}
+	if lane := quotaLaneForLimit(c.limit); w.d.MarkExhausted != nil && lane != "" {
+		if err := w.d.MarkExhausted(ctx, lane, resetAt); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot mark lane %s exhausted in quota cache", lane)
+		}
+	}
+	if proof != quotaConfirmed || w.d.AutoSwitch == nil {
+		return false
+	}
+	key := c.run.IssueKey
+	if c.control {
+		key = domain.ControlRoomKey
+	}
+	switched, err := w.d.AutoSwitch(ctx, key, fmt.Sprintf("%s quota exhausted", c.limit))
+	if err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msgf("auto-switch on %s quota exhaustion failed for %s", c.limit, key)
+		return false
+	}
+	if switched {
+		log.Info().Ctx(ctx).Msgf("quota exhaustion (%s): switched %s to another healthy harness", c.limit, key)
+	}
+	return switched
+}
+
+type quotaProof int
+
+const (
+	quotaUnconfirmed quotaProof = iota
+	quotaConfirmed
+	quotaRefuted
+)
+
+// confirmExhausted asks the provider whether the limit a screen shows is used up, and when it resets: agy usage for
+// Antigravity, the OpenAI usage reset for OpenCode. The monthly Google allowance has no such source; its error row
+// of the OpenCode turn is the proof. One agy usage read serves the whole tick.
+func (w *QuotaWatch) confirmExhausted(ctx context.Context, c quotaTarget, now time.Time, fetched **antigravity.Quota) (time.Time, quotaProof) {
+	switch c.limit {
+	case agterm.QuotaAntigravity:
+		if w.d.Usage == nil {
+			return time.Time{}, quotaUnconfirmed
+		}
+		if *fetched == nil {
+			q, err := w.d.Usage(ctx)
+			if err != nil {
+				log.Warn().Ctx(ctx).Err(err).Msgf("cannot confirm the antigravity quota of session %s", c.sessionID)
+				return time.Time{}, quotaUnconfirmed
+			}
+			*fetched = &q
+		}
+		ok, resetAt := (*fetched).Available(c.family)
+		if ok {
+			return time.Time{}, quotaRefuted
+		}
+		if resetAt.IsZero() {
+			return now.Add(time.Hour), quotaConfirmed
+		}
+		return resetAt.Add(quotaResetGrace), quotaConfirmed
+	case agterm.QuotaOpenAIUsage:
+		if w.d.OpenAIReset == nil {
+			return time.Time{}, quotaUnconfirmed
+		}
+		resetAt, err := w.d.OpenAIReset(ctx)
+		if err != nil || !resetAt.After(now) {
+			return time.Time{}, quotaUnconfirmed
+		}
+		return resetAt.Add(quotaResetGrace), quotaConfirmed
+	case agterm.QuotaGoogleMonthly:
+		return w.estimateReset(ctx, c.limit, now), quotaConfirmed
+	default:
+		return time.Time{}, quotaUnconfirmed
+	}
+}
+
+func quotaLaneForLimit(limit agterm.QuotaLimit) string {
+	switch limit {
+	case agterm.QuotaAntigravity:
+		return "antigravity/google"
+	case agterm.QuotaOpenAIUsage:
+		return "opencode/openai"
+	case agterm.QuotaGoogleMonthly:
+		return "opencode/google-ai-plan"
+	default:
+		return ""
+	}
+}
+
 func (w *QuotaWatch) candidates(ctx context.Context) ([]quotaTarget, error) {
 	var out []quotaTarget
 	if w.d.Control != nil {
 		if controlID, err := w.d.Sessions.SessionByName(ctx, w.d.AgtermWorkspace, controlSession); err == nil {
-			if harness, err := w.d.Sessions.Harness(ctx, controlID); err == nil && harness == harnessAntigravity {
-				out = append(out, quotaTarget{sessionID: controlID, control: true})
+			if harness, err := w.d.Sessions.Harness(ctx, controlID); err == nil {
+				out = append(out, quotaTarget{sessionID: controlID, control: true, harness: harness})
 			}
 		}
 	}
@@ -308,7 +430,7 @@ func (w *QuotaWatch) candidates(ctx context.Context) ([]quotaTarget, error) {
 			slices.Contains(running, run.IssueKey) {
 			continue
 		}
-		if run.Harness != "" && run.Harness != harnessAntigravity {
+		if run.Harness != "" && run.Harness != harnessAntigravity && run.Harness != harnessOpenCode {
 			continue
 		}
 		live, err := w.d.Sessions.Realized(ctx, run.SessionID)
@@ -320,10 +442,10 @@ func (w *QuotaWatch) candidates(ctx context.Context) ([]quotaTarget, error) {
 			continue
 		}
 		harness, err := w.d.Sessions.Harness(ctx, run.SessionID)
-		if err != nil || harness != harnessAntigravity {
+		if err != nil || (harness != harnessAntigravity && harness != harnessOpenCode) {
 			continue
 		}
-		out = append(out, quotaTarget{sessionID: run.SessionID, run: run})
+		out = append(out, quotaTarget{sessionID: run.SessionID, run: run, harness: harness})
 	}
 	return out, nil
 }
@@ -373,7 +495,19 @@ func (w *QuotaWatch) trackAndAllow(sessionID string, fp [sha256.Size]byte, now t
 func (w *QuotaWatch) markWoken(sessionID string, fp [sha256.Size]byte, now time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.seen[sessionID] = quotaEntry{fingerprint: fp, wokeAt: now}
+	w.seen[sessionID] = quotaEntry{fingerprint: fp, wokeAt: now, marked: true}
+}
+
+// firstSight reports whether the stop of this fingerprint is new, and records that it is not new any more.
+func (w *QuotaWatch) firstSight(sessionID string, fp [sha256.Size]byte) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	entry := w.seen[sessionID]
+	if entry.fingerprint == fp && entry.marked {
+		return false
+	}
+	w.seen[sessionID] = quotaEntry{fingerprint: fp, wokeAt: entry.wokeAt, marked: true}
+	return true
 }
 
 func (w *QuotaWatch) clearSeen(sessionID string) {

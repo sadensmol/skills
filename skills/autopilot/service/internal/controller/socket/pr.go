@@ -24,7 +24,7 @@ type IPublicationRequests interface {
 }
 
 type ICardReconciliation interface {
-	Reconcile(ctx context.Context, key domain.IssueKey) (string, error)
+	Repair(ctx context.Context, key domain.IssueKey) (string, error)
 	Diagnose(ctx context.Context, key domain.IssueKey) (string, error)
 }
 
@@ -40,7 +40,7 @@ func NewCardReconciliationHandler(cards ICardReconciliation) HandlerFunc {
 			}
 			return Response{Output: output}
 		}
-		output, err := cards.Reconcile(ctx, domain.IssueKey(req.Key))
+		output, err := cards.Repair(ctx, domain.IssueKey(req.Key))
 		if err != nil {
 			return Response{Code: CodeError, Error: err.Error()}
 		}
@@ -53,6 +53,22 @@ func NewMergeRequestHandler(merger IPublicationRequests) HandlerFunc {
 		if req.Key == "" || req.Repo == "" || req.SHA == "" { return Response{Code: CodeError, Error: "merge requires a run, registered repo and authorized head SHA"} }
 		if err := merger.Request(ctx, domain.IssueKey(req.Key), req.Repo, req.SHA); err != nil { return Response{Code: CodeError, Error: err.Error()} }
 		return Response{Output: "publication request processed by the existing PR merge workflow; inspect the PR and deploy result"}
+	}
+}
+
+// IStackBase names the base branch of a run's new PR.
+type IStackBase interface {
+	Base(ctx context.Context, key domain.IssueKey, repo string) (string, error)
+}
+
+// NewStackBaseHandler answers with the base branch of a run's new PR.
+func NewStackBaseHandler(s IStackBase) HandlerFunc {
+	return func(ctx context.Context, req Request) Response {
+		line, err := s.Base(ctx, domain.IssueKey(req.Key), req.Repo)
+		if err != nil {
+			return Response{Code: CodeError, Error: fmt.Sprintf("cannot name the stack base: %v", err)}
+		}
+		return Response{Output: line}
 	}
 }
 

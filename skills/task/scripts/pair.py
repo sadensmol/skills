@@ -82,17 +82,59 @@ REVIEWER_EDIT_DENY = {"action": "edit", "resource": "*", "effect": "deny"}
 # model, so `stage` restarts the writer and the reviewer with these.
 STAGES = ("plan", "impl")
 MODELS = {
-    "plan": {"claude": {"model": "claude-opus-5-5", "effort": "high"},
+    "plan": {"claude": {"model": "claude-opus-5-6", "effort": "high"},
              "opencode": {"model": "openai/gpt-6.3-astra", "variant": "medium"},
              "antigravity": {"model": "gemini-4-carbon-high"},
              "writer_agent": "planning"},
-    "impl": {"claude": {"model": "claude-opus-5-5", "effort": "medium"},
-             "opencode": {"model": "openai/gpt-6.1-sol", "variant": "high"},
+    "impl": {"claude": {"model": "claude-opus-5-6", "effort": "medium"},
+             "opencode": {"model": "openai/gpt-6.2-sol", "variant": "high"},
              "antigravity": {"model": "gemini-4-neon-high"},
              "writer_agent": "main"},
 }
 # a Claude Code reviewer runs this in every stage (the user's decision)
-CLAUDE_REVIEWER_MODEL = {"model": "claude-opus-5-5", "effort": "high"}
+CLAUDE_REVIEWER_MODEL = {"model": "claude-opus-5-6", "effort": "high"}
+
+
+def _load_model_eval():
+    harness_dir = str(PAIR_PY.parents[3] / "harness")
+    if harness_dir not in sys.path:
+        sys.path.insert(0, harness_dir)
+    import model_eval
+    return model_eval
+
+
+def eval_stage_model(harness: str, provider: str, stage: str, role: str,
+                     baseline: dict, base: Path | None = None,
+                     session_id: str | None = None) -> dict:
+    """Resolve a stage launch model through harness/model_eval.py with baseline fallback."""
+    try:
+        mod = _load_model_eval()
+        engine = os.environ.get("MODEL_EVAL_ENGINE") or "rules"
+        base_str = str(base) if base is not None else ""
+        is_temp_base = base_str.startswith(("/tmp/", "/private/tmp/", "/var/folders/"))
+        write_ledger = bool(base_str) and (bool(os.environ.get("XDG_STATE_HOME")) or not is_temp_base)
+        capability = "critique" if role == "reviewer" else ("plan" if stage == "plan" else "code")
+        risk = "high" if role == "reviewer" else "medium"
+        complexity = "high" if stage == "plan" else "medium"
+        decision = mod.evaluate(
+            {
+                "workspace_base": base_str,
+                "session_id": session_id or "",
+                "caller": f"task.{role}",
+                "scope": "main",
+                "harness": harness,
+                "provider": provider,
+                "capability": capability,
+                "complexity": complexity,
+                "risk": risk,
+                "baseline": baseline,
+                "engine": engine,
+            },
+            write_ledger=write_ledger,
+        )
+        return decision["effective"]
+    except Exception:
+        return baseline
 # the OpenCode provider of a task: chosen when the pair or the session is created, and kept
 # by every later launch, stage change, reviewer and thread of the task
 PROVIDERS = ("openai", "google")
@@ -2007,8 +2049,10 @@ def stage_flags(base: Path, rec: dict, role: str, pair: bool) -> str:
         rec["claude_session"][role] = sid
     else:
         rec["claude_session"] = sid
-    model = CLAUDE_REVIEWER_MODEL if pair and role == "reviewer" else MODELS[stage]["claude"]
-    flags = f"{flag} --model {model['model']} --effort {model['effort']}"
+    baseline = CLAUDE_REVIEWER_MODEL if pair and role == "reviewer" else MODELS[stage]["claude"]
+    eff = eval_stage_model("claude-code", "anthropic", stage, role if pair else "writer",
+                           baseline, base=base, session_id=sid)
+    flags = f"{flag} --model {eff['model']} --effort {eff['effort']}"
     if rec.get("fresh"):
         flags = " ".join(filter(None, (flags, fresh_claude_flags(base, role, pair))))
     return flags
@@ -2107,7 +2151,19 @@ def agy_flags(base: Path, rec: dict, role: str, pair: bool) -> tuple[str, Path]:
         if conversation is None and pair and role == "writer":
             # a single session turned into the writer of a pair goes on with its conversation
             conversation = read_agy_session(agy_session_file(base, role, False))
-    flags = [f"--model {MODELS[stage]['antigravity']['model']}", "--dangerously-skip-permissions"]
+    baseline_slug = MODELS[stage]["antigravity"]["model"]
+    base_model, _, base_eff = baseline_slug.rpartition("-")
+    eff = eval_stage_model(
+        "antigravity",
+        "google",
+        stage,
+        role if pair else "writer",
+        {"model": f"google-ai-plan/{base_model}", "effort": base_eff, "agy_model": baseline_slug},
+        base=base,
+        session_id=conversation,
+    )
+    agy_model = eff.get("agy_model") or baseline_slug
+    flags = [f"--model {agy_model}", "--dangerously-skip-permissions"]
     if conversation and agy_conversation_exists(conversation):
         flags.append(f"--conversation {conversation}")
     return " ".join(flags), path
@@ -2380,16 +2436,23 @@ def opencode_model(provider: str, stage: str, role: str) -> dict:
     """The model of a role: the stage model of MODELS for an inheriting provider, else the
     table's model of the agent the role runs (the writer agent of the stage, or review)."""
     if provider == DEFAULT_PROVIDER:
-        # never the table: OpenAI stays exactly what MODELS says
-        return MODELS[stage]["opencode"]
-    entry = provider_table(provider)
-    if entry.get("inherit"):
-        return MODELS[stage]["opencode"]
-    agent = MODELS[stage]["writer_agent"] if role == "writer" else REVIEWER_AGENT
-    spec = (entry.get("agents") or {}).get(agent)
-    if not isinstance(spec, str):
-        raise PairError(f"the {provider} provider models name no model for the {agent} agent")
-    return split_model(spec)
+        baseline = MODELS[stage]["opencode"]
+        provider_id = OPENAI_PROVIDER_ID
+    else:
+        entry = provider_table(provider)
+        if entry.get("inherit"):
+            baseline = MODELS[stage]["opencode"]
+            provider_id = str(entry.get("providerID") or OPENAI_PROVIDER_ID)
+        else:
+            agent = MODELS[stage]["writer_agent"] if role == "writer" else REVIEWER_AGENT
+            spec = (entry.get("agents") or {}).get(agent)
+            if not isinstance(spec, str):
+                raise PairError(f"the {provider} provider models name no model for the {agent} agent")
+            baseline = split_model(spec)
+            provider_id = str(entry.get("providerID") or provider)
+    eff = eval_stage_model("opencode", provider_id, stage, role, baseline)
+    variant = eff.get("effort") if eff.get("model") != baseline.get("model") or baseline.get("variant") else baseline.get("variant")
+    return {"model": eff["model"], "variant": variant}
 
 
 def role_model(base: Path, role: str, harness: str) -> str:
@@ -4322,6 +4385,31 @@ def reviewed_by(entries: list[str], landed: str) -> bool:
     return False
 
 
+# generated files that no reviewer reads: they never count as unreviewed (retro 2026-12-27:
+# go.mod and go.sum churn were 34 of 111 unreviewed flags)
+GENERATED_RE = re.compile(r"(?:^|/)(?:go\.sum|package-lock\.json|yarn\.lock|pnpm-lock\.yaml"
+                          r"|uv\.lock|poetry\.lock|Cargo\.lock)$|\.pb\.go$")
+
+
+def landed_path(base: Path, entry: str) -> str | None:
+    """The path of one LANDED entry: the whole entry when that file exists (a path can hold
+    spaces: `docs/01. general.md`), else its first word, as an OpenCode writer types the line
+    by hand and can add words after the files. None for a word that is no path."""
+    whole = entry.strip()
+    if whole and (base / whole).exists():
+        return whole
+    first = whole.split()[0] if whole else ""
+    return first if first and ("." in first or "/" in first or (base / first).exists()) else None
+
+
+def module_reviewed(landed: set[str], reviewed: list[str], path: str) -> bool:
+    """A landed `go.mod` counts as reviewed when another landed file of its module was."""
+    if not path.endswith("go.mod"):
+        return False
+    module = path[: -len("go.mod")]
+    return any(f != path and f.startswith(module) and reviewed_by(reviewed, f) for f in landed)
+
+
 def scorecard(base: Path) -> dict:
     """How the reviewer of one task performed: the numbers a weekly retro reads."""
     cfg = load_config(base)
@@ -4343,9 +4431,8 @@ def scorecard(base: Path) -> dict:
         for held in state.get("held", {}).get("reviewer", []):
             landed_lines += [line for line in str(held.get("b", "")).splitlines()
                              if line.startswith("LANDED:")]
-    # an OpenCode writer types its LANDED line by hand and can add words after the files
     landed = {p for line in landed_lines for f in landed_files(line)
-              if "." in (p := f.split()[0]) or "/" in p or (base / p).exists()}
+              if (p := landed_path(base, f)) is not None}
     ledger_path = pair_dir(base) / REVIEW_LEDGER
     ledger = ledger_path.read_text(encoding="utf-8") if ledger_path.exists() else ""
     reviewed = [f for line in re.findall(r"^files:\s*(.*)$", ledger, re.M)
@@ -4375,7 +4462,9 @@ def scorecard(base: Path) -> dict:
         "premortem": (pair_dir(base) / PREMORTEM_FILE).is_file(),
         "ledger": {"entries": len(LEDGER_ENTRY_RE.findall(ledger)), "findings": findings},
         "landed_files": len(landed),
-        "unreviewed": sorted(f for f in landed if not reviewed_by(reviewed, f)),
+        "unreviewed": sorted(f for f in landed if not GENERATED_RE.search(f)
+                             and not reviewed_by(reviewed, f)
+                             and not module_reviewed(landed, reviewed, f)),
         "reviewer_restarts": cfg.get("reviewer_generation", 0),
     }
 

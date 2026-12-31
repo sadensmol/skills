@@ -64,9 +64,12 @@ The parent captures the baseline before **any** QA mission, including metadata-o
 QA then registers incoming tests and helpers and resolves files under that same baseline.
 Every incoming whole-file or per-test entry must enter final ownership, even if unchanged.
 An incoming path that upstream left unchanged since the merge base, and that is absent at the recorded HEAD and in the merged tree, is exempt: the merge does not bring it back.
-An incoming whole-file entry for a file that upstream left unchanged since the merge base is also satisfied by the run's own per-test entries (`tests` or `supplementary_tests`) in that file, when the receipt already held them at capture: keep those entries and add no whole-file entry. A file that upstream changed, or per-test entries added after capture, get no exemption.
+The same holds for an incoming per-test entry (`tests`, `supplementary_tests`): when its test body is equal at the merge base and the incoming commit, and the test is absent at the recorded HEAD and in the merged tree, it is exempt. A test changed upstream, or present at HEAD or in the merged tree, still needs ownership.
+An incoming whole-file entry for a file that upstream left unchanged since the merge base is also satisfied by the run's own `supplementary_tests` entries in that file, when the receipt already held them at capture: keep those entries and add no whole-file entry. A file that upstream changed, or `supplementary_tests` entries added after capture, get no such exemption (red `tests` entries follow the rule below).
 New whole-file imports go under `supplementary_files` and new per-test imports go under
-`supplementary_tests`; existing entries cannot be dropped or moved between lists. The
+`supplementary_tests`; existing entries cannot be dropped or moved between lists.
+An incoming whole-file path in which the receipt's own `tests` already hold per-test proof keeps that
+per-test classification and needs no `supplementary_files` entry; per-test entries added after the capture do not count. The
 check uses the receipt's frozen incoming list, not a later edit of the source manifest.
 QA's work check uses its token, so preexisting product resolutions do not count as QA edits. Both
 roles keep the index unchanged; only the parent stages and commits after both checks pass.
@@ -126,7 +129,10 @@ The service freezes classes, test/criterion identities, known input-bearing stat
 requirements in optional fields of the existing JSON proof entries. No schema migration
 is needed. Removing a pending label without a new service proof still fails the gate.
 Source-backed obligation-text corrections use the owner-controlled protocol below; they never replace automated proof.
-Stored red tests cannot downgrade to retained/manual. Retained tests may promote to red
+Stored red tests cannot downgrade to retained/manual. After an actual default-branch merge, a stored red
+ref that passes on the merged red base, on the merged default-branch commit alone and on the head is
+`satisfied-by-upstream`: the service records it apart, keeps its red proof row, and needs no test edit.
+Retained tests may promote to red
 only while preserving their identities and proving actual assertion failures on the base.
 Move promoted files into red inputs only through QA, outside an active merge handoff.
 
@@ -655,6 +661,26 @@ line per red re-proof. The checks:
 | `test-count` | no new skip marker exists, and a lower test count than the merge base is allowed when every removed base test is listed with a non-empty reason in `<base>/run/deleted-tests.json` (`{"deletions":[{"junit_name":"...","reason":"..."}]}`). The check replaces each address with a port, such as `127.0.0.1:41111`, `[::1]:41111` or `localhost:41111`, by one placeholder in base, head and deletion names before it matches them. The merge base runs without coverage (Go, Python with four workers, Node). No cached baseline or QA report substitutes for this run |
 
 A check is `pass`, `fail`, `n/a` (nothing to measure), `diagnostic` (informational, non-blocking) or `could-not-run`.
+
+### Light merge gate
+
+A catch-up merge (`run.md` → *Conflict merge*) needs no full suite. The service picks the light
+gate by itself when all of these are true:
+
+- HEAD is a merge commit with two parents.
+- The first parent has a gate `PASS` and the reviewer's `PASS` in this run.
+- The second parent comes from `origin/<default_branch>`, or it is a commit with a gate `PASS` and
+  a reviewer `PASS` in the active run whose open PR this PR is stacked on.
+- The merge differs from git's own merge of its parents only in files that git reported as
+  conflicted. Any other changed file means the full gate.
+- The merge resolved no QA-owned proof file.
+
+The light gate builds the repo and runs only the tests of the packages that hold the files the
+merge resolved. It runs no full suite, repeat, test count, diff coverage or mutation. Its checks
+are `merge-gate`, `build` and `resolved-tests`. Its `PASS` and the reviewer's `PASS` at the
+first parent let the run move to `pr`. Any condition false → the full gate above. GitHub
+checks on the PR still must pass before the merge. The PR watch merges a wanted PR only at a head
+whose latest gate passed.
 
 - **Exit 0 (`PASS`)**: the verdict is stored for that SHA. Save the output to
   `<base>/run/gate-<repo>.txt` for the PR body and the reviewer. A later commit needs a

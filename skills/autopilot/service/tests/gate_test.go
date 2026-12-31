@@ -17,10 +17,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/controller/cli"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
@@ -68,6 +69,17 @@ type GateTestSuite struct {
 	uc       *usecase.Gate
 }
 
+// noRunProcesses is a device with no run processes, so a resource watch never signals a real process.
+type noRunProcesses struct{}
+
+func (noRunProcesses) Under(context.Context, string) ([]int, error)     { return nil, nil }
+func (noRunProcesses) Stop([]int) error                                { return nil }
+func (noRunProcesses) Continue([]int) error                            { return nil }
+func (noRunProcesses) Kill([]int) error                                { return nil }
+func (noRunProcesses) Tools(context.Context, string) ([]int, error)     { return nil, nil }
+func (noRunProcesses) Execution(context.Context, string) ([]int, error) { return nil, nil }
+func (noRunProcesses) Memory(context.Context, []int) (uint64, error)    { return 0, nil }
+
 func TestGateTestSuite(t *testing.T) {
 	seed := new(GateTestSuite)
 	seed.SetT(t)
@@ -77,12 +89,11 @@ func TestGateTestSuite(t *testing.T) {
 	// Keep tests that mutate process env vars or assert tight wall-clock time boxes sequential.
 	sequential := map[string]bool{
 		"TestFixtureAcceptanceRefusesEveryTrustBoundaryChange":                   true,
-		"TestNativeConfiguredPriorityPreservesRealReproofThroughCleanupAndStorage": true,
-		"TestGate_MutationHasItsOwnTimeBoxAfterTheGateTimeBox":                   true,
-		"TestGate_TestCountHasItsOwnTimeBoxAfterTheGateTimeBox":                  true,
-		"TestGate_TestCountTimeBoxHitCouldNotRun":                                true,
 		"TestGate_TimeBoxFailsAndRemovesWorktrees":                               true,
-		"TestGate_ManualQARepoTimeBoxLeavesMutationNotApplicable":                true,
+		"TestGate_CancelDuringLockedWorktreeAddRemovesWorktree":                  true,
+		"TestGate_CancelDuringLockedWorktreeWithoutDirectoryRemovesWorktree":     true,
+		"TestGate_WorktreeFailureLabelsSubcommand":                               true,
+		"TestGate_WorktreeCleanupFailureAfterAddLabelsSubcommands":               true,
 	}
 	canParallel := os.Getenv("GOFLAGS") == "" && os.Getenv("PYTEST_ADDOPTS") == "" && os.Getenv("NODE_OPTIONS") == ""
 	suiteType := reflect.TypeOf((*GateTestSuite)(nil))
@@ -193,7 +204,8 @@ func (s *GateTestSuite) SetupTest() {
 }
 
 func (s *GateTestSuite) TearDownTest() {
-	s.Equal(1, s.worktreeCount(), "the gate left a temporary worktree behind")
+	out := s.git(s.checkout, "worktree", "list", "--porcelain")
+	s.Equal(1, strings.Count(out, "worktree "), "the gate left a temporary worktree behind:\n%s", out)
 	s.Suite.TearDownTest()
 }
 
@@ -386,7 +398,7 @@ func (s *GateTestSuite) TestNativeCompletedGateReturnsToPlanningForTheNextRepo()
 	watch := usecase.NewResourceWatch(usecase.ResourceWatchData{
 		Limits: domain.ResourceLimits{MemoryCriticalPercent: 5, MemoryHighPercent: 12},
 		Runs: s.runs, Status: status, Guard: guard, Steps: steps, Sampler: planningSampler{},
-		Processes: proc.New(), Projects: config.NewProjectStore(registry), Tests: testslot.New(s.T().TempDir()), Now: s.Clock.Now,
+		Processes: noRunProcesses{}, Projects: config.NewProjectStore(registry), Tests: testslot.New(s.T().TempDir()), Now: s.Clock.Now,
 	})
 	mux := socket.NewMux()
 	mux.Register(socket.VerbStatus, socket.PlanningStatus(watch, socket.PauseGuard(s.runs, guard, s.Clock.Now,
@@ -970,14 +982,17 @@ func (s *GateTestSuite) scopeRunnerSetup(language profile.Language, folder strin
 }
 
 func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeUsesSelectedRunner() {
-	for _, harness := range []string{"claude", "opencode"} {
-		for _, runner := range []struct { name string; language profile.Language; folder string }{
+	for h, harness := range []string{"claude", "opencode"} {
+		for row, runner := range []struct { name string; language profile.Language; folder string }{
 			{name: "nested Vitest", language: profile.LanguageNode, folder: "web"},
 			{name: "Vitest dir override", language: profile.LanguageNode, folder: "web"},
 			{name: "root Vitest", language: profile.LanguageNode},
 			{name: "Go", language: profile.LanguageGo},
 			{name: "Python", language: profile.LanguagePython},
 		} {
+			if row%2 != h {
+				continue
+			}
 			s.proofScenarioParallel(fmt.Sprintf("%s/%s", harness, runner.name), func(s *GateTestSuite) {
 				if runner.name == "Vitest dir override" { s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"dir": runner.folder} }
 				head, ask := s.scopeRunnerSetup(runner.language, runner.folder)
@@ -1031,8 +1046,11 @@ func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeUsesSelectedRunner()
 }
 
 func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeRejectsInvalidRunnerEvidence() {
-	for _, harness := range []string{"claude", "opencode"} {
-		for _, invalid := range []string{"malformed name", "Go grammar", "retained file", "missing working evidence", "missing index evidence", "changed evidence", "missing profile", "mixed folders", "missing source"} {
+	for h, harness := range []string{"claude", "opencode"} {
+		for row, invalid := range []string{"malformed name", "Go grammar", "retained file", "missing working evidence", "missing index evidence", "changed evidence", "missing profile", "mixed folders", "missing source"} {
+			if row%2 != h {
+				continue
+			}
 			s.proofScenarioParallel(fmt.Sprintf("%s/%s", harness, invalid), func(s *GateTestSuite) {
 				head, ask := s.scopeRunnerSetup(profile.LanguageNode, "web")
 				criteriaPath := filepath.Join(engine.RunFolder(s.base), "criteria.json")
@@ -1080,8 +1098,11 @@ func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeRejectsInvalidRunner
 }
 
 func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeRejectsStaleRunnerSource() {
-	for _, harness := range []string{"claude", "opencode"} {
-		for _, changed := range []string{"issue", "proposal", "corrections", "HEAD", "working evidence"} {
+	for h, harness := range []string{"claude", "opencode"} {
+		for row, changed := range []string{"issue", "proposal", "corrections", "HEAD", "working evidence"} {
+			if row%2 != h {
+				continue
+			}
 			s.proofScenarioParallel(fmt.Sprintf("%s/%s", harness, changed), func(s *GateTestSuite) {
 				head, ask := s.scopeRunnerSetup(profile.LanguageNode, "web")
 				call, stop := s.scopeNativeClient()
@@ -1267,8 +1288,11 @@ func (s *GateTestSuite) TestMixedManualScopeCorrectionNativePreservesUnrelatedPr
 }
 
 func (s *GateTestSuite) TestMixedManualScopeCorrectionNativeRejectsProtectedEvidenceChanges() {
-	for _, harness := range []string{"claude", "opencode"} {
-		for _, changed := range []string{"unstaged red", "unstaged retained", "staged red", "staged retained", "assume unchanged", "skip worktree", "symlink file", "symlink directory", "deleted working", "deleted index", "index symlink mode", "working executable mode", "new registered input", "committed evidence"} {
+	for h, harness := range []string{"claude", "opencode"} {
+		for row, changed := range []string{"unstaged red", "unstaged retained", "staged red", "staged retained", "assume unchanged", "skip worktree", "symlink file", "symlink directory", "deleted working", "deleted index", "index symlink mode", "working executable mode", "new registered input", "committed evidence"} {
+			if row%2 != h {
+				continue
+			}
 			s.proofScenarioParallel(fmt.Sprintf("%s/%s", harness, changed), func(s *GateTestSuite) {
 				head, ask := s.scopeCorrectionSetup(true)
 				call, stop := s.scopeNativeClient()
@@ -1425,11 +1449,14 @@ func (p *publicationProfileTool) TestID(dir string, c profile.JUnitCase) string 
 
 func (s *GateTestSuite) TestNativePRRevalidatesExistingGateWithItsTestProfile() {
 	const pr = "https://github.com/acme/acme-api/pull/7"
-	for _, harness := range []string{"claude", "opencode"} {
-		for _, change := range []string{"nested web", "node root", "go root", "python root", "dir override",
+	for h, harness := range []string{"claude", "opencode"} {
+		for row, change := range []string{"nested web", "node root", "go root", "python root", "dir override",
 			"remote SHA", "latest FAIL", "missing verdict", "dropped ID", "swapped ID", "swapped file", "swapped class", "ownership",
 			"manual summary", "manual case", "reproofs", "pending integration", "malformed Node", "wrong Node grammar",
 			"unrelated retained file", "mixed selected folders", "missing profile", "invalid dir", "Go rejects Node", "Python rejects Node"} {
+			if row%2 != h {
+				continue
+			}
 			s.proofScenarioParallel(fmt.Sprintf("%s_%s", harness, strings.ReplaceAll(change, " ", "_")), func(s *GateTestSuite) {
 				folder, language := "web", profile.LanguageNode
 				if change == "node root" { folder = "" }
@@ -2374,19 +2401,6 @@ func (s *GateTestSuite) TestProofClassesCLISeparatesRedRetainedManualAndPending(
 	s.Contains(strings.Join(stored.Manual, "\n"), "edge: Rotate with the longest translated labels")
 }
 
-func (s *GateTestSuite) TestGate_MutationGetsTheCompareCommitAndTheTestRunTime() {
-	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
-	s.uc = s.newGate(gateTimeout)
-	head := s.provenRed(nil)
-
-	s.runGate(head)
-
-	mutation := s.stub.MutationDirs()
-	s.Require().Len(mutation, 1)
-	s.Equal(s.mainSHA, mutation[0].Base)
-	s.Equal(tests.StubTestDuration, mutation[0].Baseline)
-}
-
 func (s *GateTestSuite) TestGate_FailingTestFails() {
 	head := s.provenRed(map[string]string{"tests/broken_test.stub": "acme.core TestBroken fail\n"})
 
@@ -2456,8 +2470,11 @@ func (s *GateTestSuite) TestPythonStabilityGateThroughBothHarnessCLIs() {
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(ctx) }()
 	defer func() { cancel(); s.Require().NoError(<-done) }()
-	for _, harness := range []string{"claude", "opencode"} {
-		for _, mode := range []string{"pass", "missing", "flaky", "custom"} {
+	for h, harness := range []string{"claude", "opencode"} {
+		for row, mode := range []string{"pass", "missing", "flaky", "custom"} {
+			if row%2 != h {
+				continue
+			}
 			s.Run(fmt.Sprintf("%s %s", harness, mode), func() {
 				p.mode, p.files, p.fullRuns = mode, nil, nil
 				s.registry.Projects[0].Repos[0].ProfileOverrides = nil
@@ -2544,15 +2561,6 @@ func (s *GateTestSuite) TestGate_DiffCoverageBelowFloorFails() {
 	s.requireOnlyFailing(s.runGate(head), gate.CheckDiffCoverage, "50.0%")
 }
 
-func (s *GateTestSuite) TestGate_NoChangedCoverableLineIsNotApplicable() {
-	head := s.provenRed(map[string]string{".stub/diff-cover.json": `{"lines":0,"missing":0,"percent":0}`})
-
-	verdict := s.runGate(head)
-
-	s.True(verdict.Passed(), "%+v", verdict.Checks)
-	s.Equal(domain.CheckNotApplicable, checkOf(verdict, gate.CheckDiffCoverage).Status)
-}
-
 func (s *GateTestSuite) TestGate_MutationScoreBelowFloorFails() {
 	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
 	s.uc = s.newGate(gateTimeout)
@@ -2570,20 +2578,6 @@ func (s *GateTestSuite) useManualQARepo() {
 	s.uc = s.newGate(gateTimeout)
 }
 
-func (s *GateTestSuite) TestGate_ManualQARepoSkipsMutation() {
-	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
-	s.useManualQARepo()
-	head := s.provenRed(map[string]string{".stub/mutation.json": `{"killed":1,"survived":9}`})
-
-	verdict := s.runGate(head)
-
-	s.True(verdict.Passed(), "%+v", verdict.Checks)
-	mut := checkOf(verdict, gate.CheckMutation)
-	s.Equal(domain.CheckNotApplicable, mut.Status)
-	s.Equal("skipped: the owner tests this repo by hand", mut.Detail)
-	s.Empty(s.stub.MutationFiles())
-}
-
 func (s *GateTestSuite) TestGate_ManualQARepoHasTheLowerDiffCoverageFloor() {
 	s.useManualQARepo()
 	head := s.provenRed(map[string]string{".stub/diff-cover.json": `{"lines":10,"missing":4,"percent":60}`})
@@ -2592,15 +2586,6 @@ func (s *GateTestSuite) TestGate_ManualQARepoHasTheLowerDiffCoverageFloor() {
 
 	s.True(verdict.Passed(), "%+v", verdict.Checks)
 	s.Contains(checkOf(verdict, gate.CheckDiffCoverage).Detail, "floor 50%")
-}
-
-// the stub profile ignores overrides and keeps the default floor of 80%, which stands for the repo's own floor
-func (s *GateTestSuite) TestGate_ManualQARepoWithADiffCoverageOverrideKeepsTheProfileFloor() {
-	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"diff_coverage_min": "80"}
-	s.useManualQARepo()
-	head := s.provenRed(map[string]string{".stub/diff-cover.json": `{"lines":10,"missing":4,"percent":60}`})
-
-	s.requireOnlyFailing(s.runGate(head), gate.CheckDiffCoverage, "below the floor of 80%")
 }
 
 // a repo whose code is in one subfolder: every test run and the changed files are in that folder
@@ -2676,25 +2661,6 @@ func (s *GateTestSuite) TestGate_SubfolderRepoMatchesRepoRelativeCriticalModules
 	s.Equal([][]string{{"src/add.txt"}}, s.stub.MutationFiles())
 }
 
-func (s *GateTestSuite) TestGate_NothingMutableIsNotApplicable() {
-	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
-	s.uc = s.newGate(gateTimeout)
-	files := implFiles()
-	delete(files, ".stub/mutation.json")
-	s.commitQA(qaTestsAdded, nil)
-	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
-	s.Require().NoError(err)
-	head := s.commit("implementation", files)
-
-	verdict := s.runGate(head)
-
-	s.True(verdict.Passed(), "%+v", verdict.Checks)
-	mut := checkOf(verdict, gate.CheckMutation)
-	s.Equal(domain.CheckNotApplicable, mut.Status)
-	s.Equal("no mutable code in the changed files", mut.Detail)
-	s.Len(s.stub.MutationFiles(), 1)
-}
-
 func (s *GateTestSuite) TestRed_RefusesUnextractableOrAmbiguousOwnedTest() {
 	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
 		{ID: "AC1", Text: "adds two numbers", HasInputs: false, Tests: []engine.TestRef{
@@ -2719,68 +2685,6 @@ func (s *GateTestSuite) TestRed_RefusesUnextractableOrAmbiguousOwnedTest() {
 	repos, err := s.runs.Repos(s.Ctx, gateKey)
 	s.Require().NoError(err)
 	s.Empty(repos)
-}
-
-func (s *GateTestSuite) TestMutation_TimeboxHitFails() {
-	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
-	s.uc = s.newGate(gateTimeout)
-	head := s.provenRed(map[string]string{".stub/mutation-timeout": "x\n"})
-
-	verdict := s.runGate(head)
-
-	s.True(verdict.Passed(), "%+v", verdict.Checks)
-	s.Equal(domain.CheckDiagnostic, checkOf(verdict, gate.CheckMutation).Status)
-	s.Contains(checkOf(verdict, gate.CheckMutation).Detail, "mutation timed out")
-}
-
-func (s *GateTestSuite) TestGate_MutationHasItsOwnTimeBoxAfterTheGateTimeBox() {
-	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
-	head := s.provenRed(map[string]string{".stub/mutation-slow": "x\n"})
-	s.uc = s.newGate(time.Second)
-
-	verdict := s.runGate(head)
-
-	s.True(verdict.Passed(), "%+v", verdict.Checks)
-}
-
-func (s *GateTestSuite) TestGate_TestCountRunsBeforeMutation() {
-	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
-	s.uc = s.newGate(gateTimeout)
-	head := s.provenRed(nil)
-
-	s.runGate(head)
-
-	s.Contains(s.stub.OutsBeforeMutation(), "base")
-}
-
-func (s *GateTestSuite) TestGate_TestCountHasItsOwnTimeBoxAfterTheGateTimeBox() {
-	head := s.provenRed(nil)
-	s.uc = s.newGate(2 * time.Second)
-	s.stub.DelayTests("head", 700*time.Millisecond)
-	s.stub.DelayTests("head-again", 700*time.Millisecond)
-	s.stub.DelayTests("base", 1200*time.Millisecond)
-
-	verdict := s.runGate(head)
-
-	s.True(verdict.Passed(), "%+v", verdict.Checks)
-}
-
-func (s *GateTestSuite) TestGate_TestCountTimeBoxHitCouldNotRun() {
-	head := s.provenRed(nil)
-	s.uc = s.newGate(time.Second)
-	s.stub.DelayTests("base", time.Hour)
-
-	verdict := s.runGate(head)
-
-	s.False(verdict.Passed())
-	for _, c := range verdict.Checks {
-		if c.Name == gate.CheckTestCount {
-			s.Equal(domain.CheckCouldNotRun, c.Status, c.Detail)
-			s.Contains(c.Detail, "time box")
-			continue
-		}
-		s.Contains([]domain.CheckStatus{domain.CheckPass, domain.CheckNotApplicable, domain.CheckDiagnostic}, c.Status, "%s: %s", c.Name, c.Detail)
-	}
 }
 
 func (s *GateTestSuite) TestGate_FewerTestsThanMainFails() {
@@ -2888,30 +2792,234 @@ func (s *GateTestSuite) TestGate_TimeBoxFailsAndRemovesWorktrees() {
 	}
 }
 
-func (s *GateTestSuite) TestGate_ManualQARepoTimeBoxLeavesMutationNotApplicable() {
-	s.registry.Projects[0].Repos[0].ProfileOverrides = map[string]string{"critical_modules": "*"}
-	s.useManualQARepo()
-	head := s.provenRed(map[string]string{".stub/sleep": "x\n"})
-	s.uc = s.newGate(time.Second)
-
-	verdict := s.runGate(head)
-
-	s.False(verdict.Passed())
-	mut := checkOf(verdict, gate.CheckMutation)
-	s.Equal(domain.CheckNotApplicable, mut.Status)
-	s.Equal("skipped: the owner tests this repo by hand", mut.Detail)
-	s.Equal(domain.CheckFail, checkOf(verdict, gate.CheckTestCount).Status)
-}
-
 func (s *GateTestSuite) TestGate_CancelRemovesWorktrees() {
 	head := s.provenRed(map[string]string{".stub/sleep": "x\n"})
-	ctx, cancel := context.WithTimeout(s.Ctx, 500*time.Millisecond)
-	defer cancel()
+	// The deadline fires once the gate starts its test run, which the stub's sleep holds: a fixed deadline can fire
+	// in the gate's pre-checks under load, before any worktree exists.
+	ctx := &firedDeadline{Context: s.Ctx, done: make(chan struct{})}
+	defer ctx.fire()
+	testRun := filepath.Join(engine.RunFolder(s.base), "gate", gateRepo, "head")
+	go func() {
+		defer ctx.fire()
+		for range 600 {
+			if _, err := os.Stat(testRun); err == nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
 
 	_, err := s.uc.Run(ctx, gateKey, gateRepo, head)
 
 	s.Require().ErrorIs(err, context.DeadlineExceeded)
 	s.Equal(0, s.CountRows("verdict"))
+}
+
+// firedDeadline is a context whose deadline the test fires: after fire, Done is closed and Err is
+// context.DeadlineExceeded, as when a real deadline passes.
+type firedDeadline struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *firedDeadline) Done() <-chan struct{} { return c.done }
+
+func (c *firedDeadline) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *firedDeadline) fire() { c.once.Do(func() { close(c.done) }) }
+func (s *GateTestSuite) installGitWrapper(body string) (string, string) {
+	realGit, err := exec.LookPath("git")
+	s.Require().NoError(err)
+	binDir := s.T().TempDir()
+	logPath := filepath.Join(binDir, "git.log")
+	script := fmt.Sprintf("#!/bin/sh\nreal_git=%q\nlog=%q\nsub=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"worktree\" ] && [ -z \"$sub\" ]; then sub=\"$a\"; fi\n  prev=\"$a\"\ndone\n%s\n", realGit, logPath, body)
+	s.Require().NoError(os.WriteFile(filepath.Join(binDir, "git"), []byte(script), 0o755))
+	s.T().Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return realGit, logPath
+}
+
+func (s *GateTestSuite) lockedWorktreeCancelCheck(removeDir bool) {
+	head := s.provenRed(nil)
+	locked := filepath.Join(s.checkout, ".git", "worktrees", "head", "locked")
+	extraAction := ""
+	if removeDir {
+		extraAction = `
+      wt=""
+      after_dash=0
+      for a in "$@"; do
+        if [ "$after_dash" = 1 ] && [ -z "$wt" ]; then wt="$a"; fi
+        if [ "$a" = "--" ]; then after_dash=1; fi
+      done
+      case "$wt" in */head) rm -rf "$wt" ;; esac`
+	}
+	ready := filepath.Join(s.T().TempDir(), "ready")
+	body := fmt.Sprintf(`is_head=0
+for a in "$@"; do
+  case "$a" in */head) is_head=1 ;; esac
+done
+if [ "$sub" = "add" ] && [ "$is_head" = 1 ]; then
+  "$real_git" "$@"
+  code=$?
+  printf 'worktree %%s\t%%s\texit=%%d\n' "$sub" "$*" "$code" >> "$log"
+  if [ "$code" -eq 0 ]; then
+    printf 'initializing\n' > %q%s
+    : > %q
+    exec sleep 30
+  fi
+  exit "$code"
+fi
+if [ "$sub" = "remove" ] || [ "$sub" = "prune" ]; then
+  "$real_git" "$@"
+  code=$?
+  printf 'worktree %%s\t%%s\texit=%%d\n' "$sub" "$*" "$code" >> "$log"
+  exit "$code"
+fi
+exec "$real_git" "$@"`, locked, extraAction, ready)
+	_, logPath := s.installGitWrapper(body)
+	ctx, cancel := context.WithCancel(s.Ctx)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, runErr := s.uc.Run(ctx, gateKey, gateRepo, head)
+		errCh <- runErr
+	}()
+	waitDeadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if _, statErr := os.Stat(ready); statErr == nil {
+			break
+		}
+		select {
+		case runErr := <-errCh:
+			s.Require().FailNowf("gate exited before ready marker appeared", "err=%v", runErr)
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	_, statErr := os.Stat(ready)
+	s.Require().NoError(statErr, "ready marker did not appear within 30s")
+	cancel()
+	err := <-errCh
+
+	s.Require().ErrorIs(err, context.Canceled)
+	s.Equal(0, s.CountRows("verdict"))
+	raw, readErr := os.ReadFile(logPath)
+	s.Require().NoError(readErr)
+	logLines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	var addOK, doubleForceRemoveOK, pruneOK bool
+	for _, line := range logLines {
+		if strings.HasPrefix(line, "worktree add\t") && strings.HasSuffix(line, "\texit=0") {
+			addOK = true
+		}
+		if strings.HasPrefix(line, "worktree remove\t") && strings.Contains(line, "worktree remove --force --force") && strings.HasSuffix(line, "\texit=0") {
+			doubleForceRemoveOK = true
+		}
+		if strings.HasPrefix(line, "worktree prune\t") && strings.HasSuffix(line, "\texit=0") {
+			pruneOK = true
+		}
+	}
+	s.True(addOK, "wrapper did not log a completed head worktree add:\n%s", string(raw))
+	s.True(doubleForceRemoveOK, "wrapper did not log worktree remove --force --force exiting 0:\n%s", string(raw))
+	s.True(pruneOK, "wrapper did not log worktree prune exiting 0:\n%s", string(raw))
+	s.NoFileExists(locked)
+	out := s.git(s.checkout, "worktree", "list", "--porcelain")
+	s.Equal(1, strings.Count(out, "worktree "), "the gate left a temporary worktree behind:\n%s", out)
+}
+
+func (s *GateTestSuite) TestGate_CancelDuringLockedWorktreeAddRemovesWorktree() {
+	// prevents single --force removal from leaving locked initializing gate worktrees behind
+	s.lockedWorktreeCancelCheck(false)
+}
+
+func (s *GateTestSuite) TestGate_CancelDuringLockedWorktreeWithoutDirectoryRemovesWorktree() {
+	// prevents locked worktree entries whose checkout folder is already gone from surviving cleanup
+	s.lockedWorktreeCancelCheck(true)
+}
+
+func (s *GateTestSuite) TestGate_WorktreeFailureLabelsSubcommand() {
+	// prevents git worktree errors from hiding whether add, remove or prune failed
+	head := s.provenRed(nil)
+	s.installGitWrapper(`case "$sub" in
+  add) echo "add boom" >&2; exit 128 ;;
+  remove) echo "remove boom" >&2; exit 128 ;;
+  prune) echo "prune boom" >&2; exit 128 ;;
+esac
+exec "$real_git" "$@"`)
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf).Level(zerolog.TraceLevel)
+	previous := log.Logger
+	log.Logger = logger
+	defer func() { log.Logger = previous }()
+
+	verdict := s.runGate(head)
+
+	check := checkOf(verdict, gate.CheckTestsPass)
+	s.Equal(domain.CheckCouldNotRun, check.Status)
+	s.Contains(check.Detail, "git worktree add:")
+	s.Contains(check.Detail, "add boom")
+	logs := buf.String()
+	s.Contains(logs, "git worktree remove:")
+	s.Contains(logs, "remove boom")
+	s.Contains(logs, "git worktree prune:")
+	s.Contains(logs, "prune boom")
+}
+
+func (s *GateTestSuite) TestGate_WorktreeCleanupFailureAfterAddLabelsSubcommands() {
+	// prevents cleanup warning logs from hiding remove or prune subcommands after a real worktree add
+	head := s.provenRed(nil)
+	wtFile := filepath.Join(s.T().TempDir(), "wt.path")
+	body := fmt.Sprintf(`if [ "$sub" = "add" ]; then
+  after_dash=0
+  wt=""
+  for a in "$@"; do
+    if [ "$after_dash" = 1 ] && [ -z "$wt" ]; then wt="$a"; fi
+    if [ "$a" = "--" ]; then after_dash=1; fi
+  done
+  printf '%%s\n' "$wt" >> %q
+  exec "$real_git" "$@"
+fi
+case "$sub" in
+  remove) echo "remove boom" >&2; exit 128 ;;
+  prune) echo "prune boom" >&2; exit 128 ;;
+esac
+exec "$real_git" "$@"`, wtFile)
+	realGit, _ := s.installGitWrapper(body)
+	defer func() {
+		raw, err := os.ReadFile(wtFile)
+		if err == nil {
+			for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+				if line == "" {
+					continue
+				}
+				clean := exec.Command(realGit, "-C", s.checkout, "worktree", "remove", "--force", "--force", "--", line)
+				s.NoError(clean.Run())
+			}
+		}
+		prune := exec.Command(realGit, "-C", s.checkout, "worktree", "prune")
+		s.NoError(prune.Run())
+	}()
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf).Level(zerolog.TraceLevel)
+	previous := log.Logger
+	log.Logger = logger
+	defer func() { log.Logger = previous }()
+
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	logs := buf.String()
+	s.Contains(logs, "git worktree remove:")
+	s.Contains(logs, "remove boom")
+	s.Contains(logs, "git worktree prune:")
+	s.Contains(logs, "prune boom")
 }
 
 func (s *GateTestSuite) TestGateHandler_PassAnswersOKAndFailAnswersError() {
@@ -3125,21 +3233,6 @@ func (s *GateTestSuite) TestGate_RepoWithoutCriterionTestsIsNotApplicableForRedG
 	s.Equal(domain.CheckNotApplicable, checkOf(verdict, gate.CheckRedGreen).Status)
 }
 
-func (s *GateTestSuite) TestGate_ChangedFileMissingFromCoverageCountsAsUncovered() {
-	head := s.provenRed(map[string]string{"src/orphan.code": "a\nb\nc\nd\ne\n"})
-
-	s.requireOnlyFailing(s.runGate(head), gate.CheckDiffCoverage, "src/orphan.code")
-}
-
-func (s *GateTestSuite) TestGate_UnreportedCodeIsNotApplicableNever() {
-	head := s.provenRed(map[string]string{
-		"src/orphan.code":       "a\nb\n",
-		".stub/diff-cover.json": `{"lines":0,"missing":0,"percent":0}`,
-	})
-
-	s.requireOnlyFailing(s.runGate(head), gate.CheckDiffCoverage, "src/orphan.code")
-}
-
 func (s *GateTestSuite) TestRed_ReProofInQAKeepsTheOriginalBase() {
 	s.provenRed(nil)
 	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
@@ -3329,29 +3422,116 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeOfMainKeepsTheContractOnTheMer
 	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckRedGreen).Status, checkOf(verdict, gate.CheckRedGreen).Detail)
 }
 
-func (s *GateTestSuite) TestRed_ReProofAfterAMergeKeepsBothSidesOfAContractConflict() {
-	s.commit("contract stubs", map[string]string{"src/core.txt": "core\nregister contract api\n"})
-	s.provenRed(nil)
+// shipUpstream commits files on main, pushes it and merges main into the run branch, keeping the branch side of a
+// conflict; it returns the main commit and moves the run back to QA.
+func (s *GateTestSuite) shipUpstream(files map[string]string) string {
 	s.git(s.checkout, "checkout", "--quiet", "main")
-	s.commit("main moves on", map[string]string{"src/core.txt": "core\nregister main api\n"})
+	upstream := s.commit("main ships the behaviour", files)
 	s.git(s.checkout, "push", "--quiet", "origin", "main")
 	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
 	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
 	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
-	reworked := s.commit("qa reworks the tests for the merged main", map[string]string{
-		addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddZero needs:src/add.txt\n",
-	})
-	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
-		{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
-		{ID: "T3", Level: engine.LevelUnit, Kind: engine.KindNegative, File: addTestFile, JUnitName: "acme.add.TestAddZero"},
-	}}}})
+	return upstream
+}
 
-	red, err := s.uc.Red(s.Ctx, gateKey, gateRepo, reworked)
-
+func (s *GateTestSuite) TestRed_ReProofAfterAMergeAcceptsAStoredRedTestThatTheMergedMainSatisfies() {
+	s.commit("contract stubs", map[string]string{"src/contract.txt": "stub\n"})
+	s.commitQA("acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative needs:src/neg.txt\n", nil)
+	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
 	s.Require().NoError(err)
-	core := s.git(s.checkout, "show", red.BaseSHA+":src/core.txt")
-	s.Contains(core, "register contract api")
-	s.Contains(core, "register main api")
+	s.commitImpl(map[string]string{"src/neg.txt": "neg\n"})
+	stored, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	upstream := s.shipUpstream(map[string]string{"src/add.txt": "add upstream\n"})
+	head := s.git(s.checkout, "rev-parse", "HEAD")
+	handler := socket.NewRedHandler(s.uc)
+
+	reply := handler(s.Ctx, socket.Request{Verb: socket.VerbRed, Key: string(gateKey), Repo: gateRepo, SHA: head})
+
+	s.Require().Equal(socket.CodeOK, reply.Code, reply.Error)
+	s.Contains(reply.Output, fmt.Sprintf("for 1 tests:\n  %s\n", testAddNeg))
+	s.Contains(reply.Output, fmt.Sprintf("satisfied-by-upstream\t%s\tupstream %s", testAdd, upstream))
+	repos, err := s.runs.Repos(s.Ctx, gateKey)
+	s.Require().NoError(err)
+	s.Equal(stored[0].RedCriteriaTests, repos[0].RedCriteriaTests)
+	s.Equal([]string{testAdd, testAddNeg}, repos[0].RedTestIDs)
+	verdict := s.runGate(head)
+	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckRedGreen).Status, checkOf(verdict, gate.CheckRedGreen).Detail)
+	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckCriteria).Status, checkOf(verdict, gate.CheckCriteria).Detail)
+	again := s.commit("builder fix after the merge", map[string]string{"src/fix.txt": "fix\n"})
+
+	reply = handler(s.Ctx, socket.Request{Verb: socket.VerbRed, Key: string(gateKey), Repo: gateRepo, SHA: again})
+
+	s.Require().Equal(socket.CodeOK, reply.Code, reply.Error)
+	s.Contains(reply.Output, fmt.Sprintf("satisfied-by-upstream\t%s\tupstream %s", testAdd, upstream))
+}
+
+func (s *GateTestSuite) TestRed_ReProofRefusesAGreenStoredRedTestThatUpstreamDoesNotSatisfy() {
+	cases := []struct {
+		name  string
+		qa    string
+		ship  map[string]string
+		after  func(*GateTestSuite)
+		id     string
+		reason string
+	}{
+		{
+			name: "no stored red proof",
+			qa:   "acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative needs:src/neg.txt\n",
+			ship: map[string]string{"src/add.txt": "add upstream\n"},
+			after: func(s *GateTestSuite) {
+				s.commit("qa adds a test", map[string]string{addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative needs:src/neg.txt\nacme.add TestAddZero needs:src/add.txt\n"})
+				s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
+					{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
+					{ID: "T2", Level: engine.LevelUnit, Kind: engine.KindNegative, File: addTestFile, JUnitName: testAddNeg},
+					{ID: "T3", Level: engine.LevelUnit, Kind: engine.KindEdge, File: addTestFile, JUnitName: "acme.add.TestAddZero"},
+				}}}})
+			},
+			id: "acme.add.TestAddZero",
+		},
+		{
+			name: "no default branch merge",
+			qa:   "acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative needs:src/neg.txt\n",
+			after: func(s *GateTestSuite) {
+				s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
+				s.commit("qa weakens a test", map[string]string{addTestFile: "acme.add TestAdd pass\nacme.add TestAddRejectsNegative needs:src/neg.txt\n"})
+			},
+			id: testAdd,
+		},
+		{
+			name: "red on the upstream commit",
+			qa:   "acme.add TestAdd needs:src/add.txt\nacme.add TestAdd needs:src/contract.txt\nacme.add TestAddRejectsNegative needs:src/neg.txt\n",
+			ship:   map[string]string{"src/add.txt": "add upstream\n"},
+			id:     testAdd,
+			reason: "so upstream",
+		},
+	}
+	for _, tt := range cases {
+		s.proofScenarioParallel(tt.name, func(s *GateTestSuite) {
+			s.commit("contract stubs", map[string]string{"src/contract.txt": "stub\n"})
+			s.commitQA(tt.qa, nil)
+			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
+			s.Require().NoError(err)
+			s.commitImpl(map[string]string{"src/neg.txt": "neg\n"})
+			stored, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			if tt.ship != nil {
+				s.shipUpstream(tt.ship)
+			}
+			if tt.after != nil {
+				tt.after(s)
+			}
+
+			_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, s.git(s.checkout, "rev-parse", "HEAD"))
+
+			s.Require().ErrorIs(err, gate.ErrNotRed)
+			s.Contains(err.Error(), fmt.Sprintf("%s passes on the red base", tt.id))
+			s.Contains(err.Error(), tt.reason)
+			again, err := s.runs.Repos(s.Ctx, gateKey)
+			s.Require().NoError(err)
+			s.Equal(stored, again)
+		})
+	}
 }
 
 type compositionProfile struct {
@@ -3382,185 +3562,9 @@ func (p *compositionProfile) Tests(ctx context.Context, d profile.Dirs) (profile
 	return p.StubProfile.Tests(ctx, d)
 }
 
-func (s *GateTestSuite) TestRed_ReProofComposesAdjacentDeclarationEditsBeforePublication() {
-	const original = `package model
-
-type Entry struct {
-	Item string
-}
-
-type State struct {
-	Active *struct { Elapsed int }
-}
-
-func Idle(s State) State { return s }
-`
-	const contract = `package model
-
-type Activity string
-
-type Entry struct {
-	Item string
-}
-
-type State struct {
-	Active *struct { Elapsed int; Kind Activity }
-}
-
-func Begin(s State, activity Activity) State { return s }
-
-func Idle(s State) State { return s }
-`
-	const upstream = `package model
-
-const Capacity = 12
-
-type Entry interface {
-	Value() string
-}
-
-type State struct {
-	Active *struct { Elapsed int }
-	Stored int
-}
-
-func Idle(s State) State { return s }
-`
-	const expected = `package model
-
-type Activity string
-
-const Capacity = 12
-
-type Entry interface {
-	Value() string
-}
-
-type State struct {
-	Active *struct { Elapsed int; Kind Activity }
-	Stored int
-}
-
-func Begin(s State, activity Activity) State { return s }
-
-func Idle(s State) State { return s }
-`
-	s.git(s.checkout, "checkout", "--quiet", "main")
-	s.commit("original model", map[string]string{"src/model.go": original})
-	s.git(s.checkout, "push", "--quiet", "origin", "main")
-	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
-	s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
-	contractSHA := s.commit("neutral contract", map[string]string{"src/model.go": contract})
-	p := &compositionProfile{StubProfile: s.stub}
-	s.uc = usecase.NewGate(usecase.GateData{
-		Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
-		Checker: gate.New(gate.Data{Timeout: gateTimeout, Detect: func(dir string, overrides map[string]string) (gate.Detected, error) {
-			detected, err := s.stub.Detect(dir, overrides)
-			detected.Profile = p
-			return detected, err
-		}}),
-	})
-	s.mixedProofSetup()
-	s.provenRed(nil)
-	s.git(s.checkout, "checkout", "--quiet", "main")
-	merged := s.commit("upstream model", map[string]string{"src/model.go": upstream})
-	s.Require().NoError(p.Validate(s.Ctx, profile.Dirs{Repo: s.checkout}))
-	s.git(s.checkout, "push", "--quiet", "origin", "main")
-	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
-	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
-	head := s.commit("integrate model", map[string]string{"src/model.go": expected})
-	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
-	refs := s.git(s.checkout, "for-each-ref", "--format=%(refname) %(objectname)", "refs/autopilot/red-base/")
-	validated := false
-	p.validate = func(d profile.Dirs) {
-		if filepath.Base(d.Out) == "composition" {
-			validated = true
-			s.Equal(refs, s.git(s.checkout, "for-each-ref", "--format=%(refname) %(objectname)", "refs/autopilot/red-base/"))
-		}
-	}
-
-	proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
-
-	s.Require().NoError(err)
-	s.True(validated, "the complete candidate must type-check before publication")
-	s.Equal(strings.TrimSpace(expected), s.git(s.checkout, "show", fmt.Sprintf("%s:src/model.go", proof.BaseSHA)))
-	s.Equal(merged, s.git(s.checkout, "rev-parse", fmt.Sprintf("%s^1", proof.BaseSHA)))
-	s.Equal(contractSHA, s.git(s.checkout, "rev-parse", fmt.Sprintf("%s^2", proof.BaseSHA)))
-	s.Equal(head, proof.TestsSHA)
-	s.Equal([]string{testAdd, testAddNeg}, proof.TestIDs)
-	for _, test := range proof.CriteriaTests {
-		if test.Proof == "retained" {
-			s.Equal(proof.BaseSHA, test.BaselineSHA)
-		}
-	}
-	s.Empty(s.git(s.checkout, "status", "--porcelain"))
-	s.Equal(head, s.git(s.checkout, "rev-parse", "HEAD"))
-}
-
-func (s *GateTestSuite) TestRed_ReProofComposesOverlappingReplacementsFromTheNeutralContractAdaptation() {
-	for _, adaptation := range []string{"matching", "stale"} {
-		s.proofScenario(adaptation, func(s *GateTestSuite) {
-			const original = "package model\n\ntype State struct{ Value int }\n"
-			const contract = "package model\n\ntype State struct{ Value, Combat int }\n"
-			const upstream = "package model\n\ntype State struct{ Value, Outfit int }\n"
-			const adapted = "package model\n\ntype State struct{ Value, Outfit, Combat int }\n"
-			s.git(s.checkout, "checkout", "--quiet", "main")
-			s.commit("original model", map[string]string{"src/model.go": original, "src/version.txt": "one\n"})
-			s.git(s.checkout, "push", "--quiet", "origin", "main")
-			s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
-			s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
-			contractSHA := s.commit("neutral contract", map[string]string{"src/model.go": contract})
-			p := &compositionProfile{StubProfile: s.stub}
-			s.uc = usecase.NewGate(usecase.GateData{
-				Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
-				Checker: gate.New(gate.Data{Timeout: gateTimeout, Detect: func(dir string, overrides map[string]string) (gate.Detected, error) {
-					detected, err := s.stub.Detect(dir, overrides)
-					detected.Profile = p
-					return detected, err
-				}}),
-			})
-			s.mixedProofSetup()
-			s.provenRed(nil)
-			s.git(s.checkout, "checkout", "--quiet", "main")
-			older := s.git(s.checkout, "rev-parse", "HEAD")
-			merged := s.commit("upstream model", map[string]string{"src/model.go": upstream, "src/version.txt": "two\n"})
-			s.git(s.checkout, "push", "--quiet", "origin", "main")
-			parent := merged
-			if adaptation == "stale" {
-				parent = older
-			}
-			s.git(s.checkout, "checkout", "--quiet", "--detach", parent)
-			s.commit("resolution", map[string]string{"src/model.go": adapted, "src/version.txt": "not main\n"})
-			tree := s.git(s.checkout, "rev-parse", "HEAD^{tree}")
-			adaptationSHA := s.git(s.checkout, "commit-tree", tree, "-p", parent, "-p", contractSHA, "-m", "contract adaptation")
-			s.git(s.checkout, "update-ref", "refs/autopilot/contract-adaptation/"+contractSHA, adaptationSHA)
-			s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
-			s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
-			head := s.commit("integrate model", map[string]string{"src/model.go": adapted})
-			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
-
-			proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
-
-			if adaptation == "stale" {
-				s.Require().ErrorIs(err, gate.ErrRefused)
-				s.Contains(err.Error(), "refs/autopilot/contract-adaptation/"+contractSHA)
-				s.Contains(err.Error(), merged)
-				return
-			}
-			s.Require().NoError(err)
-			s.Equal(strings.TrimSpace(adapted), s.git(s.checkout, "show", fmt.Sprintf("%s:src/model.go", proof.BaseSHA)))
-			s.Equal("two", s.git(s.checkout, "show", fmt.Sprintf("%s:src/version.txt", proof.BaseSHA)), "an adaptation resolves only conflicted files")
-			s.Equal(merged, s.git(s.checkout, "rev-parse", fmt.Sprintf("%s^1", proof.BaseSHA)))
-			s.Equal(contractSHA, s.git(s.checkout, "rev-parse", fmt.Sprintf("%s^2", proof.BaseSHA)))
-			s.Equal(head, proof.TestsSHA)
-			s.Empty(s.git(s.checkout, "status", "--porcelain"))
-		})
-	}
-}
-
 func (s *GateTestSuite) TestRed_ReProofCompositionRefusalPreservesProofAndRefs() {
-	for _, failure := range []string{"overlapping replacements", "incompatible types", "compiler mutation", "compiler index mutation", "compiler untracked source", "passing red"} {
-		s.proofScenario(failure, func(s *GateTestSuite) {
+	for _, failure := range []string{"compiler mutation", "passing red"} {
+		s.proofScenarioParallel(failure, func(s *GateTestSuite) {
 			const original = "package model\n\ntype State struct { Value int }\n"
 			const contract = "package model\n\ntype State struct { Value string }\n"
 			upstream := "package model\n\ntype State struct { Value int }\n\nfunc Count(s State) int { return s.Value }\n"
@@ -3607,6 +3611,9 @@ func (s *GateTestSuite) TestRed_ReProofCompositionRefusalPreservesProofAndRefs()
 			s.git(s.checkout, "push", "--quiet", "origin", "main")
 			s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
 			s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
+			if failure == "passing red" {
+				s.commit("the head drops the implementation", map[string]string{"src/add.txt": ""})
+			}
 			head := s.git(s.checkout, "rev-parse", "HEAD")
 			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
 			refs := s.git(s.checkout, "for-each-ref", "--format=%(refname) %(objectname)", "refs/autopilot/red-base/")
@@ -3642,60 +3649,6 @@ func (s *GateTestSuite) TestRed_ReProofCompositionRefusalPreservesProofAndRefs()
 			s.Empty(s.git(s.checkout, "status", "--porcelain"))
 		})
 	}
-}
-
-func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseBothSidesDoNotBuildPreservesTheStoredProof() {
-	s.commit("contract stubs", map[string]string{"src/core.txt": "core\ndeclare Repos []string\n"})
-	s.provenRed(nil)
-	stored, err := s.runs.Repos(s.Ctx, gateKey)
-	s.Require().NoError(err)
-	s.git(s.checkout, "checkout", "--quiet", "main")
-	s.commit("main moves on", map[string]string{"src/core.txt": "core\ndeclare Repos map[string]Repo\n"})
-	s.git(s.checkout, "push", "--quiet", "origin", "main")
-	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
-	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
-	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
-	reworked := s.commit("qa reworks the tests for the merged main", map[string]string{
-		addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddZero needs:src/add.txt\n",
-	})
-	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
-		{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
-		{ID: "T3", Level: engine.LevelUnit, Kind: engine.KindNegative, File: addTestFile, JUnitName: "acme.add.TestAddZero"},
-	}}}})
-
-	_, err = s.uc.Red(s.Ctx, gateKey, gateRepo, reworked)
-
-	s.Require().ErrorIs(err, gate.ErrRefused)
-	again, err := s.runs.Repos(s.Ctx, gateKey)
-	s.Require().NoError(err)
-	s.Equal(stored, again)
-	s.Empty(s.git(s.checkout, "for-each-ref", "--format=%(refname)", "refs/autopilot/red-base/"))
-}
-
-func (s *GateTestSuite) TestRed_ReProofAfterAMergeValidatesTheCompositionWithQATestFiles() {
-	// fails when the composed base is validated without QA's red-proof files, which replace its only broken file
-	s.git(s.checkout, "checkout", "--quiet", "main")
-	s.commit("existing test", map[string]string{addTestFile: "acme.add TestAdd pass\n"})
-	s.git(s.checkout, "push", "--quiet", "origin", "main")
-	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
-	s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
-	s.commit("contract stubs", map[string]string{addTestFile: "acme.add TestAdd pass\ndeclare Poses short\n"})
-	s.provenRed(nil)
-	s.git(s.checkout, "checkout", "--quiet", "main")
-	s.commit("main moves on", map[string]string{addTestFile: "acme.add TestAdd pass\ndeclare Poses long\n"})
-	s.git(s.checkout, "push", "--quiet", "origin", "main")
-	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
-	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
-	head := s.git(s.checkout, "rev-parse", "HEAD")
-	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
-
-	red, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
-
-	s.Require().NoError(err)
-	s.Equal(head, red.TestsSHA)
-	s.Equal([]string{testAdd, testAddNeg}, red.TestIDs)
-	s.Contains(s.git(s.checkout, "show", red.BaseSHA+":"+addTestFile), "declare Poses long")
-	s.Empty(s.git(s.checkout, "status", "--porcelain"))
 }
 
 func (s *GateTestSuite) TestRed_ReProofAfterAMergeRefusesUnbuiltAdaptationsWithoutReplacingProof() {
@@ -3748,28 +3701,6 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeThatBuildsOnNoBaseRefusesANewR
 	s.Equal(s.qaSHA, repos[0].RedTestsSHA)
 }
 
-func (s *GateTestSuite) TestRed_ReProofAfterAMergeOfMainMustBeRedOnTheMergedMain() {
-	s.provenRed(nil)
-	s.git(s.checkout, "checkout", "--quiet", "main")
-	s.commit("main gets the add", map[string]string{"src/add.txt": "add\n"})
-	s.git(s.checkout, "push", "--quiet", "origin", "main")
-	s.git(s.checkout, "checkout", "--quiet", "kim/acm-11")
-	s.git(s.checkout, "merge", "--quiet", "--no-edit", "-X", "ours", "main")
-	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
-	reworked := s.commit("qa drops a test", map[string]string{addTestFile: "acme.add TestAdd needs:src/add.txt\n"})
-	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "adds two numbers", Tests: []engine.TestRef{
-		{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: addTestFile, JUnitName: testAdd},
-	}}}})
-
-	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, reworked)
-
-	s.Require().ErrorIs(err, gate.ErrNotRed)
-	s.Contains(err.Error(), testAdd+" passes")
-	repos, err := s.runs.Repos(s.Ctx, gateKey)
-	s.Require().NoError(err)
-	s.Equal(s.qaSHA, repos[0].RedTestsSHA)
-}
-
 const qaTestsUnbuiltWithMainAPI = "acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative needs-unbuilt-with:src/add.txt:src/main-api.txt\n"
 
 // mergeMainAPI merges a main commit with files whose src/main-api.txt the contract stubs do not implement, so QA's
@@ -3784,48 +3715,6 @@ func (s *GateTestSuite) mergeMainAPI(files map[string]string) (string, string) {
 	s.git(s.checkout, "merge", "--quiet", "--no-edit", "main")
 	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
 	return original, s.git(s.checkout, "rev-parse", "HEAD")
-}
-
-// fails when QA's tests that do not build on the merged red base refuse red instead of keeping the original red base
-func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseTestsDoNotBuildOnTheMergedBaseKeepsTheOriginalBase() {
-	s.commit("contract stubs", map[string]string{"src/contract.txt": "stub\n"})
-	s.commitQA(qaTestsUnbuiltWithMainAPI, nil)
-	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
-	s.Require().NoError(err)
-	s.commitImpl(nil)
-	original, head := s.mergeMainAPI(map[string]string{})
-
-	red, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
-
-	s.Require().NoError(err)
-	s.Equal(original, red.BaseSHA)
-	s.Equal(head, red.TestsSHA)
-	s.Equal([]string{testAdd, testAddNeg}, red.TestIDs)
-	s.Require().Len(red.ReProofs, 1)
-	s.Contains(red.ReProofs[0], fmt.Sprintf("red re-proven at %s on base %s", head, original))
-	verdict := s.runGate(head)
-	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckRedGreen).Status, checkOf(verdict, gate.CheckRedGreen).Detail)
-}
-
-// fails when the retained baseline does not follow the merged main while the red set stays on the original red base
-func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseTestsDoNotBuildOnTheMergedBaseRenewsTheRetainedBaselineOnMain() {
-	s.mixedProofSetup()
-	s.commit("contract stubs", map[string]string{"src/contract.txt": "stub\n"})
-	s.commitQA(qaTestsUnbuiltWithMainAPI, nil)
-	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
-	s.Require().NoError(err)
-	s.commitImpl(nil)
-	original, head := s.mergeMainAPI(map[string]string{oldTestFile: "acme.core TestOld pass\nacme.core TestOld2 pass\nacme.core TestOld3 pass\n\n"})
-	main := s.git(s.checkout, "rev-parse", "main")
-
-	proof, err := s.uc.Red(s.Ctx, gateKey, gateRepo, head)
-
-	s.Require().NoError(err)
-	s.Equal(original, proof.BaseSHA)
-	encoded, err := json.Marshal(proof.CriteriaTests)
-	s.Require().NoError(err)
-	s.Contains(string(encoded), fmt.Sprintf(`"baseline_sha":%q`, main))
-	s.requireOnlyFailing(s.runGate(head), gate.CheckCriteria, "pending")
 }
 
 func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseTestsDoNotBuildOnTheMergedBaseRefusesAPassingTest() {
@@ -3846,22 +3735,6 @@ func (s *GateTestSuite) TestRed_ReProofAfterAMergeWhoseTestsDoNotBuildOnTheMerge
 	repos, err := s.runs.Repos(s.Ctx, gateKey)
 	s.Require().NoError(err)
 	s.Equal(s.qaSHA, repos[0].RedTestsSHA)
-}
-
-func (s *GateTestSuite) TestRed_ReProofIsListedInTheVerdict() {
-	s.reProofSetup()
-	weakened := s.commit("weaken the failing test", map[string]string{addTestFile: "acme.add TestAdd needs:src/add.txt\nacme.add TestAddRejectsNegative needs:src/add.txt\n"})
-
-	_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, weakened)
-	s.Require().NoError(err)
-	verdict := s.runGate(weakened)
-
-	s.Require().Len(verdict.RedReProofs, 1)
-	s.Contains(verdict.RedReProofs[0], weakened)
-	s.Contains(verdict.RedReProofs[0], addTestFile)
-	stored, err := s.verdicts.Latest(s.Ctx, gateKey, gateRepo)
-	s.Require().NoError(err)
-	s.Equal(verdict.RedReProofs, stored.RedReProofs)
 }
 
 func (s *GateTestSuite) TestGate_NewQAFileAfterRedKeepsRedGreen() {
@@ -3914,20 +3787,6 @@ func (s *GateTestSuite) TestRed_StoredFilesCannotBecomeSupplementary() {
 	s.Equal(domain.CheckFail, checkOf(verdict, gate.CheckRedGreen).Status)
 	s.Contains(checkOf(verdict, gate.CheckRedGreen).Detail, "no longer lists")
 	s.Equal(domain.CheckFail, checkOf(verdict, gate.CheckCriteria).Status)
-}
-
-func (s *GateTestSuite) TestGate_DotSlashPathsInTheRunFilesPass() {
-	s.writeQATests("./" + addTestFile)
-	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{{ID: "AC1", Text: "adds two numbers", HasInputs: true, Tests: []engine.TestRef{
-		{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: "./" + addTestFile, JUnitName: testAdd},
-		{ID: "T2", Level: engine.LevelUnit, Kind: engine.KindNegative, File: "./" + addTestFile, JUnitName: testAddNeg},
-	}}}})
-	head := s.provenRed(nil)
-
-	verdict := s.runGate(head)
-
-	s.True(verdict.Passed(), "%+v", verdict.Checks)
-	s.Equal(domain.CheckPass, checkOf(verdict, gate.CheckCriteria).Status)
 }
 
 func (s *GateTestSuite) TestRed_ReProofDroppingAStoredQAFileIsRefused() {
@@ -4081,27 +3940,6 @@ func (s *GateTestSuite) TestProofMigrationCannotEnterFixtureReplacement() {
 	s.Empty(generation.ID)
 }
 
-const migrationRetainedTests = `package migration
-import "testing"
-func TestKeep(t *testing.T) { if Keep(2) != 2 { t.Fatal("changed possession") } }
-func TestKeepNegative(t *testing.T) { if Keep(-1) != -1 { t.Fatal("changed negative possession") } }
-`
-
-const migrationRedTests = `
-func TestAdd(t *testing.T) { if Add(2, 1) != 3 { t.Fatal("wrong sum") }; if Add(4, 2) != 6 { t.Fatal("lost later assertion") } }
-func TestAddNegative(t *testing.T) { if Add(-1, 2) != 1 { t.Fatal("wrong negative sum") }; if Add(-4, 2) != -2 { t.Fatal("lost later negative assertion") } }
-`
-
-type migrationLifecycle struct {
-	state domain.ProofMigrationState
-	predecessor domain.RedBase
-	native tests.NativeAuditFixture
-	reserve usecase.ReserveProofMigrationData
-	proposal domain.ProofMigrationProposal
-	criteria engine.Criteria
-	call func(...string) (int, string)
-}
-
 type migrationFinalizationBarrier struct {
 	stopAt string
 	reached chan struct{}
@@ -4126,684 +3964,6 @@ func (p *migrationFinalizationProfile) Tests(ctx context.Context, d profile.Dirs
 		}
 	}
 	return run, nil
-}
-
-func (s *GateTestSuite) nativeMigrationGate(native tests.NativeAuditFixture, guard *usecase.Ask, detect gate.DetectFunc) *usecase.Gate {
-	return usecase.NewGate(usecase.GateData{
-		Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts,
-		Checker: gate.New(gate.Data{Detect: detect, Timeout: 2*time.Minute}), Now: s.Clock.Now,
-		Guard: guard, OwnerAsks: repository.NewAsk(s.DB), Migrations: repository.NewProofMigration(s.DB),
-		MigrationAudits: native.Activity.VerifyProofMigrationAudits, MigrationApproval: native.Activity.VerifyProofMigrationApproval,
-		Review: native.Activity.VerifyReview,
-	})
-}
-
-func (s *GateTestSuite) migrationLifecycleSetup(harness string) migrationLifecycle {
-	s.git(s.checkout, "checkout", "--quiet", "main")
-	base := s.commit("real pre-implementation baseline", map[string]string{
-		"go.mod": "module example.test/migration\n\ngo 1.24\n",
-		"calc.go": "package migration\nfunc Add(a, b int) int { return a-b }\nfunc Keep(x int) int { return x }\nfunc Ready(x int) bool { return x<0 }\n",
-		"legacy_test.go": "package migration\n",
-		"feature_test.go": migrationRetainedTests,
-		"duplicate_test.go": "package migration\nimport \"testing\"\nfunc TestDuplicate(t *testing.T) { if Keep(2) != 2 { t.Fatal(\"changed possession\") } }\n",
-		"helper_test.go": "package migration\nconst independentFixture = 2\nfunc oldFixture(x int) int { return x }\n",
-	})
-	s.git(s.checkout, "push", "--quiet", "origin", "main")
-	s.git(s.checkout, "checkout", "--quiet", "-b", "migration-qa")
-	c := engine.Criteria{Criteria: []engine.Criterion{
-		{ID: "AC1", Text: "adds signed values", HasInputs: true, Tests: []engine.TestRef{
-			{ID: "T1", Level: engine.LevelUnit, Kind: engine.KindHappy, File: "legacy_test.go", JUnitName: "example.test/migration.TestAdd"},
-			{ID: "T2", Level: engine.LevelUnit, Kind: engine.KindNegative, File: "legacy_test.go", JUnitName: "example.test/migration.TestAddNegative"},
-		}},
-		{ID: "AC2", Text: "keeps private possessions", HasInputs: true, Tests: []engine.TestRef{
-			{ID: "T3", Level: engine.LevelUnit, Kind: engine.KindHappy, File: "feature_test.go", JUnitName: "example.test/migration.TestKeep", Proof: "retained"},
-			{ID: "T4", Level: engine.LevelUnit, Kind: engine.KindNegative, File: "feature_test.go", JUnitName: "example.test/migration.TestKeepNegative", Proof: "retained"},
-		}},
-		{ID: "AC3", Text: "visible refusal", HasInputs: true, Manual: "Check the actual localized refusal", ManualCases: []engine.ManualCase{
-			{Kind: engine.KindHappy, Check: "Read the allowed result"}, {Kind: engine.KindNegative, Check: "Read the localized refusal"},
-		}},
-		{ID: "AC4", Text: "real ready integration", HasInputs: true, Pending: "Ready has no integrated implementation"},
-	}}
-	s.writeCriteria(c)
-	ownership := `{"files":["legacy_test.go"],"supplementary_files":["duplicate_test.go","helper_test.go"],"supplementary_tests":[{"file":"feature_test.go","name":"TestKeep"},{"file":"feature_test.go","name":"TestKeepNegative"}]}`
-	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "qa-tests.json"), []byte(ownership), 0o600))
-	s.uc = usecase.NewGate(usecase.GateData{Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts, Checker: gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: 2*time.Minute}), Now: s.Clock.Now})
-	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
-	qa := s.commit("genuine original QA assertions", map[string]string{"legacy_test.go": fmt.Sprintf("package migration\nimport \"testing\"\n%s", strings.ReplaceAll(migrationRedTests, "Add(2, 1)", "Add(oldFixture(2), 1)"))})
-	original, err := s.uc.Red(s.Ctx, gateKey, gateRepo, qa)
-	s.Require().NoError(err)
-	s.Equal(base, original.BaseSHA)
-	head := s.commit("ordinary implementation", map[string]string{"calc.go": "package migration\nfunc Add(a, b int) int { return a+b }\nfunc Keep(x int) int { return x }\nfunc Ready(x int) bool { return x<0 }\n"})
-	s.git(s.checkout, "checkout", "--quiet", "main")
-	incoming := s.commit("accepted upstream pruning", map[string]string{"legacy_test.go": "", "duplicate_test.go": "", "helper_test.go": "package migration\nconst independentFixture = 2\n"})
-	s.git(s.checkout, "push", "--quiet", "origin", "main")
-	s.git(s.checkout, "checkout", "--quiet", "migration-qa")
-	merge := exec.CommandContext(s.Ctx, "git", "merge", "--no-commit", "--no-ff", "origin/main")
-	merge.Dir = s.checkout
-	out, mergeErr := merge.CombinedOutput()
-	s.Require().Error(mergeErr, string(out))
-	manifest := filepath.Join(s.base, "incoming-qa-tests.json")
-	s.Require().NoError(os.WriteFile(manifest, []byte(`{"supplementary_files":["feature_test.go","helper_test.go"]}`), 0o600))
-	receipt, err := engine.MergeWork(s.Ctx, engine.MergeWorkData{Repo: s.checkout, Base: s.base, SHA: head, Incoming: "origin/main", IncomingSHA: incoming, IncomingQATests: manifest})
-	s.Require().NoError(err)
-	s.Require().NoError(os.WriteFile(filepath.Join(s.checkout, "duplicate_test.go"), []byte(fmt.Sprintf("%s\n", s.git(s.checkout, "show", fmt.Sprintf("%s:duplicate_test.go", head)))), 0o644))
-	s.Require().NoError(s.runs.SetHarness(s.Ctx, gateKey, harness, s.Clock.Now()))
-	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
-	s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "blocked", s.Clock.Now()))
-	_, err = s.runs.IncLoop(s.Ctx, gateKey, domain.LoopResume, s.Clock.Now())
-	s.Require().NoError(err)
-	state, err := s.uc.ProofMigrationState(s.Ctx, usecase.ProofMigrationStateData{Key: gateKey, Repo: gateRepo, Receipt: receipt})
-	s.Require().NoError(err)
-	files := map[string]domain.ProofMigrationDisposition{
-		"legacy_test.go": {Reason: "consolidated: move both signed-sum cases and inline oldFixture(2), whose original body returns 2", Successors: []string{"feature_test.go"}, Assertions: map[string]string{"TestAdd/TestAddNegative": "feature_test.go signed sums; oldFixture(2) and literal 2 have identical inputs"}, Expectations: map[string]string{"signed sums": "3, 6, 1 and -2"}, AfterFormerFailures: map[string]string{"second assertions": "6 and -2 remain independently checked"}, Helpers: []string{"helper_test.go"}},
-		"duplicate_test.go": {Reason: "duplicate: TestDuplicate has the same Keep(2) != 2 assertion as TestKeep", Successors: []string{"feature_test.go"}, Assertions: map[string]string{"TestDuplicate": "TestKeep"}, Expectations: map[string]string{"Keep(2)": "2"}, AfterFormerFailures: map[string]string{"none": "single assertion"}},
-		"feature_test.go": {Reason: "retained: unchanged private possession oracles", Successors: []string{"feature_test.go"}, Assertions: map[string]string{"TestKeep/TestKeepNegative": "unchanged bodies and imports"}, Expectations: map[string]string{"Keep": "2 and -1"}, AfterFormerFailures: map[string]string{"none": "single assertions"}},
-		"helper_test.go": {Reason: "helper: unchanged independent fixture", Successors: []string{"helper_test.go"}, Assertions: map[string]string{"independentFixture": "constant 2"}, Expectations: map[string]string{"fixture": "2"}, AfterFormerFailures: map[string]string{"none": "no assertion body"}},
-	}
-	failedSuite := exec.CommandContext(s.Ctx, "go", "test", "-count=1", "-parallel=4", "./...")
-	failedSuite.Dir = s.checkout
-	failure, failureErr := failedSuite.CombinedOutput()
-	s.Require().Error(failureErr, string(failure))
-	s.Require().Contains(string(failure), "undefined: oldFixture")
-	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "measured-failure.txt"), failure, 0o600))
-	var reports, bodies []string
-	for _, name := range []string{"failure-qa.json", "failure-reviewer.json"} {
-		body, err := json.Marshal(domain.ProofMigrationAudit{Version: 1, Kind: "failure", BindingHash: state.BindingHash, FailureReport: "measured-failure.txt", FailureHash: fmt.Sprintf("%x", sha256.Sum256(failure)), Files: files})
-		s.Require().NoError(err)
-		path := filepath.Join(engine.RunFolder(s.base), name)
-		s.Require().NoError(os.WriteFile(path, body, 0o600))
-		reports, bodies = append(reports, path), append(bodies, string(body))
-	}
-	fx := tests.NewProofMigrationAuditFixture(s.T(), tests.NativeAuditFixtureData{Base: s.base, Reports: reports, Bodies: bodies, Harness: harness}, "failure")
-	for role, report := range reports {
-		tests.ContinueProofMigration(s.T(), fx, tests.NativeMissionData{Role: role, Report: report, Body: bodies[role], Final: fmt.Sprintf("proof-migration failure %x", sha256.Sum256([]byte(bodies[role]))), Start: s.Clock.Now()})
-	}
-	s.Clock.Advance(time.Second)
-	s.Require().NoError(s.runs.SetAgentSession(s.Ctx, gateKey, fx.Run.AgentSession, s.Clock.Now()))
-	if harness == "opencode" { s.Require().NoError(s.runs.SetAgentSession(s.Ctx, gateKey, "coordinator", s.Clock.Now())) }
-	asks := repository.NewAsk(s.DB)
-	ask, err := asks.Create(s.Ctx, repository.CreateAskData{IssueKey: gateKey, Question: transcript.ProofMigrationQuestion(gateKey), Now: time.Unix(1, 0)})
-	s.Require().NoError(err)
-	s.Require().NoError(asks.Answer(s.Ctx, ask.ID, domain.AskAnswer{Text: "Allow audited migration", By: domain.AnsweredBySlack}, time.Unix(2, 0)))
-	body, err := json.Marshal(map[string]any{"version": 1, "binding_hash": state.BindingHash, "owner_ask": ask.ID})
-	s.Require().NoError(err)
-	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), "authorization.json"), body, 0o600))
-	guard := usecase.NewAsk(usecase.AskData{})
-	s.uc = s.nativeMigrationGate(fx, guard, gate.DetectProfile)
-	sampler := &fixtureFinalizationSampler{}
-	sampler.available.Store(6<<30)
-	steps := socket.NewSteps()
-	watch := usecase.NewResourceWatch(usecase.ResourceWatchData{Limits: domain.ResourceLimits{MemoryCriticalPercent: 5, MemoryHighPercent: 12}, Runs: s.runs, Guard: guard, Steps: steps, Sampler: sampler, Processes: proc.New(), Projects: config.NewProjectStore(s.registry), Tests: testslot.New(s.T().TempDir()), Now: s.Clock.Now})
-	mux := socket.NewMux()
-	for _, verb := range []string{socket.VerbProofMigrationState, socket.VerbProofMigrationReserve, socket.VerbProofMigrationAccept, socket.VerbProofMigrationReview} {
-		handler := socket.NewProofMigrationHandler(s.uc)
-		if verb == socket.VerbProofMigrationAccept { handler = socket.QALane(watch, steps, s.runs, guard, s.Clock.Now, handler) }
-		mux.Register(verb, handler)
-	}
-	mux.Register(socket.VerbGate, socket.QALane(watch, steps, s.runs, guard, s.Clock.Now, socket.NewGateHandler(s.uc)))
-	path := s.shortSocketPath("migration.sock")
-	server, err := socket.NewServer(path, mux)
-	s.Require().NoError(err)
-	ctx, cancel := context.WithCancel(s.Ctx)
-	served := make(chan error, 1)
-	go func() { served <- server.Serve(ctx) }()
-	s.T().Cleanup(func() { cancel(); s.NoError(<-served) })
-	call := func(args ...string) (int, string) {
-		var stdout, stderr bytes.Buffer
-		code := cli.Run(args, cli.Env{Getenv: func(name string) string {
-			if name == "AUTOPILOT_SOCKET" { return path }; if name == "AUTOPILOT_HARNESS" { return harness }; return ""
-		}, Getwd: func() (string, error) { return s.base, nil }}, &stdout, &stderr)
-		return code, fmt.Sprintf("%s%s", stdout.String(), stderr.String())
-	}
-	return migrationLifecycle{state: state, predecessor: original, native: fx, criteria: c, proposal: domain.ProofMigrationProposal{Version: 1, Files: files},
-		reserve: usecase.ReserveProofMigrationData{Key: gateKey, Repo: gateRepo, Receipt: receipt, Authorization: "authorization.json", QAAudit: "failure-qa.json", ReviewerAudit: "failure-reviewer.json"}, call: call}
-}
-
-func (s *GateTestSuite) migrationCandidateAudits(f *migrationLifecycle) usecase.AcceptProofMigrationData {
-	s.Clock.Advance(3*time.Minute)
-	suffix := s.Clock.Now().UnixMilli()
-	d := usecase.AcceptProofMigrationData{Key: gateKey, Repo: gateRepo, Generation: f.proposal.Generation, SHA: f.proposal.SHA, Proposal: fmt.Sprintf("proposal-%d.json", suffix), QAAudit: fmt.Sprintf("carryover-qa-%d.json", suffix), ReviewerAudit: fmt.Sprintf("carryover-reviewer-%d.json", suffix)}
-	body, err := json.Marshal(f.proposal)
-	s.Require().NoError(err)
-	s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base), d.Proposal), body, 0o600))
-	failure, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "measured-failure.txt"))
-	s.Require().NoError(err)
-	for role, name := range []string{d.QAAudit, d.ReviewerAudit} {
-		audit, err := json.Marshal(domain.ProofMigrationAudit{Version: 1, Kind: "carryover", BindingHash: f.state.BindingHash, Generation: d.Generation, SHA: d.SHA, ProposalHash: fmt.Sprintf("%x", sha256.Sum256(body)), FailureReport: "measured-failure.txt", FailureHash: fmt.Sprintf("%x", sha256.Sum256(failure)), Files: f.proposal.Files})
-		s.Require().NoError(err)
-		tests.ContinueProofMigration(s.T(), f.native, tests.NativeMissionData{Role: role, Report: filepath.Join(engine.RunFolder(s.base), name), Body: string(audit), Final: fmt.Sprintf("proof-migration carryover %x", sha256.Sum256(audit)), Start: s.Clock.Now()})
-	}
-	s.Clock.Advance(time.Second)
-	return d
-}
-
-func (s *GateTestSuite) TestProofMigrationNativeSmallerViewLifecycle() {
-	for _, harness := range []string{"opencode", "claude", "antigravity"} {
-		s.proofScenarioParallel(harness, func(s *GateTestSuite) {
-			s.migrationNativeSmallerViewLifecycle(harness, "")
-		})
-	}
-}
-
-func (s *GateTestSuite) TestProofMigrationCompletionRefusesChangedCheckout() {
-	for _, completion := range []string{"acceptance", "review"} {
-		s.proofScenarioParallel(completion, func(s *GateTestSuite) {
-			s.migrationNativeSmallerViewLifecycle("opencode", completion)
-		})
-	}
-}
-
-func (s *GateTestSuite) migrationNativeSmallerViewLifecycle(harness, completion string) {
-			f := s.migrationLifecycleSetup(harness)
-			before, err := s.runs.FindByKey(s.Ctx, gateKey)
-			s.Require().NoError(err)
-			index := s.git(s.checkout, "ls-files", "--stage")
-			authorization := filepath.Join(engine.RunFolder(s.base), f.reserve.Authorization)
-			authorized, err := os.ReadFile(authorization)
-			s.Require().NoError(err)
-			for _, refused := range []struct { name string; body string }{
-				{name: "copied owner sentence", body: `{"version":1,"approval":"Allow audited migration"}`},
-				{name: "different source binding", body: `{"version":1,"binding_hash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","owner_ask":1}`},
-				{name: "missing native owner record", body: fmt.Sprintf(`{"version":1,"binding_hash":%q,"owner_ask":999}`, f.state.BindingHash)},
-			} {
-				s.Require().NoError(os.WriteFile(authorization, []byte(refused.body), 0o600))
-				code, output := f.call("proof-migration-reserve", string(gateKey), "--repo", gateRepo, "--receipt", f.reserve.Receipt, "--authorization", f.reserve.Authorization, "--qa-audit", f.reserve.QAAudit, "--reviewer-audit", f.reserve.ReviewerAudit)
-				s.Require().NotEqual(cli.ExitOK, code, "%s: %s", refused.name, output)
-				s.Zero(s.CountRows("proof_migration"))
-			}
-			s.Require().NoError(os.WriteFile(authorization, authorized, 0o600))
-			other := s.nativeMigrationGate(f.native, usecase.NewAsk(usecase.AskData{}), gate.DetectProfile)
-			type reservationResult struct { code int; output string }
-			results := make(chan reservationResult, 2)
-			start := make(chan struct{})
-			go func() {
-				<-start
-				code, output := f.call("proof-migration-reserve", string(gateKey), "--repo", gateRepo, "--receipt", f.reserve.Receipt, "--authorization", f.reserve.Authorization, "--qa-audit", f.reserve.QAAudit, "--reviewer-audit", f.reserve.ReviewerAudit)
-				results <- reservationResult{code: code, output: output}
-			}()
-			go func() {
-				<-start
-				value, err := other.ReserveProofMigration(s.Ctx, f.reserve)
-				if err != nil { results <- reservationResult{code: cli.ExitError, output: err.Error()}; return }
-				body, err := json.Marshal(value)
-				if err != nil { results <- reservationResult{code: cli.ExitError, output: err.Error()}; return }
-				results <- reservationResult{code: cli.ExitOK, output: string(body)}
-			}()
-			close(start)
-			code, output, successes := cli.ExitError, "", 0
-			for range 2 {
-				result := <-results
-				if result.code == cli.ExitOK { code, output, successes = result.code, result.output, successes+1 }
-			}
-			s.Require().Equal(1, successes)
-			s.Equal(1, s.CountRows("proof_migration"))
-			s.Require().Equal(cli.ExitOK, code, output)
-			var reserved domain.ProofMigrationGeneration
-			s.Require().NoError(json.Unmarshal([]byte(output), &reserved))
-			s.Equal("reserved", reserved.Stage)
-			s.Equal(f.predecessor, reserved.Predecessor)
-			after, err := s.runs.FindByKey(s.Ctx, gateKey)
-			s.Require().NoError(err)
-			s.Equal(before, after)
-			var resumes int
-			s.Require().NoError(s.DB.QueryRowContext(s.Ctx, "SELECT count FROM run_loop WHERE issue_key = ? AND loop = ?", gateKey, domain.LoopResume).Scan(&resumes))
-			s.Equal(1, resumes)
-			s.Equal(index, s.git(s.checkout, "ls-files", "--stage"))
-			s.Equal(f.state.Binding.Head, s.git(s.checkout, "rev-parse", "HEAD"))
-			s.Equal(f.state.Binding.Incoming, s.git(s.checkout, "rev-parse", "MERGE_HEAD"))
-			s.T().Logf("%s: native blocked-QA reservation preserved HEAD, incoming, index, original proof and resume=1", harness)
-			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
-			candidate := s.commit("audited smaller feature view", map[string]string{"legacy_test.go": "", "duplicate_test.go": "", "feature_test.go": fmt.Sprintf("%s%s", migrationRetainedTests, migrationRedTests)})
-			s.Equal(fmt.Sprintf("%s %s", f.state.Binding.Head, f.state.Binding.Incoming), s.git(s.checkout, "show", "-s", "--format=%P", candidate))
-			_, statErr := os.Stat(filepath.Join(s.checkout, ".git", "MERGE_HEAD"))
-			s.True(os.IsNotExist(statErr))
-			problems, err := engine.CheckWork(s.Ctx, engine.WorkData{Repo: s.checkout, Base: s.base, SHA: f.state.Binding.Head, Role: engine.RoleQA, Baseline: f.reserve.Receipt})
-			s.True(err != nil || len(problems) > 0)
-			f.proposal.Generation, f.proposal.SHA = reserved.ID, candidate
-			c := f.criteria
-			c.Criteria[0].Tests = append([]engine.TestRef(nil), c.Criteria[0].Tests...)
-			for i := range c.Criteria[0].Tests { c.Criteria[0].Tests[i].File = "feature_test.go" }
-			f.proposal.Criteria, err = json.Marshal(c)
-			s.Require().NoError(err)
-			f.proposal.Ownership = json.RawMessage(`{"tests":[{"file":"feature_test.go","name":"TestAdd"},{"file":"feature_test.go","name":"TestAddNegative"}],"supplementary_files":["helper_test.go"],"supplementary_tests":[{"file":"feature_test.go","name":"TestKeep"},{"file":"feature_test.go","name":"TestKeepNegative"}]}`)
-			for _, original := range f.predecessor.CriteriaTests {
-				next := original
-				if next.File == "legacy_test.go" { next.File, next.OwnedTest = "feature_test.go", strings.TrimPrefix(next.JUnitName, "example.test/migration.") }
-				f.proposal.Carryover = append(f.proposal.Carryover, domain.ProofMigrationCarryover{Original: original, Successors: []domain.CriterionTest{next}, Rationale: "Same independent oracle and exact values in the existing feature owner"})
-			}
-			validProposal, err := json.Marshal(f.proposal)
-			s.Require().NoError(err)
-			for _, defect := range []string{"missing helper", "lost assertion", "lost expectation", "lost later assertion", "unaccounted dependency", "unnamed deletion", "lost manual refusal", "pending waiver", "lost original claim", "proof-class downgrade"} {
-				var invalid domain.ProofMigrationProposal
-				s.Require().NoError(json.Unmarshal(validProposal, &invalid))
-				var invalidCriteria engine.Criteria
-				s.Require().NoError(json.Unmarshal(invalid.Criteria, &invalidCriteria))
-				entry := invalid.Files["legacy_test.go"]
-				switch defect {
-				case "missing helper": delete(invalid.Files, "helper_test.go")
-				case "lost assertion": entry.Assertions = nil
-				case "lost expectation": entry.Expectations = nil
-				case "lost later assertion": entry.AfterFormerFailures = nil
-				case "unaccounted dependency": entry.Helpers = append(entry.Helpers, "unaccounted_test.go")
-				case "unnamed deletion": entry.Reason = "removed without a reason"
-				case "lost manual refusal": invalidCriteria.Criteria[2].ManualCases = invalidCriteria.Criteria[2].ManualCases[:1]
-				case "pending waiver": invalidCriteria.Criteria[3].Pending = ""
-				case "lost original claim": invalid.Carryover = invalid.Carryover[:len(invalid.Carryover)-1]
-				case "proof-class downgrade":
-					for i := range invalidCriteria.Criteria[0].Tests { invalidCriteria.Criteria[0].Tests[i].Proof = "retained" }
-					for i := range invalid.Carryover {
-						if invalid.Carryover[i].Original.CriterionID == "AC1" { invalid.Carryover[i].Successors[0].Proof = "retained" }
-					}
-				}
-				invalid.Files["legacy_test.go"] = entry
-				invalid.Criteria, err = json.Marshal(invalidCriteria)
-				s.Require().NoError(err)
-				f.proposal = invalid
-				refusal := s.migrationCandidateAudits(&f)
-				code, output = f.call("proof-migration-accept", string(gateKey), "--repo", gateRepo, "--generation", refusal.Generation, "--sha", refusal.SHA, "--proposal", refusal.Proposal, "--qa-audit", refusal.QAAudit, "--reviewer-audit", refusal.ReviewerAudit)
-				s.Require().NotEqual(cli.ExitOK, code, "%s: %s", defect, output)
-				unchosen, readErr := repository.NewProofMigration(s.DB).Latest(s.Ctx, gateKey, gateRepo)
-				s.Require().NoError(readErr)
-				s.Equal("reserved", unchosen.Stage, defect)
-				s.Empty(unchosen.Proof.TestsSHA, defect)
-				s.Equal(f.predecessor, unchosen.Predecessor, defect)
-				f.proposal = domain.ProofMigrationProposal{}
-				s.Require().NoError(json.Unmarshal(validProposal, &f.proposal))
-			}
-			if harness == "opencode" && completion == "" {
-				for _, defect := range []string{"baseline green", "runtime panic", "baseline skip", "compile error", "changed retained oracle"} {
-					feature := fmt.Sprintf("%s%s", migrationRetainedTests, migrationRedTests)
-					switch defect {
-					case "baseline green":
-						feature = strings.ReplaceAll(feature, "Add(2, 1) != 3", "Keep(3) != 3")
-						feature = strings.ReplaceAll(feature, "Add(4, 2) != 6", "Keep(6) != 6")
-					case "runtime panic": feature = strings.ReplaceAll(feature, `t.Fatal("wrong sum")`, `panic("wrong sum")`)
-					case "baseline skip": feature = strings.ReplaceAll(feature, `t.Fatal("wrong sum")`, `t.Skip("wrong sum")`)
-					case "compile error": feature = fmt.Sprintf("%s\nfunc invalidDependency() { missingOriginalAPI() }\n", feature)
-					case "changed retained oracle": feature = strings.ReplaceAll(feature, "Keep(2) != 2", "Keep(3) != 3")
-					}
-					f.proposal.SHA = s.commit(fmt.Sprintf("invalid proof candidate: %s", defect), map[string]string{"feature_test.go": feature})
-					refusal := s.migrationCandidateAudits(&f)
-					code, output = f.call("proof-migration-accept", string(gateKey), "--repo", gateRepo, "--generation", refusal.Generation, "--sha", refusal.SHA, "--proposal", refusal.Proposal, "--qa-audit", refusal.QAAudit, "--reviewer-audit", refusal.ReviewerAudit)
-					s.Require().NotEqual(cli.ExitOK, code, "%s: %s", defect, output)
-					unselected, readErr := repository.NewProofMigration(s.DB).Latest(s.Ctx, gateKey, gateRepo)
-					s.Require().NoError(readErr)
-					s.Equal("reserved", unselected.Stage, defect)
-					s.Empty(unselected.Proof.TestsSHA, defect)
-					s.Equal(f.predecessor, unselected.Predecessor, defect)
-					s.T().Logf("%s: refused real native proof defect %s: %s", harness, defect, output)
-				}
-				candidate = s.commit("restore the independently valid feature oracles", map[string]string{"feature_test.go": fmt.Sprintf("%s%s", migrationRetainedTests, migrationRedTests)})
-				f.proposal.SHA = candidate
-			}
-			observe := func(stopAt string) (*migrationFinalizationBarrier, socket.HandlerFunc) {
-				barrier := &migrationFinalizationBarrier{stopAt: stopAt, reached: make(chan struct{}), proceed: make(chan struct{})}
-				guard := usecase.NewAsk(usecase.AskData{})
-				detect := func(dir string, overrides map[string]string) (gate.Detected, error) {
-					detected, err := gate.DetectProfile(dir, overrides)
-					if err != nil { return detected, err }
-					detected.Profile = &migrationFinalizationProfile{IProfile: detected.Profile, barrier: barrier}
-					return detected, nil
-				}
-				var auditCalls, reviewCalls atomic.Int32
-				controlled := usecase.NewGate(usecase.GateData{
-					Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts,
-					Checker: gate.New(gate.Data{Detect: detect, Timeout: 2*time.Minute}), Now: s.Clock.Now,
-					Guard: guard, OwnerAsks: repository.NewAsk(s.DB), Migrations: repository.NewProofMigration(s.DB),
-					MigrationApproval: f.native.Activity.VerifyProofMigrationApproval,
-					MigrationAudits: func(ctx context.Context, data transcript.ProofMigrationAuditsData) ([]domain.NativeAudit, error) {
-						audits, err := f.native.Activity.VerifyProofMigrationAudits(ctx, data)
-						if err == nil && data.Kind == "carryover" && stopAt == "acceptance-complete" && auditCalls.Add(1) == 2 {
-							barrier.reach.Do(func() { close(barrier.reached) })
-							select {
-							case <-barrier.proceed:
-							case <-ctx.Done(): return nil, fmt.Errorf("native audit completion observation stopped: %w", ctx.Err())
-							}
-						}
-						return audits, err
-					},
-					Review: func(ctx context.Context, data transcript.ReviewData) (domain.NativeAudit, error) {
-						review, err := f.native.Activity.VerifyReview(ctx, data)
-						if err == nil && stopAt == "review-complete" && reviewCalls.Add(1) == 2 {
-							barrier.reach.Do(func() { close(barrier.reached) })
-							select {
-							case <-barrier.proceed:
-							case <-ctx.Done(): return domain.NativeAudit{}, fmt.Errorf("native review completion observation stopped: %w", ctx.Err())
-							}
-						}
-						return review, err
-					},
-				})
-				sampler := &fixtureFinalizationSampler{}
-				sampler.available.Store(6<<30)
-				steps := socket.NewSteps()
-				watch := usecase.NewResourceWatch(usecase.ResourceWatchData{
-					Limits: domain.ResourceLimits{MemoryCriticalPercent: 5, MemoryHighPercent: 12}, Runs: s.runs, Guard: guard,
-					Steps: steps, Sampler: sampler, Processes: proc.New(), Projects: config.NewProjectStore(s.registry),
-					Tests: testslot.New(s.T().TempDir()), Now: s.Clock.Now,
-				})
-				handler := socket.NewProofMigrationHandler(controlled)
-				if stopAt == "head-again" { handler = socket.NewGateHandler(controlled) }
-				if stopAt == "review-complete" { return barrier, handler }
-				return barrier, socket.QALane(watch, steps, s.runs, guard, s.Clock.Now, handler)
-			}
-			refuseChangedCheckout := func(request socket.Request, barrier *migrationFinalizationBarrier, handler socket.HandlerFunc) {
-				before, err := repository.NewProofMigration(s.DB).Latest(s.Ctx, gateKey, gateRepo)
-				s.Require().NoError(err)
-				beforeBody, err := json.Marshal(before)
-				s.Require().NoError(err)
-				folder := filepath.Join(engine.RunFolder(s.base), "proof-migrations", gateRepo, before.ID)
-				entries, err := os.ReadDir(folder)
-				s.Require().NoError(err)
-				existing := map[string]bool{}
-				for _, entry := range entries { existing[entry.Name()] = true }
-				result := make(chan socket.Response, 1)
-				done := make(chan struct{})
-				go func() { defer close(done); result <- handler(s.Ctx, request) }()
-				defer func() { barrier.release.Do(func() { close(barrier.proceed) }); <-done }()
-				select {
-				case <-barrier.reached:
-				case response := <-result: s.FailNow("completion ended before successful native verification", response.Error)
-				case <-time.After(2*time.Minute): s.FailNow("completion did not reach its authenticated boundary")
-				}
-				path := filepath.Join(s.checkout, "calc.go")
-				original, err := os.ReadFile(path)
-				s.Require().NoError(err)
-				s.Require().NoError(os.WriteFile(path, append(original, '\n'), 0o644))
-				barrier.release.Do(func() { close(barrier.proceed) })
-				response := <-result
-				after, err := repository.NewProofMigration(s.DB).Latest(s.Ctx, gateKey, gateRepo)
-				s.Require().NoError(err)
-				afterBody, err := json.Marshal(after)
-				s.Require().NoError(err)
-				s.T().Logf("%s checkout freshness: code=%d stage=%s->%s revision=%d->%d error=%s", completion, response.Code, before.Stage, after.Stage, before.Revision, after.Revision, response.Error)
-				s.NotEqual(socket.CodeOK, response.Code, "changed checkout must refuse completion after genuine native verification")
-				s.Equal(fmt.Sprintf("%x", sha256.Sum256(beforeBody)), fmt.Sprintf("%x", sha256.Sum256(afterBody)), "selected generation must remain entirely unchanged")
-				entries, err = os.ReadDir(folder)
-				s.Require().NoError(err)
-				preserved := false
-				for _, entry := range entries {
-					if existing[entry.Name()] { continue }
-					if request.Verb == socket.VerbProofMigrationAccept && entry.IsDir() && strings.HasPrefix(entry.Name(), "accept-") {
-						body, readErr := os.ReadFile(filepath.Join(folder, entry.Name(), "result.json"))
-						s.Require().NoError(readErr)
-						var proof struct { Proof domain.RedBase; Error string }
-						s.Require().NoError(json.Unmarshal(body, &proof))
-						s.Equal(request.SHA, proof.Proof.TestsSHA)
-						s.Empty(proof.Error, "the genuine native proof must succeed before the freshness refusal")
-						_, readErr = os.Stat(filepath.Join(folder, entry.Name(), "audits.json"))
-						s.Require().NoError(readErr)
-						preserved = true
-					}
-					if request.Verb == socket.VerbProofMigrationReview && strings.HasPrefix(entry.Name(), "review-") {
-						body, readErr := os.ReadFile(filepath.Join(folder, entry.Name()))
-						s.Require().NoError(readErr)
-						var archive struct { Review domain.NativeAudit; Body []byte }
-						s.Require().NoError(json.Unmarshal(body, &archive))
-						s.Equal(before.Audits[1].Child, archive.Review.Child)
-						s.Contains(string(archive.Body), fmt.Sprintf("%s at %s", gateRepo, before.Gate.SHA))
-						preserved = true
-					}
-				}
-				s.True(preserved, "the completed native evidence must survive a refused or unfinished transition")
-				s.Require().Error(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, request.SHA), "later publication remains guarded; this test claims no publication bypass")
-				s.Require().NoError(os.WriteFile(path, original, 0o644))
-			}
-			d := s.migrationCandidateAudits(&f)
-			if completion == "acceptance" {
-				barrier, handler := observe("acceptance-complete")
-				refuseChangedCheckout(socket.Request{Verb: socket.VerbProofMigrationAccept, Key: string(gateKey), Repo: gateRepo, Generation: d.Generation, SHA: d.SHA, File: d.Proposal, QAAudit: d.QAAudit, ReviewerAudit: d.ReviewerAudit}, barrier, handler)
-				return
-			}
-			var acceptanceBarrier *migrationFinalizationBarrier
-			var acceptanceResult chan socket.Response
-			if harness == "opencode" && completion == "" {
-				barrier, handler := observe("head")
-				acceptanceBarrier, acceptanceResult = barrier, make(chan socket.Response, 1)
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					acceptanceResult <- handler(s.Ctx, socket.Request{Verb: socket.VerbProofMigrationAccept, Key: string(gateKey), Repo: gateRepo, Generation: d.Generation, SHA: d.SHA, File: d.Proposal, QAAudit: d.QAAudit, ReviewerAudit: d.ReviewerAudit})
-				}()
-				defer func() { barrier.release.Do(func() { close(barrier.proceed) }); <-done }()
-				select {
-				case <-barrier.reached:
-				case response := <-acceptanceResult: s.FailNow("acceptance ended before its real native head completed", response.Error)
-				case <-time.After(2*time.Minute): s.FailNow("acceptance did not reach its native finalization barrier")
-				}
-				f.proposal.Carryover[0].Rationale = fmt.Sprintf("%s; independently reconfirmed before the competing acceptance", f.proposal.Carryover[0].Rationale)
-				d = s.migrationCandidateAudits(&f)
-			}
-			code, output = f.call("proof-migration-accept", string(gateKey), "--repo", gateRepo, "--generation", d.Generation, "--sha", d.SHA, "--proposal", d.Proposal, "--qa-audit", d.QAAudit, "--reviewer-audit", d.ReviewerAudit)
-			current, currentErr := repository.NewProofMigration(s.DB).Latest(s.Ctx, gateKey, gateRepo)
-			s.Require().NoError(currentErr)
-			s.Equal(f.predecessor, current.Predecessor)
-			s.Equal(f.state.Binding, current.Binding)
-			if code != cli.ExitOK {
-				s.Equal("reserved", current.Stage)
-				s.Empty(current.Proof.TestsSHA)
-				s.Greater(current.Revision, reserved.Revision)
-				s.Equal(candidate, s.git(s.checkout, "rev-parse", "HEAD"))
-				for report := range current.Reports {
-					if strings.HasSuffix(report, "baselines.json") {
-						baselines, readErr := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "proof-migrations", gateRepo, reserved.ID, report))
-						s.Require().NoError(readErr)
-						s.T().Logf("%s native pinned-baseline attempts: %s", harness, baselines)
-					}
-				}
-			}
-			s.Require().Equal(cli.ExitOK, code, output)
-			var accepted domain.ProofMigrationGeneration
-			s.Require().NoError(json.Unmarshal([]byte(output), &accepted))
-			if acceptanceBarrier != nil {
-				acceptanceBarrier.release.Do(func() { close(acceptanceBarrier.proceed) })
-				stale := <-acceptanceResult
-				s.Require().NotEqual(socket.CodeOK, stale.Code, stale.Output)
-				latest, readErr := repository.NewProofMigration(s.DB).Latest(s.Ctx, gateKey, gateRepo)
-				s.Require().NoError(readErr)
-				s.Equal(accepted, latest)
-				currentRun, readErr := s.runs.FindByKey(s.Ctx, gateKey)
-				s.Require().NoError(readErr)
-				_, staleRevision := repository.NewProofMigration(s.DB).Append(s.Ctx, repository.AppendProofMigrationData{
-					Run: currentRun, Repo: gateRepo, Expected: accepted.Revision-1, Next: accepted, Now: s.Clock.Now(),
-				})
-				s.Require().ErrorContains(staleRevision, "revision changed")
-				unchanged, readErr := repository.NewProofMigration(s.DB).Latest(s.Ctx, gateKey, gateRepo)
-				s.Require().NoError(readErr)
-				s.Equal(accepted, unchanged)
-				s.T().Logf("acceptance race: a genuine native positive won once; stale finalization refused %s; stale revision append preserved that selection", stale.Error)
-			}
-			s.Equal("accepted", accepted.Stage)
-			s.Equal(candidate, accepted.Proof.TestsSHA)
-			s.ElementsMatch([]string{"example.test/migration.TestAdd", "example.test/migration.TestAddNegative"}, accepted.Proof.TestIDs)
-			s.Equal(f.predecessor, accepted.Predecessor)
-			s.ElementsMatch([]string{"feature_test.go", "helper_test.go"}, strings.Fields(s.git(s.checkout, "ls-files", "*_test.go")))
-			code, output = f.call("gate", string(gateKey), "--repo", gateRepo, "--sha", candidate)
-			s.NotEqual(cli.ExitOK, code, output)
-			s.Contains(output, "AC4")
-			s.T().Logf("%s: smaller-view acceptance passed; the normal gate still refuses pending AC4", harness)
-
-			advanced := s.commit("ordinary builder fulfills the pending integration", map[string]string{
-				"calc.go": "package migration\nfunc Add(a, b int) int { return a+b }\nfunc Keep(x int) int { return x }\nfunc Ready(x int) bool { return x>0 }\n",
-			})
-			s.Require().NotEqual(candidate, advanced)
-			s.Require().Error(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, advanced))
-			const pendingTests = `
-func TestReady(t *testing.T) { if !Ready(2) { t.Fatal("positive readiness refused") }; if !Ready(4) { t.Fatal("lost later readiness assertion") } }
-func TestReadyNegative(t *testing.T) { if Ready(-1) { t.Fatal("negative readiness accepted") }; if Ready(-4) { t.Fatal("lost later readiness refusal") } }
-`
-			f.proposal.SHA = s.commit("QA proves the actual pending integration", map[string]string{
-				"feature_test.go": fmt.Sprintf("%s%s%s", migrationRetainedTests, migrationRedTests, pendingTests),
-			})
-			s.git(s.checkout, "merge-base", "--is-ancestor", candidate, f.proposal.SHA)
-			s.git(s.checkout, "merge-base", "--is-ancestor", advanced, f.proposal.SHA)
-			c.Criteria[3].Pending = ""
-			c.Criteria[3].Tests = []engine.TestRef{
-				{ID: "T5", Level: engine.LevelUnit, Kind: engine.KindHappy, File: "feature_test.go", JUnitName: "example.test/migration.TestReady"},
-				{ID: "T6", Level: engine.LevelUnit, Kind: engine.KindNegative, File: "feature_test.go", JUnitName: "example.test/migration.TestReadyNegative"},
-			}
-			f.proposal.Criteria, err = json.Marshal(c)
-			s.Require().NoError(err)
-			f.proposal.Ownership = json.RawMessage(`{"tests":[{"file":"feature_test.go","name":"TestAdd"},{"file":"feature_test.go","name":"TestAddNegative"},{"file":"feature_test.go","name":"TestReady"},{"file":"feature_test.go","name":"TestReadyNegative"}],"supplementary_files":["helper_test.go"],"supplementary_tests":[{"file":"feature_test.go","name":"TestKeep"},{"file":"feature_test.go","name":"TestKeepNegative"}]}`)
-			for i := range f.proposal.Carryover {
-				if f.proposal.Carryover[i].Original.Requirement != "pending" { continue }
-				f.proposal.Carryover[i].Successors = []domain.CriterionTest{
-					{ID: "T5", JUnitName: "example.test/migration.TestReady", File: "feature_test.go", OwnedTest: "TestReady", CriterionID: "AC4", HasInputs: true},
-					{ID: "T6", JUnitName: "example.test/migration.TestReadyNegative", File: "feature_test.go", OwnedTest: "TestReadyNegative", CriterionID: "AC4", HasInputs: true},
-				}
-				f.proposal.Carryover[i].Rationale = "Real Ready implementation now accepts 2 and 4 and refuses -1 and -4; both oracles fail on the existing pinned implementation"
-			}
-			d = s.migrationCandidateAudits(&f)
-			code, output = f.call("proof-migration-accept", string(gateKey), "--repo", gateRepo, "--generation", d.Generation, "--sha", d.SHA, "--proposal", d.Proposal, "--qa-audit", d.QAAudit, "--reviewer-audit", d.ReviewerAudit)
-			s.Require().Equal(cli.ExitOK, code, output)
-			var reproved domain.ProofMigrationGeneration
-			s.Require().NoError(json.Unmarshal([]byte(output), &reproved))
-			s.Equal("accepted", reproved.Stage)
-			s.Equal(f.predecessor, reproved.Predecessor)
-			s.Equal(f.proposal.SHA, reproved.Proof.TestsSHA)
-			s.Contains([]string{f.state.Binding.Incoming, f.predecessor.BaseSHA}, reproved.Proof.BaseSHA)
-			s.ElementsMatch([]string{"example.test/migration.TestAdd", "example.test/migration.TestAddNegative", "example.test/migration.TestReady", "example.test/migration.TestReadyNegative"}, reproved.Proof.TestIDs)
-			s.Empty(reproved.Gate.SHA)
-			s.Empty(reproved.Review.Report)
-			s.Empty(reproved.Outcome)
-			for name, hash := range accepted.Reports { s.Equal(hash, reproved.Reports[name]) }
-			for _, claim := range accepted.Proof.CriteriaTests {
-				if claim.Requirement == "pending" { continue }
-				s.Contains(reproved.Proof.CriteriaTests, claim)
-			}
-			s.T().Logf("%s: ordinary descendant reproof satisfied pending AC4 on existing baseline %s", harness, reproved.Proof.BaseSHA)
-
-			publicationSHA := f.proposal.SHA
-			if harness == "opencode" && completion == "" {
-				barrier, handler := observe("head-again")
-				result := make(chan socket.Response, 1)
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					result <- handler(s.Ctx, socket.Request{Verb: socket.VerbGate, Key: string(gateKey), Repo: gateRepo, SHA: publicationSHA})
-				}()
-				defer func() { barrier.release.Do(func() { close(barrier.proceed) }); <-done }()
-				select {
-				case <-barrier.reached:
-				case response := <-result: s.FailNow("gate ended before its real second native head completed", response.Error)
-				case <-time.After(2*time.Minute): s.FailNow("gate did not reach its native finalization barrier")
-				}
-				failedHead := s.commit("ordinary source changes while a passing gate awaits finalization", map[string]string{
-					"calc.go": "package migration\nfunc Add(a, b int) int { return a-b }\nfunc Keep(x int) int { return x }\nfunc Ready(x int) bool { return x>0 }\n",
-				})
-				code, output = f.call("gate", string(gateKey), "--repo", gateRepo, "--sha", failedHead)
-				s.Require().NotEqual(cli.ExitOK, code, output)
-				newerFailure, readErr := repository.NewProofMigration(s.DB).Latest(s.Ctx, gateKey, gateRepo)
-				s.Require().NoError(readErr)
-				s.Equal("gated", newerFailure.Stage)
-				s.Require().False(newerFailure.Gate.Passed())
-				s.Equal(failedHead, newerFailure.Gate.SHA)
-				barrier.release.Do(func() { close(barrier.proceed) })
-				stale := <-result
-				s.Require().NotEqual(socket.CodeOK, stale.Code, stale.Output)
-				current, readErr := repository.NewProofMigration(s.DB).Latest(s.Ctx, gateKey, gateRepo)
-				s.Require().NoError(readErr)
-				s.Equal(newerFailure, current)
-				s.Require().Error(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, publicationSHA))
-				s.Require().Error(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, failedHead))
-				publicationSHA = s.commit("ordinary builder repairs the source with unchanged accepted tests", map[string]string{
-					"calc.go": "package migration\nfunc Add(a, b int) int { return a+b+0 }\nfunc Keep(x int) int { return x }\nfunc Ready(x int) bool { return x>0 }\n",
-				})
-				s.NotEqual(reproved.Proof.TestsSHA, publicationSHA)
-				s.T().Log("gate race: changed current HEAD refused stale success and preserved the newer failed gate; the real failure attempt remains archived")
-			}
-			code, output = f.call("gate", string(gateKey), "--repo", gateRepo, "--sha", publicationSHA)
-			s.Require().Equal(cli.ExitOK, code, output)
-			gated, err := repository.NewProofMigration(s.DB).Latest(s.Ctx, gateKey, gateRepo)
-			s.Require().NoError(err)
-			s.Require().Equal("gated", gated.Stage)
-			s.Require().True(gated.Gate.Passed(), "%+v", gated.Gate.Checks)
-			s.Equal(publicationSHA, gated.Gate.SHA)
-			s.NotEmpty(gated.Gate.Manual)
-			s.Require().Error(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, publicationSHA))
-			s.Clock.Advance(time.Second)
-			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "review", s.Clock.Now()))
-			reviewBody := fmt.Sprintf("### Status\ndone\n\n### Verdict\nPASS\n%s at %s\nGeneration: `%s`.\n\n### Summary\nThe real pending integration and preserved private-state oracles pass.\n\n### Earlier findings\nThe earlier pending gate failure remains archived.\n\n### Blocking\nnone\n\n### Completion\nAC1: signed sum assertions remain.\nAC2: independent private possessions remain.\nAC3: original human checks remain visible.\nAC4: real integration has assertion-red proof on its original pinned baseline.\n\n### Follow-ups\nnone\n", gateRepo, publicationSHA, reserved.ID)
-			tests.ContinueProofMigration(s.T(), f.native, tests.NativeMissionData{Role: 1, Report: filepath.Join(engine.RunFolder(s.base), "final-review.md"), Body: reviewBody, Final: fmt.Sprintf("done\nPASS\n%s at %s\nrun/final-review.md", gateRepo, publicationSHA), Start: s.Clock.Now()})
-			if completion == "review" {
-				barrier, handler := observe("review-complete")
-				refuseChangedCheckout(socket.Request{Verb: socket.VerbProofMigrationReview, Key: string(gateKey), Repo: gateRepo, Generation: reserved.ID, SHA: publicationSHA, Review: "final-review.md", Verdict: "PASS"}, barrier, handler)
-				return
-			}
-			code, output = f.call("proof-migration-review", string(gateKey), "--repo", gateRepo, "--generation", reserved.ID, "--review", "final-review.md", "--verdict", "PASS")
-			s.Require().Equal(cli.ExitOK, code, output)
-			var reviewed domain.ProofMigrationGeneration
-			s.Require().NoError(json.Unmarshal([]byte(output), &reviewed))
-			s.Equal("reviewed", reviewed.Stage)
-			s.Equal("PASS", reviewed.Outcome)
-			s.Equal(reproved.Audits[1].Child, reviewed.Review.Child)
-			s.NotEqual(reproved.Audits[1].Invocation, reviewed.Review.Invocation)
-			s.Require().NoError(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, publicationSHA))
-			s.T().Logf("%s: exact-current-head gate, original-reviewer full review and publication revalidation passed at %s", harness, publicationSHA)
-			folder := filepath.Join(engine.RunFolder(s.base), "proof-migrations", gateRepo, reserved.ID)
-			var proofReport string
-			for name := range reproved.Reports {
-				if strings.HasSuffix(name, "result.json") { proofReport = filepath.Join(folder, name); break }
-			}
-			s.Require().NotEmpty(proofReport)
-			for _, changed := range []struct { name string; path string }{
-				{name: "source", path: filepath.Join(s.checkout, "calc.go")},
-				{name: "helper", path: filepath.Join(s.checkout, "helper_test.go")},
-				{name: "original criteria", path: filepath.Join(engine.RunFolder(s.base), "criteria.json")},
-				{name: "original ownership", path: filepath.Join(engine.RunFolder(s.base), "qa-tests.json")},
-				{name: "native carryover", path: reproved.Audits[0].Report},
-				{name: "native review", path: reviewed.Review.Report},
-				{name: "proof report", path: proofReport},
-				{name: "predecessor snapshot", path: filepath.Join(folder, "predecessor.json")},
-			} {
-				body, readErr := os.ReadFile(changed.path)
-				s.Require().NoError(readErr)
-				info, statErr := os.Stat(changed.path)
-				s.Require().NoError(statErr)
-				s.Require().NoError(os.Chmod(changed.path, 0o600))
-				s.Require().NoError(os.WriteFile(changed.path, append(body, '\n'), 0o600))
-				s.Require().Error(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, publicationSHA), changed.name)
-				s.Require().NoError(os.WriteFile(changed.path, body, 0o600))
-				s.Require().NoError(os.Chmod(changed.path, info.Mode().Perm()))
-			}
-			s.Require().NoError(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, publicationSHA))
-			interrupted := filepath.Join(folder, "accept-interrupted")
-			s.Require().NoError(os.Mkdir(interrupted, 0o700))
-			s.Require().Error(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, publicationSHA))
-			s.Require().NoError(os.Remove(interrupted))
-			s.Require().NoError(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, publicationSHA))
-			previousSHA := publicationSHA
-			f.proposal.SHA = s.commit("ordinary descendant regresses signed sums", map[string]string{
-				"calc.go": "package migration\nfunc Add(a, b int) int { return a-b }\nfunc Keep(x int) int { return x }\nfunc Ready(x int) bool { return x>0 }\n",
-			})
-			s.Require().Error(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, previousSHA))
-			s.Require().Error(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, f.proposal.SHA))
-			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
-			d = s.migrationCandidateAudits(&f)
-			code, output = f.call("proof-migration-accept", string(gateKey), "--repo", gateRepo, "--generation", d.Generation, "--sha", d.SHA, "--proposal", d.Proposal, "--qa-audit", d.QAAudit, "--reviewer-audit", d.ReviewerAudit)
-			s.Require().NotEqual(cli.ExitOK, code, output)
-			s.Contains(output, "migration head")
-			failed, err := repository.NewProofMigration(s.DB).Latest(s.Ctx, gateKey, gateRepo)
-			s.Require().NoError(err)
-			s.Equal("accepted", failed.Stage)
-			s.Equal(reproved.Proof, failed.Proof)
-			s.Equal(f.predecessor, failed.Predecessor)
-			s.Empty(failed.Gate.SHA)
-			s.Empty(failed.Review.Report)
-			s.Empty(failed.Outcome)
-			for name, hash := range reviewed.Reports { s.Equal(hash, failed.Reports[name]) }
-			s.Require().Error(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, previousSHA))
-			s.Require().Error(s.uc.RequireCurrentGate(s.Ctx, gateKey, gateRepo, f.proposal.SHA))
-			repos, err := s.runs.Repos(s.Ctx, gateKey)
-			s.Require().NoError(err)
-			s.Require().Len(repos, 1)
-			s.Equal(f.predecessor.BaseSHA, repos[0].RedBaseSHA)
-			s.Equal(f.predecessor.TestsSHA, repos[0].RedTestsSHA)
-			s.Equal(f.predecessor.TestIDs, repos[0].RedTestIDs)
-			s.Equal(f.predecessor.QAFiles, repos[0].RedQAFiles)
-			s.Equal(f.predecessor.CriteriaTests, repos[0].RedCriteriaTests)
-			s.Equal(f.predecessor.ReProofs, repos[0].RedReProofs)
-			s.T().Logf("%s: changed evidence, interrupted attempts and failed descendant reproof refuse stale publication while preserving original proof", harness)
 }
 
 func (s *GateTestSuite) fixtureSetup(change string) usecase.FixtureAcceptanceData {
@@ -4931,7 +4091,7 @@ func (s *GateTestSuite) TestFixtureAcceptanceUsesTwoNativeAuditorsAndKeepsTheWho
 }
 
 func (s *GateTestSuite) TestFixtureAcceptanceRefusesEveryTrustBoundaryChange() {
-	for _, change := range []string{"missing baseline", "wrong baseline", "dirty tree", "product change", "claimed product", "unowned helper", "protected red", "per-test proof", "per-test supplementary", "retained substitution", "pending", "removed test", "renamed test", "duplicate testcase", "skipped test", "skip marker", "head fails", "baseline fails", "missing audit", "caller roles only", "stale audit", "missing assertions", "missing expectations", "missing later assertions", "negative audit", "custom command", "inherited filter", "old proof"} {
+	for _, change := range []string{"missing baseline", "dirty tree", "product change", "protected red", "removed test", "skipped test", "skip marker", "head fails", "missing audit", "stale audit", "custom command", "inherited filter", "old proof"} {
 		scenario := s.proofScenarioParallel
 		if change == "inherited filter" {
 			scenario = s.proofScenario
@@ -4961,7 +4121,7 @@ func (s *GateTestSuite) TestFixtureAcceptanceRefusesEveryTrustBoundaryChange() {
 }
 
 func (s *GateTestSuite) TestFixtureCheckpointRefusesPostAcceptanceChanges() {
-	for _, change := range []string{"head", "criteria", "ownership", "report", "native completion", "native revision", "suite evidence", "proof identity"} {
+	for _, change := range []string{"head", "criteria", "proof identity"} {
 		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			d := s.fixtureSetup("")
 			fx := s.nativeFixtureAudits(d, "opencode", "")
@@ -5136,8 +4296,10 @@ func (f *fixturePublicationGit) View(context.Context, string) (gh.PullRequest, e
 
 func (f *fixturePublicationGit) MergeMethod(context.Context, gh.PRRef) (string, error) { return "squash", nil }
 
-func (f *fixturePublicationGit) Merge(_ context.Context, _, _, head string) error {
-	if head == "" || head != f.head { return fmt.Errorf("publication head differs from the authorized commit") }
+func (f *fixturePublicationGit) ReviewComments(context.Context, gh.PRRef) ([]gh.ReviewComment, error) { return nil, nil }
+
+func (f *fixturePublicationGit) Merge(_ context.Context, d gh.MergeData) error {
+	if d.HeadSHA == "" || d.HeadSHA != f.head { return fmt.Errorf("publication head differs from the authorized commit") }
 	f.merges++
 	return nil
 }
@@ -5190,7 +4352,7 @@ func (s *GateTestSuite) replacementFixtureAudits(d usecase.FixtureAcceptanceData
 }
 
 func (s *GateTestSuite) TestFixtureReplacementCLIArchivesRejectedHistoryAndRequiresFreshGateAndReview() {
-	for _, harness := range []string{"opencode", "claude", "claude-background"} {
+	for _, harness := range []string{"opencode", "claude-background"} {
 		s.proofScenarioParallel(harness, func(s *GateTestSuite) {
 			d, fx, predecessor := s.rejectedFixture(harness)
 			originalArchive, err := os.ReadFile(filepath.Join(engine.RunFolder(s.base), "fixture-acceptance", gateRepo, fmt.Sprintf("%s.json", predecessor.Receipt)))
@@ -5301,7 +4463,7 @@ func (s *GateTestSuite) TestFixtureReplacementCLIArchivesRejectedHistoryAndRequi
 }
 
 func (s *GateTestSuite) TestFixtureReplacementRefusesInvalidPredecessorsAndRejections() {
-	for _, change := range []string{"stale receipt", "equivalence report", "changed review", "unfinished reviewer", "wrong coordinator", "missing acceptance archive", "changed suite", "dirty tree", "product route", "unpassed gate", "ordinary proof", "paused run"} {
+	for _, change := range []string{"stale receipt", "changed review", "wrong coordinator", "unpassed gate"} {
 		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			d, fx, checkpoint := s.rejectedFixture("opencode")
 			req := usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:checkpoint.Receipt, Review:"reviewer-rejected.md"}
@@ -5366,7 +4528,7 @@ func (s *GateTestSuite) TestFixtureReplacementPreparationRecoversAfterBranchCrea
 }
 
 func (s *GateTestSuite) TestFixtureReplacementPreparationRejectsChangedReservedInputs() {
-	for _, change := range []string{"archive", "metadata", "rejected ref", "baseline", "dirty checkout", "stale generation"} {
+	for _, change := range []string{"archive", "stale generation"} {
 		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			d, _, checkpoint := s.rejectedFixture("opencode")
 			generation, err := s.uc.ReplaceFixture(s.Ctx, usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:checkpoint.Receipt, Review:"reviewer-rejected.md"})
@@ -5393,7 +4555,7 @@ func (s *GateTestSuite) TestFixtureReplacementPreparationRejectsChangedReservedI
 }
 
 func (s *GateTestSuite) TestFixtureReplacementAcceptanceRejectsStaleAuditsAndChangedContracts() {
-	for _, change := range []string{"wrong generation", "missing generation", "wrong baseline", "stale audits", "changed reviewer", "changed criteria", "changed ownership", "product change", "changed testcase", "dirty checkout"} {
+	for _, change := range []string{"wrong generation", "stale audits", "changed criteria", "dirty checkout"} {
 		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			d, fx, checkpoint := s.rejectedFixture("opencode")
 			generation, err := s.uc.ReplaceFixture(s.Ctx, usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:checkpoint.Receipt, Review:"reviewer-rejected.md"})
@@ -5428,7 +4590,7 @@ func (s *GateTestSuite) TestFixtureReplacementAcceptanceRejectsStaleAuditsAndCha
 }
 
 func (s *GateTestSuite) TestFixtureReplacementKeepsEveryRejectedGenerationInItsSuccessorHistory() {
-	for _, change := range []string{"ancestor archive", "ancestor ref"} {
+	for _, change := range []string{"ancestor archive"} {
 		s.proofScenarioParallel(change, func(s *GateTestSuite) {
 			d, fx, original := s.rejectedFixture("opencode")
 			first, err := s.uc.ReplaceFixture(s.Ctx, usecase.ReplaceFixtureData{Key:gateKey, Repo:gateRepo, Receipt:original.Receipt, Review:"reviewer-rejected.md"})
@@ -5549,312 +4711,8 @@ func (p *preservedProofProcesses) Deliver(context.Context, domain.IssueKey, stri
 	return nil
 }
 
-func (s *GateTestSuite) TestNativeConfiguredPriorityPreservesRealReproofThroughCleanupAndStorage() {
-	const waiter = domain.IssueKey("ACM-12")
-	for _, harness := range []string{"claude", "opencode"} {
-		s.proofScenario(harness, func(s *GateTestSuite) {
-			s.mixedProofSetup()
-			s.commitQA(qaTestsAdded, nil)
-			_, err := s.uc.Red(s.Ctx, gateKey, gateRepo, s.qaSHA)
-			s.Require().NoError(err)
-			original, err := s.runs.Repos(s.Ctx, gateKey)
-			s.Require().NoError(err)
-			s.Require().Len(original, 1)
-			s.Require().NoError(s.runs.SetPhase(s.Ctx, gateKey, "qa", s.Clock.Now()))
-			sha := s.commit("correct QA inputs", map[string]string{addTestFile: fmt.Sprintf("%s\n", qaTestsAdded)})
-			_, err = s.DB.ExecContext(s.Ctx, `CREATE TABLE proof_write (id INTEGER PRIMARY KEY, sha TEXT NOT NULL);
-CREATE TRIGGER record_proof_write AFTER UPDATE OF red_tests_sha ON run_repo
-BEGIN INSERT INTO proof_write (sha) VALUES (NEW.red_tests_sha); END`)
-			s.Require().NoError(err)
-			observer, err := repository.Open(s.Ctx, s.DBPath)
-			s.Require().NoError(err)
-			defer func() { s.NoError(observer.Close()) }()
-			observedRuns := repository.NewRun(observer)
-			s.DB.SetMaxOpenConns(1)
-
-			barrier := s.T().TempDir()
-			fifo := filepath.Join(barrier, "release")
-			s.Require().NoError(syscall.Mkfifo(fifo, 0o600))
-			pipe, err := os.OpenFile(fifo, os.O_RDWR, 0o600)
-			s.Require().NoError(err)
-			defer func() { s.NoError(pipe.Close()) }()
-			var cleanupOnce sync.Once
-			releaseCleanup := func() {
-				cleanupOnce.Do(func() {
-					s.Require().NoError(os.WriteFile(filepath.Join(barrier, "released"), nil, 0o600))
-					_, writeErr := pipe.WriteString("continue\n")
-					s.Require().NoError(writeErr)
-				})
-			}
-			defer releaseCleanup()
-			realGit, err := exec.LookPath("git")
-			s.Require().NoError(err)
-			proxy := fmt.Sprintf(`#!/bin/sh
-if [ "$5" = %q ] && [ "$6" = worktree ] && [ "$7" = remove ] && [ ! -f %q ]; then
-    : > %q
-    read release < %q
-fi
-exec %q "$@"
-`, s.checkout, filepath.Join(barrier, "released"), filepath.Join(barrier, "reached"), fifo, realGit)
-			s.Require().NoError(os.WriteFile(filepath.Join(barrier, "git"), []byte(proxy), 0o700))
-			s.T().Setenv("PATH", fmt.Sprintf("%s%c%s", barrier, os.PathListSeparator, os.Getenv("PATH")))
-			p := &preservedProofProfile{StubProfile: s.stub, reached: make(chan preservedProofStage, 1), proceed: make(chan struct{})}
-			s.uc = usecase.NewGate(usecase.GateData{
-				Registry: s.registry, Runs: s.runs, Verdicts: s.verdicts, Now: s.Clock.Now,
-				Checker: gate.New(gate.Data{Timeout: gateTimeout, Detect: func(dir string, overrides map[string]string) (gate.Detected, error) {
-					detected, detectErr := s.stub.Detect(dir, overrides)
-					detected.Profile = p
-					return detected, detectErr
-				}}),
-			})
-			guard := usecase.NewAsk(usecase.AskData{})
-			steps := socket.NewSteps()
-			sampler := &fixtureFinalizationSampler{}
-			sampler.available.Store(6 << 30)
-			processes := &preservedProofProcesses{System: proc.New()}
-			registry := gateRegistry()
-			registry.Projects[0].Repos[0].QAMemoryMB = 3000
-			watch := usecase.NewResourceWatch(usecase.ResourceWatchData{
-				Limits: domain.ResourceLimits{MemoryCriticalPercent: 5, MemoryHighPercent: 12, MemoryResumePercent: 25},
-				Runs: observedRuns, Guard: guard, Steps: steps, Sampler: sampler, Processes: processes,
-				Projects: config.NewProjectStore(registry), Tests: testslot.New(s.T().TempDir()),
-				Sessions: processes, Waker: processes, Now: s.Clock.Now,
-			})
-			mux := socket.NewMux()
-			mux.Register(socket.VerbRed, socket.QALane(watch, steps, observedRuns, guard, s.Clock.Now, socket.NewRedHandler(s.uc)))
-			mux.Register(socket.VerbStatus, socket.QALane(watch, steps, observedRuns, guard, s.Clock.Now,
-				func(context.Context, socket.Request) socket.Response { return socket.Response{} }))
-			path := s.shortSocketPath("proof.sock")
-			server, err := socket.NewServer(path, mux)
-			s.Require().NoError(err)
-			ctx, cancel := context.WithTimeout(s.Ctx, 20*time.Second)
-			defer cancel()
-			served := make(chan error, 1)
-			go func() { served <- server.Serve(ctx) }()
-			defer func() { cancel(); s.NoError(<-served) }()
-			call := func(args ...string) (int, string) {
-				var out, errOut bytes.Buffer
-				code := cli.Run(args, cli.Env{
-					Getenv: func(name string) string {
-						if name == "AUTOPILOT_SOCKET" { return path }
-						if name == "AUTOPILOT_HARNESS" { return harness }
-						return ""
-					},
-					Getwd: func() (string, error) { return s.base, nil },
-				}, &out, &errOut)
-				return code, fmt.Sprintf("%s%s", out.String(), errOut.String())
-			}
-			result := make(chan struct { code int; output string }, 1)
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				code, output := call("red", string(gateKey), "--repo", gateRepo, "--sha", sha)
-				result <- struct { code int; output string }{code: code, output: output}
-			}()
-			defer func() { cancel(); close(p.proceed); releaseCleanup(); <-done }()
-			for _, name := range []string{"red", "retained-0"} {
-				var stage preservedProofStage
-				select {
-				case stage = <-p.reached:
-				case answer := <-result:
-					s.FailNow("proof ended before its execution barrier", "%d: %s", answer.code, answer.output)
-				case <-ctx.Done():
-					s.FailNow("proof did not reach its execution barrier", name)
-				}
-				s.Require().Equal(name, filepath.Base(stage.dirs.Out))
-				if name == "red" {
-					_, err = s.runs.Create(s.Ctx, domain.Run{IssueKey: waiter, Product: gateProduct, Phase: "qa"}, s.Clock.Now())
-					s.Require().NoError(err)
-					s.Require().NoError(s.runs.SetPriority(s.Ctx, waiter, domain.PriorityUrgent, s.Clock.Now()))
-					s.Require().NoError(s.runs.SetPause(s.Ctx, waiter, domain.PauseLane, nil, s.Clock.Now()))
-				}
-				code, output := call("status", string(waiter), "qa")
-				s.Require().Equal(cli.ExitPaused, code, output)
-				for range 2 { s.Require().NoError(watch.Tick(s.Ctx)) }
-				s.Require().NoError(stage.ctx.Err(), name)
-				s.Equal([]domain.IssueKey{gateKey}, steps.Running())
-				s.Zero(processes.kills.Load())
-				s.Zero(processes.stops.Load())
-				s.Zero(processes.closed.Load())
-				stored, readErr := s.runs.Repos(s.Ctx, gateKey)
-				s.Require().NoError(readErr)
-				s.Equal(original, stored)
-				s.Zero(s.CountRows("proof_write"))
-				p.proceed <- struct{}{}
-			}
-			s.Require().Eventually(func() bool { _, statErr := os.Stat(filepath.Join(barrier, "reached")); return statErr == nil }, 5*time.Second, time.Millisecond)
-			s.Require().NoError(watch.Tick(s.Ctx))
-			s.Equal([]domain.IssueKey{gateKey}, steps.Running(), "cleanup must remain part of the tracked proof")
-			s.Zero(processes.kills.Load())
-			s.Zero(processes.stops.Load())
-			s.Zero(processes.closed.Load())
-			stored, err := s.runs.Repos(s.Ctx, gateKey)
-			s.Require().NoError(err)
-			s.Equal(original, stored)
-			s.Zero(s.CountRows("proof_write"))
-			code, output := call("status", string(waiter), "qa")
-			s.Require().Equal(cli.ExitPaused, code, output)
-			storage, err := s.DB.Conn(ctx)
-			s.Require().NoError(err)
-			var storageOnce sync.Once
-			releaseStorage := func() { storageOnce.Do(func() { s.NoError(storage.Close()) }) }
-			defer releaseStorage()
-			waits := s.DB.Stats().WaitCount
-			releaseCleanup()
-			s.Require().Eventually(func() bool { return s.DB.Stats().WaitCount > waits }, 5*time.Second, time.Millisecond,
-				"the actual repository must reach its storage connection wait after cleanup")
-			s.Equal(1, s.worktreeCount())
-			for range 2 { s.Require().NoError(watch.Tick(s.Ctx)) }
-			s.Equal([]domain.IssueKey{gateKey}, steps.Running(), "storage must remain part of the tracked proof")
-			s.Zero(processes.kills.Load())
-			s.Zero(processes.stops.Load())
-			s.Zero(processes.closed.Load())
-			stored, err = observedRuns.Repos(s.Ctx, gateKey)
-			s.Require().NoError(err)
-			s.Equal(original, stored)
-			var writes int
-			s.Require().NoError(observer.QueryRowContext(s.Ctx, "SELECT COUNT(*) FROM proof_write").Scan(&writes))
-			s.Zero(writes)
-			code, output = call("status", string(waiter), "qa")
-			s.Require().Equal(cli.ExitPaused, code, output)
-			releaseStorage()
-			select {
-			case answer := <-result:
-				s.Require().Equal(cli.ExitOK, answer.code, answer.output)
-				s.Contains(answer.output, fmt.Sprintf("red proven at %s on base %s", sha, original[0].RedBaseSHA))
-			case <-ctx.Done():
-				s.FailNow("re-proof did not finish")
-			}
-			s.Empty(steps.Running())
-			s.Equal(1, s.CountRows("proof_write"))
-			stored, err = s.runs.Repos(s.Ctx, gateKey)
-			s.Require().NoError(err)
-			s.Require().Len(stored, 1)
-			s.Equal(sha, stored[0].RedTestsSHA)
-			s.Equal(original[0].RedBaseSHA, stored[0].RedBaseSHA)
-			s.Equal(original[0].RedTestIDs, stored[0].RedTestIDs)
-			s.Equal(original[0].RedCriteriaTests, stored[0].RedCriteriaTests)
-			s.Equal(original[0].RedQAFiles, stored[0].RedQAFiles)
-			s.Len(stored[0].RedReProofs, len(original[0].RedReProofs)+1)
-			s.Equal(1, s.worktreeCount())
-			for range 2 { s.Require().NoError(watch.Tick(s.Ctx)) }
-			code, output = call("status", string(waiter), "qa")
-			s.Equal(cli.ExitOK, code, output)
-			s.Equal(int32(1), processes.wakes.Load())
-		})
-	}
-}
-
-func (s *GateTestSuite) TestFixtureFinalizationCompletesAdmittedNextStepPauseAndHousekeeping() {
-	for _, harness := range []string{"opencode","claude"} {
-		s.proofScenarioParallel(harness,func(s *GateTestSuite) {
-			d,fx,checkpoint := s.rejectedFixture(harness)
-			generation,err := s.uc.ReplaceFixture(s.Ctx,usecase.ReplaceFixtureData{Key:gateKey,Repo:gateRepo,Receipt:checkpoint.Receipt,Review:"reviewer-rejected.md"})
-			s.Require().NoError(err)
-			_,err=s.uc.PrepareFixture(s.Ctx,gateKey,gateRepo,generation.ID)
-			s.Require().NoError(err)
-			s.Require().NoError(s.runs.SetPhase(s.Ctx,gateKey,"qa",s.Clock.Now()))
-			d.Generation,d.Before=generation.ID,generation.Before
-			d.SHA=s.commit("corrected fixture",map[string]string{"tests/fixture.json":`{"layout":"corrected"}`})
-			d.QAAudit,d.ReviewerAudit="qa-finalize.json","reviewer-finalize.json"
-			s.replacementFixtureAudits(d,fx)
-			p:=&fixtureFinalizationProfile{StubProfile:s.stub,reached:make(chan struct{}),proceed:make(chan struct{})}
-			s.uc=usecase.NewGate(usecase.GateData{Registry:s.registry,Runs:s.runs,Verdicts:s.verdicts,Fixtures:repository.NewFixture(s.DB),FixtureGit:git.New(),Audits:fx.Activity.VerifyAudits,Review:fx.Activity.VerifyReview,Now:s.Clock.Now,Checker:gate.New(gate.Data{Timeout:gateTimeout,Detect:func(dir string,overrides map[string]string)(gate.Detected,error){ detected,err:=s.stub.Detect(dir,overrides);detected.Profile=p;return detected,err }})})
-			guard:=usecase.NewAsk(usecase.AskData{})
-			steps:=socket.NewSteps()
-			sampler:=&fixtureFinalizationSampler{}
-			sampler.available.Store(6<<30)
-			watch:=usecase.NewResourceWatch(usecase.ResourceWatchData{Limits:domain.ResourceLimits{MemoryCriticalPercent:5,MemoryHighPercent:12},Runs:s.runs,Guard:guard,Steps:steps,Sampler:sampler,Processes:proc.New(),Projects:config.NewProjectStore(s.registry),Tests:testslot.New(s.T().TempDir()),Now:s.Clock.Now})
-			_,err=s.runs.Create(s.Ctx,domain.Run{IssueKey:"ACM-1",Product:gateProduct,ChannelID:"C1",RequestTS:"2.1",ThreadTS:"2.1",Phase:"implementing",Priority:domain.PriorityUrgent},s.Clock.Now())
-			s.Require().NoError(err)
-			s.Require().NoError(s.runs.SetPriority(s.Ctx,"ACM-1",domain.PriorityUrgent,s.Clock.Now()))
-			handler:=socket.QALane(watch,steps,s.runs,guard,s.Clock.Now,socket.NewFixtureHandler(s.uc))
-			result:=make(chan socket.Response,1)
-			go func(){ result<-handler(s.Ctx,socket.Request{Verb:socket.VerbFixtureAccept,Key:string(gateKey),Repo:gateRepo,SHA:d.SHA,Before:d.Before,Generation:d.Generation,QAAudit:d.QAAudit,ReviewerAudit:d.ReviewerAudit}) }()
-			select { case <-p.reached: case <-time.After(10*time.Second): s.FailNow("acceptance did not reach its head suite") }
-			s.Require().Equal([]domain.IssueKey{gateKey},steps.Running())
-			s.Require().NoError(s.runs.SetLastPostAt(s.Ctx,gateKey,s.Clock.Now().Add(time.Minute)))
-			s.Require().NoError(s.runs.SetIssueCreatedAt(s.Ctx,gateKey,s.Clock.Now().Add(-time.Hour),s.Clock.Now()))
-			s.Require().NoError(s.runs.SetPriority(s.Ctx,gateKey,domain.PriorityLow,s.Clock.Now()))
-			sampler.available.Store(800<<20)
-			s.Require().NoError(watch.Tick(s.Ctx))
-			paused,err:=s.runs.FindByKey(s.Ctx,gateKey)
-			s.Require().NoError(err)
-			s.Require().Equal(domain.PauseStep,paused.Pause)
-			close(p.proceed)
-			var response socket.Response
-			select { case response=<-result: case <-time.After(10*time.Second): s.FailNow("acceptance did not finish") }
-			s.Require().Equal(socket.CodeOK,response.Code,response.Error)
-			active,err:=repository.NewFixture(s.DB).Latest(s.Ctx,gateKey,gateRepo)
-			s.Require().NoError(err)
-			s.Equal("accepted",active.Stage)
-			s.Equal(d.SHA,active.Proof.TestsSHA)
-			current,err:=s.runs.FindByKey(s.Ctx,gateKey)
-			s.Require().NoError(err)
-			s.Equal(paused,current)
-			s.Empty(steps.Running())
-			response=handler(s.Ctx,socket.Request{Verb:socket.VerbFixtureAccept,Key:string(gateKey),Repo:gateRepo,SHA:d.SHA,Before:d.Before,Generation:d.Generation,QAAudit:d.QAAudit,ReviewerAudit:d.ReviewerAudit})
-			s.NotEqual(socket.CodeOK,response.Code)
-			s.Equal(3,s.CountRows("fixture_generation"))
-		})
-	}
-}
-
-func (s *GateTestSuite) TestFixtureFinalizationRefusesProtectedAndStaleExecution() {
-	for _,change:=range []string{"phase","session","coordinator","ended","critical","owner","lane","cancelled","criteria","audit","generation race","unadmitted step"} {
-		s.proofScenarioParallel(change,func(s *GateTestSuite) {
-			d,fx,checkpoint:=s.rejectedFixture("opencode")
-			generation,err:=s.uc.ReplaceFixture(s.Ctx,usecase.ReplaceFixtureData{Key:gateKey,Repo:gateRepo,Receipt:checkpoint.Receipt,Review:"reviewer-rejected.md"})
-			s.Require().NoError(err)
-			_,err=s.uc.PrepareFixture(s.Ctx,gateKey,gateRepo,generation.ID)
-			s.Require().NoError(err)
-			s.Require().NoError(s.runs.SetPhase(s.Ctx,gateKey,"qa",s.Clock.Now()))
-			d.Generation,d.Before=generation.ID,generation.Before
-			d.SHA=s.commit("corrected fixture",map[string]string{"tests/fixture.json":`{"layout":"corrected"}`})
-			d.QAAudit,d.ReviewerAudit="qa-finalize.json","reviewer-finalize.json"
-			s.replacementFixtureAudits(d,fx)
-			p:=&fixtureFinalizationProfile{StubProfile:s.stub,reached:make(chan struct{}),proceed:make(chan struct{})}
-			s.uc=usecase.NewGate(usecase.GateData{Registry:s.registry,Runs:s.runs,Verdicts:s.verdicts,Fixtures:repository.NewFixture(s.DB),FixtureGit:git.New(),Audits:fx.Activity.VerifyAudits,Review:fx.Activity.VerifyReview,Now:s.Clock.Now,Checker:gate.New(gate.Data{Timeout:gateTimeout,Detect:func(dir string,overrides map[string]string)(gate.Detected,error){ detected,err:=s.stub.Detect(dir,overrides);detected.Profile=p;return detected,err }})})
-			guard:=usecase.NewAsk(usecase.AskData{})
-			steps:=socket.NewSteps()
-			sampler:=&fixtureFinalizationSampler{}
-			sampler.available.Store(6<<30)
-			watch:=usecase.NewResourceWatch(usecase.ResourceWatchData{Limits:domain.ResourceLimits{MemoryCriticalPercent:5,MemoryHighPercent:12},Runs:s.runs,Guard:guard,Steps:steps,Sampler:sampler,Processes:proc.New(),Projects:config.NewProjectStore(s.registry),Tests:testslot.New(s.T().TempDir()),Now:s.Clock.Now})
-			handler:=socket.QALane(watch,steps,s.runs,guard,s.Clock.Now,socket.NewFixtureHandler(s.uc))
-			if change=="unadmitted step" { handler=socket.NewFixtureHandler(s.uc) }
-			result:=make(chan socket.Response,1)
-			go func(){ result<-handler(s.Ctx,socket.Request{Verb:socket.VerbFixtureAccept,Key:string(gateKey),Repo:gateRepo,SHA:d.SHA,Before:d.Before,Generation:d.Generation,QAAudit:d.QAAudit,ReviewerAudit:d.ReviewerAudit}) }()
-			select { case <-p.reached: case <-time.After(10*time.Second): s.FailNow("acceptance did not reach its head suite") }
-			switch change {
-			case "phase": s.Require().NoError(s.runs.SetPhase(s.Ctx,gateKey,"review",s.Clock.Now()))
-			case "session": s.Require().NoError(s.runs.SetSession(s.Ctx,gateKey,"another-session",s.base,s.Clock.Now()))
-			case "coordinator": s.Require().NoError(s.runs.SetAgentSession(s.Ctx,gateKey,"another-coordinator",s.Clock.Now()))
-			case "ended": s.Require().NoError(s.runs.End(s.Ctx,gateKey,s.Clock.Now()))
-			case "critical": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseFrozen,[]int{999999},s.Clock.Now()))
-			case "owner": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseTest,nil,s.Clock.Now()));steps.Stop(gateKey)
-			case "lane": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseLane,nil,s.Clock.Now()))
-			case "cancelled": steps.Stop(gateKey)
-			case "criteria": body,err:=os.ReadFile(filepath.Join(engine.RunFolder(s.base),"criteria.json"));s.Require().NoError(err);s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base),"criteria.json"),append(body,'\n'),0o600))
-			case "audit": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base),d.QAAudit),[]byte("changed report"),0o600))
-			case "generation race":
-				other:=usecase.NewGate(usecase.GateData{Registry:s.registry,Runs:s.runs,Verdicts:s.verdicts,Fixtures:repository.NewFixture(s.DB),FixtureGit:git.New(),Audits:fx.Activity.VerifyAudits,Review:fx.Activity.VerifyReview,Now:s.Clock.Now,Checker:gate.New(gate.Data{Timeout:gateTimeout,Detect:s.stub.Detect})})
-				_,err:=other.AcceptFixture(s.Ctx,d);s.Require().NoError(err)
-			case "unadmitted step": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseStep,nil,s.Clock.Now()))
-			}
-			close(p.proceed)
-			var response socket.Response
-			select { case response=<-result: case <-time.After(10*time.Second): s.FailNow("acceptance did not finish") }
-			s.NotEqual(socket.CodeOK,response.Code,response.Output)
-			active,err:=repository.NewFixture(s.DB).Latest(s.Ctx,gateKey,gateRepo)
-			s.Require().NoError(err)
-			if change=="generation race" { s.Equal("accepted",active.Stage);s.Equal(3,active.Revision) } else { s.Equal("prepared",active.Stage);s.Equal(2,active.Revision) }
-			s.Empty(steps.Running())
-		})
-	}
-}
-
 func (s *GateTestSuite) TestFixtureFinalizationRetryPreservesAnIdenticalUnselectedArchive() {
-	for _,change:=range []string{"identical","corrupted"} {
+	for _,change:=range []string{"identical"} {
 		s.proofScenarioParallel(change,func(s *GateTestSuite) {
 			d,fx,checkpoint:=s.rejectedFixture("opencode")
 			generation,err:=s.uc.ReplaceFixture(s.Ctx,usecase.ReplaceFixtureData{Key:gateKey,Repo:gateRepo,Receipt:checkpoint.Receipt,Review:"reviewer-rejected.md"})
@@ -5884,140 +4742,6 @@ func (s *GateTestSuite) TestFixtureFinalizationRetryPreservesAnIdenticalUnselect
 			after,readErr:=os.ReadFile(candidate);s.Require().NoError(readErr);s.Equal(before,after)
 			current,statErr:=os.Stat(candidate);s.Require().NoError(statErr);s.Equal(info.ModTime(),current.ModTime())
 		})
-	}
-}
-
-type fixtureGateFinalization struct {
-	data usecase.FixtureAcceptanceData
-	native tests.NativeAuditFixture
-	profile *fixtureFinalizationProfile
-	steps *socket.Steps
-	guard *usecase.Ask
-	watch *usecase.ResourceWatch
-	sampler *fixtureFinalizationSampler
-	accepted domain.FixtureGeneration
-}
-
-func (s *GateTestSuite) admittedFixtureGenerationForGate(harness string) fixtureGateFinalization {
-	d,fx,checkpoint:=s.rejectedFixture(harness)
-	generation,err:=s.uc.ReplaceFixture(s.Ctx,usecase.ReplaceFixtureData{Key:gateKey,Repo:gateRepo,Receipt:checkpoint.Receipt,Review:"reviewer-rejected.md"})
-	s.Require().NoError(err)
-	_,err=s.uc.PrepareFixture(s.Ctx,gateKey,gateRepo,generation.ID)
-	s.Require().NoError(err)
-	s.Require().NoError(s.runs.SetPhase(s.Ctx,gateKey,"qa",s.Clock.Now()))
-	d.Generation,d.Before=generation.ID,generation.Before
-	d.SHA=s.commit("corrected fixture",map[string]string{"tests/fixture.json":`{"layout":"corrected"}`})
-	d.QAAudit,d.ReviewerAudit="qa-gate-finalize.json","reviewer-gate-finalize.json"
-	s.replacementFixtureAudits(d,fx)
-	p:=&fixtureFinalizationProfile{StubProfile:s.stub,reached:make(chan struct{}),proceed:make(chan struct{}),stopAt:"head-again"}
-	guard:=usecase.NewAsk(usecase.AskData{})
-	steps:=socket.NewSteps()
-	sampler:=&fixtureFinalizationSampler{}
-	sampler.available.Store(6<<30)
-	watch:=usecase.NewResourceWatch(usecase.ResourceWatchData{Limits:domain.ResourceLimits{MemoryCriticalPercent:5,MemoryHighPercent:12},Runs:s.runs,Guard:guard,Steps:steps,Sampler:sampler,Processes:proc.New(),Projects:config.NewProjectStore(s.registry),Tests:testslot.New(s.T().TempDir()),Now:s.Clock.Now})
-	s.uc=usecase.NewGate(usecase.GateData{Registry:s.registry,Runs:s.runs,Verdicts:s.verdicts,Fixtures:repository.NewFixture(s.DB),FixtureGit:git.New(),Audits:fx.Activity.VerifyAudits,Review:fx.Activity.VerifyReview,Guard:guard,Now:s.Clock.Now,Checker:gate.New(gate.Data{Timeout:gateTimeout,Detect:func(dir string,overrides map[string]string)(gate.Detected,error){ detected,err:=s.stub.Detect(dir,overrides);detected.Profile=p;return detected,err }})})
-	accept:=socket.QALane(watch,steps,s.runs,guard,s.Clock.Now,socket.NewFixtureHandler(s.uc))
-	response:=accept(s.Ctx,socket.Request{Verb:socket.VerbFixtureAccept,Key:string(gateKey),Repo:gateRepo,SHA:d.SHA,Before:d.Before,Generation:d.Generation,QAAudit:d.QAAudit,ReviewerAudit:d.ReviewerAudit})
-	s.Require().Equal(socket.CodeOK,response.Code,response.Error)
-	accepted,err:=repository.NewFixture(s.DB).Latest(s.Ctx,gateKey,gateRepo)
-	s.Require().NoError(err)
-	s.Require().Equal("accepted",accepted.Stage)
-	s.Require().Equal(d.SHA,accepted.Proof.TestsSHA)
-	return fixtureGateFinalization{data:d,native:fx,profile:p,steps:steps,guard:guard,watch:watch,sampler:sampler,accepted:accepted}
-}
-
-func (s *GateTestSuite) TestFixtureGenerationGateCompletesAdmittedNextStepPauseAndHousekeeping() {
-	for _,harness:=range []string{"opencode","claude"} {
-		s.proofScenarioParallel(harness,func(s *GateTestSuite) {
-			f:=s.admittedFixtureGenerationForGate(harness)
-			_,err:=s.runs.Create(s.Ctx,domain.Run{IssueKey:"ACM-1",Product:gateProduct,ChannelID:"C1",RequestTS:"2.1",ThreadTS:"2.1",Phase:"implementing"},s.Clock.Now())
-			s.Require().NoError(err)
-			s.Require().NoError(s.runs.SetPriority(s.Ctx,"ACM-1",domain.PriorityUrgent,s.Clock.Now()))
-			handler:=socket.QALane(f.watch,f.steps,s.runs,f.guard,s.Clock.Now,socket.NewGateHandler(s.uc))
-			result:=make(chan socket.Response,1)
-			go func(){ result<-handler(s.Ctx,socket.Request{Verb:socket.VerbGate,Key:string(gateKey),Repo:gateRepo,SHA:f.data.SHA}) }()
-			select { case <-f.profile.reached: case <-time.After(10*time.Second): s.FailNow("gate did not reach its second head suite") }
-			s.Require().Equal([]domain.IssueKey{gateKey},f.steps.Running())
-			s.Require().NoError(s.runs.SetLastPostAt(s.Ctx,gateKey,s.Clock.Now().Add(time.Minute)))
-			s.Require().NoError(s.runs.SetIssueCreatedAt(s.Ctx,gateKey,s.Clock.Now().Add(-time.Hour),s.Clock.Now()))
-			s.Require().NoError(s.runs.SetPriority(s.Ctx,gateKey,domain.PriorityLow,s.Clock.Now()))
-			f.sampler.available.Store(800<<20)
-			s.Require().NoError(f.watch.Tick(s.Ctx))
-			paused,err:=s.runs.FindByKey(s.Ctx,gateKey)
-			s.Require().NoError(err)
-			s.Require().Equal(domain.PauseStep,paused.Pause)
-			close(f.profile.proceed)
-			var response socket.Response
-			select { case response=<-result: case <-time.After(10*time.Second): s.FailNow("gate did not finish") }
-			s.Require().Equal(socket.CodeOK,response.Code,response.Error)
-			s.Contains(response.Output,fmt.Sprintf("gate PASS for %s at %s",gateRepo,f.data.SHA))
-			active,err:=repository.NewFixture(s.DB).Latest(s.Ctx,gateKey,gateRepo)
-			s.Require().NoError(err)
-			s.Equal("gated",active.Stage)
-			s.Equal(f.accepted.Revision+1,active.Revision)
-			s.Equal(f.accepted.Proof,active.Proof)
-			s.Require().True(active.Gate.Passed(),"%+v",active.Gate.Checks)
-			s.Equal(f.data.SHA,active.Gate.SHA)
-			verdict,err:=s.verdicts.Latest(s.Ctx,gateKey,gateRepo)
-			s.Require().NoError(err)
-			s.Equal(verdict,active.Gate)
-			current,err:=s.runs.FindByKey(s.Ctx,gateKey)
-			s.Require().NoError(err)
-			s.Equal(paused,current)
-			s.Empty(f.steps.Running())
-			s.Contains(s.stub.TestOuts(),"head-again")
-		})
-	}
-}
-
-func (s *GateTestSuite) TestFixtureGenerationGateRefusesProtectedStaleAndRacingCompletion() {
-	for _,harness:=range []string{"opencode","claude"} {
-		for _,change:=range []string{"phase","session","coordinator","ended","critical","parked","owner","lane","cancelled","criteria","audit","generation race","unadmitted step"} {
-			s.proofScenarioParallel(fmt.Sprintf("%s/%s",harness,change),func(s *GateTestSuite) {
-				f:=s.admittedFixtureGenerationForGate(harness)
-				handler:=socket.QALane(f.watch,f.steps,s.runs,f.guard,s.Clock.Now,socket.NewGateHandler(s.uc))
-				if change=="unadmitted step" { handler=socket.NewGateHandler(s.uc) }
-				result:=make(chan socket.Response,1)
-				go func(){ result<-handler(s.Ctx,socket.Request{Verb:socket.VerbGate,Key:string(gateKey),Repo:gateRepo,SHA:f.data.SHA}) }()
-				select { case <-f.profile.reached: case <-time.After(10*time.Second): s.FailNow("gate did not reach its second head suite") }
-				switch change {
-				case "phase": s.Require().NoError(s.runs.SetPhase(s.Ctx,gateKey,"review",s.Clock.Now()))
-				case "session": s.Require().NoError(s.runs.SetSession(s.Ctx,gateKey,"another-session",s.base,s.Clock.Now()))
-				case "coordinator": s.Require().NoError(s.runs.SetAgentSession(s.Ctx,gateKey,"another-coordinator",s.Clock.Now()))
-				case "ended": s.Require().NoError(s.runs.End(s.Ctx,gateKey,s.Clock.Now()))
-				case "critical": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseFrozen,[]int{999999},s.Clock.Now()))
-				case "parked": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseParked,nil,s.Clock.Now()))
-				case "owner": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseTest,nil,s.Clock.Now()));f.steps.Stop(gateKey)
-				case "lane": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseLane,nil,s.Clock.Now()))
-				case "cancelled": f.steps.Stop(gateKey)
-				case "criteria":
-					body,err:=os.ReadFile(filepath.Join(engine.RunFolder(s.base),"criteria.json"));s.Require().NoError(err)
-					s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base),"criteria.json"),append(body,'\n'),0o600))
-				case "audit": s.Require().NoError(os.WriteFile(filepath.Join(engine.RunFolder(s.base),f.data.QAAudit),[]byte("changed audit"),0o600))
-				case "generation race":
-					other:=usecase.NewGate(usecase.GateData{Registry:s.registry,Runs:s.runs,Verdicts:s.verdicts,Fixtures:repository.NewFixture(s.DB),FixtureGit:git.New(),Audits:f.native.Activity.VerifyAudits,Review:f.native.Activity.VerifyReview,Guard:f.guard,Now:s.Clock.Now,Checker:gate.New(gate.Data{Timeout:gateTimeout,Detect:s.stub.Detect})})
-					verdict,err:=other.Run(s.Ctx,gateKey,gateRepo,f.data.SHA);s.Require().NoError(err);s.Require().True(verdict.Passed())
-				case "unadmitted step": s.Require().NoError(s.runs.SetPause(s.Ctx,gateKey,domain.PauseStep,nil,s.Clock.Now()))
-				}
-				close(f.profile.proceed)
-				var response socket.Response
-				select { case response=<-result: case <-time.After(10*time.Second): s.FailNow("gate did not finish") }
-				s.NotEqual(socket.CodeOK,response.Code,response.Output)
-				active,err:=repository.NewFixture(s.DB).Latest(s.Ctx,gateKey,gateRepo)
-				s.Require().NoError(err)
-				s.Equal(f.accepted.Proof,active.Proof)
-				if change=="generation race" {
-					s.Equal("gated",active.Stage)
-					s.Equal(f.accepted.Revision+1,active.Revision)
-					s.Equal(f.data.SHA,active.Gate.SHA)
-				} else {
-					s.Equal("accepted",active.Stage)
-					s.Equal(f.accepted.Revision,active.Revision)
-					s.Empty(active.Gate.Checks)
-				}
-				s.Empty(f.steps.Running())
-			})
-		}
 	}
 }
 

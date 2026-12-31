@@ -85,6 +85,7 @@ type Card struct {
 
 type Poster struct {
 	api *slack.Client
+	gate ICardCloseGate
 }
 
 func NewPoster(api *slack.Client) *Poster {

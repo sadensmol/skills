@@ -12,6 +12,9 @@ import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
+// provider-models.json is generated from harness/model-policy.json (model_policy_sync.py).
+// Pre-evaluated same-provider models arrive on input.model; never spawn opencode run inside
+// this server hook.
 export const TABLE_FILE = join(dirname(fileURLToPath(import.meta.url)), "..", "..", "provider-models.json")
 
 // `{providerID, id, variant?}` as the "providerID/modelID#variant" a tool input takes.

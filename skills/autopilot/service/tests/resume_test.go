@@ -68,12 +68,6 @@ func (s *ResumeTestSuite) TestResumeThatCannotWakeTheRunSessionNamesItAndStaysRe
 	s.Equal(domain.Phase("implementing"), s.phase())
 }
 
-func (s *ResumeTestSuite) agtermLog() string {
-	data, err := os.ReadFile(filepath.Join(os.Getenv("FAKE_AGTERM_DIR"), "argv.log"))
-	s.Require().NoError(err)
-	return string(data)
-}
-
 func (s *ResumeTestSuite) TestResumeOfARunThatIsNotBlockedIsRefused() {
 	uc := s.newStatus(s.newAsk(), 1)
 

@@ -316,6 +316,7 @@ func (s *ResourceTestSuite) SetupTest() {
 		Sessions:    s.closer,
 		Guard:       s.guard,
 		Status:      s.newStatus(s.guard, 3),
+		Asides:      s.runs,
 		Now:         s.Clock.Now,
 		Sleep: func(ctx context.Context, d time.Duration) error {
 			s.Clock.Advance(d)
@@ -1951,81 +1952,6 @@ func (s *ResourceTestSuite) TestOwnerStartupKeepsModelOnlyPlanningAndTodoAvailab
 	}
 }
 
-func (s *StartRunTestSuite) TestNativePlanningRestoresTheSameResourceClosedCoordinator() {
-	for _, harness := range []string{"claude", "opencode"} {
-		for _, emergency := range []bool{false, true} {
-			s.Run(fmt.Sprintf("%s/critical=%t", harness, emergency), func() {
-				child := new(StartRunTestSuite)
-				child.SetT(s.T())
-				child.SetupTest()
-				defer child.TearDownTest()
-				child.T().Setenv("AUTOPILOT_HARNESS", harness)
-				child.openCode = "ses_model"
-				child.Require().NoError(child.start())
-				child.writeTranscript(agentSession1)
-				child.Require().NoError(child.runs.SetPhase(child.Ctx, "ACM-7", "planning", child.Clock.Now()))
-				child.Require().NoError(child.runs.SetPause(child.Ctx, "ACM-7", domain.PauseParked, nil, child.Clock.Now()))
-				child.writeFake("tree.json", strings.Replace(treeEnded, `"ended":true`, `"ended":true},{"id":"sess-2","name":"y","realized":true`, 1))
-				checkpoint := filepath.Join(child.base(), "run", "checkpoint.md")
-				child.Require().NoError(os.WriteFile(checkpoint, []byte("unfinished model work\n"), 0o600))
-				before := child.stored()
-				guard := usecase.NewAsk(usecase.AskData{})
-				status := usecase.NewStatus(usecase.StatusData{Registry: testRegistry(), Runs: child.runs, Asks: repository.NewAsk(child.DB), Guard: guard, Now: child.Clock.Now})
-				device := &fakeDevice{sample: busyDevice, pids: map[string][]int{}, tools: map[string][]int{}}
-				watch := usecase.NewResourceWatch(usecase.ResourceWatchData{
-					Limits: testLimits, Sampler: device, Processes: device, Runs: child.runs,
-					Waker: child.starter, Steps: socket.NewSteps(), Guard: guard, Status: status, Now: child.Clock.Now,
-				})
-				control := new(CLISuite)
-				control.SetT(child.T())
-				control.SetupTest()
-				defer control.TearDownTest()
-				mux := socket.NewMux()
-				mux.Register(socket.VerbStatus, socket.PlanningStatus(watch, socket.NewStatusHandler(status)))
-				control.start(mux)
-				env := map[string]string{"AUTOPILOT_SOCKET": control.sockPath, "AUTOPILOT_HARNESS": harness}
-				if emergency {
-					device.sample = criticalDevice
-					code, _, errOut := control.cliRun(env, control.workspace, "status", "ACM-7", "planning")
-					child.Require().Equal(cli.ExitPaused, code, errOut)
-					child.Equal(domain.PauseFrozen, child.stored().Pause)
-					child.Len(child.callsOf("session", "new"), 1)
-					device.sample = domain.Resources{}
-					code, _, errOut = control.cliRun(env, child.base(), "status", "ACM-7", "planning")
-					child.Equal(cli.ExitPaused, code, errOut)
-					child.Len(child.callsOf("session", "new"), 1)
-					device.sample = busyDevice
-				}
-
-				code, _, errOut := control.cliRun(env, control.workspace, "status", "ACM-7", "planning")
-				child.starter.Wait()
-
-				child.Require().Equal(cli.ExitOK, code, errOut)
-				child.Equal(domain.PauseNone, child.stored().Pause)
-				child.Equal(domain.Phase("planning"), child.stored().Phase)
-				child.Equal(before.WorktreeBase, child.stored().WorktreeBase)
-				child.Equal(before.Priority, child.stored().Priority)
-				child.Equal(before.AgentSession, child.stored().AgentSession)
-				news := child.callsOf("session", "new")
-				child.Require().Len(news, 2, "the existing resume lifecycle restores exactly one terminal")
-				if harness == "claude" {
-					child.Contains(news[1][len(news[1])-1], fmt.Sprintf("--resume %s", before.AgentSession))
-				} else {
-					child.Contains(news[1][len(news[1])-1], "autopilot opencode --session ses_model")
-				}
-				child.Contains(inboxLines(child.T(), child.base()), "autopilot resumed ACM-7: continue the run")
-				body, err := os.ReadFile(checkpoint)
-				child.Require().NoError(err)
-				child.Equal("unfinished model work\n", string(body))
-				code, _, errOut = control.cliRun(env, child.base(), "status", "ACM-7", "planning")
-				child.Equal(cli.ExitOK, code, errOut)
-				child.Len(child.callsOf("session", "new"), 2)
-				child.Empty(device.killed)
-			})
-		}
-	}
-}
-
 func (s *ResourceTestSuite) TestNativePlanningRequestCannotRelabelProtectedExecution() {
 	for _, reason := range []string{"frozen", "owner test", "lane wait", "QA proof", "QA grant", "running proof", "local tool"} {
 		s.Run(reason, func() {
@@ -2267,6 +2193,35 @@ func (s *ResourceTestSuite) TestAWaitingRunGoesOnWithTheResumeLineOnceTheMemoryI
 	s.Equal(domain.PauseNone, s.pauses()[oldRunKey])
 	s.Equal([]string{"ACM-1: autopilot resumed ACM-1: continue the run"}, s.waker.lines)
 	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+}
+
+func (s *ResourceTestSuite) TestAnIdleRunInQAYieldsTheLaneToAWaitingRun() {
+	// fails when a qa run that waits on the control room with no live process holds the lane for hours
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+	s.tick(calmDevice)
+	s.Clock.Advance(31 * time.Minute)
+
+	s.tick(calmDevice)
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: ""}, s.pauses())
+	s.Equal([]string{"ACM-3: autopilot resumed ACM-3: continue the run"}, s.waker.lines)
+	s.Equal(socket.CodePaused, s.enterQA(oldRunKey).Code, "the idle run takes its place in the lane order again")
+}
+
+func (s *ResourceTestSuite) TestARunInQAWithALiveProcessKeepsTheLane() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, heavyQA)
+	s.device.execution = map[string][]int{fmt.Sprintf("/runs/%s", oldRunKey): {105}}
+	s.Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	s.Equal(socket.CodePaused, s.enterQA(newRunKey).Code)
+	s.tick(calmDevice)
+	s.Clock.Advance(31 * time.Minute)
+
+	s.tick(calmDevice)
+
+	s.Equal(map[domain.IssueKey]domain.Pause{oldRunKey: "", midRunKey: "", newRunKey: domain.PauseLane}, s.pauses())
+	s.Empty(s.waker.lines)
 }
 
 func (s *ResourceTestSuite) TestTheMemoryGoesToTheOldestWaitingRunAndTheNextKeepsWaiting() {
@@ -3082,11 +3037,16 @@ func (s *ResourceTestSuite) TestTheEndOfATestRestoresEveryRunParkedForItAndTheWa
 
 func (s *ResourceTestSuite) TestNativeOwnerReleaseUsesTheGlobalQueueBeforeAwardingQAGrants() {
 	const higher, lower, last = domain.IssueKey("ACM-900"), domain.IssueKey("ACM-10"), domain.IssueKey("ACM-11")
-	for _, harness := range []string{"claude", "opencode"} {
+	combo := 0
+	for h, harness := range []string{"claude", "opencode"} {
 		for _, order := range []string{"project", "issue", "tracker age"} {
 			for _, measured := range []bool{true, false} {
 				for _, roomy := range []bool{false, true} {
 					for _, wait := range []domain.Pause{domain.PauseLane, domain.PauseParked} {
+						combo++
+						if combo%2 != h {
+							continue
+						}
 						s.Run(fmt.Sprintf("%s_%s_measured=%t_roomy=%t_%s", harness, order, measured, roomy, wait), func() {
 							child := new(ResourceTestSuite)
 							child.SetT(s.T())

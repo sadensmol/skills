@@ -128,20 +128,29 @@ def google():
     except (ValueError, KeyError, TypeError):
         raise Unavailable("cannot parse agy usage")
     out = []
+    third_party = []
     for g in groups:
         for b in g.get("buckets") or []:
             bid = str(b.get("id", "")).lower()
-            if not bid.startswith("gemini-"):
+            if not bid.startswith(("gemini-", "3p-")):
                 continue
             reset = None
             if b.get("reset_time"):
                 reset = datetime.fromisoformat(b["reset_time"].replace("Z", "+00:00")).timestamp()
-            out.append(window("week" if b.get("window") == "weekly" else b.get("window", "?"),
-                              100 * float(b.get("remaining_fraction", 0)), reset))
+            entry = window("week" if b.get("window") == "weekly" else b.get("window", "?"),
+                           100 * float(b.get("remaining_fraction", 0)), reset)
+            if bid.startswith("gemini-"):
+                out.append(entry)
+            else:
+                third_party.append(entry)
     if not out:
         raise Unavailable("agy usage has no Gemini quota")
     out.sort(key=lambda w: w["window"] != "5h")
-    return {"windows": out}
+    third_party.sort(key=lambda w: w["window"] != "5h")
+    res = {"windows": out}
+    if third_party:
+        res["buckets"] = {"gemini": out, "3p": third_party}
+    return res
 
 
 def clock(epoch):

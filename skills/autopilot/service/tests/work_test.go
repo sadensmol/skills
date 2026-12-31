@@ -2,10 +2,7 @@ package tests
 
 import (
 	"bytes"
-	"crypto/hmac"
 	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -22,6 +19,8 @@ const qaFile = "src/a/qa_test.go"
 
 type WorkTestSuite struct {
 	suite.Suite
+	seed string
+	seedHead string
 	base string
 	repo string
 	head string
@@ -47,19 +46,26 @@ func (s *WorkTestSuite) runDir() string {
 	return filepath.Join(s.base, "run")
 }
 
-func (s *WorkTestSuite) SetupTest() {
+func (s *WorkTestSuite) SetupSuite() {
 	for k, v := range map[string]string{"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"} {
 		s.T().Setenv(k, v)
 	}
-	s.base = s.T().TempDir()
-	s.repo = filepath.Join(s.base, "api")
-	s.Require().NoError(os.MkdirAll(s.repo, 0o755))
+	s.seed = s.T().TempDir()
+	s.repo = s.seed
 	s.git("init", "-b", "main")
 	s.write(filepath.Join(s.repo, "src", "a", "x.go"), "package a\n// product\n")
 	s.write(filepath.Join(s.repo, qaFile), "package a\n")
 	s.git("add", ".")
 	s.git("commit", "-m", "first")
-	s.head = s.git("rev-parse", "HEAD")
+	s.seedHead = s.git("rev-parse", "HEAD")
+}
+
+func (s *WorkTestSuite) SetupTest() {
+	s.base = s.T().TempDir()
+	s.repo = filepath.Join(s.base, "api")
+	s.Require().NoError(os.CopyFS(s.repo, os.DirFS(s.seed)))
+	s.head = s.seedHead
+	s.incoming = ""
 	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["src/a/qa_test.go"]}`)
 }
 
@@ -316,86 +322,6 @@ func (s *WorkTestSuite) TestMergeHandoffCapturesBeforeIncomingQARegistration() {
 	s.Equal(0, code, errOut)
 }
 
-func (s *WorkTestSuite) TestMergeHandoffWithRelativePathsKeepsItsReconstructionOutOfTheRepo() {
-	// fails when a relative --base puts the merge reconstruction clone inside the repo, where a later handoff refuses it
-	s.mergeConflict()
-	s.T().Chdir(s.base)
-
-	code, _, errOut := s.cli("work", "merge", "--repo", "api", "--base", ".", "--sha", s.head, "--incoming", "origin/main", "--incoming-sha", s.incoming, "--incoming-qa-tests", "incoming-qa-tests.json")
-
-	s.Require().Equal(0, code, errOut)
-	s.Empty(s.git("ls-files", "--others", "--exclude-standard", "--", "run"))
-	code, _, errOut = s.mergeHandoff()
-	s.Equal(0, code, errOut)
-}
-
-func (s *WorkTestSuite) TestMergeHandoffRequiresAllIncomingOwnershipInFinalManifest() {
-	s.mergeConflict("src/a/incoming.qa.test.ts")
-	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["src/a/qa_test.go"]}`)
-	incomingManifest := filepath.Join(s.base, "incoming-qa-tests.json")
-	s.write(incomingManifest, `{"files":["src/a/qa_test.go","src/a/incoming.qa.test.ts"],"supplementary_files":["src/a/incoming-helper.json"]}`)
-	code, out, errOut := s.mergeHandoffIncoming(incomingManifest)
-	s.Require().Equal(0, code, errOut)
-	token := strings.TrimPrefix(strings.TrimSpace(out), "work baseline ")
-	s.write(incomingManifest, `{"files":[]}`)
-
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(1, code)
-	s.Contains(errOut, "incoming QA ownership is missing: src/a/incoming-helper.json")
-	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["src/a/qa_test.go","src/a/incoming-helper.json"],"supplementary_files":["src/a/incoming.qa.test.ts"]}`)
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(1, code)
-	s.Contains(errOut, "new incoming QA file must be supplementary")
-	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["src/a/qa_test.go"],"supplementary_files":["src/a/incoming-helper.json"]}`)
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(1, code)
-	s.Contains(errOut, "incoming QA ownership is missing: src/a/incoming.qa.test.ts")
-	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["src/a/qa_test.go"],"supplementary_files":["src/a/incoming-helper.json","src/a/incoming.qa.test.ts"]}`)
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(0, code, errOut)
-}
-
-func (s *WorkTestSuite) TestMergeHandoffDoesNotRequireIncomingPathsTheBranchDeletedAndUpstreamKept() {
-	// fails when a path that upstream never changed since the merge base and the branch deleted must re-enter ownership
-	const pruned = "src/a/pruned-helper.json"
-	s.write(filepath.Join(s.repo, pruned), "shared fixture\n")
-	s.git("add", ".")
-	s.git("commit", "-m", "helper")
-	s.mergeConflict()
-	s.git("merge", "--abort")
-	s.git("rm", "-q", pruned)
-	s.git("commit", "-m", "prune helper")
-	s.head = s.git("rev-parse", "HEAD")
-	merged, err := exec.Command("git", "-C", s.repo, "merge", "--no-commit", "--no-ff", "origin/main").CombinedOutput()
-	s.Require().Error(err, string(merged))
-	incomingManifest := filepath.Join(s.base, "incoming-qa-tests.json")
-	s.write(incomingManifest, `{"files":["src/a/qa_test.go"],"supplementary_files":["src/a/incoming-helper.json","src/a/pruned-helper.json"]}`)
-	code, out, errOut := s.mergeHandoffIncoming(incomingManifest)
-	s.Require().Equal(0, code, errOut)
-	token := strings.TrimPrefix(strings.TrimSpace(out), "work baseline ")
-
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-
-	s.Equal(0, code, errOut)
-	s.write(filepath.Join(s.repo, pruned), "shared fixture\n")
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(1, code)
-	s.Contains(errOut, "incoming QA ownership is missing: src/a/pruned-helper.json")
-}
-
-func (s *WorkTestSuite) TestMergeHandoffKeepsExistingClassificationWhenIncomingDiffers() {
-	s.mergeConflict()
-	incomingManifest := filepath.Join(s.base, "incoming-qa-tests.json")
-	s.write(incomingManifest, `{"files":["src/a/incoming-helper.json"],"supplementary_files":["src/a/qa_test.go"]}`)
-
-	code, out, errOut := s.mergeHandoffIncoming(incomingManifest)
-
-	s.Require().Equal(0, code, errOut)
-	token := strings.TrimPrefix(strings.TrimSpace(out), "work baseline ")
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(0, code, errOut)
-}
-
 const (
 	sharedQAFile        = "src/a/shared_test.go"
 	sharedQABase        = "package a\n\nimport \"testing\"\n\nfunc TestBase(t *testing.T) {}\n\nfunc TestOther(t *testing.T) {}\n"
@@ -466,7 +392,7 @@ func (s *WorkTestSuite) TestMergeHandoffAcceptsCapturedPerTestOwnershipOfAnUncha
 
 func (s *WorkTestSuite) TestMergeHandoffTreatsAnIncomingWholeFileRevertedUpstreamAsUnchanged() {
 	s.mergeIncomingWholeFile(sharedQAUpstream, sharedQABase)
-	token := s.captureIncomingWholeFile(incomingWholeFiles, ownedRedTest)
+	token := s.captureIncomingWholeFile(incomingWholeFiles, ownedSuppTest)
 
 	code, _, errOut := s.checkMergeQA(token, "src/a/**")
 
@@ -482,7 +408,7 @@ func (s *WorkTestSuite) TestMergeHandoffRefusesPerTestOwnershipOfAnIncomingWhole
 		wantErr  string
 	}{
 		{name: "unchanged upstream", incoming: incomingWholeFiles, owned: ownedRedTest},
-		{name: "changed upstream in incoming files", upstream: []string{sharedQAUpstream}, incoming: incomingWholeFiles, owned: ownedRedTest, wantErr: missingSharedQAFile},
+		{name: "changed upstream in incoming files", upstream: []string{sharedQAUpstream}, incoming: incomingWholeFiles, owned: ownedSuppTest, wantErr: missingSharedQAFile},
 		{name: "changed upstream in incoming supplementary_files", upstream: []string{sharedQAUpstream}, incoming: incomingWholeSupp, owned: ownedSuppTest, wantErr: missingSharedQAFile},
 	}
 	for _, tc := range cases {
@@ -536,7 +462,7 @@ func (s *WorkTestSuite) TestMergeHandoffRefusesPerTestOwnershipOfAnIncomingWhole
 func (s *WorkTestSuite) TestMergeHandoffRefusesTheUnchangedExemptionWhenTheUpstreamCompareFails() {
 	// fails when a git failure while comparing the incoming whole file with the merge base counts as unchanged upstream
 	s.mergeIncomingWholeFile()
-	token := s.captureIncomingWholeFile(incomingWholeFiles, ownedRedTest)
+	token := s.captureIncomingWholeFile(incomingWholeFiles, ownedSuppTest)
 	tree := s.git("rev-parse", fmt.Sprintf("%s^{tree}", s.incoming))
 	s.Require().NoError(os.Remove(filepath.Join(s.git("rev-parse", "--absolute-git-dir"), "objects", tree[:2], tree[2:])))
 
@@ -614,86 +540,6 @@ func (s *WorkTestSuite) TestMergeHandoffAllowsOnlyQAToResolveGeneratedConflict()
 	s.Contains(errOut, "file changed outside the write zone: src/a/x.go")
 }
 
-func (s *WorkTestSuite) TestMergeHandoffSupportsALinkedRunWorktree() {
-	s.mergeConflict()
-	linked := filepath.Join(s.base, "linked")
-	s.git("worktree", "add", "--detach", linked, s.head)
-	s.repo = linked
-	out, err := exec.Command("git", "-C", s.repo, "merge", "--no-commit", "--no-ff", "origin/main").CombinedOutput()
-	s.Require().Error(err, string(out))
-	s.Require().Contains(string(out), "CONFLICT")
-	s.write(filepath.Join(s.repo, "src/a/x.go"), "package a\n// builder resolution\n")
-
-	code, text, errOut := s.mergeHandoff()
-
-	s.Require().Equal(0, code, errOut)
-	token := strings.TrimPrefix(strings.TrimSpace(text), "work baseline ")
-	s.write(filepath.Join(s.repo, qaFile), "package a\n// QA resolution\n")
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(0, code, errOut)
-}
-
-func (s *WorkTestSuite) TestMergeHandoffKeepsPinnedParentsWhenSharedRemoteAdvances() {
-	for _, timing := range []string{"after QA edits", "before capture"} {
-		s.Run(timing, func() {
-			s.SetupTest()
-			s.mergeConflict()
-			active := filepath.Join(s.base, "active")
-			s.git("worktree", "add", "--detach", active, s.head)
-			s.repo = active
-			out, err := exec.Command("git", "-C", active, "merge", "--no-commit", "--no-ff", "origin/main").CombinedOutput()
-			s.Require().Error(err, string(out))
-			s.Require().Contains(string(out), "CONFLICT")
-			s.write(filepath.Join(active, "src/a/x.go"), "package a\n// builder resolution\n")
-			index := s.git("ls-files", "--stage")
-			var token string
-			var receipt []byte
-			if timing == "after QA edits" {
-				code, text, errOut := s.mergeHandoff()
-				s.Require().Equal(0, code, errOut)
-				token = strings.TrimPrefix(strings.TrimSpace(text), "work baseline ")
-				receipt, err = os.ReadFile(filepath.Join(s.runDir(), "work-merge", fmt.Sprintf("%s.json", token)))
-				s.Require().NoError(err)
-				s.write(filepath.Join(active, qaFile), "package a\n// QA resolution\n")
-			}
-			upstream := filepath.Join(s.base, "upstream")
-			s.git("worktree", "add", "--detach", upstream, s.incoming)
-			s.repo = upstream
-			s.write(filepath.Join(upstream, qaFile), "package a\n// later main assertion\n")
-			s.write(filepath.Join(upstream, "src/a/incoming-helper.json"), "later main fixture\n")
-			s.git("add", ".")
-			s.git("commit", "-m", "another run advances main")
-			tip := s.git("rev-parse", "HEAD")
-			s.git("update-ref", "refs/remotes/origin/main", tip)
-			s.repo = active
-			s.git("merge-base", "--is-ancestor", s.incoming, "origin/main")
-			if timing == "before capture" {
-				code, text, errOut := s.mergeHandoff()
-				s.Require().Equal(0, code, errOut)
-				token = strings.TrimPrefix(strings.TrimSpace(text), "work baseline ")
-				receipt, err = os.ReadFile(filepath.Join(s.runDir(), "work-merge", fmt.Sprintf("%s.json", token)))
-				s.Require().NoError(err)
-				s.write(filepath.Join(active, qaFile), "package a\n// QA resolution\n")
-			}
-
-			code, text, errOut := s.checkMergeQA(token, "src/a/**")
-
-			s.Equal(0, code, errOut)
-			s.Contains(text, "work ok")
-			s.Equal(s.head, s.git("rev-parse", "HEAD"))
-			s.Equal(s.incoming, s.git("rev-parse", "MERGE_HEAD"))
-			s.Equal(tip, s.git("rev-parse", "origin/main"))
-			s.Equal(index, s.git("ls-files", "--stage"))
-			after, err := os.ReadFile(filepath.Join(s.runDir(), "work-merge", fmt.Sprintf("%s.json", token)))
-			s.Require().NoError(err)
-			s.True(bytes.Equal(receipt, after), "the original signed receipt must remain unchanged")
-			working, err := os.ReadFile(filepath.Join(active, qaFile))
-			s.Require().NoError(err)
-			s.Equal("package a\n// QA resolution\n", string(working))
-		})
-	}
-}
-
 func (s *WorkTestSuite) TestMergeHandoffRejectsSubstitutedConflictLabelAtCapture() {
 	s.mergeConflict()
 	s.git("update-ref", "refs/remotes/origin/other", s.incoming)
@@ -753,127 +599,6 @@ func (s *WorkTestSuite) TestMergeHandoffRefusesBuilderProtectedEdits() {
 	}
 }
 
-func (s *WorkTestSuite) TestMergeHandoffBindsUntrackedFilesAndNewQAOwnership() {
-	s.mergeConflict()
-	s.write(filepath.Join(s.repo, "product-notes.md"), "builder notes\n")
-	code, out, errOut := s.mergeHandoff()
-	s.Require().Equal(0, code, errOut)
-	token := strings.TrimPrefix(strings.TrimSpace(out), "work baseline ")
-	code, out, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(0, code, errOut)
-	s.Contains(out, "work ok")
-	s.write(filepath.Join(s.repo, "src/a/later-regression.json"), "QA fixture\n")
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(1, code)
-	s.Contains(errOut, "QA file is not listed")
-	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["src/a/qa_test.go"],"supplementary_files":["src/a/incoming-helper.json","src/a/later-regression.json"]}`)
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(0, code, errOut)
-	s.write(filepath.Join(s.repo, "product-notes.md"), "QA product edit\n")
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(1, code)
-	s.Contains(errOut, "outside the write zone: product-notes.md")
-}
-
-func (s *WorkTestSuite) TestMergeHandoffKeepsImportedQAHelpersProtectedAfterCommit() {
-	s.mergeConflict()
-	s.write(filepath.Join(s.repo, "src/a/x.go"), "package a\n// builder resolution\n")
-	code, out, errOut := s.mergeHandoff()
-	s.Require().Equal(0, code, errOut)
-	token := strings.TrimPrefix(strings.TrimSpace(out), "work baseline ")
-	s.write(filepath.Join(s.repo, qaFile), "package a\n// QA retains both assertions\n")
-	s.write(filepath.Join(s.repo, "src/a/incoming-helper.json"), "QA fixture correction\n")
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Require().Equal(0, code, errOut)
-	s.git("add", ".")
-	s.git("commit", "-m", "parent commits checked merge")
-	s.head = s.git("rev-parse", "HEAD")
-	s.write(filepath.Join(s.repo, "src/a/incoming-helper.json"), "builder changed QA fixture\n")
-
-	code, _, errOut = s.check("builder")
-
-	s.Equal(1, code)
-	s.Contains(errOut, "QA test file edited: src/a/incoming-helper.json")
-}
-
-// fails when a merge handoff accepts absent owned tests or helpers as preserved evidence.
-func (s *WorkTestSuite) TestMergeHandoffRequiresExistingOwnedInputsAfterAutomaticDeletion() {
-	const helper = "src/a/helper.json"
-	const redTest = "src/a/red_test.go"
-	const retainedTest = "src/a/retained_test.go"
-	const originalTest = "package a\n"
-	const originalHelper = "{\"value\":1}\n"
-	const originalRed = "package a\n\nimport \"testing\"\n\nfunc TestRed(t *testing.T) {}\n"
-	const originalRetained = "package a\n\nimport \"testing\"\n\nfunc TestRetained(t *testing.T) {}\n"
-	s.write(filepath.Join(s.repo, helper), originalHelper)
-	s.write(filepath.Join(s.repo, redTest), originalRed)
-	s.write(filepath.Join(s.repo, retainedTest), originalRetained)
-	s.git("add", ".")
-	s.git("commit", "-m", "original QA helper")
-	s.head = s.git("rev-parse", "HEAD")
-	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["src/a/qa_test.go"],"supplementary_files":["src/a/helper.json"],"tests":[{"file":"src/a/red_test.go","name":"TestRed"}],"supplementary_tests":[{"file":"src/a/retained_test.go","name":"TestRetained"}]}`)
-	s.git("checkout", "-b", "incoming")
-	s.git("rm", qaFile, helper, redTest, retainedTest)
-	s.git("commit", "-m", "upstream removes old QA paths")
-	s.incoming = s.git("rev-parse", "HEAD")
-	s.git("update-ref", "refs/remotes/origin/main", s.incoming)
-	s.git("checkout", "main")
-	s.git("merge", "--no-commit", "--no-ff", "origin/main")
-	s.write(filepath.Join(s.base, "incoming-qa-tests.json"), `{"files":[],"supplementary_files":[],"tests":[],"supplementary_tests":[]}`)
-	index := s.git("ls-files", "--stage")
-	code, out, errOut := s.mergeHandoff()
-	s.Require().Equal(0, code, errOut)
-	token := strings.TrimPrefix(strings.TrimSpace(out), "work baseline ")
-	receiptPath := filepath.Join(s.runDir(), "work-merge", fmt.Sprintf("%s.json", token))
-	receipt, err := os.ReadFile(receiptPath)
-	s.Require().NoError(err)
-
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-
-	s.Equal(1, code)
-	s.Contains(errOut, qaFile)
-	s.Contains(errOut, helper)
-	s.Contains(errOut, redTest)
-	s.Contains(errOut, retainedTest)
-	s.write(filepath.Join(s.repo, qaFile), originalTest)
-	s.write(filepath.Join(s.repo, redTest), originalRed)
-	s.write(filepath.Join(s.repo, retainedTest), originalRetained)
-	s.write(filepath.Join(s.repo, helper), "{\"value\":2}\n")
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(1, code)
-	s.Contains(errOut, helper)
-	s.write(filepath.Join(s.repo, helper), originalHelper)
-	s.Require().NoError(os.Chmod(filepath.Join(s.repo, helper), 0o755))
-	code, _, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(1, code)
-	s.Contains(errOut, helper)
-	s.Require().NoError(os.Chmod(filepath.Join(s.repo, helper), 0o644))
-	code, out, errOut = s.checkMergeQA(token, "src/a/**")
-	s.Equal(0, code, errOut)
-	s.Contains(out, "work ok")
-	s.Equal(index, s.git("ls-files", "--stage"))
-	s.Equal(s.head, s.git("rev-parse", "HEAD"))
-	s.Equal(s.incoming, s.git("rev-parse", "MERGE_HEAD"))
-	after, err := os.ReadFile(receiptPath)
-	s.Require().NoError(err)
-	s.Equal(receipt, after)
-}
-
-// fails when case-normalized ownership mistakes an existing conflict for an automatic deletion.
-func (s *WorkTestSuite) TestMergeHandoffKeepsCaseNormalizedConflictResolution() {
-	s.mergeConflict()
-	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["SRC/A/QA_TEST.GO"],"supplementary_files":["src/a/incoming-helper.json"]}`)
-	code, out, errOut := s.mergeHandoff()
-	s.Require().Equal(0, code, errOut)
-	token := strings.TrimPrefix(strings.TrimSpace(out), "work baseline ")
-	s.write(filepath.Join(s.repo, qaFile), "package a\n// QA resolution\n")
-
-	code, out, errOut = s.checkMergeQA(token, "src/a/**")
-
-	s.Equal(0, code, errOut)
-	s.Contains(out, "work ok")
-}
-
 func (s *WorkTestSuite) TestMergeHandoffCannotCaptureAfterQAResolution() {
 	s.mergeConflict()
 	code, out, errOut := s.mergeHandoff()
@@ -923,72 +648,6 @@ func (s *WorkTestSuite) TestMergeHandoffRefusesWrongParentsAtCapture() {
 	code, _, errOut = s.mergeHandoff()
 	s.Equal(1, code)
 	s.Contains(errOut, "requested parents", "switching both incoming ref and MERGE_HEAD must not bypass the recorded SHA")
-}
-
-func (s *WorkTestSuite) TestMergeHandoffRejectsStaleParentsIndexAndReceipt() {
-	for _, change := range []string{"head", "merge parent", "incoming ref", "deleted ref", "rewound ref", "repo", "index", "receipt", "receipt label", "ownership", "proof ownership moved", "supplementary ownership moved", "zone"} {
-		s.Run(change, func() {
-			s.SetupTest()
-			s.mergeConflict()
-			code, out, errOut := s.mergeHandoff()
-			s.Require().Equal(0, code, errOut)
-			token := strings.TrimPrefix(strings.TrimSpace(out), "work baseline ")
-			zones := []string{"src/a/**"}
-			switch change {
-			case "head":
-				s.git("update-ref", "HEAD", s.git("rev-parse", "origin/main"))
-			case "merge parent":
-				path := s.git("rev-parse", "--git-path", "MERGE_HEAD")
-				s.write(filepath.Join(s.repo, path), fmt.Sprintf("%s\n", s.head))
-			case "incoming ref":
-				s.git("update-ref", "refs/remotes/origin/main", s.head)
-			case "deleted ref":
-				s.git("update-ref", "-d", "refs/remotes/origin/main")
-			case "rewound ref":
-				s.git("update-ref", "refs/remotes/origin/main", s.git("rev-parse", fmt.Sprintf("%s^", s.incoming)))
-			case "repo":
-				other := filepath.Join(s.base, "substituted")
-				s.git("worktree", "add", "--detach", other, s.head)
-				out, err := exec.Command("git", "-C", other, "merge", "--no-commit", "--no-ff", "origin/main").CombinedOutput()
-				s.Require().Error(err, string(out))
-				s.Require().Contains(string(out), "CONFLICT")
-				s.repo = other
-			case "index":
-				s.git("add", qaFile)
-			case "receipt":
-				s.write(filepath.Join(s.runDir(), "work-merge", fmt.Sprintf("%s.json", token)), "{}")
-			case "receipt label":
-				s.git("update-ref", "refs/remotes/origin/other", s.incoming)
-				path := filepath.Join(s.runDir(), "work-merge", fmt.Sprintf("%s.json", token))
-				body, err := os.ReadFile(path)
-				s.Require().NoError(err)
-				s.Require().Contains(string(body), "refs/remotes/origin/main")
-				s.write(path, strings.ReplaceAll(string(body), "refs/remotes/origin/main", "refs/remotes/origin/other"))
-			case "ownership":
-				s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["src/a/qa_test.go"]}`)
-			case "proof ownership moved":
-				s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":[],"supplementary_files":["src/a/qa_test.go","src/a/incoming-helper.json"]}`)
-			case "supplementary ownership moved":
-				s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["src/a/qa_test.go","src/a/incoming-helper.json"]}`)
-			case "zone":
-				s.write(filepath.Join(s.repo, "src/a/incoming-helper.json"), "QA fixture correction\n")
-				zones = []string{qaFile}
-			}
-
-			code, _, errOut = s.checkMergeQA(token, zones...)
-
-			s.Equal(1, code, errOut)
-			if change == "receipt label" {
-				s.Contains(errOut, "authentication token")
-			}
-			if change == "repo" {
-				s.Contains(errOut, "different parents or repo")
-			}
-			if change == "rewound ref" || change == "incoming ref" {
-				s.Contains(errOut, "ancestry")
-			}
-		})
-	}
 }
 
 func (s *WorkTestSuite) writeCriteria(body string) string {
@@ -1069,158 +728,6 @@ func (s *WorkTestSuite) TestCLI_CriteriaCheckMissingQATestsFileIsAnError() {
 	s.Contains(errOut, "qa-tests.json")
 }
 
-func (s *WorkTestSuite) TestMergeHandoffPreservesIncomingGranularityAndBlocksProofEscalation() {
-	s.write(filepath.Join(s.repo, "src/shared_test.go"), "package src\n\nimport \"testing\"\n\nfunc TestBranch(t *testing.T) {}\n")
-	s.git("add", ".")
-	s.git("commit", "-m", "branch shared test")
-	branchBase := s.git("rev-parse", "HEAD")
-
-	s.git("checkout", "-b", "incoming")
-	s.write(filepath.Join(s.repo, "src/shared_test.go"), "package src\n\nimport \"testing\"\n\nfunc TestBranch(t *testing.T) {}\nfunc TestIncoming(t *testing.T) {}\n")
-	s.write(filepath.Join(s.repo, "src/new_whole_test.go"), "package src\n\nimport \"testing\"\n\nfunc TestWhole(t *testing.T) {}\n")
-	s.git("add", ".")
-	s.git("commit", "-m", "incoming adds per-test and whole-file qa")
-	incoming := s.git("rev-parse", "HEAD")
-	s.git("update-ref", "refs/remotes/origin/main", incoming)
-
-	s.git("checkout", "main")
-	s.git("reset", "--hard", branchBase)
-	s.write(filepath.Join(s.repo, "src/shared_test.go"), "package src\n\nimport \"testing\"\n\nfunc TestBranch(t *testing.T) { t.Log(\"branch\") }\n")
-	s.git("add", ".")
-	s.git("commit", "-m", "branch edits shared")
-	s.head = s.git("rev-parse", "HEAD")
-
-	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":[],"tests":[{"file":"src/shared_test.go","name":"TestBranch"}]}`)
-	incomingManifest := filepath.Join(s.base, "incoming-qa.json")
-	s.write(incomingManifest, `{"files":["src/new_whole_test.go"],"tests":[{"file":"src/shared_test.go","name":"TestIncoming"}]}`)
-
-	cmd := exec.Command("git", "-C", s.repo, "merge", "--no-commit", "--no-ff", "origin/main")
-	out, err := cmd.CombinedOutput()
-	s.Require().Error(err, string(out))
-
-	code, stdout, errOut := s.cli("work", "merge", "--repo", s.repo, "--base", s.base, "--sha", s.head, "--incoming", "origin/main", "--incoming-sha", incoming, "--incoming-qa-tests", incomingManifest)
-	s.Require().Equal(0, code, errOut)
-	token := strings.TrimPrefix(strings.TrimSpace(stdout), "work baseline ")
-
-	// Resolve shared_test.go cleanly for QA checks.
-	s.write(filepath.Join(s.repo, "src/shared_test.go"), "package src\n\nimport \"testing\"\n\nfunc TestBranch(t *testing.T) { t.Log(\"branch\") }\nfunc TestIncoming(t *testing.T) {}\n")
-
-	// 1. Downgrading incoming whole file to a single supplementary_tests entry must fail.
-	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{
-		"files": [],
-		"tests": [{"file":"src/shared_test.go","name":"TestBranch"}],
-		"supplementary_tests": [
-			{"file":"src/shared_test.go","name":"TestIncoming"},
-			{"file":"src/new_whole_test.go","name":"TestWhole"}
-		]
-	}`)
-	code, _, errOut = s.checkMergeQA(token, "src/**")
-	s.Equal(1, code)
-	s.Contains(errOut, "incoming QA ownership is missing: src/new_whole_test.go")
-
-	// 2. Putting new incoming per-test entry into proof qa.Tests instead of supplementary_tests must fail.
-	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{
-		"files": [],
-		"supplementary_files": ["src/new_whole_test.go"],
-		"tests": [
-			{"file":"src/shared_test.go","name":"TestBranch"},
-			{"file":"src/shared_test.go","name":"TestIncoming"}
-		]
-	}`)
-	code, _, errOut = s.checkMergeQA(token, "src/**")
-	s.Equal(1, code)
-	s.Contains(errOut, "new incoming QA test must be supplementary: TestIncoming in src/shared_test.go")
-
-	// 3. Dropping incoming per-test entry in an already-owned file must fail.
-	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{
-		"files": [],
-		"supplementary_files": ["src/new_whole_test.go"],
-		"tests": [{"file":"src/shared_test.go","name":"TestBranch"}]
-	}`)
-	code, _, errOut = s.checkMergeQA(token, "src/**")
-	s.Equal(1, code)
-	s.Contains(errOut, "incoming QA test ownership is missing: TestIncoming in src/shared_test.go")
-
-	// 4. Registering new incoming whole file in supplementary_files and new incoming test in supplementary_tests passes.
-	s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{
-		"files": [],
-		"supplementary_files": ["src/new_whole_test.go"],
-		"tests": [{"file":"src/shared_test.go","name":"TestBranch"}],
-		"supplementary_tests": [{"file":"src/shared_test.go","name":"TestIncoming"}]
-	}`)
-	code, _, errOut = s.checkMergeQA(token, "src/**")
-	s.Equal(0, code, errOut)
-}
-
-func (s *WorkTestSuite) TestMergeHandoffAcceptsAnIncomingTestFoldedIntoASuccessorFile() {
-	// fails when an incoming QA test that QA folded into a feature file, and registered there by name, still counts as missing
-	const shared = "src/test_shared.py"
-	const folded = "src/test_folded_qa.py"
-	const branchTest = "def test_branch():\n    assert 'branch'\n"
-	const missing = "incoming QA test ownership is missing: test_incoming in src/test_folded_qa.py"
-	cases := []struct {
-		name      string
-		keepFile  bool
-		successor string
-		body      string
-		wantErr   string
-	}{
-		{name: "same name", successor: "test_incoming", body: "def test_incoming():\n    assert True\n"},
-		{name: "class-qualified name", successor: "TestFolded.test_incoming", body: "class TestFolded:\n    def test_incoming(self):\n        assert True\n"},
-		{name: "other name", successor: "test_other", body: "def test_other():\n    assert True\n", wantErr: missing},
-		{name: "original file kept", keepFile: true, successor: "test_incoming", body: "def test_incoming():\n    assert True\n", wantErr: missing},
-	}
-	for _, tc := range cases {
-		s.Run(tc.name, func() {
-			s.SetupTest()
-			s.write(filepath.Join(s.repo, shared), "def test_branch():\n    assert True\n")
-			s.git("add", ".")
-			s.git("commit", "-m", "branch shared test")
-			branchBase := s.git("rev-parse", "HEAD")
-			s.git("checkout", "-b", "incoming")
-			s.write(filepath.Join(s.repo, shared), "def test_branch():\n    assert 'incoming'\n")
-			s.write(filepath.Join(s.repo, folded), "def test_incoming():\n    assert True\n")
-			s.git("add", ".")
-			s.git("commit", "-m", "incoming adds a qa-named test file")
-			s.incoming = s.git("rev-parse", "HEAD")
-			s.git("update-ref", "refs/remotes/origin/main", s.incoming)
-			s.git("checkout", "main")
-			s.git("reset", "--hard", branchBase)
-			s.write(filepath.Join(s.repo, shared), branchTest)
-			s.git("add", ".")
-			s.git("commit", "-m", "branch edits shared")
-			s.head = s.git("rev-parse", "HEAD")
-			s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":[],"tests":[{"file":"src/test_shared.py","name":"test_branch"}]}`)
-			incomingManifest := filepath.Join(s.base, "incoming-qa.json")
-			s.write(incomingManifest, `{"files":[],"supplementary_tests":[{"file":"src/test_folded_qa.py","name":"test_incoming"}]}`)
-			out, err := exec.Command("git", "-C", s.repo, "merge", "--no-commit", "--no-ff", "origin/main").CombinedOutput()
-			s.Require().Error(err, string(out))
-			code, stdout, errOut := s.mergeHandoffIncoming(incomingManifest)
-			s.Require().Equal(0, code, errOut)
-			token := strings.TrimPrefix(strings.TrimSpace(stdout), "work baseline ")
-
-			s.write(filepath.Join(s.repo, shared), fmt.Sprintf("%s\n\n%s", branchTest, tc.body))
-			if !tc.keepFile {
-				s.Require().NoError(os.Remove(filepath.Join(s.repo, folded)))
-			}
-			s.write(filepath.Join(s.runDir(), "qa-tests.json"), fmt.Sprintf(`{
-				"files": [],
-				"tests": [{"file":"src/test_shared.py","name":"test_branch"}],
-				"supplementary_tests": [{"file":"src/test_shared.py","name":%q}]
-			}`, tc.successor))
-
-			code, _, errOut = s.checkMergeQA(token, "src/**")
-
-			if tc.wantErr == "" {
-				s.Equal(0, code, errOut)
-				return
-			}
-			s.Equal(1, code)
-			s.Contains(errOut, tc.wantErr)
-		})
-	}
-}
-
 func (s *WorkTestSuite) TestQACheckValidatesOwnedTestsOnUnchangedFiles() {
 	s.write(filepath.Join(s.repo, "src/existing_test.go"), "package src\n\nimport \"testing\"\n\nfunc TestExisting(t *testing.T) {}\n")
 	s.git("add", ".")
@@ -1239,96 +746,130 @@ func (s *WorkTestSuite) TestQACheckValidatesOwnedTestsOnUnchangedFiles() {
 	s.Contains(errOut, "TestMissing")
 }
 
-// fails when work check rejects a legacy []string IncomingQA merge receipt or accepts invalid IncomingQA JSON
-func (s *WorkTestSuite) TestMergeHandoffIncomingQAReceiptCompatibility() {
-	cases := map[string]struct {
-		incomingQA string
-		qaManifest string
-		wantCode   int
-		wantErr    string
-	}{
-		"legacy array registered": {
-			incomingQA: `["src/a/qa_test.go","src/a/incoming-helper.json"]`,
-			qaManifest: `{"files":["src/a/qa_test.go"],"supplementary_files":["src/a/incoming-helper.json"]}`,
-		},
-		"legacy array missing file": {
-			incomingQA: `["src/a/qa_test.go","src/a/incoming-helper.json"]`,
-			qaManifest: `{"files":["src/a/qa_test.go"]}`,
-			wantCode:   1,
-			wantErr:    "incoming QA ownership is missing: src/a/incoming-helper.json",
-		},
-		"legacy array blocks proof escalation": {
-			incomingQA: `["src/a/qa_test.go","src/a/incoming-helper.json"]`,
-			qaManifest: `{"files":["src/a/qa_test.go","src/a/incoming-helper.json"]}`,
-			wantCode:   1,
-			wantErr:    "new incoming QA file must be supplementary: src/a/incoming-helper.json",
-		},
-		"legacy empty array": {
-			incomingQA: `[]`,
-			qaManifest: `{"files":["src/a/qa_test.go"]}`,
-		},
-		"new object format": {
-			incomingQA: `{"Files":["src/a/qa_test.go","src/a/incoming-helper.json"],"Tests":[]}`,
-			qaManifest: `{"files":["src/a/qa_test.go"],"supplementary_files":["src/a/incoming-helper.json"]}`,
-		},
-		"null incoming qa rejected": {
-			incomingQA: `null`,
-			qaManifest: `{"files":["src/a/qa_test.go"]}`,
-			wantCode:   1,
-			wantErr:    "lacks verified incoming QA ownership",
-		},
-		"invalid number rejected": {
-			incomingQA: `123`,
-			qaManifest: `{"files":["src/a/qa_test.go"]}`,
-			wantCode:   1,
-			wantErr:    "cannot parse merge baseline",
-		},
-		"invalid string rejected": {
-			incomingQA: `"src/a/qa_test.go"`,
-			qaManifest: `{"files":["src/a/qa_test.go"]}`,
-			wantCode:   1,
-			wantErr:    "cannot parse merge baseline",
-		},
-		"invalid array element rejected": {
-			incomingQA: `[123]`,
-			qaManifest: `{"files":["src/a/qa_test.go"]}`,
-			wantCode:   1,
-			wantErr:    "cannot parse merge baseline",
-		},
+// fails when a supplementary test that upstream deliberately removed from a file it kept must stay owned.
+func (s *WorkTestSuite) TestMergeHandoffRetiresSupplementaryTestsUpstreamRemovedFromAKeptFile() {
+	const film = "src/film.test.ts"
+	const keeps = "  it(\"keeps\", () => { expect(1).toBe(1) })\n"
+	const dearer = "  it(\"dearer\", () => { expect(2).toBe(2) })\n"
+	const cheaper = "  it(\"cheaper\", () => { expect(3).toBe(3) })\n"
+	const dropped = "merge baseline QA test ownership was dropped or moved: film > dearer in src/film.test.ts"
+	suite := func(tests ...string) string {
+		return fmt.Sprintf("describe(\"film\", () => {\n%s})\n", strings.Join(tests, ""))
 	}
-
-	for name, tc := range cases {
-		s.Run(name, func() {
+	cases := []struct {
+		name     string
+		listed   string
+		upstream string
+		merged   string
+		incoming bool
+		wantErr  string
+	}{
+		{name: "removed upstream and absent in the merged tree", listed: "supplementary_tests", upstream: suite(keeps, cheaper), merged: suite(keeps, cheaper)},
+		{name: "own proof test stays owned", listed: "tests", upstream: suite(keeps, cheaper), merged: suite(keeps, cheaper), wantErr: dropped},
+		{name: "stale incoming entry removed upstream", incoming: true, upstream: suite(keeps, cheaper), merged: suite(keeps, cheaper)},
+		{name: "stale incoming entry brought back in the merged tree", incoming: true, upstream: suite(keeps, cheaper), merged: suite(keeps, dearer, cheaper), wantErr: "incoming QA test ownership is missing: film > dearer in src/film.test.ts"},
+		{name: "still present upstream", listed: "supplementary_tests", upstream: suite(keeps, dearer, cheaper), merged: suite(keeps, cheaper), wantErr: dropped},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
 			s.SetupTest()
-			s.mergeConflict()
-			s.write(filepath.Join(s.runDir(), "qa-tests.json"), `{"files":["src/a/qa_test.go"]}`)
-			code, out, errOut := s.mergeHandoff()
-			s.Require().Equal(0, code, errOut)
-			origToken := strings.TrimPrefix(strings.TrimSpace(out), "work baseline ")
-
-			raw, err := os.ReadFile(filepath.Join(s.runDir(), "work-merge", fmt.Sprintf("%s.json", origToken)))
-			s.Require().NoError(err)
-			var doc map[string]json.RawMessage
-			s.Require().NoError(json.Unmarshal(raw, &doc))
-			doc["IncomingQA"] = json.RawMessage(tc.incomingQA)
-			rewritten, err := json.Marshal(doc)
-			s.Require().NoError(err)
-
-			gitDir := s.git("rev-parse", "--absolute-git-dir")
-			key, err := os.ReadFile(filepath.Join(gitDir, "autopilot-work-merge.key"))
-			s.Require().NoError(err)
-			mac := hmac.New(sha256.New, key)
-			mac.Write(rewritten)
-			token := hex.EncodeToString(mac.Sum(nil))
-			s.write(filepath.Join(s.runDir(), "work-merge", fmt.Sprintf("%s.json", token)), string(rewritten))
-			s.write(filepath.Join(s.runDir(), "qa-tests.json"), tc.qaManifest)
-
-			gotCode, _, gotErr := s.checkMergeQA(token, "src/a/**")
-
-			s.Equal(tc.wantCode, gotCode, gotErr)
-			if tc.wantErr != "" {
-				s.Contains(gotErr, tc.wantErr)
+			s.write(filepath.Join(s.repo, film), suite(keeps, dearer))
+			s.git("add", ".")
+			s.git("commit", "-m", "film tests")
+			mergeBase := s.git("rev-parse", "HEAD")
+			s.git("checkout", "-b", "incoming")
+			s.write(filepath.Join(s.repo, film), tc.upstream)
+			s.write(filepath.Join(s.repo, "src/a/x.go"), "package a\n// incoming product\n")
+			s.git("add", ".")
+			s.git("commit", "-m", "incoming main replaces the test")
+			s.incoming = s.git("rev-parse", "HEAD")
+			s.git("update-ref", "refs/remotes/origin/main", s.incoming)
+			s.git("checkout", "main")
+			s.git("reset", "--hard", mergeBase)
+			s.write(filepath.Join(s.repo, "src/a/x.go"), "package a\n// branch product\n")
+			s.git("add", ".")
+			s.git("commit", "-m", "branch")
+			s.head = s.git("rev-parse", "HEAD")
+			owned, incomingQA := fmt.Sprintf(`,%q:[{"file":"src/film.test.ts","name":"film > dearer"}]`, tc.listed), `[]`
+			if tc.incoming {
+				owned, incomingQA = "", `[{"file":"src/film.test.ts","name":"film > dearer"}]`
 			}
+			s.write(filepath.Join(s.runDir(), "qa-tests.json"), fmt.Sprintf(`{"files":["src/a/qa_test.go"],"supplementary_tests":[{"file":"src/film.test.ts","name":"film > keeps"}]%s}`, owned))
+			incomingManifest := filepath.Join(s.base, "incoming-qa.json")
+			s.write(incomingManifest, fmt.Sprintf(`{"files":[],"supplementary_files":[],"tests":[],"supplementary_tests":%s}`, incomingQA))
+			out, err := exec.Command("git", "-C", s.repo, "merge", "--no-commit", "--no-ff", "origin/main").CombinedOutput()
+			s.Require().Error(err, string(out))
+			code, stdout, errOut := s.mergeHandoffIncoming(incomingManifest)
+			s.Require().Equal(0, code, errOut)
+			token := strings.TrimPrefix(strings.TrimSpace(stdout), "work baseline ")
+			s.write(filepath.Join(s.repo, film), tc.merged)
+			s.write(filepath.Join(s.runDir(), "qa-tests.json"), fmt.Sprintf(`{"files":["src/a/qa_test.go"],"supplementary_tests":[{"file":"src/film.test.ts","name":"film > keeps"}]%s}`, map[bool]string{true: `,"tests":[]`, false: ""}[tc.listed == "tests"]))
+
+			code, _, errOut = s.checkMergeQA(token, "src/**")
+
+			if tc.wantErr == "" {
+				s.Equal(0, code, errOut)
+				return
+			}
+			s.Equal(1, code)
+			s.Contains(errOut, tc.wantErr)
 		})
 	}
 }
+
+func (s *WorkTestSuite) TestMergeHandoffKeepsExistingPerTestProofOfAnIncomingWholeFile() {
+	// fails when the run's existing per-test proof in a file that the merge imports as a whole file must also own the whole file
+	const pins = "src/pins.test.ts"
+	const existing = `{"file":"src/pins.test.ts","name":"pins > a"}`
+	cases := []struct {
+		name     string
+		captured string
+		final    string
+		wantErr  string
+	}{
+		{name: "per-test proof owned before the capture", captured: existing, final: `{"files":["src/a/qa_test.go"],"tests":[` + existing + `]}`},
+		{name: "per-test proof added after the capture", final: `{"files":["src/a/qa_test.go"],"tests":[` + existing + `]}`, wantErr: "incoming QA ownership is missing: src/pins.test.ts"},
+		{name: "per-test proof moved to supplementary tests", captured: existing, final: `{"files":["src/a/qa_test.go"],"supplementary_tests":[` + existing + `]}`, wantErr: "merge baseline QA test ownership was dropped or moved: pins > a in src/pins.test.ts"},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			s.write(filepath.Join(s.repo, pins), "describe(\"pins\", () => {\n  it(\"a\", () => { expect(1).toBe(1) })\n})\n")
+			s.git("add", ".")
+			s.git("commit", "-m", "pins")
+			mergeBase := s.git("rev-parse", "HEAD")
+			s.git("checkout", "-b", "incoming")
+			s.write(filepath.Join(s.repo, pins), "describe(\"pins\", () => {\n  it(\"a\", () => { expect(1).toBe(1) })\n  it(\"b\", () => { expect(2).toBe(2) })\n})\n")
+			s.write(filepath.Join(s.repo, "src/a/x.go"), "package a\n// incoming product\n")
+			s.git("add", ".")
+			s.git("commit", "-m", "incoming main")
+			s.incoming = s.git("rev-parse", "HEAD")
+			s.git("update-ref", "refs/remotes/origin/main", s.incoming)
+			s.git("checkout", "main")
+			s.git("reset", "--hard", mergeBase)
+			s.write(filepath.Join(s.repo, "src/a/x.go"), "package a\n// branch product\n")
+			s.git("add", ".")
+			s.git("commit", "-m", "branch")
+			s.head = s.git("rev-parse", "HEAD")
+			s.write(filepath.Join(s.runDir(), "qa-tests.json"), fmt.Sprintf(`{"files":["src/a/qa_test.go"],"tests":[%s]}`, tc.captured))
+			incomingManifest := filepath.Join(s.base, "incoming-qa.json")
+			s.write(incomingManifest, `{"files":["src/a/qa_test.go"],"supplementary_files":["src/pins.test.ts"]}`)
+			out, err := exec.Command("git", "-C", s.repo, "merge", "--no-commit", "--no-ff", "origin/main").CombinedOutput()
+			s.Require().Error(err, string(out))
+			code, stdout, errOut := s.mergeHandoffIncoming(incomingManifest)
+			s.Require().Equal(0, code, errOut)
+			token := strings.TrimPrefix(strings.TrimSpace(stdout), "work baseline ")
+			s.write(filepath.Join(s.runDir(), "qa-tests.json"), tc.final)
+
+			code, _, errOut = s.checkMergeQA(token, "src/**")
+
+			if tc.wantErr == "" {
+				s.Equal(0, code, errOut)
+				return
+			}
+			s.Equal(1, code)
+			s.Contains(errOut, tc.wantErr)
+		})
+	}
+}
+

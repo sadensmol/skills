@@ -50,9 +50,11 @@ Always send with `pair.py`:
 - `BUDGET:` comes only from the budget hook: the peer hit its task budget and is stopped, or
   the user raised it and it goes on. Never send one, and never reply to one. While the peer is
   stopped, do not wait for its reply and do not restart it. Send it nothing: `pair.py` refuses
-  every message and thread prompt to a stopped role (exit 11). The writer goes on only with work
-  the user already approved, and logs each decision it would have sent (`SKILL.md` → *Model
-  decisions log*).
+  every message and thread prompt to a stopped role (exit 11). A writer stop: the reviewer waits.
+- **A stopped reviewer: the writer asks the user at once (MUST FOLLOW).** Land nothing more. Show
+  the user the choices of the `BUDGET:` message in the main (writer) session, and end the turn.
+  Always ask: never go on alone. The user raises it there with `task budget raise reviewer <n>%`.
+  The reviewer never asks the user in its own session.
 - **Landed code is announced for you.** With a Claude Code or Antigravity writer, the `guard` hook holds
   `LANDED: <files>` for the reviewer after every tool call of the writer or its subagents
   that changed a worktree file: an Edit, and also a shell edit, a generator or a `git rm`

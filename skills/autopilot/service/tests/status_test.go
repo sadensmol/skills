@@ -552,9 +552,27 @@ func (s *StatusTestSuite) TestCatchUpMergeAfterPassingReviewDoesNotCountAsReview
 		key         domain.IssueKey
 		originMoved bool
 		reviewPass  bool
+		lightMerge  bool
 		wantPhase   domain.Phase
 		wantLoops   int
 	}{
+		{
+			name:        "light merge gate at HEAD with reviewer PASS at its gated parent skips review loop",
+			key:         "ACM-94",
+			originMoved: true,
+			reviewPass:  true,
+			lightMerge:  true,
+			wantPhase:   "implementing",
+			wantLoops:   1,
+		},
+		{
+			name:        "light merge gate at HEAD without reviewer PASS at its gated parent still counts and blocks",
+			key:         "ACM-95",
+			originMoved: true,
+			lightMerge:  true,
+			wantPhase:   "blocked",
+			wantLoops:   2,
+		},
 		{
 			name:        "verified PASS and behind origin/main skips review loop even at cap",
 			key:         "ACM-91",
@@ -593,12 +611,16 @@ func (s *StatusTestSuite) TestCatchUpMergeAfterPassingReviewDoesNotCountAsReview
 			s.Require().NoError(s.runs.SetSession(s.Ctx, tc.key, "sess-catchup", base, s.Clock.Now()))
 
 			headSHA := s.initCatchUpRepo(base, repoName, tc.originMoved)
-			s.Require().NoError(verdicts.Save(s.Ctx, domain.Verdict{
-				IssueKey: tc.key,
-				Repo:     repoName,
-				SHA:      headSHA,
-				Checks:   []domain.CheckResult{{Name: "test", Status: domain.CheckPass}},
-			}, s.Clock.Now()))
+			reviewedSHA := headSHA
+			light := domain.Verdict{IssueKey: tc.key, Repo: repoName, SHA: headSHA, Checks: []domain.CheckResult{{Name: "test", Status: domain.CheckPass}}}
+			if tc.lightMerge {
+				reviewedSHA = strings.Repeat("a", 40)
+				light.MergeParent = reviewedSHA
+				s.Require().NoError(verdicts.Save(s.Ctx, domain.Verdict{
+					IssueKey: tc.key, Repo: repoName, SHA: reviewedSHA, Checks: []domain.CheckResult{{Name: "test", Status: domain.CheckPass}},
+				}, s.Clock.Now()))
+			}
+			s.Require().NoError(verdicts.Save(s.Ctx, light, s.Clock.Now()))
 
 			runDir := filepath.Join(base, "run")
 			s.Require().NoError(os.MkdirAll(runDir, 0o755))
@@ -606,7 +628,7 @@ func (s *StatusTestSuite) TestCatchUpMergeAfterPassingReviewDoesNotCountAsReview
 			s.Require().NoError(os.WriteFile(reportPath, []byte("### Status\ndone\n"), 0o644))
 
 			reviewCheck := func(_ context.Context, d transcript.ReviewData) (domain.NativeAudit, error) {
-				if tc.reviewPass && d.Verdict == "PASS" && d.Repo == repoName && d.SHA == headSHA && d.Report == reportPath {
+				if tc.reviewPass && d.Verdict == "PASS" && d.Repo == repoName && d.SHA == reviewedSHA && d.Report == reportPath {
 					return domain.NativeAudit{Report: d.Report}, nil
 				}
 				return domain.NativeAudit{}, errors.New("review did not pass")

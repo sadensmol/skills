@@ -37,6 +37,9 @@ REFUSED = [
     "gh auth refresh -h github.com -ts workflow",
     "sh -c 'gh auth login --scopes=repo,workflow'",
     "ssh box \"sh -c 'gh auth refresh -s workflow'\"",
+    "# widen the login\ngh auth refresh -s workflow",
+    "echo a#b && gh auth refresh -s workflow",
+    "cat <<EOF\nit's done\nEOF\ngh auth refresh -s workflow",
 ]
 ALLOWED = [
     "gh auth status",

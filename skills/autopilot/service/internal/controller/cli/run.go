@@ -52,6 +52,12 @@ func Run(args []string, env Env, stdout, stderr io.Writer) int {
 			return ExitError
 		}
 	}
+	if req.Verb == socket.VerbSwitchHarness {
+		if err := refuseOtherRunSwitch(env, req.Key); err != nil {
+			fmt.Fprintf(stderr, "autopilot %s: %v\n", args[0], err)
+			return ExitError
+		}
+	}
 	path, err := SocketPath(env)
 	if err != nil {
 		fmt.Fprintf(stderr, "autopilot %s: %v\n", args[0], err)

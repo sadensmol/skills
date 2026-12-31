@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	// DefaultModel is the agy model of a run that records none: the main model of the implementation stage.
+	// DefaultModel is the agy baseline model of a run that records none (mirrors harness/model-policy.json).
 	DefaultModel = "gemini-4-neon-high"
 	// SessionFileEnv names the file that the agy hook writes the conversation id to.
 	SessionFileEnv = "AGY_SESSION_FILE"

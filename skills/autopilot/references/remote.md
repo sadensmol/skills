@@ -6,17 +6,19 @@ the calling one, attached to agterm-server in the box. The box image is
 built from `remote/` in this skill; it holds no secret. Logins, workspaces and the box's own Docker data
 live on an encrypted disk inside the box, opened with a passphrase that only the owner types.
 
-**The harness of the box.** Without `--harness`, `remote` always uses the caller's harness
-(`scripts/harness.sh`): an OpenCode caller starts OpenCode, an `agy` caller starts Antigravity,
-and a Claude Code caller starts Claude Code. `remote --harness opencode`, `--harness antigravity`,
-or `--harness claude` overrides the caller's harness from any caller. The owner's words ("start
-the remote on OpenCode", "on Antigravity", "on Google") mean the option. The image includes
-all three harnesses; a box without OpenCode 2 installs it (`@opencode/cli`), and a box with OpenCode 1 upgrades it, but only when no run is active; during a run the setup stops with a message. When `auto main` runs another harness, `remote`
-moves it: a box session `autopilot switch` prepares and checks everything first, then stops the
-old control room and becomes `auto main`. The old one keeps running when a check fails. The new
-service moves every run to the new harness: a working run at once, from its run log; a run that
-waits for a person when a line arrives for it. The box records its choice in
-`.workspace/autopilot/harness`, and `remote.yaml` records it for this Mac.
+**The harness of the box.** Without `--harness`, `remote` evaluates the control room harness
+and model via `harness/model_eval.py` (`harness: "auto"`, `task_domain: "control-room"`),
+falling back to the caller's harness (`scripts/harness.sh`) on evaluator error, or when
+`harness_routing.mode` is set back to `shadow`. `remote --harness opencode`, `--harness antigravity`, or `--harness claude` overrides
+evaluation from any caller. The owner's words ("start the remote on OpenCode", "on Antigravity",
+"on Google") mean the option. The image includes all three harnesses, and box setup links and
+trusts `~/.claude`, `~/.config/opencode`, and `~/.gemini` up front so switching works without
+rerunning setup; the evaluator filters candidates to signed-in harnesses only. When `auto main`
+moves to another harness (`autopilot switch` or `autopilot switch-harness auto-main`), `serve`
+stays up so queued inbox items and active runs on other harnesses survive, and the Mac follower
+(`scripts/follow.sh`) re-targets `remote-session.json` to the new live `auto main` without
+closing attached run rows. The box records its choice in `.workspace/autopilot/harness`, and
+`remote.yaml` records it for this Mac.
 
 **The provider and model of the box.** These records are for OpenCode; an Antigravity box leaves them as they are.
 An OpenCode caller gives an OpenCode box the provider and model of its own
@@ -309,6 +311,13 @@ names the exact repository and the minimum permissions (for example *Contents* a
 *Workflows: Read and write* to push a workflow change). It never asks to widen the box's `gh`
 login (`gh auth refresh -s …`). The parent creates the token and installs it for that one
 repository, as `sadensmol-github` → *Access tokens* says.
+
+**Ask for the grant, never the action (MUST FOLLOW).** When the box lacks a permission (a refused push, a
+missing scope), the request asks the parent to give the box that permission for good, never to do the one
+action for it (a host push, a host merge). One token per repository: the request names only the repository
+that hit the refusal, never a list. The parent creates the token itself with its browser tools; the owner acts only on a sign-in
+or 2FA prompt. Do not tell the owner to create, click or approve anything else. Ask for a one-off host action
+only when the parent reports that it cannot give the permission.
 
 **On the host.** The Mac's agterm hook (`on notify … host-request.sh --event`, which `remote` installs) asks the
 owner in a dialog on the parent session. Anything in the box can send the notification, so only the owner's

@@ -643,7 +643,7 @@ func TestNativeAuditContinuationAuthenticatesOriginalRoleAndCurrentMission(t *te
 func TestNativeFullReviewsAuthenticateExistingMarkdownAndRejectSubstitutions(t *testing.T) {
 	const sha = "0123456789abcdef0123456789abcdef01234567"
 	for _, harness := range []string{"opencode", "claude", "claude-background"} {
-		for _, change := range []string{"valid", "lifecycle blocked FAIL", "wrong role", "wrong SHA", "copied report", "equivalence verdict", "mixed verdict", "incomplete report", "changed report", "blocked PASS"} {
+		for _, change := range []string{"valid", "lifecycle blocked FAIL", "wrong role", "wrong SHA", "copied report", "equivalence verdict", "mixed verdict", "incomplete report", "changed report", "blocked PASS", "dashed repo line"} {
 			t.Run(fmt.Sprintf("%s/%s", harness, change), func(t *testing.T) {
 				t.Parallel()
 				base := physicalTempDir(t)
@@ -655,6 +655,7 @@ func TestNativeFullReviewsAuthenticateExistingMarkdownAndRejectSubstitutions(t *
 				if change == "blocked PASS" { verdict, blocking = "PASS", "none" }
 				body := fmt.Sprintf("### Status\n%s\n### Verdict\n%s\nrepo at %s\n### Summary\nOne important assertion gap.\n### Earlier findings\nfirst review\n### Blocking\n%s\n### Completion\nAC1 needs the expected value.\n### Follow-ups\nnone\n", status, verdict, sha, blocking)
 				if change == "incomplete report" { body = strings.ReplaceAll(body, "### Follow-ups\nnone\n", "") }
+				if change == "dashed repo line" { body = strings.Replace(body, "\nrepo at ", "\n- repo at ", 1) }
 				final := fmt.Sprintf("done\n%s\nrepo at %s\nrun/reviewer.md", verdict, sha)
 				if change == "lifecycle blocked FAIL" { final = fmt.Sprintf("blocked: replacement lifecycle\nFAIL\nrepo at %s\nrun/reviewer.md", sha) }
 				if change == "equivalence verdict" { final = fmt.Sprintf("fixture-audit equivalent %x", sha256.Sum256([]byte(body))) }
@@ -667,7 +668,7 @@ func TestNativeFullReviewsAuthenticateExistingMarkdownAndRejectSubstitutions(t *
 				if change == "copied report" { d.Report = filepath.Join(base, "copy.md"); require.NoError(t, os.WriteFile(d.Report, []byte(body), 0o600)) }
 				if change == "changed report" { require.NoError(t, os.WriteFile(path, []byte(strings.ReplaceAll(body, "One important assertion gap.", "Another report.")), 0o600)) }
 				audit, err := fx.Activity.VerifyReview(t.Context(), d)
-				if change != "valid" && change != "lifecycle blocked FAIL" { require.Error(t, err); return }
+				if change != "valid" && change != "lifecycle blocked FAIL" && change != "dashed repo line" { require.Error(t, err); return }
 				require.NoError(t, err)
 				require.Equal(t, "child-1", audit.Child)
 				require.Equal(t, "coordinator", audit.Coordinator)
@@ -831,6 +832,53 @@ func TestNativeReviewPASSBindsAnnotatedReportAndNonblockingExplanation(t *testin
 				require.Greater(t,audit.CompletedAt,audit.StartedAt)
 			})
 		}
+	}
+}
+
+func TestNativeClaudeReviewAcceptsSkillContentStampedBeforeItsToolResult(t *testing.T) {
+	// fails when the Skill content row that Claude Code stamps before its tool_result breaks the child chronology (TECH-272)
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+	cases := map[string]struct {
+		metaAt time.Duration
+		meta   bool
+		valid  bool
+	}{
+		"skill content after its tool use":  {metaAt: 6 * time.Millisecond, meta: true, valid: true},
+		"skill content before its tool use": {metaAt: 4 * time.Millisecond, meta: true},
+		"plain row out of order":            {metaAt: 6 * time.Millisecond},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			base := physicalTempDir(t)
+			fx := tests.NewNativeAuditFixture(t, tests.NativeAuditFixtureData{Base: base, Reports: []string{filepath.Join(base, "qa.json"), filepath.Join(base, "old.json")}, Bodies: []string{"QA", "Reviewer"}, Harness: "claude"})
+			path := filepath.Join(base, "reviewer.md")
+			body := fmt.Sprintf("### Status\ndone\n\n### Verdict\nPASS\n\nrepo at %s\n\n### Summary\nNo open findings.\n### Earlier findings\nnone\n### Blocking\nnone\n### Completion\nAC1 checked.\n### Follow-ups\nnone\n", sha)
+			final := fmt.Sprintf("Status: done  \nVerdict: **PASS**  \nReviewed SHA: `%s`  \nReport: `%s`", sha, path)
+			fx.Continue(t, tests.NativeMissionData{Role: 1, Report: path, Body: body, Final: final, Start: tests.StartTime})
+			at := func(d time.Duration) string { return tests.StartTime.Add(d).Format(time.RFC3339Nano) }
+			row := func(fields map[string]any) map[string]any {
+				fields["agentId"], fields["sessionId"], fields["isSidechain"] = "child-1", "coordinator", true
+				return fields
+			}
+			skill := []map[string]any{
+				row(map[string]any{"type": "assistant", "uuid": "skill-call", "timestamp": at(5 * time.Millisecond), "message": map[string]any{"content": []any{map[string]any{"type": "tool_use", "id": "skill-1", "name": "Skill", "input": map[string]any{"skill": "sadensmol-code-review"}}}}}),
+				row(map[string]any{"type": "user", "uuid": "skill-result", "timestamp": at(8 * time.Millisecond), "sourceToolAssistantUUID": "skill-call", "message": map[string]any{"content": []any{map[string]any{"type": "tool_result", "tool_use_id": "skill-1"}}}}),
+				row(map[string]any{"type": "user", "uuid": "skill-content", "timestamp": at(c.metaAt), "isMeta": c.meta, "sourceToolUseID": "skill-1", "message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "Base directory for this skill"}}}}),
+			}
+			rows := nativeAuditRows(t, fx.Children[1])
+			afterPrompt := len(rows) - 3
+			rows = append(rows[:afterPrompt], append(skill, rows[afterPrompt:]...)...)
+			writeNativeAuditRows(t, fx.Children[1], rows)
+
+			_, err := fx.Activity.VerifyReview(t.Context(), transcript.ReviewData{Run: fx.Run, Report: path, Repo: "repo", SHA: sha, Verdict: "PASS"})
+
+			if !c.valid {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
 	}
 }
 

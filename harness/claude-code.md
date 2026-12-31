@@ -81,22 +81,29 @@ lane or branch; give a fresh agent a brief instead.
 
 ## cheap-subagent
 
-`Agent` with `subagent_type: "general-purpose"`, `model: "haiku"` and `effort: "high"`.
+`Agent` with `subagent_type: "general-purpose"`, `model: "haiku"` and `effort: "high"` (or
+the `effective` target from `harness/model_eval.py` with `capability: "execute"`).
 Use it for exact commands, bounded log extraction and completion reporting. Prefer a
 background shell when no reasoning is needed. A failed command alone never justifies
 starting a larger-model agent; return its exit code and relevant log lines first.
 
 ## planner-subagent
 
-`Agent` with `subagent_type: "general-purpose"`, `model: "opus"` and `effort: "high"`.
+`Agent` with `subagent_type: "general-purpose"`, `model: "opus"` and `effort: "high"` (or
+the `effective` target from `harness/model_eval.py` with `capability: "plan"`).
 `SendMessage` continues the same planner for a revision.
 
 ## main-subagent
 
 `Agent` with `subagent_type: "general-purpose"`, no `model:` (it runs on the session
-model, the model of the task stage) and `effort: "medium"`. `--model` and `--effort` are
+model, the model of the task stage) and `effort: "medium"` (or the `effective` target from
+`harness/model_eval.py` for the task's `capability` and `risk`). `--model` and `--effort` are
 launch flags: a running session cannot switch its model, so a stage change restarts the
-session (task skill → *Stages*).
+session (task skill → *Stages*). In Autopilot, `harness/model_eval.py` also supports
+cross-harness `harness: "auto"` evaluation and `autopilot switch-harness <KEY|auto-main>`
+cleanly switches between Claude Code, OpenCode, and Antigravity at safe boundaries. The
+single-harness evaluator itself runs on `claude-haiku-5-5` (`claude -p --json-schema`) with
+deterministic fallback.
 
 ## fan-out
 

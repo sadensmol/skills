@@ -72,6 +72,7 @@ func TestQuotaExhausted_OpenCodeScreens(t *testing.T) {
 		"google monthly allowance in last turn":  {file: "idle.txt", screen: openCodeGoogleMonthlyError, limit: agterm.QuotaGoogleMonthly},
 		"limit error under a draft":              {file: "draft.txt", screen: openCodeOpenAIUsageError},
 		"turn with no error":                     {file: "idle.txt", screen: openCodeRecordedReply},
+		"limit text quoted by the reply":         {file: "idle.txt", screen: "     The usage limit has been reached, the log says"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()

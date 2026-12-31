@@ -192,15 +192,113 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 			len(missing), sha, d.Previous.TestsSHA, strings.Join(missing, ", "))
 		return domain.RedBase{BaseSHA: d.Previous.BaseSHA, TestsSHA: sha, TestIDs: ids, QAFiles: wholeFiles, CriteriaTests: tests}, changed, true, nil
 	}
-	if problems := notRed(ids, results); len(problems) > 0 {
-		return domain.RedBase{}, nil, false, fmt.Errorf("%w for %s on base %s:\n  - %s", ErrNotRed, sha, parent, strings.Join(problems, "\n  - "))
+	upstream := d.Previous.UpstreamSHA
+	if afterMerge && parent != d.Previous.BaseSHA {
+		upstream = merged
+	}
+	var satisfied []string
+	if len(notRed(ids, results)) > 0 {
+		var refusals []string
+		satisfied, refusals, err = g.satisfiedByUpstream(boxCtx, trees, upstreamData{
+			red: redRunData{parent: upstream, sha: sha, files: transplantFiles, overrides: d.Overrides, out: out},
+			branch: d.DefaultBranch, base: parent, previous: d.Previous, carried: upstream == d.Previous.UpstreamSHA,
+			candidates: storedRedPassing(d.Previous, ids, tests, results),
+		})
+		if err != nil {
+			return domain.RedBase{}, nil, false, err
+		}
+		if problems := notRed(slices.DeleteFunc(slices.Clone(ids), func(id string) bool { return slices.Contains(satisfied, id) }), results); len(problems) > 0 {
+			return domain.RedBase{}, nil, false, fmt.Errorf("%w for %s on base %s:\n  - %s", ErrNotRed, sha, parent, strings.Join(append(problems, refusals...), "\n  - "))
+		}
 	}
 	if afterMerge && parent != d.Previous.BaseSHA && builtRedBase(ctx, d.Checkout, parent) {
 		if _, err := git(boxCtx, d.Checkout, "update-ref", fmt.Sprintf("refs/autopilot/red-base/%s", parent), parent); err != nil {
 			return domain.RedBase{}, nil, false, fmt.Errorf("cannot keep the verified red base %s: %w", parent, err)
 		}
 	}
-	return domain.RedBase{BaseSHA: parent, TestsSHA: sha, TestIDs: ids, QAFiles: wholeFiles, CriteriaTests: tests}, changed, false, nil
+	proof := domain.RedBase{BaseSHA: parent, TestsSHA: sha, TestIDs: ids, QAFiles: wholeFiles, CriteriaTests: tests}
+	if len(satisfied) > 0 {
+		proof.UpstreamSHA, proof.UpstreamTestIDs = upstream, satisfied
+	}
+	return proof, changed, false, nil
+}
+
+// storedRedPassing lists the ids that pass on the red base and that the previous proof proved red, with the same
+// criterion test identity now as then.
+func storedRedPassing(previous domain.RedBase, ids []string, tests []domain.CriterionTest, results junitResults) []string {
+	var passing []string
+	for _, id := range ids {
+		if o, ok := results.outcomeOf(id); !ok || o != outcomePassed || !slices.Contains(previous.TestIDs, id) {
+			continue
+		}
+		if slices.ContainsFunc(previous.CriteriaTests, func(old domain.CriterionTest) bool {
+			return old.Requirement == "" && old.Proof == "" && old.JUnitName == id &&
+				slices.ContainsFunc(tests, func(t domain.CriterionTest) bool { return t.Proof == "" && sameCriterionTest(t, old) })
+		}) {
+			passing = append(passing, id)
+		}
+	}
+	return passing
+}
+
+type upstreamData struct {
+	red        redRunData
+	branch     string
+	base       string
+	previous   domain.RedBase
+	carried    bool
+	candidates []string
+}
+
+// satisfiedByUpstream picks the candidates that the default branch commit d.red.parent delivers on its own: the
+// red base holds that commit, the default branch holds it, and the candidates pass on it and on the head. A carried
+// upstream commit of the previous proof accepts only the tests that proof already found satisfied by it.
+func (g *Gate) satisfiedByUpstream(ctx context.Context, trees *scratch, d upstreamData) ([]string, []string, error) {
+	upstream := d.red.parent
+	candidates := d.candidates
+	if d.carried {
+		candidates = slices.DeleteFunc(slices.Clone(candidates), func(id string) bool { return !slices.Contains(d.previous.UpstreamTestIDs, id) })
+	}
+	if upstream == "" || len(candidates) == 0 {
+		return nil, nil, nil
+	}
+	tip, err := fetchDefault(ctx, trees.checkout, d.branch)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, descendant := range []string{d.base, tip} {
+		if _, err := git(ctx, trees.checkout, "merge-base", "--is-ancestor", "--end-of-options", upstream, descendant); err != nil {
+			var exit *exec.ExitError
+			if errors.As(err, &exit) && exit.ExitCode() == 1 {
+				return nil, []string{fmt.Sprintf("no stored red test is satisfied by upstream: %s is not an ancestor of %s", upstream, descendant)}, nil
+			}
+			return nil, nil, fmt.Errorf("cannot compare the default branch commit %s with %s: %w", upstream, descendant, err)
+		}
+	}
+	onUpstream := d.red
+	onUpstream.name, onUpstream.out = "red-upstream", filepath.Join(d.red.out, "upstream")
+	onHead := d.red
+	onHead.name, onHead.parent, onHead.out = "red-head", d.red.sha, filepath.Join(d.red.out, "head")
+	var refusals []string
+	satisfied := candidates
+	for _, run := range []redRunData{onUpstream, onHead} {
+		_, results, err := g.redRun(ctx, trees, run)
+		if ctx.Err() != nil {
+			return nil, nil, fmt.Errorf("red proof of %s stopped: %w", d.red.sha, ctx.Err())
+		}
+		if err != nil {
+			return nil, []string{fmt.Sprintf("no stored red test is satisfied by upstream: the tests do not run on %s: %v", run.parent, err)}, nil
+		}
+		satisfied = slices.DeleteFunc(satisfied, func(id string) bool {
+			o, ok := results.outcomeOf(id)
+			if ok && o == outcomePassed {
+				return false
+			}
+			refusals = append(refusals, fmt.Sprintf("%s does not pass on %s, so upstream %s does not satisfy it", id, run.parent, upstream))
+			return true
+		})
+	}
+	return satisfied, refusals, nil
 }
 
 // droppedFromProof lists the QA test files and criterion tests of the previous proof that a re-proof no longer has.
@@ -581,6 +679,9 @@ func (r *gateRun) redGreenCheck(ctx context.Context, results junitResults) domai
 	}
 	check.Status = domain.CheckPass
 	check.Detail = fmt.Sprintf("%d tests proven red at %s pass on the head", len(red.TestIDs), red.TestsSHA)
+	if len(red.UpstreamTestIDs) > 0 {
+		check.Detail = fmt.Sprintf("%s; %d of them stored red tests satisfied by upstream %s", check.Detail, len(red.UpstreamTestIDs), red.UpstreamSHA)
+	}
 	return check
 }
 

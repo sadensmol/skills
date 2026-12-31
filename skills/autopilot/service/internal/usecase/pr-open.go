@@ -19,6 +19,8 @@ import (
 // IPROpenRuns is the part of the run store that a PR registration uses.
 type IPROpenRuns interface {
 	FindByKey(ctx context.Context, key domain.IssueKey) (domain.Run, error)
+	ListActive(ctx context.Context) ([]domain.Run, error)
+	SetStack(ctx context.Context, key domain.IssueKey, repo string, parent domain.StackParent, now time.Time) error
 	SetPR(ctx context.Context, key domain.IssueKey, repo, prURL string, now time.Time) error
 	SetPRWatch(ctx context.Context, key domain.IssueKey, repo string, w domain.PRWatch, now time.Time) error
 	SetAutoMergeWanted(ctx context.Context, key domain.IssueKey, repo, sha string, now time.Time) error
@@ -130,6 +132,13 @@ func (p *PROpen) Open(ctx context.Context, key domain.IssueKey, rawURL string) e
 	if err := p.d.Runs.SetPRWatch(ctx, key, ref.Repo, watch, now); err != nil {
 		return err
 	}
+	stack, err := p.stackParent(ctx, run, ref, pr.BaseRefName)
+	if err != nil {
+		return err
+	}
+	if err := p.d.Runs.SetStack(ctx, key, ref.Repo, stack, now); err != nil {
+		return err
+	}
 	verdict, err := p.d.Verdicts.Latest(ctx, key, ref.Repo)
 	if err != nil && !errors.Is(err, domain.ErrNotFound) {
 		return fmt.Errorf("cannot read the verdict of %s in run %s: %w", ref.Repo, key, err)
@@ -140,13 +149,49 @@ func (p *PROpen) Open(ctx context.Context, key domain.IssueKey, rawURL string) e
 		reviewPending, err = p.d.Reviews.Prepare(ctx, run, domain.RunRepo{Repo: ref.Repo, PRURL: prURL}, pr.HeadRefOID)
 		if err != nil { return fmt.Errorf("cannot prepare pre-merge document approval: %w", err) }
 	}
+	text := withStack(prOpenText(prURL, verdict), stack)
 	if project.AutoMerge && p.d.Merger != nil {
 		if reviewPending {
-			return p.postCard(ctx, run, ref, prOpenText(prURL, verdict))
+			return p.postCard(ctx, run, ref, text)
 		}
-		return p.autoMerge(ctx, run, ref, mergeNote{text: prOpenText(prURL, verdict), quiet: testsAlone(project, ref.Repo), headSHA: pr.HeadRefOID})
+		return p.autoMerge(ctx, run, ref, mergeNote{text: text, quiet: testsAlone(project, ref.Repo), headSHA: pr.HeadRefOID})
 	}
-	return p.postCard(ctx, run, ref, prOpenText(prURL, verdict))
+	return p.postCard(ctx, run, ref, text)
+}
+
+// stackParent is the PR whose head branch base is: the open registered PR of another active run in the same GitHub
+// repo, or only the branch when no run registered it. It is zero when base is the repo's default branch or unknown.
+func (p *PROpen) stackParent(ctx context.Context, run domain.Run, ref gh.PRRef, base string) (domain.StackParent, error) {
+	project, err := runProject(p.d.Registry, run)
+	if err != nil {
+		return domain.StackParent{}, err
+	}
+	configured, ok := project.Repo(ref.Repo)
+	if !ok || base == "" || base == configured.DefaultBranch {
+		return domain.StackParent{}, nil
+	}
+	prs, err := openPRs(ctx, p.d.Runs, run.IssueKey, ref.Owner, ref.Repo)
+	if err != nil {
+		return domain.StackParent{}, err
+	}
+	for _, parent := range prs {
+		pr, err := p.d.GH.View(ctx, parent.ref.URL())
+		if err != nil {
+			return domain.StackParent{}, fmt.Errorf("cannot read the PR %s: %w", parent.ref.URL(), err)
+		}
+		if pr.HeadRefName == base {
+			return domain.StackParent{IssueKey: parent.run.IssueKey, PRURL: parent.ref.URL(), Branch: base}, nil
+		}
+	}
+	return domain.StackParent{Branch: base}, nil
+}
+
+// withStack adds to the text of a stacked PR's card which PR merges first.
+func withStack(text string, stack domain.StackParent) string {
+	if stack.Branch == "" {
+		return text
+	}
+	return fmt.Sprintf("%s\nStacked on %s: merge %s first.", text, stack.Label(), stack.Name())
 }
 
 // mergeNote is the thread line of a PR that merges by itself; quiet when the test that follows is the owner's news.
@@ -261,7 +306,7 @@ func (p *PROpen) Reworked(ctx context.Context, key domain.IssueKey, rawURL, summ
 			summary = fmt.Sprintf("%s\nCould not close the old test: %s", summary, err)
 		}
 	}
-	text := reworkText(ref.URL(), summary, verdict)
+	text := withStack(reworkText(ref.URL(), summary, verdict), repos[i].Stack)
 	if project, err := runProject(p.d.Registry, run); err == nil && project.AutoMerge && p.d.Merger != nil {
 		pr, err := p.d.GH.View(ctx, ref.URL())
 		if err != nil {

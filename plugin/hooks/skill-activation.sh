@@ -34,7 +34,13 @@ printf '%s' "$input" | grep -qE '"prompt"[[:space:]]*:[[:space:]]*"[A-Za-z ]+: y
 if printf '%s' "$input" | grep -q 'task-notification' \
    && printf '%s' "$input" | grep -qE 'AUTOPILOT_CONTROL_ROOM_HEARTBEAT|autopilot heartbeat|stuck-check reminder'; then
   QUOTE_RULE='AUTOPILOT HEARTBEAT: this turn is the timer of the control room, not a user message: write no quote. Restart the timer and do the stuck check; when nothing is stuck or cleared, end the turn with no chat text.'
+  HEARTBEAT=1
 fi
+# any other task notification (a pair waiter, a test run, a page answer) is no user message:
+# no routing pass and no quote of it (retro 2026-12-27: 342 hook outputs, ~314k chars a week)
+NOTIFICATION=""
+printf '%s' "$input" | grep -qE '"prompt"[[:space:]]*:[[:space:]]*"(\\n|[[:space:]])*(<task-notification>|\\[pair#[0-9]+ )' \
+  && [ -z "${HEARTBEAT:-}" ] && NOTIFICATION=1
 
 for candidate in \
   "${CLAUDE_PLUGIN_ROOT}/../skills/router/SKILL.md" \
@@ -57,6 +63,12 @@ if [ -n "${RUNTIME:-}" ] && [ -f "$RUNTIME" ]; then
      && printf '%s' "$input" | python3 -I "$HELPER" --read "$RUNTIME" >/dev/null 2>&1; then
     RUNTIME_LINE=""
   fi
+fi
+
+if [ -n "$NOTIFICATION" ]; then
+  printf '%s\n' 'BACKGROUND EVENT: not a user message. No routing pass for it. A reply to the user quotes the user request it answers; when nothing is for the user, write no chat text.'
+  [ -n "$RUNTIME_LINE" ] && printf '\n%s\n' "$RUNTIME_LINE"
+  exit 0
 fi
 
 # an autopilot run worktree gets no routing pass: run.md names every skill it loads

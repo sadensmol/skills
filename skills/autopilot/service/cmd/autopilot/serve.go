@@ -151,7 +151,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	router := channel.NewRouter(channel.RouterData{Slack: poster, WhatsApp: waClient, Messages: channelMessages, Registry: registry,
 		ConvertAudio: settings.WhatsApp.ConvertAudio, EventTemplate: settings.WhatsApp.EventTemplate, Now: timeNow})
 	linearClient := linear.NewClient(linear.DefaultEndpoint, settings.LinearAPIKey, nil)
-	agtermClient := agterm.New("agtermctl", agtermSocket)
+	agtermClient := agterm.New("agtermctl", agtermSocket).WithSettingsDir(settingsDir)
 	var quotaGate atomic.Pointer[usecase.QuotaWatch]
 	quotaReady := func(ctx context.Context, stop usecase.QuotaStop) (bool, error) {
 		if w := quotaGate.Load(); w != nil {
@@ -181,6 +181,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Tick:            controlQueueTick,
 		Now:             timeNow,
 	})
+	closes := usecase.NewCardCloses(usecase.CardClosesData{Retries: repository.NewCardCloseRetry(db), Control: controlQueue, Now: timeNow})
+	poster.GateCardCloses(closes)
 	controlCtx, stopControl := context.WithCancel(ctx)
 	controlDone := make(chan struct{})
 	go func() { controlQueue.Run(controlCtx); close(controlDone) }()
@@ -237,6 +239,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		ControlModel:     func() (string, error) { return controlModel(settingsDir) },
 		SignedIn:         opencode.SignedIn,
 		AntigravityBrain: antigravityBrain(),
+		EvaluateHarness:  runModelEval,
 	})
 	defer func() {
 		// the watches end with starterCtx; a serve that fails earlier must stop them before the store closes
@@ -309,6 +312,21 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:          timeNow,
 	})
 	steps := socket.NewSteps()
+	harnessSwitcher := usecase.NewHarnessSwitcher(usecase.HarnessSwitcherData{
+		Starter:         starter,
+		SettingsDir:     settingsDir,
+		WorkspaceFolder: settings.WorkspaceFolder,
+		AgtermWorkspace: registry.AgtermWorkspace,
+		Runs:            repository.NewRun(db),
+		Steps:           steps,
+		Guard:           asks,
+		Sessions:        agtermClient,
+		SignedIn:        opencode.SignedIn,
+		EvaluateHarness: runModelEval,
+		RecordSwitch:    recordSwitchLedger,
+		Now:             timeNow,
+	})
+	mux.Register(socket.VerbSwitchHarness, socket.NewSwitchHarnessHandler(harnessSwitcher))
 	quotaWatch := usecase.NewQuotaWatch(usecase.QuotaWatchData{
 		AgtermWorkspace: registry.AgtermWorkspace,
 		Location:        registry.Timezone,
@@ -317,6 +335,16 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Sessions:        agtermClient,
 		Control:         controlQueue,
 		Waker:           starter,
+		MarkExhausted:   markQuotaExhaustedCache,
+		AutoSwitch: func(ctx context.Context, key domain.IssueKey, reason string) (bool, error) {
+			res, err := harnessSwitcher.Switch(ctx, usecase.SwitchHarnessData{
+				Key:     key,
+				Auto:    true,
+				Trigger: "quota",
+				Reason:  reason,
+			})
+			return res.Switched, err
+		},
 		Usage: func(ctx context.Context) (antigravity.Quota, error) {
 			return antigravity.Usage(ctx, "")
 		},
@@ -367,9 +395,14 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Sessions:    agtermClient,
 		Guard:       asks,
 		Status:      status,
+		Asides:      repository.NewRun(db),
+		Location:    registry.Timezone,
 		Now:         timeNow,
 		Sleep:       sleepContext,
 	})
+	asks.UseAsides(resourceWatch)
+	mux.Register(socket.VerbAside, socket.NewAsideHandler(resourceWatch, timeNow))
+	mux.Register(socket.VerbAsideEnd, socket.NewAsideEndHandler(resourceWatch))
 	mux.Register(socket.VerbStatus, socket.PlanningStatus(resourceWatch,
 		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewStatusHandler(status))))
 	steps.OnCalledOff(func(keys []domain.IssueKey) {
@@ -474,6 +507,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	mux.Register(socket.VerbTestStop, socket.NewTestStopHandler(prTest))
 	prMerge := usecase.NewPRMerge(usecase.PRMergeData{
 		FixtureCheck: gates.RequireCurrentGate,
+		Registry:     registry,
 		Verdicts:  repository.NewVerdict(db),
 		Reviews:   reviews,
 		GH:        ghClient,
@@ -481,6 +515,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Slack:     poster,
 		Runs:      repository.NewRun(db),
 		TestPages: testPages,
+		After:     func(d time.Duration, f func()) { time.AfterFunc(d, f) },
 		Now:       timeNow,
 	})
 	mux.Register(socket.VerbMerge, socket.NewMergeRequestHandler(prMerge))
@@ -502,6 +537,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	})
 	mux.Register(socket.VerbRework, socket.NewReworkHandler(prOpen))
 	mux.Register(socket.VerbPR, socket.NewPRHandler(prOpen))
+	mux.Register(socket.VerbStackBase, socket.NewStackBaseHandler(usecase.NewStack(usecase.StackData{Registry: registry, Runs: repository.NewRun(db), GH: ghClient})))
 	mux.Register(socket.VerbManual, socket.NewManualHandler(prOpen))
 	heartbeat := usecase.NewHeartbeat(usecase.HeartbeatData{
 		Registry: registry,
@@ -559,14 +595,16 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			if intake == nil { return "", errors.New("test intake is still starting") }
 			return intake.ReconcileTestFix(ctx, key, diagnose)
 		},
-		Runs:  repository.NewRun(db),
-		Slack: poster,
-		GH:    ghClient,
-		Guard: asks,
-		Now:   timeNow,
+		Runs:   repository.NewRun(db),
+		Slack:  poster,
+		GH:     ghClient,
+		Guard:  asks,
+		Now:    timeNow,
+		Closes: closes,
 	})
 	mux.Register(socket.VerbCardsReconcile, socket.NewCardReconciliationHandler(cards))
 	prWatch := usecase.NewPRWatch(usecase.PRWatchData{
+		Verdicts:   repository.NewVerdict(db),
 		Channels:   router,
 		Cards:      cards,
 		PostDeploy: postDeploy,

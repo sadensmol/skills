@@ -395,6 +395,15 @@ func mergeWorkChanges(ctx context.Context, d WorkData) ([]string, error) {
 		current := [][]QATest{qa.Tests, qa.SupplementaryTests}[i]
 		for _, t := range old {
 			if !slices.ContainsFunc(current, func(q QATest) bool { return SameQATest(q, t) }) {
+				if i == 1 {
+					retired, err := mergeUpstreamRemovedTest(ctx, parents, t)
+					if err != nil {
+						return nil, err
+					}
+					if retired {
+						continue
+					}
+				}
 				return nil, fmt.Errorf("merge baseline QA test ownership was dropped or moved: %s in %s", t.Name, t.File)
 			}
 		}
@@ -404,6 +413,9 @@ func mergeWorkChanges(ctx context.Context, d WorkData) ([]string, error) {
 		inSuppFile := slices.ContainsFunc(qa.SupplementaryFiles, func(q string) bool { return SameFile(q, f) })
 		inProofTest := slices.ContainsFunc(qa.Tests, func(q QATest) bool { return SameFile(q.File, f) })
 		if !inProofFile && !inSuppFile {
+			if slices.ContainsFunc(receipt.QA.Tests, func(q QATest) bool { return SameFile(q.File, f) }) {
+				continue
+			}
 			gone, err := mergeLeavesDeleted(ctx, parents, f)
 			if err != nil {
 				return nil, err
@@ -445,8 +457,22 @@ func mergeWorkChanges(ctx context.Context, d WorkData) ([]string, error) {
 			if gone {
 				continue
 			}
+			retired, err := mergeUpstreamRemovedTest(ctx, parents, t)
+			if err != nil {
+				return nil, err
+			}
+			if retired {
+				continue
+			}
 			successor, ok := foldedSuccessor(parents.Repo, qa, t)
 			if !ok {
+				gone, err := mergeLeavesTestDeleted(ctx, parents, t)
+				if err != nil {
+					return nil, err
+				}
+				if gone {
+					continue
+				}
 				return nil, fmt.Errorf("incoming QA test ownership is missing: %s in %s", t.Name, t.File)
 			}
 			foldedFiles = append(foldedFiles, t.File)
@@ -532,6 +558,82 @@ func mergeLeavesDeleted(ctx context.Context, parents mergeParents, path string) 
 		return false, fmt.Errorf("cannot compare incoming QA path %s with the merge base: %w", path, err)
 	}
 	return strings.TrimSpace(changed) == "", nil
+}
+
+// mergeUpstreamRemovedTest reports a supplementary test that the incoming side removed on purpose: the test exists at
+// the merge base, its file still exists at the incoming commit without it, and the merged working tree lacks it too.
+// A deliberate removal on the default branch retires the imported ownership; the run's own proof tests never retire.
+func mergeUpstreamRemovedTest(ctx context.Context, parents mergeParents, test QATest) (bool, error) {
+	base, err := mergeGit(ctx, parents.Repo, "merge-base", parents.Head, parents.Incoming)
+	if err != nil {
+		return false, fmt.Errorf("cannot find the merge base of the recorded parents: %w", err)
+	}
+	atBase, err := mergeGit(ctx, parents.Repo, "show", fmt.Sprintf("%s:%s", strings.TrimSpace(base), test.File))
+	if err != nil {
+		return false, nil
+	}
+	if _, err := ExtractTest(test.File, atBase, test.Name); err != nil {
+		return false, nil
+	}
+	incoming, err := mergeGit(ctx, parents.Repo, "show", fmt.Sprintf("%s:%s", parents.Incoming, test.File))
+	if err != nil {
+		return false, nil
+	}
+	if _, err := ExtractTest(test.File, incoming, test.Name); err == nil {
+		return false, nil
+	}
+	merged, err := os.ReadFile(filepath.Join(parents.Repo, test.File))
+	if err != nil {
+		return false, nil
+	}
+	_, err = ExtractTest(test.File, string(merged), test.Name)
+	return err != nil, nil
+}
+
+// mergeLeavesTestDeleted reports an incoming test that the merge does not bring back: its body is equal at the merge
+// base and the incoming commit, and the test is absent at the recorded head and in the working tree.
+func mergeLeavesTestDeleted(ctx context.Context, parents mergeParents, test QATest) (bool, error) {
+	base, err := mergeGit(ctx, parents.Repo, "merge-base", parents.Head, parents.Incoming)
+	if err != nil {
+		return false, fmt.Errorf("cannot find the merge base of the recorded parents: %w", err)
+	}
+	var bodies []string
+	for _, commit := range []string{strings.TrimSpace(base), parents.Incoming} {
+		content, err := mergeGit(ctx, parents.Repo, "show", fmt.Sprintf("%s:%s", commit, test.File))
+		if err != nil {
+			return false, nil
+		}
+		body, err := ExtractTest(test.File, content, test.Name)
+		if err != nil {
+			return false, nil
+		}
+		bodies = append(bodies, body)
+	}
+	if bodies[0] != bodies[1] {
+		return false, nil
+	}
+	atHead, err := mergeGit(ctx, parents.Repo, "ls-tree", "--full-tree", "--name-only", parents.Head, "--", test.File)
+	if err != nil {
+		return false, fmt.Errorf("cannot read incoming QA test file %s at the recorded head: %w", test.File, err)
+	}
+	if strings.TrimSpace(atHead) != "" {
+		content, err := mergeGit(ctx, parents.Repo, "show", fmt.Sprintf("%s:%s", parents.Head, test.File))
+		if err != nil {
+			return false, fmt.Errorf("cannot read incoming QA test file %s at the recorded head: %w", test.File, err)
+		}
+		if _, err := ExtractTest(test.File, content, test.Name); !errors.Is(err, errTestNotFound) {
+			return false, nil
+		}
+	}
+	merged, err := os.ReadFile(filepath.Join(parents.Repo, test.File))
+	if errors.Is(err, fs.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("cannot read incoming QA test file %s in the merged tree: %w", test.File, err)
+	}
+	_, err = ExtractTest(test.File, string(merged), test.Name)
+	return errors.Is(err, errTestNotFound), nil
 }
 
 // foldedSuccessor finds the registration of an incoming QA test that QA folded into another file: its original file is

@@ -19,6 +19,24 @@ const (
 
 type IssueKey string
 
+// ControlRoomKey identifies the control room in run_harness_segment history.
+const ControlRoomKey IssueKey = "auto-main"
+
+type HarnessSegment struct {
+	ID           int64
+	IssueKey     IssueKey
+	Seq          int
+	Harness      string
+	Provider     string
+	Model        string
+	AgentSession string
+	Phase        string
+	Trigger      string
+	DecisionID   string
+	StartedAt    time.Time
+	EndedAt      time.Time
+}
+
 // Phase names come from the status map of the workspace registry, so the store holds them as text.
 type Phase string
 
@@ -68,6 +86,31 @@ type Run struct {
 	PausedPIDs []int
 	// Priority is the Linear priority of the issue: a run with a higher one gets the QA lane first.
 	Priority Priority
+	// Aside is set when the run cannot finish now: the scheduler skips it until the aside ends.
+	Aside Aside
+}
+
+// Aside records a run set aside: it holds no project barrier, no QA lane place and no session until Until, or until
+// the owner replies in its thread when Until is zero.
+type Aside struct {
+	At     time.Time
+	Until  time.Time
+	Reason string
+}
+
+// Set reports whether the run is set aside.
+func (a Aside) Set() bool {
+	return !a.At.IsZero()
+}
+
+// ForOwner reports whether only the owner's reply ends the aside.
+func (a Aside) ForOwner() bool {
+	return a.Set() && a.Until.IsZero()
+}
+
+// Due reports whether the aside time ended at now.
+func (a Aside) Due(now time.Time) bool {
+	return a.Set() && !a.Until.IsZero() && !now.Before(a.Until)
 }
 
 // AntigravitySessionFile is the file of the run folder that the hook of an agy run session writes the conversation id
@@ -161,6 +204,8 @@ const (
 	PauseParked Pause = "parked"
 	// active work resumes beside confirmed runtime capacity or after the test; inactive phases keep their normal trigger.
 	PauseTest Pause = "test"
+	// PauseAside is a run set aside (Run.Aside): its session is closed and its processes ended until the aside ends.
+	PauseAside Pause = "aside"
 )
 
 // Frozen reports whether the processes of the run are stopped.
@@ -170,7 +215,7 @@ func (p Pause) Frozen() bool {
 
 // SessionClosed reports whether the pause closed the run's session; the resume starts it again.
 func (p Pause) SessionClosed() bool {
-	return p == PauseParked || p == PauseTest
+	return p == PauseParked || p == PauseTest || p == PauseAside
 }
 
 // WaitsForLane reports whether the run waits for the QA lane.
@@ -183,14 +228,18 @@ func (p Pause) WaitsForLane() bool {
 // QAFiles and CriteriaTests are frozen at the proof, so a later edit of the run's files cannot move what the
 // gate compares. ReProofs lists every re-proof with the QA test files it changed, for the PR.
 // manual-only records use BaseSHA for the initial clean checkpoint and TestsSHA for the latest acceptance checkpoint, not a tests commit.
+// UpstreamTestIDs are TestIDs that an earlier proof proved red but that pass on a red base after a merge, because
+// the merged default branch commit UpstreamSHA already delivers them; their CriteriaTests rows keep the red proof.
 type RedBase struct {
-	Repo          string
-	BaseSHA       string
-	TestsSHA      string
-	TestIDs       []string
-	QAFiles       []string
-	CriteriaTests []CriterionTest
-	ReProofs      []string
+	Repo            string
+	BaseSHA         string
+	TestsSHA        string
+	TestIDs         []string
+	QAFiles         []string
+	CriteriaTests   []CriterionTest
+	ReProofs        []string
+	UpstreamSHA     string
+	UpstreamTestIDs []string
 }
 
 func (r RedBase) ManualOnly() bool {
@@ -259,6 +308,8 @@ type Merge struct {
 	DeployState DeployState
 	At          time.Time
 	RetriedAt   time.Time
+	// BuildSkipped is true when the merge commit carried the skip-build marker of a batch merge.
+	BuildSkipped bool
 }
 
 // WaitsSince is when the deploy timeout starts: the rerun of the failed jobs, or else the merge.
@@ -304,6 +355,8 @@ type RunRepo struct {
 	RedQAFiles       []string
 	RedCriteriaTests []CriterionTest
 	RedReProofs      []string
+	RedUpstreamSHA     string
+	RedUpstreamTestIDs []string
 	PRURL            string
 	PRCard           PRCard
 	Watch            PRWatch
@@ -312,7 +365,49 @@ type RunRepo struct {
 	MergeWanted bool
 	// MergeWantedSHA is the one head commit that an auto merge may merge; "" when the owner wanted the merge.
 	MergeWantedSHA string
+	// MergeWantedByOwner marks a MergeWantedSHA that the owner authorized (a Merge click or a merge request that
+	// waits a batch window), so the PR watch merges it at that head with auto merge off too.
+	MergeWantedByOwner bool
+	// MergeWantedCatchUp marks an owner's MergeWantedSHA from a Merge click: a catch-up merge of that head that
+	// passed the light merge gate may merge for it too. A merge request keeps its exact head.
+	MergeWantedCatchUp bool
 	Merge       Merge
+	// Stack is the PR whose head branch is the base of this PR; zero when the base is the default branch.
+	Stack StackParent
+	// MergeAfter names the lower PR that the thread was told must merge first; "" when no such line was posted.
+	MergeAfter string
+}
+
+// StackParent is the open PR that a stacked PR builds on: it merges first. IssueKey and PRURL are empty when no
+// active run registered the PR of Branch.
+type StackParent struct {
+	IssueKey IssueKey
+	PRURL    string
+	Branch   string
+}
+
+// ID tells one parent from another: its PR, or its branch when no run registered it.
+func (p StackParent) ID() string {
+	if p.PRURL != "" {
+		return p.PRURL
+	}
+	return p.Branch
+}
+
+// Name is the parent's issue key, or its branch when no run registered it.
+func (p StackParent) Name() string {
+	if p.IssueKey == "" {
+		return p.Branch
+	}
+	return string(p.IssueKey)
+}
+
+// Label is Name with the parent's PR.
+func (p StackParent) Label() string {
+	if p.PRURL == "" {
+		return p.Name()
+	}
+	return fmt.Sprintf("%s (%s)", p.Name(), p.PRURL)
 }
 
 // PRCard is the posted Slack card of a repo's PR: its message ts and its text, so the card can be redrawn.

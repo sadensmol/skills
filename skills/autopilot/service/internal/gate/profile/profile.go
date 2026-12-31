@@ -42,6 +42,8 @@ var (
 	ErrNoProfile = errors.New("no usable test profile")
 	// ErrCouldNotRun marks a tool that did not run or gave no report, which is not a test failure.
 	ErrCouldNotRun = errors.New("gate could not run")
+	// ErrNoTests means the folders of FolderTests hold no test file of the profile's language.
+	ErrNoTests = errors.New("no test file in the folders")
 )
 
 // Floors are the thresholds the gate holds a change to.
@@ -558,6 +560,44 @@ func (p Profile) StabilityTests(ctx context.Context, d Dirs, files []string) (Te
 	default:
 		return p.CountTests(ctx, d)
 	}
+}
+
+// FolderTests runs once, with no coverage, the test files that sit directly in folders, slash paths relative to
+// d.Repo: a Go package, or the Python or Node test files of the folder. Folders with no such file are ErrNoTests.
+func (p Profile) FolderTests(ctx context.Context, d Dirs, folders []string) (TestRun, error) {
+	var files []string
+	for _, folder := range folders {
+		entries, err := os.ReadDir(filepath.Join(d.Repo, filepath.FromSlash(folder)))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return TestRun{}, fmt.Errorf("cannot list the folder %s: %w", folder, err)
+		}
+		for _, e := range entries {
+			rel := path.Join(folder, e.Name())
+			if !e.IsDir() && p.testFile(rel) {
+				files = append(files, rel)
+			}
+		}
+	}
+	if len(files) == 0 {
+		return TestRun{}, ErrNoTests
+	}
+	return p.StabilityTests(ctx, d, files)
+}
+
+// testFile tells a test file that StabilityTests of the profile's language runs on its own.
+func (p Profile) testFile(rel string) bool {
+	switch p.Language {
+	case LanguageGo:
+		return strings.HasSuffix(rel, "_test.go")
+	case LanguagePython:
+		return path.Ext(rel) == ".py" && IsTestFile(rel)
+	case LanguageNode:
+		return isNodeTestFile(rel)
+	}
+	return false
 }
 
 func isNodeTestFile(rel string) bool {
