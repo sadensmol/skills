@@ -482,3 +482,56 @@ func TestSignalInstanceNeverFallsBackWhenPlatformHasNoHandle(t *testing.T) {
 	require.ErrorContains(t, err, "identity-bound process signaling is unavailable")
 	require.False(t, sent)
 }
+
+type trackedProcessHandle struct {
+	fakeProcessHandle
+	closes int
+}
+
+func (h *trackedProcessHandle) Close() error {
+	h.closes++
+	return nil
+}
+
+// a process that enters another run during handle acquisition must not receive STOP.
+func TestStopOwnedInstanceRechecksScopeAfterOpeningHandle(t *testing.T) {
+	t.Parallel()
+	const own, sibling = "/runs/ABC-1", "/runs/ABC-2"
+	for _, tc := range []struct {
+		name string
+		dir  string
+		want []syscall.Signal
+	}{
+		{name: "owned child in shared cache", dir: "/cache/build", want: []syscall.Signal{syscall.SIGSTOP}},
+		{name: "child crosses into sibling", dir: sibling},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			agent := fakeFreezeProcess(81, 1, "opencode", own)
+			child := fakeFreezeProcess(82, 81, "go", own)
+			id := child.Status.Identity
+			all := freezeObservations{agent.Status.Identity.PID: agent, id.PID: child}
+			signals := map[domain.ProcessIdentity][]syscall.Signal{}
+			handle := &trackedProcessHandle{fakeProcessHandle: fakeProcessHandle{instance: id, signals: signals}}
+			control := proc.NewProcessControl(proc.ProcessControlData{
+				Inspector: all, EffectiveUID: freezeTestUID,
+				OpenHandle: func(pid int) (proc.IProcessHandle, error) {
+					require.Equal(t, id.PID, pid)
+					child.WorkingDir = tc.dir
+					all[pid] = child
+					return handle, nil
+				},
+			})
+			candidates, err := control.FreezeCandidates(t.Context(), own, []string{sibling})
+			require.NoError(t, err)
+			require.Equal(t, []domain.ProcessStatus{child.Status}, candidates)
+
+			sent, err := control.StopOwnedInstance(t.Context(), candidates[0].Identity, own, []string{sibling})
+
+			require.NoError(t, err)
+			require.Equal(t, len(tc.want) != 0, sent)
+			require.Equal(t, tc.want, signals[id])
+			require.Equal(t, 1, handle.closes)
+		})
+	}
+}

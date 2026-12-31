@@ -1305,6 +1305,187 @@ func (s *ResourceTestSuite) TestStopRecoveryLeavesTracedIntentUntilTracerDetache
 	s.Equal(byte('S'), machine.instances[id.PID].State)
 }
 
+type fakeStopScope map[int]proc.ProcessInfo
+
+func (p fakeStopScope) List(context.Context) ([]proc.ProcessInfo, error) {
+	all := make([]proc.ProcessInfo, 0, len(p))
+	for _, process := range p {
+		all = append(all, process)
+	}
+	return all, nil
+}
+
+func (p fakeStopScope) Inspect(_ context.Context, pid int) (proc.ProcessInfo, error) {
+	if process, ok := p[pid]; ok {
+		return process, nil
+	}
+	return proc.ProcessInfo{}, os.ErrNotExist
+}
+
+type fakeStopScopeHandle func(syscall.Signal) error
+
+func (h fakeStopScopeHandle) Signal(sig syscall.Signal) error { return h(sig) }
+
+func (h fakeStopScopeHandle) Close() error { return nil }
+
+// final scope refusal must discard only the refused intent, not the unresolved intent.
+func (s *ResourceTestSuite) TestFreezeDropsMovedIntentButKeepsUnresolvedIntent() {
+	const agentPID, ownedPID, movedPID, unresolvedPID = 510, 511, 512, 513
+	const uid = 1200
+	dir := s.T().TempDir()
+	journal := repository.NewStopJournal(dir)
+	base := fmt.Sprintf("/runs/%s", newRunKey)
+	sibling := fmt.Sprintf("/runs/%s", midRunKey)
+	machine := newStopTestMachine()
+	processes := fakeStopScope{}
+	for _, pid := range []int{agentPID, ownedPID, movedPID, unresolvedPID} {
+		name, parent := "go", agentPID
+		if pid == agentPID {
+			name, parent = "opencode", 1
+		}
+		machine.add(pid, 'S', base)
+		processes[pid] = proc.ProcessInfo{
+			Status: machine.instances[pid], ParentPID: parent, EffectiveUID: uid,
+			WorkingDir: base, Name: name, Executable: filepath.Join("/usr/bin", name),
+		}
+	}
+	var stops []int
+	control := proc.NewProcessControl(proc.ProcessControlData{
+		Inspector: processes, EffectiveUID: uid,
+		OpenHandle: func(pid int) (proc.IProcessHandle, error) {
+			process := processes[pid]
+			switch pid {
+			case movedPID:
+				process.WorkingDir = sibling
+				processes[pid] = process
+			case unresolvedPID:
+				return nil, syscall.EACCES
+			}
+			return fakeStopScopeHandle(func(sig syscall.Signal) error {
+				s.Require().Equal(syscall.SIGSTOP, sig)
+				stops = append(stops, pid)
+				process.Status.State = 'T'
+				processes[pid] = process
+				return nil
+			}), nil
+		},
+	})
+	watch := usecase.NewResourceWatch(usecase.ResourceWatchData{
+		Limits: testLimits, ResumeTicks: 2, Projects: s.projects, Sampler: s.device, Processes: s.device,
+		ProcessControl: control, StopJournal: journal, Runs: s.runs, Guard: s.guard,
+		Waker: s.waker, Tests: s.tests, Steps: s.steps, Sessions: s.closer, Asides: s.runs, Now: s.Clock.Now,
+	})
+	s.device.sample = criticalDevice
+
+	s.Require().ErrorIs(watch.Tick(s.Ctx), syscall.EACCES)
+
+	s.Equal([]int{ownedPID}, stops)
+	s.Equal(byte('T'), processes[ownedPID].Status.State)
+	s.Equal(byte('S'), processes[movedPID].Status.State)
+	s.Equal(byte('S'), processes[unresolvedPID].Status.State)
+	run, err := s.runs.FindByKey(s.Ctx, newRunKey)
+	s.Require().NoError(err)
+	s.Equal(domain.PauseFrozen, run.Pause)
+	s.ElementsMatch([]int{ownedPID, unresolvedPID}, run.PausedPIDs)
+	remaining, err := repository.NewStopJournal(dir).LoadStops(s.Ctx, newRunKey)
+	s.Require().NoError(err)
+	s.ElementsMatch([]domain.ProcessIdentity{processes[ownedPID].Status.Identity, processes[unresolvedPID].Status.Identity}, remaining)
+	s.Empty(s.device.stopped)
+}
+
+// stale legacy membership must not hide either type of unexpected stop in a different run.
+func (s *ResourceTestSuite) TestStartupRepairsStopsDespiteAnotherRunsStaleLegacyMembership() {
+	dir := s.T().TempDir()
+	journal := repository.NewStopJournal(dir)
+	machine := newStopTestMachine()
+	oldBase := fmt.Sprintf("/runs/%s", oldRunKey)
+	recorded := machine.add(521, 'T', oldBase)
+	unrecorded := machine.add(522, 'T', oldBase)
+	legacy := machine.add(523, 'T', fmt.Sprintf("/runs/%s", midRunKey))
+	exact := machine.add(524, 'T', "")
+	s.Require().NoError(s.runs.SetPause(s.Ctx, midRunKey, domain.PauseFrozen, []int{recorded.PID, unrecorded.PID, legacy.PID}, s.Clock.Now()))
+	s.Require().NoError(s.runs.SetPause(s.Ctx, newRunKey, domain.PauseFrozen, []int{exact.PID}, s.Clock.Now()))
+	s.Require().NoError(journal.SaveStops(s.Ctx, oldRunKey, []domain.ProcessIdentity{recorded, legacy, exact}))
+	s.Require().NoError(journal.SaveStops(s.Ctx, newRunKey, []domain.ProcessIdentity{exact}))
+
+	reopened := repository.NewStopJournal(dir)
+	s.Require().NoError(s.stopRecoveryWatch(machine, reopened).RecoverStopped(s.Ctx))
+
+	s.ElementsMatch([]domain.ProcessIdentity{recorded, unrecorded}, machine.signals)
+	s.Equal(byte('S'), machine.instances[recorded.PID].State)
+	s.Equal(byte('S'), machine.instances[unrecorded.PID].State)
+	s.Equal(byte('T'), machine.instances[legacy.PID].State)
+	s.Equal(byte('T'), machine.instances[exact.PID].State)
+	s.Equal(domain.PauseFrozen, s.pauses()[midRunKey])
+	s.Equal(domain.PauseFrozen, s.pauses()[newRunKey])
+	remaining, err := reopened.LoadStops(s.Ctx, oldRunKey)
+	s.Require().NoError(err)
+	s.ElementsMatch([]domain.ProcessIdentity{legacy, exact}, remaining)
+	current, err := reopened.LoadStops(s.Ctx, newRunKey)
+	s.Require().NoError(err)
+	s.Equal([]domain.ProcessIdentity{exact}, current)
+}
+
+// an ended release failure must not block later ended releases or calm thaw.
+func (s *ResourceTestSuite) TestResourceTickContinuesReleasesAndCalmThawAfterEndedReleaseFailure() {
+	dir := s.T().TempDir()
+	journal := repository.NewStopJournal(dir)
+	machine := newStopTestMachine()
+	failed := machine.add(531, 'T', "")
+	later := machine.add(532, 'T', fmt.Sprintf("/runs/%s", midRunKey))
+	active := machine.add(533, 'T', "")
+	for key, id := range map[domain.IssueKey]domain.ProcessIdentity{oldRunKey: failed, midRunKey: later, newRunKey: active} {
+		s.Require().NoError(s.runs.SetPause(s.Ctx, key, domain.PauseFrozen, []int{id.PID}, s.Clock.Now()))
+	}
+	for key, id := range map[domain.IssueKey]domain.ProcessIdentity{oldRunKey: failed, newRunKey: active} {
+		s.Require().NoError(journal.SaveStops(s.Ctx, key, []domain.ProcessIdentity{id}))
+	}
+	for _, key := range []domain.IssueKey{oldRunKey, midRunKey} {
+		s.Require().NoError(s.runs.End(s.Ctx, key, s.Clock.Now()))
+	}
+	refusal := errors.New("cannot continue ended run")
+	machine.before = func(_ context.Context, id domain.ProcessIdentity, sig syscall.Signal) error {
+		s.Require().Equal(syscall.SIGCONT, sig)
+		if id == failed {
+			return refusal
+		}
+		return nil
+	}
+	watch := s.stopRecoveryWatch(machine, journal)
+	s.device.sample = calmDevice
+
+	err := watch.Tick(s.Ctx)
+	s.ErrorIs(err, refusal)
+	s.ErrorContains(err, fmt.Sprintf("cannot release ended run %s", oldRunKey))
+	s.Equal(byte('S'), machine.instances[later.PID].State)
+	s.Equal(domain.PauseNone, s.pauses()[midRunKey])
+	s.Equal(byte('T'), machine.instances[active.PID].State)
+
+	s.ErrorIs(watch.Tick(s.Ctx), refusal)
+	s.Equal(byte('S'), machine.instances[active.PID].State)
+	s.Equal(domain.PauseNone, s.pauses()[newRunKey])
+	s.Equal(byte('T'), machine.instances[failed.PID].State)
+	run, err := s.runs.FindByKey(s.Ctx, oldRunKey)
+	s.Require().NoError(err)
+	s.Equal(domain.PauseFrozen, run.Pause)
+	s.Equal([]int{failed.PID}, run.PausedPIDs)
+	reopened := repository.NewStopJournal(dir)
+	remaining, err := reopened.LoadStops(s.Ctx, oldRunKey)
+	s.Require().NoError(err)
+	s.Equal([]domain.ProcessIdentity{failed}, remaining)
+	activeStops, err := reopened.LoadStops(s.Ctx, newRunKey)
+	s.Require().NoError(err)
+	s.Empty(activeStops)
+
+	machine.before = nil
+	s.Require().NoError(s.stopRecoveryWatch(machine, reopened).Tick(s.Ctx))
+	s.Equal(byte('S'), machine.instances[failed.PID].State)
+	s.Equal(domain.PauseNone, s.pauses()[oldRunKey])
+	remaining, err = reopened.LoadStops(s.Ctx, oldRunKey)
+	s.Require().NoError(err)
+	s.Empty(remaining)
+}
+
 func (s *ResourceTestSuite) TestACalmDeviceResumesTheOldestPausedRunAfterTheCalmTicks() {
 	s.tick(busyDevice)
 	s.tick(busyDevice)
