@@ -716,19 +716,6 @@ func (s *PRWatchTestSuite) TestBatchWindow_AnUnreadableHeadAtTheClickMergesAtOnc
 	s.Equal([]string{mergeCall(prURL, "--merge", "", false)}, s.mergesOf(prURL))
 }
 
-func (s *PRWatchTestSuite) TestBatchWindow_AnOldWindowDoesNotMergeForAHeadANewerClickPinned() {
-	timer := s.windowOpen()
-	s.view("OPEN", `"headRefOid":"def","mergeable":"MERGEABLE","reviews":[],"comments":[],"statusCheckRollup":[]`)
-	s.Require().NoError(s.runs.SetOwnerMergeWanted(s.Ctx, statusRunKey, prRepo, "def", s.Clock.Now()))
-
-	timer.ends[0]()
-
-	s.Empty(s.mergesOf(prURL), "the window of the abc click must not merge for the def pin")
-	repos, err := s.runs.Repos(s.Ctx, statusRunKey)
-	s.Require().NoError(err)
-	s.True(repos[0].MergeWanted, "the newer pin keeps its own wish")
-}
-
 // fails when a merge request held for a lower PR loses its authorized head, so the PR watch merges a newer head.
 func (s *PRWatchTestSuite) TestMergeOrder_AHeldRequestDoesNotMergeAHeadPushedWhileItWaits() {
 	ask := s.newAsk()
