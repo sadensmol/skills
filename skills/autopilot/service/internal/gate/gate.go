@@ -608,7 +608,11 @@ func gitRaw(ctx context.Context, dir string, args ...string) (string, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("git %s: %s: %w", args[0], strings.TrimSpace(stderr.String()), err)
+		cmdLabel := args[0]
+		if args[0] == "worktree" && len(args) > 1 {
+			cmdLabel = fmt.Sprintf("%s %s", args[0], args[1])
+		}
+		return "", fmt.Errorf("git %s: %s: %w", cmdLabel, strings.TrimSpace(stderr.String()), err)
 	}
 	return stdout.String(), nil
 }

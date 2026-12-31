@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os/exec"
@@ -397,16 +398,29 @@ func (c *Client) Contains(ctx context.Context, repo, sha, ancestor string) (bool
 }
 
 func (c *Client) run(ctx context.Context, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	parentCtx := ctx
+	runCtx, cancel := context.WithTimeout(parentCtx, c.timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, c.bin, args...)
+	cmd := exec.CommandContext(runCtx, c.bin, args...)
 	// a child that outlives the kill must not hold the output pipes open
 	cmd.WaitDelay = time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("gh %s: %s: %w", strings.Join(args[:min(2, len(args))], " "), strings.TrimSpace(stderr.String()), err)
+		name := strings.Join(args[:min(2, len(args))], " ")
+		stderrText := strings.TrimSpace(stderr.String())
+		status := "did not start"
+		if cmd.ProcessState != nil {
+			status = cmd.ProcessState.String()
+		}
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil {
+			return nil, fmt.Errorf("gh %s: %s (timed out after %s, %s): %w", name, stderrText, c.timeout, status, runCtx.Err())
+		}
+		if parentCtx.Err() != nil {
+			return nil, fmt.Errorf("gh %s: %s (%s): %w", name, stderrText, status, parentCtx.Err())
+		}
+		return nil, fmt.Errorf("gh %s: %s: %w", name, stderrText, err)
 	}
 	return stdout.Bytes(), nil
 }
