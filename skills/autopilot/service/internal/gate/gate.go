@@ -577,8 +577,13 @@ func (s *scratch) add(ctx context.Context, name, rev string) (string, error) {
 func (s *scratch) remove(ctx context.Context) {
 	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
+	// a cancelled worktree add leaves the tree locked as initializing, sometimes before its .git file exists: git
+	// removes such a tree only with a double force, and only once its folder is gone
 	for _, tree := range s.trees {
-		if _, err := git(cleanCtx, s.checkout, "worktree", "remove", "--force", "--", tree); err != nil {
+		if err := os.RemoveAll(tree); err != nil {
+			log.Warn().Ctx(ctx).Err(err).Msgf("cannot remove the gate folder %s", tree)
+		}
+		if _, err := git(cleanCtx, s.checkout, "worktree", "remove", "--force", "--force", "--", tree); err != nil {
 			log.Warn().Ctx(ctx).Err(err).Msgf("cannot remove the gate worktree %s", tree)
 		}
 	}
