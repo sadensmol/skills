@@ -183,6 +183,8 @@ The same run-worktree restriction applies to `manual-policy-refresh`.
 | `autopilot inbox: lines wait for the control room …` | control room: start the inbox waiter | `references/control-room.md` → *Inbox* |
 | Native reminder completion containing `AUTOPILOT_CONTROL_ROOM_HEARTBEAT` | control room: ten-minute stuck check | `references/control-room.md` → *Ten-minute stuck check* |
 | `autopilot inbox <KEY>: lines wait for this run …` | run engine: start the inbox waiter | `references/run.md` → *Inbox* |
+| `autopilot run started <KEY>: …` (another run started, from a run session's inbox) | run engine: other runs | `references/run.md` → *Other runs* |
+| `autopilot active runs for <KEY>: …` (the other active runs, from a new run session's inbox) | run engine: other runs | `references/run.md` → *Other runs* |
 
 **No one types into a session (MUST FOLLOW).** Not the service, not a run, not a session
 outside autopilot: the input field of `auto main` and of a run session belongs to the owner.

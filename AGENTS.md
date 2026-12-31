@@ -50,3 +50,4 @@
 - Resolve an Autopilot conflict with a smart catch-up merge only: no implementation round, no full test suite and no new review; the light merge gate (build plus the tests of the resolved packages) is enough, then push, merge and deploy.
 - Keep the full Autopilot service test suite within five minutes and code coverage at or above 80%; remove duplicate cases and use fast fakes.
 - Never grind on an Autopilot run that cannot finish now: set it aside (`autopilot aside`) for 8 to 24 hours when the cause looks temporary, or until the owner replies when only the owner can clear it; a run set aside holds no project barrier, QA lane place or session, and the next eligible task goes on.
+- Announce every new Autopilot run (key, title, session, project) to every other active run session through its inbox, and give the new run the list of the other active runs; overlap alone never makes a run wait, only a missing result does, through the control room.
