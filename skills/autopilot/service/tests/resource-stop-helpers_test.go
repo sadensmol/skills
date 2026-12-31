@@ -5,6 +5,7 @@ import (
 	"os"
 	"syscall"
 
+	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/proc"
 )
 
@@ -30,3 +31,16 @@ type fakeStopScopeHandle func(syscall.Signal) error
 func (h fakeStopScopeHandle) Signal(sig syscall.Signal) error { return h(sig) }
 
 func (h fakeStopScopeHandle) Close() error { return nil }
+
+type failingStopDiscovery struct {
+	*stopTestMachine
+	dir string
+	err error
+}
+
+func (m *failingStopDiscovery) FreezeCandidates(ctx context.Context, dir string, otherDirs []string) ([]domain.ProcessStatus, error) {
+	if dir == m.dir && m.err != nil {
+		return nil, m.err
+	}
+	return m.stopTestMachine.FreezeCandidates(ctx, dir, otherDirs)
+}

@@ -1403,6 +1403,62 @@ func (s *ResourceTestSuite) TestStartupRepairsStopsDespiteAnotherRunsStaleLegacy
 	s.Equal([]domain.ProcessIdentity{exact}, current)
 }
 
+// failed ownership discovery must not thaw a possibly covered stop or block unrelated recovery.
+func (s *ResourceTestSuite) TestStartupDefersOnlyUnverifiedLegacyFreezeMembers() {
+	const coveredPID, stalePID, unrecordedPID, unrelatedPID, reusedPID = 541, 542, 543, 544, 545
+	dir := s.T().TempDir()
+	journal := repository.NewStopJournal(dir)
+	oldBase := fmt.Sprintf("/runs/%s", oldRunKey)
+	frozenBase := fmt.Sprintf("/runs/%s", midRunKey)
+	machine := newStopTestMachine()
+	covered := machine.add(coveredPID, 'T', frozenBase)
+	stale := machine.add(stalePID, 'T', oldBase)
+	unrecorded := machine.add(unrecordedPID, 'T', oldBase)
+	unrelated := machine.add(unrelatedPID, 'T', oldBase)
+	reused := machine.add(reusedPID, 'T', oldBase)
+	previous := reused
+	previous.StartTicks--
+	members := []int{covered.PID, stale.PID, unrecorded.PID, reused.PID}
+	s.Require().NoError(s.runs.SetPause(s.Ctx, midRunKey, domain.PauseFrozen, members, s.Clock.Now()))
+	s.Require().NoError(journal.SaveStops(s.Ctx, oldRunKey, []domain.ProcessIdentity{covered, stale, unrelated, reused}))
+	s.Require().NoError(journal.SaveStops(s.Ctx, midRunKey, []domain.ProcessIdentity{previous}))
+	discoveryErr := errors.New("cannot list frozen run processes")
+	control := &failingStopDiscovery{stopTestMachine: machine, dir: frozenBase, err: discoveryErr}
+	watch := usecase.NewResourceWatch(usecase.ResourceWatchData{
+		ProcessControl: control, StopJournal: repository.NewStopJournal(dir), Runs: s.runs, Guard: s.guard,
+	})
+
+	s.ErrorIs(watch.RecoverStopped(s.Ctx), discoveryErr)
+
+	s.ElementsMatch([]domain.ProcessIdentity{unrelated, reused}, machine.signals)
+	s.Equal(byte('T'), machine.instances[covered.PID].State)
+	s.Equal(byte('T'), machine.instances[stale.PID].State)
+	s.Equal(byte('T'), machine.instances[unrecorded.PID].State)
+	remaining, err := repository.NewStopJournal(dir).LoadStops(s.Ctx, oldRunKey)
+	s.Require().NoError(err)
+	s.ElementsMatch([]domain.ProcessIdentity{covered, stale}, remaining)
+	run, err := s.runs.FindByKey(s.Ctx, midRunKey)
+	s.Require().NoError(err)
+	s.Equal(domain.PauseFrozen, run.Pause)
+	s.ElementsMatch(members, run.PausedPIDs)
+
+	control.err = nil
+	machine.signals = nil
+	s.Require().NoError(watch.RecoverStopped(s.Ctx))
+
+	s.ElementsMatch([]domain.ProcessIdentity{stale, unrecorded}, machine.signals)
+	s.Equal(byte('T'), machine.instances[covered.PID].State)
+	s.Equal(byte('S'), machine.instances[stale.PID].State)
+	s.Equal(byte('S'), machine.instances[unrecorded.PID].State)
+	remaining, err = repository.NewStopJournal(dir).LoadStops(s.Ctx, oldRunKey)
+	s.Require().NoError(err)
+	s.Equal([]domain.ProcessIdentity{covered}, remaining)
+	run, err = s.runs.FindByKey(s.Ctx, midRunKey)
+	s.Require().NoError(err)
+	s.Equal(domain.PauseFrozen, run.Pause)
+	s.ElementsMatch(members, run.PausedPIDs)
+}
+
 // an ended release failure must not block later ended releases or calm thaw.
 func (s *ResourceTestSuite) TestResourceTickContinuesReleasesAndCalmThawAfterEndedReleaseFailure() {
 	dir := s.T().TempDir()
