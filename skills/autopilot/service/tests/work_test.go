@@ -322,6 +322,156 @@ func (s *WorkTestSuite) TestMergeHandoffCapturesBeforeIncomingQARegistration() {
 	s.Equal(0, code, errOut)
 }
 
+const (
+	sharedQAFile        = "src/a/shared_test.go"
+	sharedQABase        = "package a\n\nimport \"testing\"\n\nfunc TestBase(t *testing.T) {}\n\nfunc TestOther(t *testing.T) {}\n"
+	sharedQAUpstream    = "package a\n\nimport \"testing\"\n\nfunc TestBase(t *testing.T) { t.Log(\"upstream\") }\n\nfunc TestOther(t *testing.T) {}\n"
+	incomingWholeFiles  = `{"files":["src/a/shared_test.go"]}`
+	incomingWholeSupp   = `{"files":[],"supplementary_files":["src/a/shared_test.go"]}`
+	ownedRedTest        = `{"files":[],"tests":[{"file":"src/a/shared_test.go","name":"TestRed"}]}`
+	ownedSuppTest       = `{"files":[],"supplementary_tests":[{"file":"src/a/shared_test.go","name":"TestRed"}]}`
+	missingSharedQAFile = "incoming QA ownership is missing: src/a/shared_test.go"
+)
+
+func (s *WorkTestSuite) mergeIncomingWholeFile(upstream ...string) {
+	s.write(filepath.Join(s.repo, sharedQAFile), sharedQABase)
+	s.git("add", ".")
+	s.git("commit", "-m", "shared test file")
+	s.git("checkout", "-b", "incoming")
+	for i, body := range upstream {
+		s.write(filepath.Join(s.repo, sharedQAFile), body)
+		s.git("add", ".")
+		s.git("commit", "-m", fmt.Sprintf("upstream shared test edit %d", i))
+	}
+	s.write(filepath.Join(s.repo, "src/a/x.go"), "package a\n// incoming product\n")
+	s.git("add", ".")
+	s.git("commit", "-m", "incoming product")
+	s.incoming = s.git("rev-parse", "HEAD")
+	s.git("update-ref", "refs/remotes/origin/main", s.incoming)
+	s.git("checkout", "main")
+	s.write(filepath.Join(s.repo, sharedQAFile), fmt.Sprintf("%s\nfunc TestRed(t *testing.T) {}\n", sharedQABase))
+	s.write(filepath.Join(s.repo, "src/a/x.go"), "package a\n// branch product\n")
+	s.git("add", ".")
+	s.git("commit", "-m", "branch adds its red test")
+	s.head = s.git("rev-parse", "HEAD")
+	out, err := exec.Command("git", "-C", s.repo, "merge", "--no-commit", "--no-ff", "origin/main").CombinedOutput()
+	s.Require().Error(err, string(out))
+	s.Require().Contains(string(out), "Merge conflict in src/a/x.go")
+	s.Require().NotContains(string(out), "Merge conflict in src/a/shared_test.go")
+}
+
+func (s *WorkTestSuite) captureIncomingWholeFile(incoming, owned string) string {
+	s.write(filepath.Join(s.runDir(), "qa-tests.json"), owned)
+	manifest := filepath.Join(s.base, "incoming-qa-tests.json")
+	s.write(manifest, incoming)
+	code, out, errOut := s.mergeHandoffIncoming(manifest)
+	s.Require().Equal(0, code, errOut)
+	return strings.TrimPrefix(strings.TrimSpace(out), "work baseline ")
+}
+
+func (s *WorkTestSuite) TestMergeHandoffAcceptsCapturedPerTestOwnershipOfAnUnchangedIncomingWholeFile() {
+	// fails when an incoming whole-file entry that upstream left unchanged refuses the merging run's captured per-test ownership
+	cases := map[string]struct{ incoming, owned string }{
+		"incoming files with merging tests":                             {incoming: incomingWholeFiles, owned: ownedRedTest},
+		"incoming files with merging supplementary_tests":               {incoming: incomingWholeFiles, owned: ownedSuppTest},
+		"incoming supplementary_files with merging tests":               {incoming: incomingWholeSupp, owned: ownedRedTest},
+		"incoming supplementary_files with merging supplementary_tests": {incoming: incomingWholeSupp, owned: ownedSuppTest},
+	}
+	for name, tc := range cases {
+		s.Run(name, func() {
+			s.SetupTest()
+			s.mergeIncomingWholeFile()
+			token := s.captureIncomingWholeFile(tc.incoming, tc.owned)
+
+			code, _, errOut := s.checkMergeQA(token, "src/a/**")
+
+			s.Equal(0, code, errOut)
+		})
+	}
+}
+
+func (s *WorkTestSuite) TestMergeHandoffTreatsAnIncomingWholeFileRevertedUpstreamAsUnchanged() {
+	s.mergeIncomingWholeFile(sharedQAUpstream, sharedQABase)
+	token := s.captureIncomingWholeFile(incomingWholeFiles, ownedSuppTest)
+
+	code, _, errOut := s.checkMergeQA(token, "src/a/**")
+
+	s.Equal(0, code, errOut)
+}
+
+func (s *WorkTestSuite) TestMergeHandoffRefusesPerTestOwnershipOfAnIncomingWholeFileChangedUpstream() {
+	cases := []struct {
+		name     string
+		upstream []string
+		incoming string
+		owned    string
+		wantErr  string
+	}{
+		{name: "unchanged upstream", incoming: incomingWholeFiles, owned: ownedRedTest},
+		{name: "changed upstream in incoming files", upstream: []string{sharedQAUpstream}, incoming: incomingWholeFiles, owned: ownedSuppTest, wantErr: missingSharedQAFile},
+		{name: "changed upstream in incoming supplementary_files", upstream: []string{sharedQAUpstream}, incoming: incomingWholeSupp, owned: ownedSuppTest, wantErr: missingSharedQAFile},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			s.mergeIncomingWholeFile(tc.upstream...)
+			token := s.captureIncomingWholeFile(tc.incoming, tc.owned)
+
+			code, _, errOut := s.checkMergeQA(token, "src/a/**")
+
+			if tc.wantErr == "" {
+				s.Equal(0, code, errOut)
+				return
+			}
+			s.Equal(1, code)
+			s.Contains(errOut, tc.wantErr)
+		})
+	}
+}
+
+func (s *WorkTestSuite) TestMergeHandoffRefusesPerTestOwnershipOfAnIncomingWholeFileAddedAfterCapture() {
+	cases := []struct {
+		name     string
+		captured string
+		final    string
+		wantErr  string
+	}{
+		{name: "owned at capture", captured: ownedRedTest, final: ownedRedTest},
+		{name: "tests entry added after capture", captured: `{"files":[]}`, final: ownedRedTest, wantErr: missingSharedQAFile},
+		{name: "supplementary_tests entry added after capture", captured: `{"files":[]}`, final: ownedSuppTest, wantErr: missingSharedQAFile},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			s.SetupTest()
+			s.mergeIncomingWholeFile()
+			token := s.captureIncomingWholeFile(incomingWholeFiles, tc.captured)
+			s.write(filepath.Join(s.runDir(), "qa-tests.json"), tc.final)
+
+			code, _, errOut := s.checkMergeQA(token, "src/a/**")
+
+			if tc.wantErr == "" {
+				s.Equal(0, code, errOut)
+				return
+			}
+			s.Equal(1, code)
+			s.Contains(errOut, tc.wantErr)
+		})
+	}
+}
+
+func (s *WorkTestSuite) TestMergeHandoffRefusesTheUnchangedExemptionWhenTheUpstreamCompareFails() {
+	// fails when a git failure while comparing the incoming whole file with the merge base counts as unchanged upstream
+	s.mergeIncomingWholeFile()
+	token := s.captureIncomingWholeFile(incomingWholeFiles, ownedSuppTest)
+	tree := s.git("rev-parse", fmt.Sprintf("%s^{tree}", s.incoming))
+	s.Require().NoError(os.Remove(filepath.Join(s.git("rev-parse", "--absolute-git-dir"), "objects", tree[:2], tree[2:])))
+
+	code, _, errOut := s.checkMergeQA(token, "src/a/**")
+
+	s.Equal(1, code)
+	s.Contains(errOut, "cannot compare incoming QA path src/a/shared_test.go with the merge base")
+}
+
 func (s *WorkTestSuite) TestMergeHandoffRefusesBogusIncomingOwnership() {
 	s.mergeConflict()
 	incomingManifest := filepath.Join(s.base, "incoming-qa-tests.json")

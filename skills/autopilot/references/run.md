@@ -431,7 +431,12 @@ Only this parent session runs the handoff command and keeps its token, never a s
 
    It must print `work ok`. It requires final ownership for every incoming path and per-test entry,
    including unchanged imports. An incoming file whose tests the receipt already holds per test in
-   `tests` keeps that per-test ownership. An incoming path or test that upstream left unchanged since the merge
+   `tests` keeps that per-test ownership, also when upstream changed the file. An incoming whole-file
+   entry for a file that upstream left unchanged since the merge base is also satisfied by the run's
+   `supplementary_tests` entries in that file held at capture; QA keeps those entries and adds no
+   whole-file entry. Per-test entries added after capture count in neither case. A file that upstream
+   changed, and in which the receipt holds only `supplementary_tests`, still needs whole-file ownership.
+   An incoming path or test that upstream left unchanged since the merge
    base, and that is absent at the recorded HEAD and in the merged tree, is exempt. It rejects changed pinned parents and deleted/non-descendant remote refs.
    It also rejects index edits, dropped/moved ownership, invalid receipts and out-of-zone QA edits.
    An automatic upstream deletion does not retire an existing owned input.
