@@ -862,6 +862,50 @@ func (s *StatusTestSuite) TestReviewLoopCountsWhenTheNewestReportDoesNotPassAtHe
 	})
 }
 
+func (s *StatusTestSuite) TestReviewLoopCountsWhenTheNewestReportIsASymlinkOrRepeatsASection() {
+	cases := []struct {
+		name  string
+		write func(base, head string)
+	}{
+		{
+			name: "PASS report behind a symlink",
+			write: func(base, head string) {
+				target := filepath.Join(s.T().TempDir(), "reviewer-1.md")
+				report := passReport(fmt.Sprintf("%s at %s", catchUpRepoName, head))
+				s.Require().NoError(os.WriteFile(target, []byte(report.text()), 0o644))
+				s.Require().NoError(os.Symlink(target, filepath.Join(base, "run", "reviewer-1.md")))
+			},
+		},
+		{
+			name: "a second Blocking section says none after a blocking finding",
+			write: func(base, head string) {
+				report := reviewReport{
+					status: "done", verdict: "PASS", repoLine: fmt.Sprintf("%s at %s", catchUpRepoName, head), blocking: blockingFinding,
+				}
+				s.writeReport(base, "reviewer-1.md", fmt.Sprintf("%s\n### Blocking\n\nnone\n", report.text()))
+			},
+		},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			s.assertNotCounted(validCatchUp)
+			key := s.nextKey()
+			base := s.newReviewRun(key, catchUpCap)
+			repo := s.newCatchUpRepo(base, catchUpRepoName)
+			head := s.runGit(repo.dir, "rev-parse", "HEAD")
+			s.moveOrigin(repo, "main.txt")
+			s.saveGate(key, catchUpRepoName, head, domain.CheckPass)
+			tc.write(base, head)
+
+			s.Require().NoError(s.newCatchUpStatus(testRegistry()).Move(s.Ctx, key, "implementing"))
+
+			phase, loops := s.reviewState(key)
+			s.Equal(domain.Phase("blocked"), phase)
+			s.Equal(catchUpCap+1, loops)
+		})
+	}
+}
+
 func (s *StatusTestSuite) TestReviewLoopCountsWhenTheGateDidNotPassAtHead() {
 	s.assertOnlyFactCounts([]catchUpCase{
 		{name: "no gate verdict", noGate: true, reports: validCatchUp.reports},
