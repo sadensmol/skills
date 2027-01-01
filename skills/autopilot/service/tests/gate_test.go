@@ -2888,9 +2888,9 @@ func TestRed_BaseSelection(t *testing.T) {
 			require.NoError(t, os.WriteFile(trace, nil, 0o600))
 			body, err := json.Marshal(tc.cases)
 			require.NoError(t, err)
-			var nativeNode string
-			if tc.runner == "node" {
-				nativeNode, err = exec.LookPath("node")
+			var nativeRunner string
+			if tc.runner == "go" || tc.runner == "node" {
+				nativeRunner, err = exec.LookPath(tc.runner)
 				require.NoError(t, err)
 			}
 			runner := fmt.Sprintf(`#!/usr/bin/env python3
@@ -2906,11 +2906,14 @@ tool = pathlib.Path(__file__).name
 args = sys.argv[1:]
 cases = json.loads(%q)
 runner = %q
-native_node = %q
+native_runner = %q
 cwd = pathlib.Path.cwd()
 
 if tool == "node" and args[:1] == ["--expose-internals"]:
-    os.execv(native_node, [native_node, *args])
+    os.execv(native_runner, [native_runner, *args])
+if tool == "go" and (args in (["env", "GOFLAGS"], ["env", "GOVERSION"]) or
+                     args[:3] == ["list", "-e", "-json=ImportPath,TestGoFiles,XTestGoFiles"]):
+    os.execv(native_runner, [native_runner, *args])
 
 def trace(line):
     with (tools / "executed").open("a") as f:
@@ -3004,7 +3007,7 @@ for case in cases:
         failed = True
 xml.ElementTree(suite).write(junit, encoding="utf-8")
 sys.exit(int(failed))
-`, string(body), tc.runner, nativeNode)
+`, string(body), tc.runner, nativeRunner)
 			for _, tool := range []string{"go", "uv", "node", "npm", "npx", "owner-test"} {
 				require.NoError(t, os.WriteFile(filepath.Join(tools, tool), []byte(runner), 0o700))
 			}
@@ -3287,6 +3290,12 @@ it('math adds', () => {});
 			s.writeQATests(tc.file)
 			head := s.commit("owned test", map[string]string{tc.file: tc.source})
 			bin, out := t.TempDir(), t.TempDir()
+			var nativeGo string
+			if tc.file == "owned_test.go" {
+				var err error
+				nativeGo, err = exec.LookPath("go")
+				require.NoError(t, err)
+			}
 			runner := fmt.Sprintf(`#!/usr/bin/env python3
 import importlib
 import os
@@ -3301,6 +3310,9 @@ if tool == "npm":
     sys.exit(0)
 if tool == "node" and "-e" in args:
     os.execv(%[1]q, [%[1]q, *args])
+if tool == "go" and (args in (["env", "GOFLAGS"], ["env", "GOVERSION"]) or
+                     args[:3] == ["list", "-e", "-json=ImportPath,TestGoFiles,XTestGoFiles"]):
+    os.execv(%[2]q, [%[2]q, *args])
 if tool == "uv" and "-p" in args:
     # Model pytest's collection hook; run the guard delivered to the runner.
     def refuse(message, returncode):
@@ -3330,7 +3342,7 @@ with Path(__file__).with_name("executed").open("a") as trace:
     junit = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--outputFile.junit="))
     xml.ElementTree(suite).write(junit)
 sys.exit(1)
-`, node)
+`, node, nativeGo)
 			for _, tool := range []string{"npm", "npx", "node", "go", "uv"} {
 				require.NoError(t, os.WriteFile(filepath.Join(bin, tool), []byte(runner), 0o700))
 			}
