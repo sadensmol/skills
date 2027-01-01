@@ -2888,8 +2888,14 @@ func TestRed_BaseSelection(t *testing.T) {
 			require.NoError(t, os.WriteFile(trace, nil, 0o600))
 			body, err := json.Marshal(tc.cases)
 			require.NoError(t, err)
+			var nativeNode string
+			if tc.runner == "node" {
+				nativeNode, err = exec.LookPath("node")
+				require.NoError(t, err)
+			}
 			runner := fmt.Sprintf(`#!/usr/bin/env python3
 import json
+import os
 import pathlib
 import re
 import sys
@@ -2900,7 +2906,11 @@ tool = pathlib.Path(__file__).name
 args = sys.argv[1:]
 cases = json.loads(%q)
 runner = %q
+native_node = %q
 cwd = pathlib.Path.cwd()
+
+if tool == "node" and args[:1] == ["--expose-internals"]:
+    os.execv(native_node, [native_node, *args])
 
 def trace(line):
     with (tools / "executed").open("a") as f:
@@ -2994,7 +3004,7 @@ for case in cases:
         failed = True
 xml.ElementTree(suite).write(junit, encoding="utf-8")
 sys.exit(int(failed))
-`, string(body), tc.runner)
+`, string(body), tc.runner, nativeNode)
 			for _, tool := range []string{"go", "uv", "node", "npm", "npx", "owner-test"} {
 				require.NoError(t, os.WriteFile(filepath.Join(tools, tool), []byte(runner), 0o700))
 			}
@@ -3020,6 +3030,51 @@ sys.exit(int(failed))
 				if _, exists := files[file]; !exists {
 					files[file] = "\n"
 					owned = append(owned, file)
+					switch tc.runner {
+					case "go":
+						files[file] = fmt.Sprintf("package %s\n\nimport \"testing\"\n", filepath.Base(filepath.Dir(c.File)))
+						if tc.name == "GoSubtests" {
+							files[file] = `package a
+
+import "testing"
+
+func TestTree(t *testing.T) {
+	for _, group := range []struct {
+		branch string
+		leaves []string
+	}{
+		{branch: "alpha[1]", leaves: []string{"leaf.a", "leaf.b", "leafZa"}},
+		{branch: "beta", leaves: []string{"leaf.a", "leaf.b"}},
+		{branch: "alpha1", leaves: []string{"leaf.a"}},
+	} {
+		t.Run(group.branch, func(t *testing.T) {
+			for _, leaf := range group.leaves {
+				t.Run(leaf, func(t *testing.T) { t.Error("wrong total") })
+			}
+		})
+	}
+}
+`
+						}
+					case "node":
+						source := strings.Builder{}
+						source.WriteString("const { describe, it } = require('node:test');\nconst assert = require('node:assert/strict');\n")
+						for _, class := range []string{"math", "other math"} {
+							var declarations strings.Builder
+							for _, test := range tc.cases {
+								if test.File == c.File && test.Class == class {
+									fmt.Fprintf(&declarations, "  it(%q, () => assert.equal(1, 2));\n", test.Name)
+								}
+							}
+							if declarations.Len() > 0 {
+								fmt.Fprintf(&source, "describe(%q, () => {\n%s});\n", class, declarations.String())
+							}
+						}
+						files[file] = source.String()
+					}
+				}
+				if tc.runner == "go" && tc.name != "GoSubtests" {
+					files[file] = fmt.Sprintf("%s\nfunc %s(t *testing.T) { t.Error(\"wrong total\") }\n", files[file], c.Name)
 				}
 				if !c.Selected {
 					continue
@@ -3081,22 +3136,17 @@ func TestRed_AssertionScopeRefusesAmbiguousSelections(t *testing.T) {
 		goModule    = "module example.test/app\n"
 		nodePackage = "{}"
 	)
-	bin := t.TempDir()
-	for _, tool := range []string{"go", "uv", "node", "npm", "npx"} {
-		require.NoError(t, os.WriteFile(filepath.Join(bin, tool), []byte("#!/bin/sh\n: > \"${0%/*}/started\"\nexit 99\n"), 0o700))
-	}
-	t.Setenv("PATH", bin)
 	for _, tc := range []struct {
 		name       string
 		marker     string
 		content    string
-		assertions []profile.AssertionCase
+		assertions []engine.TestRef
 		extraFile  string
 		reason     string
 	}{
 		{
 			name: "same_identity_in_two_files", marker: "go.mod", content: goModule,
-			assertions: []profile.AssertionCase{
+			assertions: []engine.TestRef{
 				{File: "a_test.go", JUnitName: "example.test/app.TestAdd"},
 				{File: "b_test.go", JUnitName: "example.test/app.TestAdd"},
 			},
@@ -3104,22 +3154,22 @@ func TestRed_AssertionScopeRefusesAmbiguousSelections(t *testing.T) {
 		},
 		{
 			name: "go_identity_names_another_package", marker: "go.mod", content: goModule,
-			assertions: []profile.AssertionCase{{File: "calc/add_test.go", JUnitName: "example.test/app/other.TestAdd"}},
+			assertions: []engine.TestRef{{File: "calc/add_test.go", JUnitName: "example.test/app/other.TestAdd"}},
 			reason: `to package "example.test/app/calc"`,
 		},
 		{
 			name: "go_empty_subtest_segment_would_match_siblings", marker: "go.mod", content: goModule,
-			assertions: []profile.AssertionCase{{File: "a_test.go", JUnitName: "example.test/app.TestAdd//zero"}},
+			assertions: []engine.TestRef{{File: "a_test.go", JUnitName: "example.test/app.TestAdd//zero"}},
 			reason: `empty Go test path segment`,
 		},
 		{
 			name: "pytest_identity_names_another_module", marker: "pyproject.toml", content: "[project]\nname = 'app'\nversion = '1.0'\n",
-			assertions: []profile.AssertionCase{{File: "test_calc.py", JUnitName: "test_other.test_add[item]"}},
+			assertions: []engine.TestRef{{File: "test_calc.py", JUnitName: "test_other.test_add[item]"}},
 			reason: `cannot map pytest identity "test_other.test_add[item]"`,
 		},
 		{
 			name: "node_flat_and_nested_names_collide", marker: "package.json", content: nodePackage,
-			assertions: []profile.AssertionCase{
+			assertions: []engine.TestRef{
 				{File: "calc.test.js", JUnitName: "calc.test.js > math > adds"},
 				{File: "calc.test.js", JUnitName: "calc.test.js > math adds"},
 			},
@@ -3127,34 +3177,50 @@ func TestRed_AssertionScopeRefusesAmbiguousSelections(t *testing.T) {
 		},
 		{
 			name: "vitest_decoy_cannot_be_excluded_literally", marker: "package.json", content: `{"devDependencies":{"vitest":"5.1.0"}}`,
-			assertions: []profile.AssertionCase{{File: "calc.test.js", JUnitName: "calc.test.js > math > adds"}},
+			assertions: []engine.TestRef{{File: "calc.test.js", JUnitName: "calc.test.js > math > adds"}},
 			extraFile: "extra[1]/calc.test.js",
 			reason: `cannot exclude "extra[1]/calc.test.js" exactly`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			repo, out := t.TempDir(), t.TempDir()
-			require.NoError(t, os.WriteFile(filepath.Join(repo, tc.marker), []byte(tc.content), 0o600))
-			var files []string
-			for _, ref := range tc.assertions {
-				files = append(files, ref.File)
+			bin, out := t.TempDir(), t.TempDir()
+			for _, tool := range []string{"go", "uv", "node", "npm", "npx", "uvx"} {
+				require.NoError(t, os.WriteFile(filepath.Join(bin, tool), []byte("#!/bin/sh\n: > \"${0%/*}/started\"\nexit 99\n"), 0o700))
 			}
+			t.Setenv("PATH", fmt.Sprintf("%s%c%s", bin, os.PathListSeparator, os.Getenv("PATH")))
+			s := new(GateTestSuite)
+			s.SetT(t)
+			s.SetupTest()
+			defer s.TearDownTest()
+			baseline := map[string]string{tc.marker: tc.content}
 			if tc.extraFile != "" {
-				files = append(files, tc.extraFile)
+				baseline[tc.extraFile] = "\n"
 			}
-			for _, file := range files {
-				path := filepath.Join(repo, file)
-				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
-				require.NoError(t, os.WriteFile(path, nil, 0o600))
+			s.commit("test profile", baseline)
+			var files []string
+			inputs := make(map[string]string)
+			for i, ref := range tc.assertions {
+				ref.ID = fmt.Sprintf("T%d", i+1)
+				ref.Level, ref.Kind = engine.LevelIntegration, engine.KindHappy
+				tc.assertions[i] = ref
+				if _, exists := inputs[ref.File]; !exists {
+					files = append(files, ref.File)
+					inputs[ref.File] = "\n"
+				}
 			}
-			p, err := profile.Detect(repo, nil)
-			require.NoError(t, err)
+			s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
+				{ID: "AC1", Text: "refuse ambiguous assertion scope", Tests: tc.assertions},
+			}})
+			s.writeQATests(files...)
+			head := s.commit("ambiguous test selection", inputs)
 
-			run, err := p.Tests(t.Context(), profile.Dirs{Repo: repo, Out: out, Assertions: tc.assertions})
+			_, err := gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: gateTimeout}).Red(s.Ctx, gate.RedData{
+				Checkout: s.checkout, SHA: head, RunBase: s.base, Out: out,
+			})
 
 			require.ErrorIs(t, err, profile.ErrCouldNotRun)
 			require.ErrorContains(t, err, tc.reason)
-			require.Empty(t, run.JUnit)
+			require.NoFileExists(t, filepath.Join(out, "red", "junit.xml"))
 			require.NoFileExists(t, filepath.Join(bin, "started"))
 		})
 	}
