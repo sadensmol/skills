@@ -119,10 +119,9 @@ type junitResults struct {
 // newJUnitResults takes each testcase's outcome; a subtest whose parent errored, such as a parent whose output
 // holds the subtest's panic, errored too.
 func newJUnitResults(cases []junitCase, p IProfile, repoDir string) junitResults {
-	type key struct{ classname, name string }
-	own := map[key]outcome{}
+	own := map[string]outcome{}
 	for _, c := range cases {
-		k := key{c.Classname, c.Name}
+		k := p.TestID(repoDir, c.JUnitCase)
 		if o := c.classify(p); rank[o] > rank[own[k]] || own[k] == "" {
 			own[k] = o
 		}
@@ -131,9 +130,12 @@ func newJUnitResults(cases []junitCase, p IProfile, repoDir string) junitResults
 	for _, c := range cases {
 		id := p.TestID(repoDir, c.JUnitCase)
 		r.counts[id]++
-		o := own[key{c.Classname, c.Name}]
+		o := own[id]
 		for parent, ok := p.Parent(c.JUnitCase); ok; parent, ok = p.Parent(parent) {
-			if own[key{parent.Classname, parent.Name}] == outcomeErrored {
+			if parent.File == "" {
+				parent.File = c.File
+			}
+			if own[p.TestID(repoDir, parent)] == outcomeErrored {
 				o = outcomeErrored
 			}
 		}

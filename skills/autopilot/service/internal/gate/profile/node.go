@@ -14,6 +14,7 @@ import (
 const (
 	c8Version      = "12.0.0"
 	strykerVersion = "10.1.1"
+	nodeJUnitProbe = `node -e "process.exit(Number(process.versions.node.split('.')[0]) >= 25 ? 0 : 1)"`
 )
 
 var stryker = fmt.Sprintf("npx --yes @stryker-mutator/core@%s", strykerVersion)
@@ -92,7 +93,7 @@ func detectNodeRunner(dir string) (nodeRunner, error) {
 		probes: []probe{
 			// the junit reporter of node:test names the test file only from Node 25: an older one gives test ids
 			// without the file, which match no criterion and collide across files
-			{tool: "node >= 25", command: `node -e "process.exit(Number(process.versions.node.split('.')[0]) >= 25 ? 0 : 1)"`},
+			{tool: "node >= 25", command: nodeJUnitProbe},
 			{tool: fmt.Sprintf("c8 %s", c8Version), command: fmt.Sprintf("%s --version", c8)},
 		},
 	}, nil

@@ -147,7 +147,8 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 	var results junitResults
 	var unbuiltOnMerged []string
 	if !retainedOnly {
-		det, results, err = g.redRun(boxCtx, trees, redRunData{parent: parent, sha: sha, files: transplantFiles, overrides: d.Overrides, out: out})
+		attempt := redRunData{parent: parent, sha: sha, files: transplantFiles, assertions: assertionSelection(tests), overrides: d.Overrides, out: out}
+		det, results, err = g.redRun(boxCtx, trees, attempt)
 		if err == nil && afterMerge && parent != d.Previous.BaseSHA {
 			unbuiltOnMerged = unbuilt(ids, results)
 		}
@@ -162,7 +163,8 @@ func (g *Gate) red(ctx context.Context, d RedData) (domain.RedBase, []string, bo
 			if parent, err = redBase(ctx, d.Checkout, sha, d.Previous.BaseSHA); err != nil {
 				return domain.RedBase{}, nil, false, err
 			}
-			det, results, err = g.redRun(boxCtx, trees, redRunData{name: "red-original", parent: parent, sha: sha, files: transplantFiles, overrides: d.Overrides, out: filepath.Join(out, "original")})
+			attempt.name, attempt.parent, attempt.out = "red-original", parent, filepath.Join(out, "original")
+			det, results, err = g.redRun(boxCtx, trees, attempt)
 		}
 		switch {
 		case ctx.Err() != nil:
@@ -422,17 +424,20 @@ func mergedDefault(ctx context.Context, checkout, sha, branch, base string) (str
 }
 
 type redRunData struct {
-	name string
-	parent    string
-	sha       string
-	files     []string
-	overrides map[string]string
-	out       string
+	name       string
+	parent     string
+	sha        string
+	files      []string
+	assertions []profile.AssertionCase
+	overrides  map[string]string
+	out        string
 }
 
 func (g *Gate) redRun(ctx context.Context, trees *scratch, d redRunData) (Detected, junitResults, error) {
 	name := d.name
-	if name == "" { name = "red" }
+	if name == "" {
+		name = "red"
+	}
 	dir, err := trees.add(ctx, name, d.parent)
 	if err != nil {
 		return Detected{}, junitResults{}, err
@@ -445,8 +450,34 @@ func (g *Gate) redRun(ctx context.Context, trees *scratch, d redRunData) (Detect
 	if err != nil {
 		return Detected{}, junitResults{}, err
 	}
+	if d.assertions != nil {
+		if _, custom := d.overrides["test"]; custom {
+			return Detected{}, junitResults{}, fmt.Errorf("%w: the test override cannot scope assertion-red execution", ErrRefused)
+		}
+		dirs.Assertions = make([]profile.AssertionCase, 0, len(d.assertions))
+		for _, ref := range d.assertions {
+			ref.File = filepath.Join(dir, ref.File)
+			dirs.Assertions = append(dirs.Assertions, ref)
+		}
+	}
 	det, _, results, err := g.testRun(ctx, dirs, d.overrides)
 	return det, results, err
+}
+
+func assertionSelection(tests []domain.CriterionTest) []profile.AssertionCase {
+	selection := make([]profile.AssertionCase, 0, len(tests))
+	seen := map[profile.AssertionCase]bool{}
+	for _, t := range tests {
+		if t.Requirement != "" || t.Proof == "retained" || t.Proof == "fixture" {
+			continue
+		}
+		ref := profile.AssertionCase{File: t.File, JUnitName: t.JUnitName}
+		if !seen[ref] {
+			seen[ref] = true
+			selection = append(selection, ref)
+		}
+	}
+	return selection
 }
 
 // redTests picks QA's test files that the commit holds, with their real spelling, and the criterion tests in them.

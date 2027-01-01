@@ -122,6 +122,7 @@ func (g *Gate) ProveMigration(ctx context.Context, d ProofMigrationData) (domain
 	out, err := emptyFolder(d.Out)
 	if err != nil { return domain.RedBase{}, fmt.Errorf("cannot allocate migration reports: %w", err) }
 	ids := junitNames(claims)
+	assertions := assertionSelection(claims)
 	bases := []string{d.Binding.Incoming}
 	if d.Predecessor.BaseSHA != d.Binding.Incoming { bases = append(bases, d.Predecessor.BaseSHA) }
 	base := ""
@@ -134,7 +135,7 @@ func (g *Gate) ProveMigration(ctx context.Context, d ProofMigrationData) (domain
 		if attemptErr == nil {
 			name := fmt.Sprintf("migration-red-%d", i)
 			var results junitResults
-			detected, results, attemptErr = g.redRun(boxCtx, trees, redRunData{name: name, parent: candidate, sha: sha, files: inputs,
+			detected, results, attemptErr = g.redRun(boxCtx, trees, redRunData{name: name, parent: candidate, sha: sha, files: inputs, assertions: assertions,
 				overrides: d.Overrides, out: filepath.Join(out, fmt.Sprintf("baseline-%d", i))})
 			if attemptErr == nil {
 				if problems := notRed(ids, results); len(problems) > 0 { attemptErr = fmt.Errorf("%w: %s", ErrNotRed, strings.Join(problems, "; ")) }

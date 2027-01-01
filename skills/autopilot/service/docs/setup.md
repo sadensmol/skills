@@ -222,6 +222,15 @@ A repo in a project file can set `profile_overrides` (values are strings, number
 
 An unknown key is an error.
 
+Assertion-red runs on the base use the native runner to select only the owned cases named in the criteria.
+They collect no coverage. If the runner cannot select those cases exactly, the proof refuses the run.
+A custom `test` override cannot provide assertion-red evidence because it has no exact selection contract.
+Vitest assertion proofs verify discovery before bodies run. They support Vitest 5.1 and refuse ambiguous project selections.
+Native `node:test` assertion proofs require static test declarations and refuse registration that they cannot check without executing test bodies.
+Imported Node fixtures may register setup and cleanup hooks, but they may not register test cases.
+Their hooks receive a restricted context with test metadata, the abort signal, and diagnostic methods.
+Retained, fixture, upstream, and head checks keep their existing test commands.
+
 ## 8a. Source-backed obligation-text corrections
 
 `manual-policy-refresh` supports an audited correction path for ordinary mixed proofs in both harnesses.

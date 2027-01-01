@@ -414,9 +414,13 @@ func (g *Gate) runTests(ctx context.Context, dirs profile.Dirs, overrides map[st
 	if err != nil {
 		return Detected{}, profile.TestRun{}, junitResults{}, err
 	}
-	cases, err := readJUnit(run.JUnit)
-	if err != nil {
-		return Detected{}, profile.TestRun{}, junitResults{}, &profile.CouldNotRunError{Step: "JUnit report", Err: err}
+	var cases []junitCase
+	for _, path := range append([]string{run.JUnit}, run.AdditionalJUnit...) {
+		batch, err := readJUnit(path)
+		if err != nil {
+			return Detected{}, profile.TestRun{}, junitResults{}, &profile.CouldNotRunError{Step: "JUnit report", Err: err}
+		}
+		cases = append(cases, batch...)
 	}
 	return det, run, newJUnitResults(cases, det.Profile, dirs.Repo), nil
 }

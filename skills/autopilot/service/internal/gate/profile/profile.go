@@ -78,14 +78,17 @@ type Dirs struct {
 	Base string
 	// Baseline is how long one test run took; the mutation time box grows by the test runs its tool makes first.
 	Baseline time.Duration
+	// assertions are nil for an ordinary run; an empty selection must not run any tests.
+	Assertions []AssertionCase
 }
 
 // TestRun is the raw result of the test command. Coverage is empty when the run wrote no coverage report.
 type TestRun struct {
-	ExitCode int
-	JUnit    string
-	Coverage string
-	Duration time.Duration
+	ExitCode        int
+	JUnit           string
+	Coverage        string
+	Duration        time.Duration
+	AdditionalJUnit []string
 }
 
 // DiffCoverage is diff-cover's count of the changed lines that carry coverage data.
@@ -428,6 +431,9 @@ func (p *Profile) applyOverrides(overrides map[string]string) error {
 // Probe runs each pinned tool once, which also fetches it. A failure is ErrCouldNotRun.
 // Mutation tools are probed lazily inside Mutation so they never block tests, red proofs, or non-critical changes.
 func (p Profile) Probe(ctx context.Context, d Dirs) error {
+	if d.Assertions != nil {
+		return nil
+	}
 	for i, pr := range p.probes {
 		step := fmt.Sprintf("probe %s", pr.tool)
 		if err := p.runStep(ctx, d, step, fmt.Sprintf("probe-%d", i), pr.command); err != nil {
@@ -464,6 +470,9 @@ func (p Profile) Validate(ctx context.Context, d Dirs) error {
 // Tests installs the dependencies the profile needs, then runs the test command.
 // A failing test is a non-zero ExitCode, not an error; a missing JUnit report is ErrCouldNotRun.
 func (p Profile) Tests(ctx context.Context, d Dirs) (TestRun, error) {
+	if d.Assertions != nil {
+		return p.assertionTests(ctx, d)
+	}
 	return p.tests(ctx, d, p.test)
 }
 
@@ -669,16 +678,10 @@ func (p Profile) tests(ctx context.Context, d Dirs, test string) (TestRun, error
 		return TestRun{}, fmt.Errorf("cannot create coverage folder: %w", err)
 	}
 	command := expand(test, map[string]string{"junit": junit, "coverage": raw, "coverage_dir": filepath.Dir(raw)})
-	logPath := filepath.Join(d.Out, "test.log")
-	start := time.Now()
-	code, err := p.executeTests(ctx, d, command)
+	run, err := p.testCommand(ctx, d, command)
 	if err != nil {
-		return TestRun{}, &CouldNotRunError{Step: "test command", Log: logPath, Err: err}
+		return TestRun{}, err
 	}
-	if !exists(junit) {
-		return TestRun{}, &CouldNotRunError{Step: "test command (no JUnit report)", Log: logPath, ExitCode: code}
-	}
-	run := TestRun{ExitCode: code, JUnit: junit, Duration: time.Since(start)}
 	if !exists(raw) {
 		return run, nil
 	}
@@ -691,6 +694,20 @@ func (p Profile) tests(ctx context.Context, d Dirs, test string) (TestRun, error
 		}
 	}
 	return run, nil
+}
+
+func (p Profile) testCommand(ctx context.Context, d Dirs, command string) (TestRun, error) {
+	junit := filepath.Join(d.Out, "junit.xml")
+	logPath := filepath.Join(d.Out, "test.log")
+	start := time.Now()
+	code, err := p.executeTests(ctx, d, command)
+	if err != nil {
+		return TestRun{}, &CouldNotRunError{Step: "test command", Log: logPath, Err: err}
+	}
+	if !exists(junit) {
+		return TestRun{}, &CouldNotRunError{Step: "test command (no JUnit report)", Log: logPath, ExitCode: code}
+	}
+	return TestRun{ExitCode: code, JUnit: junit, Duration: time.Since(start)}, nil
 }
 
 // DiffCoverage measures the coverage of the lines changed since compareRef.
