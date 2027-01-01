@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,8 +22,9 @@ import (
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/linear"
 	"github.com/sadensmol/autopilot/internal/proc"
-	"github.com/sadensmol/autopilot/internal/usecase"
+	"github.com/sadensmol/autopilot/internal/repository"
 	"github.com/sadensmol/autopilot/internal/transcript"
+	"github.com/sadensmol/autopilot/internal/usecase"
 )
 
 const (
@@ -271,6 +273,122 @@ func TestStallWatch_ARunThatWaitsByDesignNeverStartsAgain(t *testing.T) {
 			require.Empty(t, f.fakes.faults)
 		})
 	}
+}
+
+func stallStopRun(f *stallFixture, pause domain.Pause) *repository.Run {
+	ctx := f.t.Context()
+	db, err := repository.Open(ctx, filepath.Join(f.t.TempDir(), repository.DBFileName))
+	require.NoError(f.t, err)
+	f.t.Cleanup(func() { require.NoError(f.t, db.Close()) })
+	runs := repository.NewRun(db)
+	run := f.fakes.runs[0]
+	run.Product = "widgets"
+	run.RequestTS = "1.1"
+	_, err = runs.Create(ctx, run, f.now)
+	require.NoError(f.t, err)
+	require.NoError(f.t, runs.SetSession(ctx, run.IssueKey, run.SessionID, run.WorktreeBase, f.now))
+	require.NoError(f.t, runs.SetPause(ctx, run.IssueKey, pause, nil, f.now))
+	f.data.Runs = runs
+	return runs
+}
+
+func stallStopWatchData(f *stallFixture, runs *repository.Run, machine *stopTestMachine) usecase.ResourceWatchData {
+	return usecase.ResourceWatchData{
+		Runs: runs, ProcessControl: machine, StopJournal: repository.NewStopJournal(f.t.TempDir()),
+		Guard: usecase.NewAsk(usecase.AskData{}), Now: f.data.Now,
+		Processes: &fakeDevice{}, Waker: &fakeWaker{},
+	}
+}
+
+func TestStallWatch_RepairsAnUnexpectedStopWithoutChangingTheWait(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	runs := stallStopRun(f, domain.PauseLane)
+	machine := newStopTestMachine()
+	orphan := machine.add(461, 'T', f.base)
+	f.data.RepairStopped = usecase.NewResourceWatch(stallStopWatchData(f, runs, machine)).RepairStopped
+	f.watch = usecase.NewStallWatch(f.data)
+	before, err := runs.FindByKey(t.Context(), stallKey)
+	require.NoError(t, err)
+
+	f.look(stallQuiet)
+
+	require.Equal(t, byte('S'), machine.instances[orphan.PID].State)
+	require.Equal(t, []domain.ProcessIdentity{orphan}, machine.signals)
+	after, err := runs.FindByKey(t.Context(), stallKey)
+	require.NoError(t, err)
+	require.Equal(t, before, after)
+	require.Empty(t, f.fakes.nudged)
+	require.Empty(t, f.fakes.unstuck)
+}
+
+func TestStallWatch_AnUnexpectedStopThatCannotContinueIsAHealthFault(t *testing.T) {
+	t.Parallel()
+	f := newStallFixture(t)
+	runs := stallStopRun(f, domain.PauseLane)
+	machine := newStopTestMachine()
+	orphan := machine.add(462, 'T', f.base)
+	machine.before = func(context.Context, domain.ProcessIdentity, syscall.Signal) error { return syscall.EACCES }
+	f.data.RepairStopped = usecase.NewResourceWatch(stallStopWatchData(f, runs, machine)).RepairStopped
+	f.watch = usecase.NewStallWatch(f.data)
+
+	f.look(0)
+	f.look(stallQuiet)
+
+	require.Len(t, f.fakes.faults, 1)
+	require.Contains(t, f.fakes.faults[0], "health checks keep failing")
+	require.Equal(t, byte('T'), machine.instances[orphan.PID].State)
+	require.Empty(t, f.fakes.nudged)
+	require.Empty(t, f.fakes.unstuck)
+	run, err := runs.FindByKey(t.Context(), stallKey)
+	require.NoError(t, err)
+	require.Equal(t, domain.PauseLane, run.Pause)
+}
+
+type stopHealthGuard struct {
+	usecase.IRunGuard
+	first  sync.Once
+	freeze func()
+}
+
+func (g *stopHealthGuard) LockRun(key domain.IssueKey) func() {
+	unlock := g.IRunGuard.LockRun(key)
+	g.first.Do(g.freeze)
+	return unlock
+}
+
+func TestStallWatch_UsesTheFreezeThatWonTheRunGuard(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	f := newStallFixture(t)
+	runs := stallStopRun(f, domain.PauseLane)
+	machine := newStopTestMachine()
+	orphan := machine.add(463, 'T', f.base)
+	data := stallStopWatchData(f, runs, machine)
+	require.NoError(t, data.StopJournal.SaveStops(ctx, stallKey, []domain.ProcessIdentity{orphan}))
+	var freezeErr error
+	data.Guard = &stopHealthGuard{IRunGuard: data.Guard, freeze: func() {
+		freezeErr = runs.SetPause(ctx, stallKey, domain.PauseFrozen, []int{orphan.PID}, f.now)
+	}}
+	f.data.RepairStopped = usecase.NewResourceWatch(data).RepairStopped
+	f.watch = usecase.NewStallWatch(f.data)
+
+	f.look(0)
+
+	require.NoError(t, freezeErr)
+	run, err := runs.FindByKey(ctx, stallKey)
+	require.NoError(t, err)
+	require.Equal(t, domain.PauseFrozen, run.Pause)
+	require.Equal(t, byte('T'), machine.instances[orphan.PID].State)
+	require.Empty(t, machine.signals)
+
+	require.NoError(t, runs.SetPause(ctx, stallKey, domain.PauseLane, nil, f.now))
+	f.look(time.Minute)
+
+	require.Equal(t, byte('S'), machine.instances[orphan.PID].State)
+	require.Equal(t, []domain.ProcessIdentity{orphan}, machine.signals)
+	require.Empty(t, f.fakes.nudged)
+	require.Empty(t, f.fakes.unstuck)
 }
 
 func TestStallWatch_NudgesHaveCooldownAndEscalateOnceWithoutAResponse(t *testing.T) {

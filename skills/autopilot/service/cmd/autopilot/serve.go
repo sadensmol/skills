@@ -388,6 +388,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Projects:    projects,
 		Sampler:     proc.New(),
 		Processes:   proc.New(),
+		ProcessControl: proc.NewSystemProcessControl(),
+		StopJournal: repository.NewStopJournal(settingsDir),
 		Runs:        repository.NewRun(db),
 		Waker:       starter,
 		Tests:       testSlots,
@@ -400,6 +402,9 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:         timeNow,
 		Sleep:       sleepContext,
 	})
+	if err := resourceWatch.RecoverStopped(ctx); err != nil {
+		log.Warn().Ctx(ctx).Err(err).Msg("startup stop recovery needs another attempt")
+	}
 	asks.UseAsides(resourceWatch)
 	mux.Register(socket.VerbAside, socket.NewAsideHandler(resourceWatch, timeNow))
 	mux.Register(socket.VerbAsideEnd, socket.NewAsideEndHandler(resourceWatch))
@@ -934,6 +939,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Inbox:          runInbox,
 		Control:        controlQueue,
 		Processes:      proc.New(),
+		RepairStopped:  resourceWatch.RepairStopped,
 		Progress:       nativeActivity().RunProgress,
 		Waiting: func(run domain.Run) (bool, error) {
 			product, ok := served[run.ChannelID]

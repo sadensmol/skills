@@ -205,3 +205,5 @@ hole otherwise reopens in the next session.
 - Announce every new Autopilot run (key, title, session, project) to every other active run session through its inbox, and give the new run the list of the other active runs; overlap alone never makes a run wait, only a missing result does, through the control room.
 - Every Slack card close backs off per card with a pause that survives a restart, and stops after a fixed number of failures with one warning and one control-room fault; no Slack write ever retries in a fast loop.
 - A gate or red proof refused with exit 76 always leaves a recorded pause that the service resumes, also across an owner test; the stall watch resumes a run whose last step got exit 76 with no pause.
+- Autopilot freezes stop only the affected run's verified execution processes, never harness daemons, agent programs, or another run's tools.
+- Autopilot records each process before stopping it; startup and health resume verified stops that no current freeze covers, without signaling a reused process ID.
