@@ -4771,3 +4771,64 @@ func (s *ResourceTestSuite) TestALaneWakeThatCannotReachTheSessionKeepsTheWaitFo
 	s.Equal([]string{"ACM-3: autopilot resumed ACM-3: continue the run"}, s.waker.lines)
 	s.Equal(domain.PauseNone, s.pauses()[newRunKey])
 }
+
+// fails when the restarted session of a run that the lane resumed beside an owner's test gets the stored exit 76 of
+// the gate the test stopped, while its row has no pause, so no resume line ever comes (TECH-262)
+func (s *ResourceTestSuite) TestAGateStoppedByAnOwnersTestIsDecidedAgainAfterTheLaneResumesItsRun() {
+	s.projects.set(widgetsRepo, domain.MemoryQA, 1024)
+	s.Require().Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	handler, req := s.stepStoppedByOwnersTest(socket.VerbGate, oldRunKey)
+	s.confirmOwnerReady()
+	s.tick(domain.Resources{MemTotal: 10 * gib, MemAvailable: 2400 << 20, Load1: 1, CPUs: 4})
+	s.Require().Contains(s.waker.lines, "ACM-1: autopilot resumed ACM-1: continue the run")
+	s.Require().Equal(domain.PauseNone, s.pauses()[oldRunKey])
+
+	resp := handler(s.Ctx, req)
+
+	s.requireDecidedAgain(oldRunKey, resp)
+}
+
+func (s *ResourceTestSuite) TestTheEndOfATestLetsTheGateItStoppedRunAgain() {
+	s.Require().Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	handler, req := s.stepStoppedByOwnersTest(socket.VerbGate, oldRunKey)
+	s.tests.set(false)
+	s.tick(calmDevice)
+	s.tick(calmDevice)
+	s.requireEveryRunResumedOrPausedAndMarked()
+	s.Require().Contains(s.waker.lines, "ACM-1: autopilot resumed ACM-1: continue the run")
+
+	resp := handler(s.Ctx, req)
+
+	s.Equal(socket.CodeOK, resp.Code, resp.Error)
+	s.Equal(ownerStoppedVerdict, resp.Output)
+}
+
+func (s *ResourceTestSuite) TestTheEndOfATestLetsTheRedProofItStoppedOutsideQARunAgain() {
+	handler, req := s.stepStoppedByOwnersTest(socket.VerbRed, newRunKey)
+	s.tests.set(false)
+	s.tick(calmDevice)
+	s.Require().Contains(s.waker.lines, "ACM-3: autopilot resumed ACM-3: continue the run")
+
+	resp := handler(s.Ctx, req)
+
+	s.Equal(socket.CodeOK, resp.Code, resp.Error)
+	s.Equal(ownerStoppedVerdict, resp.Output)
+}
+
+func (s *ResourceTestSuite) TestAGateRefusedAgainAfterTheTestEndsRecordsItsOwnPause() {
+	s.Require().Equal(socket.CodeOK, s.enterQA(oldRunKey).Code)
+	handler, req := s.stepStoppedByOwnersTest(socket.VerbGate, oldRunKey)
+	s.tests.set(false)
+	s.tick(calmDevice)
+	s.tick(calmDevice)
+	s.Require().Contains(s.waker.lines, "ACM-1: autopilot resumed ACM-1: continue the run")
+	s.device.sample = criticalDevice
+
+	resp := handler(s.Ctx, req)
+
+	s.Equal(socket.CodePaused, resp.Code, resp.Error)
+	run, err := s.runs.FindByKey(s.Ctx, oldRunKey)
+	s.Require().NoError(err)
+	s.Equal(domain.PauseStep, run.Pause)
+	s.True(run.PauseHit)
+}

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os/exec"
@@ -268,12 +269,27 @@ func (c *Client) MergeMethod(ctx context.Context, ref PRRef) (string, error) {
 	return "", fmt.Errorf("repo %s/%s allows no merge method", ref.Owner, ref.Repo)
 }
 
-// Merge merges a pull request with the method flag and deletes its branch on GitHub. With a headSHA, GitHub refuses
+// MergeData is one merge of a pull request. SkipBuild marks the merge commit so that CI starts no build for it.
+type MergeData struct {
+	URL       string
+	Method    string
+	HeadSHA   string
+	SkipBuild bool
+}
+
+// skipBuildBody is the merge commit body of a batch merge: GitHub starts no push workflow for a commit message with
+// [skip ci].
+const skipBuildBody = "[skip ci] batch merge: the build runs after the last merge of the batch"
+
+// Merge merges a pull request with the method flag and deletes its branch on GitHub. With a HeadSHA, GitHub refuses
 // the merge when the pull request has another head commit by then.
-func (c *Client) Merge(ctx context.Context, prURL, method, headSHA string) error {
-	args := []string{"pr", "merge", prURL, method, "--delete-branch"}
-	if headSHA != "" {
-		args = append(args, "--match-head-commit", headSHA)
+func (c *Client) Merge(ctx context.Context, d MergeData) error {
+	args := []string{"pr", "merge", d.URL, d.Method, "--delete-branch"}
+	if d.HeadSHA != "" {
+		args = append(args, "--match-head-commit", d.HeadSHA)
+	}
+	if d.SkipBuild {
+		args = append(args, "--body", skipBuildBody)
 	}
 	_, err := c.run(ctx, args...)
 	return err
@@ -397,16 +413,29 @@ func (c *Client) Contains(ctx context.Context, repo, sha, ancestor string) (bool
 }
 
 func (c *Client) run(ctx context.Context, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	parentCtx := ctx
+	runCtx, cancel := context.WithTimeout(parentCtx, c.timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, c.bin, args...)
+	cmd := exec.CommandContext(runCtx, c.bin, args...)
 	// a child that outlives the kill must not hold the output pipes open
 	cmd.WaitDelay = time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("gh %s: %s: %w", strings.Join(args[:min(2, len(args))], " "), strings.TrimSpace(stderr.String()), err)
+		name := strings.Join(args[:min(2, len(args))], " ")
+		stderrText := strings.TrimSpace(stderr.String())
+		status := "did not start"
+		if cmd.ProcessState != nil {
+			status = cmd.ProcessState.String()
+		}
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) && parentCtx.Err() == nil {
+			return nil, fmt.Errorf("gh %s: %s (timed out after %s, %s): %w", name, stderrText, c.timeout, status, runCtx.Err())
+		}
+		if parentCtx.Err() != nil {
+			return nil, fmt.Errorf("gh %s: %s (%s): %w", name, stderrText, status, parentCtx.Err())
+		}
+		return nil, fmt.Errorf("gh %s: %s: %w", name, stderrText, err)
 	}
 	return stdout.Bytes(), nil
 }

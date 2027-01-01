@@ -308,6 +308,8 @@ type Merge struct {
 	DeployState DeployState
 	At          time.Time
 	RetriedAt   time.Time
+	// BuildSkipped is true when the merge commit carried the skip-build marker of a batch merge.
+	BuildSkipped bool
 }
 
 // WaitsSince is when the deploy timeout starts: the rerun of the failed jobs, or else the merge.
@@ -363,6 +365,12 @@ type RunRepo struct {
 	MergeWanted bool
 	// MergeWantedSHA is the one head commit that an auto merge may merge; "" when the owner wanted the merge.
 	MergeWantedSHA string
+	// MergeWantedByOwner marks a MergeWantedSHA that the owner authorized (a Merge click or a merge request that
+	// waits a batch window), so the PR watch merges it at that head with auto merge off too.
+	MergeWantedByOwner bool
+	// MergeWantedCatchUp marks an owner's MergeWantedSHA from a Merge click: a catch-up merge of that head that
+	// passed the light merge gate may merge for it too. A merge request keeps its exact head.
+	MergeWantedCatchUp bool
 	Merge       Merge
 	// Stack is the PR whose head branch is the base of this PR; zero when the base is the default branch.
 	Stack StackParent

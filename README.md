@@ -67,7 +67,8 @@ body. All three harnesses read that format, so the same folder serves all of the
 ├── plugin/                           Claude Code only — hooks, no skills, no agents
 │   ├── .claude-plugin/plugin.json
 │   └── hooks/                        skill activation, secret scan, guard approval, pre-commit, task budget
-└── CLAUDE.md                         rules for working in this repo
+├── AGENTS.md                         rules for working in this repo (all harnesses)
+└── CLAUDE.md                         `@AGENTS.md`: imports them for Claude Code
 ```
 
 A skill folder holds `SKILL.md` plus optional `references/`, `scripts/` and `assets/`.
@@ -253,8 +254,9 @@ It holds nothing harness-specific: rules that apply to only one runtime go in th
 harness's file under `harness/`, which is in context there anyway.
 Its harness-parity rule requires Claude Code, OpenCode and Antigravity changes and checks together.
 
-The file lives in `instructions/`, not at the repository root: a root `AGENTS.md` is what Codex
-and OpenCode read as the *project* rules for this repository, which is `CLAUDE.md`'s job.
+The file lives in `instructions/`, not at the repository root: a root `AGENTS.md` is what Codex,
+OpenCode and Antigravity read as the *project* rules for this repository, and Claude Code
+reads it through the root `CLAUDE.md` (`@AGENTS.md`).
 
 ### The always-on router
 
@@ -585,4 +587,4 @@ workspaces, machines or accounts.
 - Keep `SKILL.md` under ~500 lines. Move detail into `references/`.
 - Write a trigger-rich `description`: it is the only thing an agent sees until the skill loads.
 
-`CLAUDE.md` holds the long form of these rules.
+The root `AGENTS.md` holds the long form of these rules.

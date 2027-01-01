@@ -67,10 +67,46 @@ func (s *ResourceTestSuite) TestAnAsideNeverStopsARunningGateAndKeepsItsBounds()
 	s.False(run.Aside.Set())
 }
 
+func (s *ResourceTestSuite) TestAnOwnerAsideRequiresAnOpenAsk() {
+	s.Require().Equal(socket.CodeOK, s.enterQA(newRunKey).Code)
+
+	handler := socket.NewAsideHandler(s.watch, s.Clock.Now)
+	reply := handler(s.Ctx, socket.Request{Key: string(newRunKey), Text: "repair the test fixtures after merging main"})
+
+	s.Equal(socket.CodeError, reply.Code)
+	s.Contains(reply.Error, "open owner question")
+	run, err := s.runs.FindByKey(s.Ctx, newRunKey)
+	s.Require().NoError(err)
+	s.False(run.Aside.Set())
+	s.Equal(domain.PauseNone, run.Pause)
+	s.Empty(s.closer.closed)
+	s.Empty(s.device.killed)
+	s.Empty(s.asidePosts())
+}
+
+func (s *ResourceTestSuite) TestAnOwnerAsideWithoutAnOpenAskReturnsToTheQueue() {
+	now := s.Clock.Now()
+	s.Require().NoError(s.runs.SetAside(s.Ctx, newRunKey, domain.Aside{At: now, Reason: "repair the test fixtures"}, now))
+	s.Require().NoError(s.runs.SetPause(s.Ctx, newRunKey, domain.PauseAside, nil, now))
+
+	s.tick(calmDevice)
+
+	run, err := s.runs.FindByKey(s.Ctx, newRunKey)
+	s.Require().NoError(err)
+	s.False(run.Aside.Set())
+	s.Equal(domain.PauseNone, run.Pause)
+	s.Contains(s.waker.lines, string(newRunKey)+": autopilot resumed "+string(newRunKey)+": continue the run")
+}
+
 func (s *ResourceTestSuite) TestTheOwnersReplyEndsAnAsideThatWaitsForThem() {
 	s.guard.UseAsides(s.watch)
 	// sess-1 is the live session of the fake agterm tree: the owner's line reaches it
 	s.Require().NoError(s.runs.SetSession(s.Ctx, oldRunKey, "sess-1", s.T().TempDir(), s.Clock.Now()))
+	_, err := s.guard.Open(s.Ctx, oldRunKey, "Which layout should this use?", []domain.AskOption{
+		{ID: "old", Label: "Use the old layout"},
+		{ID: "new", Label: "Use the new layout"},
+	})
+	s.Require().NoError(err)
 	s.Require().NoError(s.watch.SetAside(s.Ctx, oldRunKey, time.Time{}, "needs a product decision"))
 	s.Contains(s.asidePosts()[0], "It waits for your reply in this thread.")
 	s.Clock.Advance(72 * time.Hour)

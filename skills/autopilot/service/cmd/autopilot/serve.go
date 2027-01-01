@@ -181,6 +181,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Tick:            controlQueueTick,
 		Now:             timeNow,
 	})
+	closes := usecase.NewCardCloses(usecase.CardClosesData{Retries: repository.NewCardCloseRetry(db), Control: controlQueue, Now: timeNow})
+	poster.GateCardCloses(closes)
 	controlCtx, stopControl := context.WithCancel(ctx)
 	controlDone := make(chan struct{})
 	go func() { controlQueue.Run(controlCtx); close(controlDone) }()
@@ -441,8 +443,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Now:      timeNow,
 	})
 	detached := socket.NewDetached(ctx, repository.NewRun(db), detachedRunCheck)
-	mux.Register(socket.VerbRed, detached.Wrap(socket.InitialProofStage(status, repository.NewRun(db),
-		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewRedHandler(gates)))))
+	mux.Register(socket.VerbRed, socket.RecordPausedAnswers(steps, timeNow, detached.Wrap(socket.InitialProofStage(status, repository.NewRun(db),
+		socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewRedHandler(gates))))))
 	mux.Register(socket.VerbFixtureAccept, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewFixtureHandler(gates)))
 	mux.Register(socket.VerbProofMigrationState, socket.NewProofMigrationHandler(gates))
 	mux.Register(socket.VerbProofMigrationReserve, socket.PauseGuard(repository.NewRun(db), asks, timeNow, socket.NewProofMigrationHandler(gates)))
@@ -451,7 +453,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	for _, verb := range []string{socket.VerbFixtureReplace, socket.VerbFixturePrepare, socket.VerbFixtureReview} {
 		mux.Register(verb, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewFixtureGenerationHandler(gates)))
 	}
-	mux.Register(socket.VerbGate, detached.Wrap(socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates))))
+	mux.Register(socket.VerbGate, socket.RecordPausedAnswers(steps, timeNow, detached.Wrap(socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewGateHandler(gates)))))
 	mux.Register(socket.VerbManualPolicyRefresh, socket.QALane(resourceWatch, steps, repository.NewRun(db), asks, timeNow, socket.NewManualPolicyHandler(gates)))
 	pageURL, appURLs := openTunnels(ctx, settings, registry)
 	testPages := usecase.NewLiveTestPages(pageURL, registry)
@@ -513,6 +515,7 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Slack:     poster,
 		Runs:      repository.NewRun(db),
 		TestPages: testPages,
+		After:     func(d time.Duration, f func()) { time.AfterFunc(d, f) },
 		Now:       timeNow,
 	})
 	mux.Register(socket.VerbMerge, socket.NewMergeRequestHandler(prMerge))
@@ -592,11 +595,12 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 			if intake == nil { return "", errors.New("test intake is still starting") }
 			return intake.ReconcileTestFix(ctx, key, diagnose)
 		},
-		Runs:  repository.NewRun(db),
-		Slack: poster,
-		GH:    ghClient,
-		Guard: asks,
-		Now:   timeNow,
+		Runs:   repository.NewRun(db),
+		Slack:  poster,
+		GH:     ghClient,
+		Guard:  asks,
+		Now:    timeNow,
+		Closes: closes,
 	})
 	mux.Register(socket.VerbCardsReconcile, socket.NewCardReconciliationHandler(cards))
 	prWatch := usecase.NewPRWatch(usecase.PRWatchData{
@@ -924,6 +928,8 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 	stallWatch := usecase.NewStallWatch(usecase.StallWatchData{
 		Runs:           repository.NewRun(db),
 		Steps:          steps,
+		Refusals:       steps,
+		Waker:          starter,
 		Asks:           repository.NewAsk(db),
 		Inbox:          runInbox,
 		Control:        controlQueue,

@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/sadensmol/autopilot/internal/config"
 	"github.com/sadensmol/autopilot/internal/controller/cli"
 	"github.com/sadensmol/autopilot/internal/controller/socket"
@@ -88,6 +90,10 @@ func TestGateTestSuite(t *testing.T) {
 	sequential := map[string]bool{
 		"TestFixtureAcceptanceRefusesEveryTrustBoundaryChange":                   true,
 		"TestGate_TimeBoxFailsAndRemovesWorktrees":                               true,
+		"TestGate_CancelDuringLockedWorktreeAddRemovesWorktree":                  true,
+		"TestGate_CancelDuringLockedWorktreeWithoutDirectoryRemovesWorktree":     true,
+		"TestGate_WorktreeFailureLabelsSubcommand":                               true,
+		"TestGate_WorktreeCleanupFailureAfterAddLabelsSubcommands":               true,
 	}
 	canParallel := os.Getenv("GOFLAGS") == "" && os.Getenv("PYTEST_ADDOPTS") == "" && os.Getenv("NODE_OPTIONS") == ""
 	suiteType := reflect.TypeOf((*GateTestSuite)(nil))
@@ -198,7 +204,8 @@ func (s *GateTestSuite) SetupTest() {
 }
 
 func (s *GateTestSuite) TearDownTest() {
-	s.Equal(1, s.worktreeCount(), "the gate left a temporary worktree behind")
+	out := s.git(s.checkout, "worktree", "list", "--porcelain")
+	s.Equal(1, strings.Count(out, "worktree "), "the gate left a temporary worktree behind:\n%s", out)
 	s.Suite.TearDownTest()
 }
 
@@ -2787,13 +2794,232 @@ func (s *GateTestSuite) TestGate_TimeBoxFailsAndRemovesWorktrees() {
 
 func (s *GateTestSuite) TestGate_CancelRemovesWorktrees() {
 	head := s.provenRed(map[string]string{".stub/sleep": "x\n"})
-	ctx, cancel := context.WithTimeout(s.Ctx, 500*time.Millisecond)
-	defer cancel()
+	// The deadline fires once the gate starts its test run, which the stub's sleep holds: a fixed deadline can fire
+	// in the gate's pre-checks under load, before any worktree exists.
+	ctx := &firedDeadline{Context: s.Ctx, done: make(chan struct{})}
+	defer ctx.fire()
+	testRun := filepath.Join(engine.RunFolder(s.base), "gate", gateRepo, "head")
+	go func() {
+		defer ctx.fire()
+		for range 600 {
+			if _, err := os.Stat(testRun); err == nil {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}()
 
 	_, err := s.uc.Run(ctx, gateKey, gateRepo, head)
 
 	s.Require().ErrorIs(err, context.DeadlineExceeded)
 	s.Equal(0, s.CountRows("verdict"))
+}
+
+// firedDeadline is a context whose deadline the test fires: after fire, Done is closed and Err is
+// context.DeadlineExceeded, as when a real deadline passes.
+type firedDeadline struct {
+	context.Context
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *firedDeadline) Done() <-chan struct{} { return c.done }
+
+func (c *firedDeadline) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+func (c *firedDeadline) fire() { c.once.Do(func() { close(c.done) }) }
+func (s *GateTestSuite) installGitWrapper(body string) (string, string) {
+	realGit, err := exec.LookPath("git")
+	s.Require().NoError(err)
+	binDir := s.T().TempDir()
+	logPath := filepath.Join(binDir, "git.log")
+	script := fmt.Sprintf("#!/bin/sh\nreal_git=%q\nlog=%q\nsub=\"\"\nprev=\"\"\nfor a in \"$@\"; do\n  if [ \"$prev\" = \"worktree\" ] && [ -z \"$sub\" ]; then sub=\"$a\"; fi\n  prev=\"$a\"\ndone\n%s\n", realGit, logPath, body)
+	s.Require().NoError(os.WriteFile(filepath.Join(binDir, "git"), []byte(script), 0o755))
+	s.T().Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return realGit, logPath
+}
+
+func (s *GateTestSuite) lockedWorktreeCancelCheck(removeDir bool) {
+	head := s.provenRed(nil)
+	locked := filepath.Join(s.checkout, ".git", "worktrees", "head", "locked")
+	extraAction := ""
+	if removeDir {
+		extraAction = `
+      wt=""
+      after_dash=0
+      for a in "$@"; do
+        if [ "$after_dash" = 1 ] && [ -z "$wt" ]; then wt="$a"; fi
+        if [ "$a" = "--" ]; then after_dash=1; fi
+      done
+      case "$wt" in */head) rm -rf "$wt" ;; esac`
+	}
+	ready := filepath.Join(s.T().TempDir(), "ready")
+	body := fmt.Sprintf(`is_head=0
+for a in "$@"; do
+  case "$a" in */head) is_head=1 ;; esac
+done
+if [ "$sub" = "add" ] && [ "$is_head" = 1 ]; then
+  "$real_git" "$@"
+  code=$?
+  printf 'worktree %%s\t%%s\texit=%%d\n' "$sub" "$*" "$code" >> "$log"
+  if [ "$code" -eq 0 ]; then
+    printf 'initializing\n' > %q%s
+    : > %q
+    exec sleep 30
+  fi
+  exit "$code"
+fi
+if [ "$sub" = "remove" ] || [ "$sub" = "prune" ]; then
+  "$real_git" "$@"
+  code=$?
+  printf 'worktree %%s\t%%s\texit=%%d\n' "$sub" "$*" "$code" >> "$log"
+  exit "$code"
+fi
+exec "$real_git" "$@"`, locked, extraAction, ready)
+	_, logPath := s.installGitWrapper(body)
+	ctx, cancel := context.WithCancel(s.Ctx)
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, runErr := s.uc.Run(ctx, gateKey, gateRepo, head)
+		errCh <- runErr
+	}()
+	waitDeadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(waitDeadline) {
+		if _, statErr := os.Stat(ready); statErr == nil {
+			break
+		}
+		select {
+		case runErr := <-errCh:
+			s.Require().FailNowf("gate exited before ready marker appeared", "err=%v", runErr)
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	_, statErr := os.Stat(ready)
+	s.Require().NoError(statErr, "ready marker did not appear within 30s")
+	cancel()
+	err := <-errCh
+
+	s.Require().ErrorIs(err, context.Canceled)
+	s.Equal(0, s.CountRows("verdict"))
+	raw, readErr := os.ReadFile(logPath)
+	s.Require().NoError(readErr)
+	logLines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	var addOK, doubleForceRemoveOK, pruneOK bool
+	for _, line := range logLines {
+		if strings.HasPrefix(line, "worktree add\t") && strings.HasSuffix(line, "\texit=0") {
+			addOK = true
+		}
+		if strings.HasPrefix(line, "worktree remove\t") && strings.Contains(line, "worktree remove --force --force") && strings.HasSuffix(line, "\texit=0") {
+			doubleForceRemoveOK = true
+		}
+		if strings.HasPrefix(line, "worktree prune\t") && strings.HasSuffix(line, "\texit=0") {
+			pruneOK = true
+		}
+	}
+	s.True(addOK, "wrapper did not log a completed head worktree add:\n%s", string(raw))
+	s.True(doubleForceRemoveOK, "wrapper did not log worktree remove --force --force exiting 0:\n%s", string(raw))
+	s.True(pruneOK, "wrapper did not log worktree prune exiting 0:\n%s", string(raw))
+	s.NoFileExists(locked)
+	out := s.git(s.checkout, "worktree", "list", "--porcelain")
+	s.Equal(1, strings.Count(out, "worktree "), "the gate left a temporary worktree behind:\n%s", out)
+}
+
+func (s *GateTestSuite) TestGate_CancelDuringLockedWorktreeAddRemovesWorktree() {
+	// prevents single --force removal from leaving locked initializing gate worktrees behind
+	s.lockedWorktreeCancelCheck(false)
+}
+
+func (s *GateTestSuite) TestGate_CancelDuringLockedWorktreeWithoutDirectoryRemovesWorktree() {
+	// prevents locked worktree entries whose checkout folder is already gone from surviving cleanup
+	s.lockedWorktreeCancelCheck(true)
+}
+
+func (s *GateTestSuite) TestGate_WorktreeFailureLabelsSubcommand() {
+	// prevents git worktree errors from hiding whether add, remove or prune failed
+	head := s.provenRed(nil)
+	s.installGitWrapper(`case "$sub" in
+  add) echo "add boom" >&2; exit 128 ;;
+  remove) echo "remove boom" >&2; exit 128 ;;
+  prune) echo "prune boom" >&2; exit 128 ;;
+esac
+exec "$real_git" "$@"`)
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf).Level(zerolog.TraceLevel)
+	previous := log.Logger
+	log.Logger = logger
+	defer func() { log.Logger = previous }()
+
+	verdict := s.runGate(head)
+
+	check := checkOf(verdict, gate.CheckTestsPass)
+	s.Equal(domain.CheckCouldNotRun, check.Status)
+	s.Contains(check.Detail, "git worktree add:")
+	s.Contains(check.Detail, "add boom")
+	logs := buf.String()
+	s.Contains(logs, "git worktree remove:")
+	s.Contains(logs, "remove boom")
+	s.Contains(logs, "git worktree prune:")
+	s.Contains(logs, "prune boom")
+}
+
+func (s *GateTestSuite) TestGate_WorktreeCleanupFailureAfterAddLabelsSubcommands() {
+	// prevents cleanup warning logs from hiding remove or prune subcommands after a real worktree add
+	head := s.provenRed(nil)
+	wtFile := filepath.Join(s.T().TempDir(), "wt.path")
+	body := fmt.Sprintf(`if [ "$sub" = "add" ]; then
+  after_dash=0
+  wt=""
+  for a in "$@"; do
+    if [ "$after_dash" = 1 ] && [ -z "$wt" ]; then wt="$a"; fi
+    if [ "$a" = "--" ]; then after_dash=1; fi
+  done
+  printf '%%s\n' "$wt" >> %q
+  exec "$real_git" "$@"
+fi
+case "$sub" in
+  remove) echo "remove boom" >&2; exit 128 ;;
+  prune) echo "prune boom" >&2; exit 128 ;;
+esac
+exec "$real_git" "$@"`, wtFile)
+	realGit, _ := s.installGitWrapper(body)
+	defer func() {
+		raw, err := os.ReadFile(wtFile)
+		if err == nil {
+			for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+				if line == "" {
+					continue
+				}
+				clean := exec.Command(realGit, "-C", s.checkout, "worktree", "remove", "--force", "--force", "--", line)
+				s.NoError(clean.Run())
+			}
+		}
+		prune := exec.Command(realGit, "-C", s.checkout, "worktree", "prune")
+		s.NoError(prune.Run())
+	}()
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf).Level(zerolog.TraceLevel)
+	previous := log.Logger
+	log.Logger = logger
+	defer func() { log.Logger = previous }()
+
+	verdict := s.runGate(head)
+
+	s.True(verdict.Passed(), "%+v", verdict.Checks)
+	logs := buf.String()
+	s.Contains(logs, "git worktree remove:")
+	s.Contains(logs, "remove boom")
+	s.Contains(logs, "git worktree prune:")
+	s.Contains(logs, "prune boom")
 }
 
 func (s *GateTestSuite) TestGateHandler_PassAnswersOKAndFailAnswersError() {
@@ -4827,8 +5053,10 @@ func (f *fixturePublicationGit) View(context.Context, string) (gh.PullRequest, e
 
 func (f *fixturePublicationGit) MergeMethod(context.Context, gh.PRRef) (string, error) { return "squash", nil }
 
-func (f *fixturePublicationGit) Merge(_ context.Context, _, _, head string) error {
-	if head == "" || head != f.head { return fmt.Errorf("publication head differs from the authorized commit") }
+func (f *fixturePublicationGit) ReviewComments(context.Context, gh.PRRef) ([]gh.ReviewComment, error) { return nil, nil }
+
+func (f *fixturePublicationGit) Merge(_ context.Context, d gh.MergeData) error {
+	if d.HeadSHA == "" || d.HeadSHA != f.head { return fmt.Errorf("publication head differs from the authorized commit") }
 	f.merges++
 	return nil
 }
@@ -5379,6 +5607,155 @@ func TestDetachedGate_TheStepStopsWhenNothingWillReadItsAnswer(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("the step went on with no reader")
 			}
+		})
+	}
+}
+
+// fails when the step keeper hands the stored exit 76 of a stopped step to the next request after its pause ended (TECH-262)
+func TestDetachedGate_AStoppedStepThatAnsweredPausedRunsAgainForTheNextRequest(t *testing.T) {
+	for _, verb := range []string{socket.VerbGate, socket.VerbRed} {
+		t.Run(verb, func(t *testing.T) {
+			service := tests.NewAnsweredSteps()
+			step := tests.NewPausedOnceStep(socket.Response{Output: detachedVerdict})
+			handler := socket.NewDetached(service, &detachedRuns{}, time.Hour).Wrap(step.Handle)
+			req := socket.Request{Verb: verb, Key: string(gateKey), Repo: gateRepo, SHA: "abc1234"}
+			tests.StorePausedAnswer(t, service, handler, step, req)
+
+			resp := handler(context.Background(), req)
+
+			require.Equal(t, socket.CodeOK, resp.Code, resp.Error)
+			require.Equal(t, detachedVerdict, resp.Output)
+			require.Equal(t, int32(2), step.Starts())
+		})
+	}
+}
+
+func TestDetachedGate_ARerunRefusedAgainAnswersItsOwnRefusalNotTheStoredOne(t *testing.T) {
+	service := tests.NewAnsweredSteps()
+	step := tests.NewPausedOnceStep(socket.Response{Code: socket.CodePaused, Error: tests.FreshPausedAnswer})
+	handler := socket.NewDetached(service, &detachedRuns{}, time.Hour).Wrap(step.Handle)
+	tests.StorePausedAnswer(t, service, handler, step, detachedGateRequest("abc1234"))
+
+	resp := handler(context.Background(), detachedGateRequest("abc1234"))
+
+	require.Equal(t, socket.CodePaused, resp.Code)
+	require.Equal(t, tests.FreshPausedAnswer, resp.Error)
+	require.Equal(t, int32(2), step.Starts())
+}
+
+// fails when the step keeper starts the same gate a second time for a session that asks while it still runs
+func TestDetachedGate_ARequestWhileTheStepRunsJoinsItAndTakesItsFreshPausedAnswer(t *testing.T) {
+	var starts atomic.Int32
+	release := make(chan struct{})
+	handler := socket.NewDetached(context.Background(), &detachedRuns{}, time.Hour).Wrap(func(context.Context, socket.Request) socket.Response {
+		starts.Add(1)
+		<-release
+		return socket.Response{Code: socket.CodePaused, Error: tests.FreshPausedAnswer}
+	})
+	waiting := make(chan socket.Response, 1)
+	go func() { waiting <- handler(context.Background(), detachedGateRequest("abc1234")) }()
+	require.Eventually(t, func() bool { return starts.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+	restarted, leave := context.WithCancel(context.Background())
+	leave()
+
+	require.Equal(t, socket.CodeError, handler(restarted, detachedGateRequest("abc1234")).Code)
+	require.Never(t, func() bool { return starts.Load() != 1 }, 300*time.Millisecond, 10*time.Millisecond)
+	close(release)
+	resp := <-waiting
+
+	require.Equal(t, socket.CodePaused, resp.Code)
+	require.Equal(t, tests.FreshPausedAnswer, resp.Error)
+	require.Equal(t, int32(1), starts.Load())
+}
+
+func TestPausedAnswers_AnExit76AnswerIsNotedUntilTheNextAnswerOfItsRun(t *testing.T) {
+	const otherKey = domain.IssueKey("ACM-12")
+	for _, later := range []socket.Response{
+		{Output: detachedVerdict},
+		{Code: socket.CodeError, Error: "gate FAIL for acme-api at abc1234"},
+	} {
+		t.Run(fmt.Sprintf("code %d", later.Code), func(t *testing.T) {
+			steps := socket.NewSteps()
+			now := tests.PausedAnswerAt
+			answer := socket.Response{Code: socket.CodePaused, Error: tests.StalePausedAnswer}
+			record := socket.RecordPausedAnswers(steps, func() time.Time { return now }, func(context.Context, socket.Request) socket.Response {
+				return answer
+			})
+
+			require.Equal(t, answer, record(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(gateKey)}))
+			now = now.Add(time.Minute)
+			record(context.Background(), socket.Request{Verb: socket.VerbRed, Key: string(otherKey)})
+			require.Equal(t, map[domain.IssueKey]time.Time{gateKey: tests.PausedAnswerAt, otherKey: tests.PausedAnswerAt.Add(time.Minute)}, steps.PausedAnswers())
+			answer = later
+
+			require.Equal(t, later, record(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(gateKey)}))
+
+			require.Equal(t, map[domain.IssueKey]time.Time{otherKey: tests.PausedAnswerAt.Add(time.Minute)}, steps.PausedAnswers())
+		})
+	}
+}
+
+func TestPausedAnswers_ForgettingAnOlderRefusalKeepsANewerOne(t *testing.T) {
+	steps := socket.NewSteps()
+	now := tests.PausedAnswerAt
+	record := socket.RecordPausedAnswers(steps, func() time.Time { return now }, func(context.Context, socket.Request) socket.Response {
+		return socket.Response{Code: socket.CodePaused}
+	})
+	record(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(gateKey)})
+	now = now.Add(time.Minute)
+	record(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(gateKey)})
+
+	steps.ForgetPausedAnswer(gateKey, tests.PausedAnswerAt)
+	require.Equal(t, map[domain.IssueKey]time.Time{gateKey: now}, steps.PausedAnswers())
+
+	steps.ForgetPausedAnswer(gateKey, now)
+	require.Equal(t, map[domain.IssueKey]time.Time{}, steps.PausedAnswers())
+}
+
+func TestPausedAnswers_ARunWhoseStepRunsOrThatARestartRefusedIsLeftOut(t *testing.T) {
+	const strandedKey, otherKey = domain.IssueKey("ACM-21"), domain.IssueKey("ACM-22")
+	now := func() time.Time { return tests.PausedAnswerAt }
+	for _, tt := range []struct {
+		name string
+		hold func(t *testing.T, steps *socket.Steps, lane socket.HandlerFunc, started <-chan struct{}, release chan<- struct{})
+	}{
+		{"its step runs now", func(t *testing.T, _ *socket.Steps, lane socket.HandlerFunc, started <-chan struct{}, release chan<- struct{}) {
+			done := make(chan socket.Response, 1)
+			go func() { done <- lane(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(otherKey)}) }()
+			t.Cleanup(func() {
+				close(release)
+				<-done
+			})
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the step did not start")
+			}
+		}},
+		{"a restart refused its step", func(t *testing.T, steps *socket.Steps, lane socket.HandlerFunc, _ <-chan struct{}, _ chan<- struct{}) {
+			require.NoError(t, steps.Drain(context.Background()))
+			require.Equal(t, socket.CodePaused, lane(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(otherKey)}).Code)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			steps := socket.NewSteps()
+			started, release := make(chan struct{}, 1), make(chan struct{})
+			paused := socket.RecordPausedAnswers(steps, now, func(context.Context, socket.Request) socket.Response {
+				return socket.Response{Code: socket.CodePaused}
+			})
+			lane := socket.RecordPausedAnswers(steps, now, socket.QALane(&fixtureAcceptanceLane{}, steps, &detachedRuns{}, usecase.NewAsk(usecase.AskData{}), now,
+				func(context.Context, socket.Request) socket.Response {
+					started <- struct{}{}
+					<-release
+					return socket.Response{Output: detachedVerdict}
+				}))
+			for _, key := range []domain.IssueKey{strandedKey, otherKey} {
+				paused(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(key)})
+			}
+
+			tt.hold(t, steps, lane, started, release)
+
+			require.Equal(t, map[domain.IssueKey]time.Time{strandedKey: tests.PausedAnswerAt}, steps.PausedAnswers())
 		})
 	}
 }

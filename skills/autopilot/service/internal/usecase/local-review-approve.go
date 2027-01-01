@@ -46,7 +46,7 @@ func (r *DocumentReviews) ApproveLocalInThread(ctx context.Context, key domain.I
 		}
 	}
 	if err := r.closeButtons(ctx, record); err != nil {
-		log.Warn().Ctx(ctx).Err(err).Msgf("the review buttons of %s stay until the next retry", record.IssueKey)
+		logButtonsKept(ctx, err, record.IssueKey)
 	}
 	if err := r.Deliver(ctx); err != nil {
 		log.Warn().Ctx(ctx).Err(err).Msgf("the thread approval of %s waits for the next delivery", record.IssueKey)

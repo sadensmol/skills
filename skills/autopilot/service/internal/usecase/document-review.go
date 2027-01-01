@@ -323,7 +323,11 @@ func (r *DocumentReviews) postLink(ctx context.Context, run domain.Run, record d
 	record.Messages = []string{ts}
 	for _, old := range replaced {
 		if err := r.d.Slack.CloseCard(ctx, slackpost.CardLocation{ChannelID: run.ChannelID, ThreadTS: run.ThreadTS, TS: old}, linkReplacedState); err != nil {
-			log.Warn().Err(err).Msgf("cannot remove the buttons of the replaced review link %s of %s", old, record.IssueKey)
+			if errors.Is(err, ErrCardCloseHeld) {
+				log.Debug().Ctx(ctx).Err(err).Msgf("the buttons of the replaced review link %s of %s wait for their close retry", old, record.IssueKey)
+			} else {
+				log.Warn().Err(err).Msgf("cannot remove the buttons of the replaced review link %s of %s", old, record.IssueKey)
+			}
 			record.Messages = append(record.Messages, old)
 		}
 	}
@@ -510,7 +514,7 @@ func (r *DocumentReviews) sessionEnded(live *liveDocumentReview, exit error) boo
 		ctx, cancel := context.WithTimeout(r.d.Background, time.Minute)
 		defer cancel()
 		if err := r.closeButtons(ctx, record); err != nil {
-			log.Warn().Err(err).Msgf("the review buttons of %s stay until the next retry", record.IssueKey)
+			logButtonsKept(ctx, err, record.IssueKey)
 		}
 	}
 	return false

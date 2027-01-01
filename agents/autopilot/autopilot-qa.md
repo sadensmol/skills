@@ -223,6 +223,12 @@ The parent checks incoming ownership and supplies it directly to `work merge` th
 Under that same token, register every incoming QA test and helper, including unchanged
 imports. Keep existing entries in their lists (`files`, `supplementary_files`, `tests`,
 `supplementary_tests`); add new imports under `supplementary_files` or `supplementary_tests`.
+An incoming whole-file entry is satisfied by your `tests` entries in that file that the baseline
+held at capture, also when upstream changed the file. For a file that upstream left unchanged since
+the merge base, your `supplementary_tests` entries held at capture satisfy it too. In both cases keep
+those entries and add no whole-file entry. Per-test entries that you add after capture count in
+neither case. A file that upstream changed, and in which the baseline holds only your
+`supplementary_tests`, still needs whole-file ownership.
 Then resolve protected conflicts and correct tests only in your write zone. Product merge
 differences already present belong to the builder baseline. Never stage, capture another
 baseline, or read/change baseline receipts or their private key. The parent checks your
