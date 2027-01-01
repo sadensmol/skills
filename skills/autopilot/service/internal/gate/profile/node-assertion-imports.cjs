@@ -1,11 +1,41 @@
+'use strict';
+
 const { registerHooks, syncBuiltinESMExports } = require('node:module');
 const hooks = require('node:test');
 const { pathToFileURL } = require('node:url');
 
-exports.before = hooks.before;
-exports.after = hooks.after;
-exports.beforeEach = hooks.beforeEach;
-exports.afterEach = hooks.afterEach;
+function hookContext(context) {
+  return Object.freeze({
+    __proto__: null,
+    get signal() { return context.signal; },
+    get name() { return context.name; },
+    get fullName() { return context.fullName; },
+    get filePath() { return context.filePath; },
+    get passed() { return context.passed; },
+    get attempt() { return context.attempt; },
+    diagnostic(message) { context.diagnostic(message); },
+    log(message, data) { context.log(message, data); },
+  });
+}
+
+function scopedHook(register) {
+  return (fn, options) => {
+    if (typeof fn !== 'function') throw new TypeError('Expected a hook callback');
+    // Node supplies the native context as both the argument and the receiver.
+    const invoke = (context, done) => {
+      const scope = hookContext(context);
+      return done === undefined ? Reflect.apply(fn, scope, [scope]) : Reflect.apply(fn, scope, [scope, done]);
+    };
+    // Node uses function arity to supply its error-first completion callback.
+    const callback = fn.length === 2 ? invoke : (context) => invoke(context);
+    return register(callback, options);
+  };
+}
+
+exports.before = scopedHook(hooks.before);
+exports.after = scopedHook(hooks.after);
+exports.beforeEach = scopedHook(hooks.beforeEach);
+exports.afterEach = scopedHook(hooks.afterEach);
 Object.freeze(module.exports);
 
 const owner = pathToFileURL(process.env.AUTOPILOT_NODE_ASSERTION_FILE).href;
