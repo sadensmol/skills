@@ -3378,6 +3378,133 @@ sys.exit(1)
 	}
 }
 
+// fails when discovery rejects a valid helper or allows an extra test to run.
+func TestRed_AssertionScopeHonorsNativeDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		baseline map[string]string
+		file     string
+		source   string
+		identity string
+		accepted string
+		refusal  string
+	}{
+		{
+			name: "vitest_child_project_discovers_decoy",
+			baseline: map[string]string{
+				"package.json":                 `{"devDependencies":{"vitest":"5.1.0"}}`,
+				"vitest.config.mjs":            `export default {test:{projects:["./vitest.child.config.mjs"]}};`,
+				"vitest.child.config.mjs":      `export default {test:{name:"child",dir:"."}};`,
+				"fixtures/a.test.js/b.test.js": "import { it } from 'vitest';\nit('adds', () => console.log('DECOY_BODY'));\n",
+			},
+			file: "a.test.js", identity: "a.test.js > adds",
+			source:  "import { it } from 'vitest';\nit('adds', () => console.log('SELECTED_BODY'));\n",
+			refusal: "Cannot scope Vitest assertions",
+		},
+		{
+			name: "go_uses_only_active_test_files",
+			baseline: map[string]string{
+				"go.mod":                "module example.test/app\n",
+				"check_windows_test.go": "package app_test\nimport \"testing\"\nfunc TestCheck(t *testing.T) { t.Error(\"inactive\") }\n",
+			},
+			file: "check_linux_test.go", identity: "example.test/app.TestCheck",
+			source:   "package app\nimport \"testing\"\nfunc TestCheck(t *testing.T) { t.Error(\"selected\") }\n",
+			accepted: "selected",
+		},
+		{
+			name: "node_imported_helper_can_register_hook",
+			baseline: map[string]string{
+				"package.json": "{}",
+				"helper.mjs":  "import { beforeEach as hook } from 'node:test';\nhook(() => console.log('HELPER_HOOK_BODY'));\n",
+			},
+			file: "a.test.mjs", identity: "a.test.mjs > adds",
+			source: "import './helper.mjs';\nimport { it } from 'node:test';\nimport assert from 'node:assert/strict';\nit('adds', () => assert.equal(1, 2));\n",
+			accepted: "HELPER_HOOK_BODY",
+		},
+		{
+			name: "node_imported_helper_cannot_register_test",
+			baseline: map[string]string{
+				"package.json": "{}",
+				"helper.mjs":  "import { it as register } from 'node:test';\nregister('adds', () => console.log('DECOY_BODY'));\n",
+			},
+			file: "a.test.mjs", identity: "a.test.mjs > adds",
+			source: "import './helper.mjs';\nimport { it } from 'node:test';\nit('adds', () => console.log('SELECTED_BODY'));\n",
+			refusal: "does not provide an export named 'it'",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := new(GateTestSuite)
+			s.SetT(t)
+			s.SetupTest()
+			defer s.TearDownTest()
+			s.commit("native discovery context", tc.baseline)
+			s.writeQATests(tc.file)
+			s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
+				{ID: "AC1", Text: "exact discovery", Tests: []engine.TestRef{
+					{ID: "T1", Level: engine.LevelIntegration, Kind: engine.KindHappy, File: tc.file, JUnitName: tc.identity},
+				}},
+			}})
+			head := s.commit("selected test", map[string]string{tc.file: tc.source})
+			bin, out := t.TempDir(), t.TempDir()
+			switch tc.file {
+			case "a.test.js":
+				require.NoError(t, os.WriteFile(filepath.Join(bin, "npm"), []byte(`#!/bin/sh
+mkdir -p node_modules/vitest
+printf '{"version":"5.1.0"}' > node_modules/vitest/package.json
+`), 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(bin, "npx"), []byte(`#!/usr/bin/env node
+const { resolve } = require('node:path');
+const reporter = process.argv.find(arg => arg.startsWith('--reporter=') && arg.endsWith('.cjs'));
+if (reporter) {
+  new (require(reporter.slice('--reporter='.length)))().onTestRunStart([
+    { moduleId: resolve('a.test.js') },
+    { moduleId: resolve('fixtures/a.test.js/b.test.js') },
+  ]);
+}
+console.log('DECOY_BODY');
+process.exitCode = 1;
+`), 0o700))
+			case "check_linux_test.go":
+				nativeGo, err := exec.LookPath("go")
+				require.NoError(t, err)
+				t.Setenv("GOOS", "linux")
+				runner := fmt.Sprintf(`#!/usr/bin/env python3
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args[:1] in (["env"], ["list"]):
+    os.execv(%[1]q, [%[1]q, *args])
+junit = Path(args[args.index("--junitfile") + 1])
+junit.write_text('<testsuite><testcase classname="example.test/app" name="TestCheck"><failure/></testcase></testsuite>')
+print("selected")
+sys.exit(1)
+`, nativeGo)
+				require.NoError(t, os.WriteFile(filepath.Join(bin, "go"), []byte(runner), 0o700))
+			}
+			t.Setenv("PATH", fmt.Sprintf("%s%c%s", bin, os.PathListSeparator, os.Getenv("PATH")))
+
+			result, err := gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: gateTimeout}).Red(s.Ctx, gate.RedData{
+				Checkout: s.checkout, SHA: head, RunBase: s.base, Out: out,
+			})
+
+			log, readErr := os.ReadFile(filepath.Join(out, "red", "test.log"))
+			require.NoError(t, readErr)
+			if tc.refusal == "" {
+				require.NoError(t, err)
+				require.Equal(t, []string{tc.identity}, result.Proof.TestIDs)
+				require.Contains(t, string(log), tc.accepted)
+				return
+			}
+			require.Error(t, err)
+			require.Empty(t, result.Proof.TestIDs)
+			require.Contains(t, string(log), tc.refusal)
+			require.NotRegexp(t, `(?m)^(?:# )?(?:DECOY_BODY|SELECTED_BODY)\r?$`, string(log))
+		})
+	}
+}
+
 func (s *GateTestSuite) TestRed_AssertionFailuresProveRed() {
 	qa := s.commitQA(qaTestsAdded, nil)
 
