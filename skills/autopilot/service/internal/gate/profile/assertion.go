@@ -18,8 +18,10 @@ type AssertionCase struct {
 }
 
 type assertionBatch struct {
-	args []string
-	node []string
+	args        []string
+	node        []string
+	vitest      string
+	goToolchain string
 }
 
 //go:embed node-assertion-scope.cjs
@@ -31,11 +33,14 @@ var nodeAssertionImports []byte
 //go:embed pytest-assertion-scope.py
 var pytestAssertionScope []byte
 
+//go:embed vitest-assertion-scope.cjs
+var vitestAssertionScope []byte
+
 func (p Profile) assertionTests(ctx context.Context, d Dirs) (TestRun, error) {
 	if p.count == "" {
 		return TestRun{}, &CouldNotRunError{Step: "scope assertion tests", Err: fmt.Errorf("the test override has no exact selector")}
 	}
-	batches, err := p.assertionBatches(d)
+	batches, err := p.assertionBatches(ctx, d)
 	if err != nil {
 		return TestRun{}, &CouldNotRunError{Step: "scope assertion tests", Err: err}
 	}
@@ -46,7 +51,7 @@ func (p Profile) assertionTests(ctx context.Context, d Dirs) (TestRun, error) {
 	}
 	if p.Language == LanguageNode && p.count == vitestRunner().count {
 		// install scripts can add files that match Vitest's substring filter.
-		batches, err = p.assertionBatches(d)
+		batches, err = p.assertionBatches(ctx, d)
 		if err != nil {
 			return TestRun{}, &CouldNotRunError{Step: "scope assertion tests after setup", Err: err}
 		}
@@ -81,7 +86,13 @@ func (p Profile) assertionTests(ctx context.Context, d Dirs) (TestRun, error) {
 		base = fmt.Sprintf("PYTEST_ADDOPTS= PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH} %s --max-worker-restart=0 -o addopts= -p autopilot_assertion_scope --",
 			quote(d.Out), base)
 	case LanguageNode:
-		if p.count != vitestRunner().count {
+		if p.count == vitestRunner().count {
+			reporter := filepath.Join(d.Out, "vitest-assertion-scope.cjs")
+			if err := os.WriteFile(reporter, vitestAssertionScope, 0o600); err != nil {
+				return TestRun{}, fmt.Errorf("cannot write Vitest assertion scope reporter: %w", err)
+			}
+			base = fmt.Sprintf("%s %s", base, quote(fmt.Sprintf("--reporter=%s", reporter)))
+		} else {
 			preload := filepath.Join(d.Out, "node-assertion-imports.cjs")
 			if err := os.WriteFile(preload, nodeAssertionImports, 0o600); err != nil {
 				return TestRun{}, fmt.Errorf("cannot write Node assertion import guard: %w", err)
@@ -104,8 +115,12 @@ func (p Profile) assertionTests(ctx context.Context, d Dirs) (TestRun, error) {
 			args[i] = quote(arg)
 		}
 		command := fmt.Sprintf("%s %s", expand(base, map[string]string{"junit": junit}), strings.Join(args, " "))
-		if len(selection.node) > 0 {
+		if selection.goToolchain != "" {
+			command = fmt.Sprintf("GOTOOLCHAIN=%s %s", quote(selection.goToolchain), command)
+		} else if len(selection.node) > 0 {
 			command = fmt.Sprintf("AUTOPILOT_NODE_ASSERTION_FILE=%s %s", quote(selection.node[0]), command)
+		} else if selection.vitest != "" {
+			command = fmt.Sprintf("AUTOPILOT_VITEST_ASSERTION_FILE=%s %s", quote(selection.vitest), command)
 		}
 		run, err := p.testCommand(ctx, batch, command)
 		if err != nil {
@@ -124,7 +139,7 @@ func (p Profile) assertionTests(ctx context.Context, d Dirs) (TestRun, error) {
 	return combined, nil
 }
 
-func (p Profile) assertionBatches(d Dirs) ([]assertionBatch, error) {
+func (p Profile) assertionBatches(ctx context.Context, d Dirs) ([]assertionBatch, error) {
 	if len(d.Assertions) == 0 {
 		return nil, fmt.Errorf("no assertion cases selected")
 	}
@@ -156,7 +171,7 @@ func (p Profile) assertionBatches(d Dirs) ([]assertionBatch, error) {
 	}
 	switch p.Language {
 	case LanguageGo:
-		return goAssertionBatches(d.Repo, selection)
+		return goAssertionBatches(ctx, d, selection)
 	case LanguagePython:
 		return pythonAssertionBatches(selection)
 	case LanguageNode:
@@ -236,7 +251,7 @@ func nodeAssertionBatches(repo string, selection []AssertionCase, vitest bool) (
 			return nil, err
 		}
 		args = append(args, exclude...)
-		batches = append(batches, assertionBatch{args: append(args, abs)})
+		batches = append(batches, assertionBatch{args: append(args, abs), vitest: abs})
 	}
 	return batches, nil
 }

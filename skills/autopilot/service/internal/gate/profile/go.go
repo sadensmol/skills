@@ -2,12 +2,16 @@ package profile
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -86,9 +90,10 @@ func goProfile() Profile {
 var goCrash = regexp.MustCompile(`(?m)^(panic: |fatal error: )`)
 
 var goTestRoot = regexp.MustCompile(`^(?:Test|Example|Fuzz)[\pL\pN_]*$`)
+var goToolchainVersion = regexp.MustCompile(`^go[0-9]+\.[0-9]+(?:\.[0-9]+|(?:rc|beta)[0-9]+)?$`)
 
-func goAssertionBatches(repo string, selection []AssertionCase) ([]assertionBatch, error) {
-	body, err := os.ReadFile(filepath.Join(repo, "go.mod"))
+func goAssertionBatches(ctx context.Context, d Dirs, selection []AssertionCase) ([]assertionBatch, error) {
+	body, err := os.ReadFile(filepath.Join(d.Repo, "go.mod"))
 	if err != nil {
 		return nil, fmt.Errorf("cannot read the module for assertion tests: %w", err)
 	}
@@ -127,26 +132,68 @@ func goAssertionBatches(repo string, selection []AssertionCase) ([]assertionBatc
 		rootsByPackage[pkg][root] = ref.File
 		patterns[pkg] = append(patterns[pkg], strings.Join(segments, "/"))
 	}
+	active, toolchain, err := goActiveAssertionFiles(ctx, d, packages)
+	if err != nil {
+		return nil, err
+	}
 	batches := make([]assertionBatch, 0, len(packages))
 	for _, pkg := range packages {
-		if err := verifyGoAssertionRoots(repo, pkg, rootsByPackage[pkg]); err != nil {
+		if err := verifyGoAssertionRoots(d.Repo, pkg, rootsByPackage[pkg], active[path.Join(module, pkg)]); err != nil {
 			return nil, err
 		}
-		batches = append(batches, assertionBatch{args: []string{"-run", strings.Join(patterns[pkg], "|"), pkg}})
+		batches = append(batches, assertionBatch{
+			args: []string{"-run", strings.Join(patterns[pkg], "|"), pkg}, goToolchain: toolchain,
+		})
 	}
 	return batches, nil
 }
 
-func verifyGoAssertionRoots(repo, pkg string, roots map[string]string) error {
-	files, err := os.ReadDir(filepath.Join(repo, pkg))
-	if err != nil {
-		return fmt.Errorf("cannot list Go assertion package %q: %w", pkg, err)
+func goActiveAssertionFiles(ctx context.Context, d Dirs, packages []string) (map[string][]string, string, error) {
+	args := make([]string, len(packages))
+	for i, pkg := range packages {
+		args[i] = quote(pkg)
 	}
+	logPath := filepath.Join(d.Out, "go-assertion-files.log")
+	command := fmt.Sprintf(`flags=$(go env GOFLAGS) || exit
+case "$flags" in *-overlay*) echo "Cannot verify owned Go test sources with an overlay"; exit 2;; esac
+toolchain=$(go env GOVERSION) || exit
+printf '%%s\n' "$toolchain"
+GOTOOLCHAIN="$toolchain" go list -e -json=ImportPath,TestGoFiles,XTestGoFiles %s`, strings.Join(args, " "))
+	code, err := execute(ctx, d.Repo, logPath, command)
+	if err != nil || code != 0 {
+		return nil, "", &CouldNotRunError{Step: "discover active Go assertion files", Log: logPath, ExitCode: code, Err: err}
+	}
+	body, err := os.ReadFile(logPath)
+	if err != nil {
+		return nil, "", fmt.Errorf("cannot read Go assertion discovery: %w", err)
+	}
+	toolchain, data, hasVersion := bytes.Cut(body, []byte("\n"))
+	if !hasVersion || !goToolchainVersion.Match(toolchain) {
+		return nil, "", fmt.Errorf("Go assertion discovery did not identify a supported native toolchain; see %s", logPath)
+	}
+	byPackage := map[string][]string{}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	for {
+		var pkg struct {
+			ImportPath   string
+			TestGoFiles  []string
+			XTestGoFiles []string
+		}
+		if err := decoder.Decode(&pkg); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			return nil, "", fmt.Errorf("cannot decode Go assertion discovery: %w", err)
+		}
+		byPackage[pkg.ImportPath] = append(pkg.TestGoFiles, pkg.XTestGoFiles...)
+	}
+	return byPackage, string(toolchain), nil
+}
+
+func verifyGoAssertionRoots(repo, pkg string, roots map[string]string, files []string) error {
 	found := map[string]string{}
-	for _, entry := range files {
-		name := entry.Name()
-		if entry.IsDir() || !strings.HasSuffix(name, "_test.go") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
-			continue
+	for _, name := range files {
+		if path.Base(name) != name || !strings.HasSuffix(name, "_test.go") {
+			return fmt.Errorf("unexpected active Go test file %q in %s", name, pkg)
 		}
 		file := path.Join(pkg, name)
 		source, err := parser.ParseFile(token.NewFileSet(), filepath.Join(repo, file), nil, parser.SkipObjectResolution)
