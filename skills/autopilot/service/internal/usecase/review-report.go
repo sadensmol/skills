@@ -61,10 +61,14 @@ func (r reviewReport) repoLine(repo string) (string, bool) {
 	return "", false
 }
 
+func (r reviewReport) passed() bool {
+	return r.first("Status") == "done" && r.first("Verdict") == "PASS" && strings.EqualFold(r.first("Blocking"), "none")
+}
+
 // passedAt is true for a finished PASS of repo at exactly sha with no blocking finding. A longer hex run after sha is
 // another commit, so the SHA must end the line or be followed by a non-hex character.
 func (r reviewReport) passedAt(repo, sha string) bool {
-	if r.first("Status") != "done" || r.first("Verdict") != "PASS" || !strings.EqualFold(r.first("Blocking"), "none") {
+	if !r.passed() {
 		return false
 	}
 	rest, ok := r.repoLine(repo)
@@ -79,8 +83,10 @@ func isHexDigit(c byte) bool {
 	return ('0' <= c && c <= '9') || ('a' <= c && c <= 'f') || ('A' <= c && c <= 'F')
 }
 
-// newestReviewPassed reports whether the newest numbered reviewer report in runDir that names repo passed it at sha.
-// Reports are ordered by their number, so reviewer-10.md is newer than reviewer-9.md; an older report never decides.
+// newestReviewPassed reports whether the newest numbered reviewer report in runDir passed repo at sha. Reports are
+// ordered by their number, so reviewer-10.md is newer than reviewer-9.md. A newer report that is not a clean PASS
+// decides for every repo, whatever its repo line looks like, so an older PASS never hides it; only a clean PASS that
+// does not name repo lets an older report decide.
 func newestReviewPassed(runDir, repo, sha string) (bool, error) {
 	reports, err := numberedReviewReports(runDir)
 	if err != nil {
@@ -95,7 +101,7 @@ func newestReviewPassed(runDir, repo, sha string) (bool, error) {
 		if err != nil {
 			return false, fmt.Errorf("cannot parse review report %s: %w", path, err)
 		}
-		if _, ok := report.repoLine(repo); ok {
+		if _, ok := report.repoLine(repo); ok || !report.passed() {
 			return report.passedAt(repo, sha), nil
 		}
 	}

@@ -701,8 +701,11 @@ from `review` to `implementing` to catch up with `origin/<default_branch>` after
 changed repo has a verified `PASS` gate at `HEAD` and the newest review report says `PASS` at
 `HEAD` with no blocking finding (while at least one changed repo is behind
 `origin/<default_branch>`) does not consume the review loop cap. The service reads the numbered
-`run/reviewer-<N>.md` reports, the highest `N` first; the newest report that names the repo
-decides. It needs `### Status` `done`, a `### Verdict` of `PASS` with the line
+`run/reviewer-<N>.md` reports, the highest `N` first. The newest report decides for every repo
+unless it is a clean `PASS` (`### Status` `done`, a first `### Verdict` line `PASS`, `### Blocking`
+`none`) that does not name the repo; only then does the next older report decide. A newer report
+that is not a clean `PASS` counts the loop, whatever its repo line looks like, and an older `PASS`
+never hides it. The deciding report needs `### Status` `done`, a `### Verdict` of `PASS` with the line
 `<repo> at <full SHA>` (a list dash or a trailing note is fine), and `### Blocking` `none`.
 Behind a light merge gate the SHA is the reviewed commit that the gate builds on. Anything
 else counts the loop.
