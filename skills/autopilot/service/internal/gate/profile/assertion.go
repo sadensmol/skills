@@ -2,9 +2,10 @@ package profile
 
 import (
 	"context"
+	_ "embed"
+	"encoding/json"
 	"fmt"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -16,6 +17,20 @@ type AssertionCase struct {
 	JUnitName string
 }
 
+type assertionBatch struct {
+	args []string
+	node []string
+}
+
+//go:embed node-assertion-scope.cjs
+var nodeAssertionScope string
+
+//go:embed node-assertion-imports.cjs
+var nodeAssertionImports []byte
+
+//go:embed pytest-assertion-scope.py
+var pytestAssertionScope []byte
+
 func (p Profile) assertionTests(ctx context.Context, d Dirs) (TestRun, error) {
 	if p.count == "" {
 		return TestRun{}, &CouldNotRunError{Step: "scope assertion tests", Err: fmt.Errorf("the test override has no exact selector")}
@@ -24,14 +39,34 @@ func (p Profile) assertionTests(ctx context.Context, d Dirs) (TestRun, error) {
 	if err != nil {
 		return TestRun{}, &CouldNotRunError{Step: "scope assertion tests", Err: err}
 	}
-	if p.Language == LanguageNode && p.count != vitestRunner().count {
-		if err := p.runStep(ctx, d, "probe node >= 25", "probe-0", nodeJUnitProbe); err != nil {
-			return TestRun{}, err
-		}
-	}
 	if p.setup != "" {
 		if err := p.runStep(ctx, d, "dependency install", "setup", p.setup); err != nil {
 			return TestRun{}, err
+		}
+	}
+	if p.Language == LanguageNode && p.count == vitestRunner().count {
+		// install scripts can add files that match Vitest's substring filter.
+		batches, err = p.assertionBatches(d)
+		if err != nil {
+			return TestRun{}, &CouldNotRunError{Step: "scope assertion tests after setup", Err: err}
+		}
+	} else if p.Language == LanguageNode {
+		if err := p.runStep(ctx, d, "probe node >= 25", "probe-0", nodeJUnitProbe); err != nil {
+			return TestRun{}, err
+		}
+		for i, batch := range batches {
+			request, err := json.Marshal(batch.node)
+			if err != nil {
+				return TestRun{}, fmt.Errorf("cannot encode Node assertion scope: %w", err)
+			}
+			logName := fmt.Sprintf("node-scope-%d", i+1)
+			command := fmt.Sprintf("NODE_OPTIONS= node --expose-internals -e %s -- %s", quote(nodeAssertionScope), quote(string(request)))
+			if err := p.runStep(ctx, d, "validate exact Node assertions", logName, command); err != nil {
+				return TestRun{}, err
+			}
+			if !logContains(filepath.Join(d.Out, fmt.Sprintf("%s.log", logName)), "assertion scope verified") {
+				return TestRun{}, &CouldNotRunError{Step: "validate exact Node assertions", Err: fmt.Errorf("missing native scope validation")}
+			}
 		}
 	}
 	base := p.count
@@ -39,10 +74,23 @@ func (p Profile) assertionTests(ctx context.Context, d Dirs) (TestRun, error) {
 	case LanguageGo:
 		base = strings.TrimSuffix(base, " ./...")
 	case LanguagePython:
-		base = fmt.Sprintf("PYTEST_ADDOPTS= %s -o addopts= --", base)
+		plugin := filepath.Join(d.Out, "autopilot_assertion_scope.py")
+		if err := os.WriteFile(plugin, pytestAssertionScope, 0o600); err != nil {
+			return TestRun{}, fmt.Errorf("cannot write pytest assertion scope plugin: %w", err)
+		}
+		base = fmt.Sprintf("PYTEST_ADDOPTS= PYTHONPATH=%s${PYTHONPATH:+:$PYTHONPATH} %s --max-worker-restart=0 -o addopts= -p autopilot_assertion_scope --",
+			quote(d.Out), base)
+	case LanguageNode:
+		if p.count != vitestRunner().count {
+			preload := filepath.Join(d.Out, "node-assertion-imports.cjs")
+			if err := os.WriteFile(preload, nodeAssertionImports, 0o600); err != nil {
+				return TestRun{}, fmt.Errorf("cannot write Node assertion import guard: %w", err)
+			}
+			base = fmt.Sprintf("NODE_OPTIONS= %s", strings.Replace(base, "node --test ", fmt.Sprintf("node --require %s --test ", quote(preload)), 1))
+		}
 	}
 	var combined TestRun
-	for i, args := range batches {
+	for i, selection := range batches {
 		batch := d
 		if i > 0 {
 			batch.Out = filepath.Join(d.Out, fmt.Sprintf("selection-%d", i+1))
@@ -51,10 +99,14 @@ func (p Profile) assertionTests(ctx context.Context, d Dirs) (TestRun, error) {
 			}
 		}
 		junit := filepath.Join(batch.Out, "junit.xml")
-		for i, arg := range args {
+		args := make([]string, len(selection.args))
+		for i, arg := range selection.args {
 			args[i] = quote(arg)
 		}
 		command := fmt.Sprintf("%s %s", expand(base, map[string]string{"junit": junit}), strings.Join(args, " "))
+		if len(selection.node) > 0 {
+			command = fmt.Sprintf("AUTOPILOT_NODE_ASSERTION_FILE=%s %s", quote(selection.node[0]), command)
+		}
 		run, err := p.testCommand(ctx, batch, command)
 		if err != nil {
 			return TestRun{}, err
@@ -72,7 +124,7 @@ func (p Profile) assertionTests(ctx context.Context, d Dirs) (TestRun, error) {
 	return combined, nil
 }
 
-func (p Profile) assertionBatches(d Dirs) ([][]string, error) {
+func (p Profile) assertionBatches(d Dirs) ([]assertionBatch, error) {
 	if len(d.Assertions) == 0 {
 		return nil, fmt.Errorf("no assertion cases selected")
 	}
@@ -116,7 +168,7 @@ func (p Profile) assertionBatches(d Dirs) ([][]string, error) {
 
 var pythonTestAddress = regexp.MustCompile(`^[\pL_][\pL\pN_]*(?:\.[\pL_][\pL\pN_]*)*$`)
 
-func pythonAssertionBatches(selection []AssertionCase) ([][]string, error) {
+func pythonAssertionBatches(selection []AssertionCase) ([]assertionBatch, error) {
 	nodes := make([]string, 0, len(selection))
 	for _, ref := range selection {
 		module := strings.ReplaceAll(strings.TrimSuffix(ref.File, ".py"), "/", ".")
@@ -132,17 +184,18 @@ func pythonAssertionBatches(selection []AssertionCase) ([][]string, error) {
 		}
 		nodes = append(nodes, node)
 	}
-	return [][]string{nodes}, nil
+	return []assertionBatch{{args: nodes}}, nil
 }
 
-func nodeAssertionBatches(repo string, selection []AssertionCase, vitest bool) ([][]string, error) {
+func nodeAssertionBatches(repo string, selection []AssertionCase, vitest bool) ([]assertionBatch, error) {
 	namesByFile := map[string][]string{}
 	nativeNames := map[string]map[string]bool{}
+	titlesByFile := map[string][]string{}
 	var files []string
 	for _, ref := range selection {
 		file, title, ok := strings.Cut(ref.JUnitName, " > ")
 		levels := strings.Split(title, " > ")
-		if !ok || file != ref.File || strings.ContainsAny(file, ":*?[]{}") || (!vitest && len(levels) > 2) {
+		if !ok || file != ref.File || strings.ContainsAny(file, ":*?[]{}()") || (!vitest && len(levels) > 2) {
 			return nil, fmt.Errorf("cannot map Node identity %q to %q", ref.JUnitName, ref.File)
 		}
 		for _, level := range levels {
@@ -163,44 +216,59 @@ func nodeAssertionBatches(repo string, selection []AssertionCase, vitest bool) (
 		}
 		nativeNames[file][name] = true
 		namesByFile[file] = append(namesByFile[file], regexp.QuoteMeta(name))
+		titlesByFile[file] = append(titlesByFile[file], title)
 	}
-	var batches [][]string
+	var batches []assertionBatch
 	for _, file := range files {
 		abs := filepath.Join(repo, file)
 		pattern := fmt.Sprintf("^(?:%s)$", strings.Join(namesByFile[file], "|"))
 		if !vitest {
-			batches = append(batches, []string{"--test-name-pattern", pattern, "--", abs})
+			batches = append(batches, assertionBatch{
+				args: []string{"--test-name-pattern", pattern, "--", abs},
+				node: append([]string{abs, pattern}, titlesByFile[file]...),
+			})
 			continue
 		}
-		args := []string{"--no-coverage", "--dir", repo, "--testNamePattern", pattern}
+		args := []string{"--no-coverage", "--dir", repo, "--testNamePattern", pattern,
+			"--exclude=**/node_modules/**", "--exclude=**/.git/**"}
 		exclude, err := vitestAssertionExcludes(repo, file)
 		if err != nil {
 			return nil, err
 		}
 		args = append(args, exclude...)
-		batches = append(batches, append(args, abs))
+		batches = append(batches, assertionBatch{args: append(args, abs)})
 	}
 	return batches, nil
 }
 
 func vitestAssertionExcludes(repo, file string) ([]string, error) {
 	var args []string
-	filename := strings.ToLower(path.Base(file))
+	filename := strings.ToLower(file)
 	err := filepath.WalkDir(repo, func(abs string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if entry.IsDir() && slices.Contains([]string{".git", "node_modules"}, entry.Name()) {
-			return filepath.SkipDir
-		}
-		if entry.IsDir() || !strings.Contains(strings.ToLower(entry.Name()), filename) {
+		if slices.Contains([]string{".git", "node_modules"}, entry.Name()) {
+			if entry.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			info, err := os.Stat(abs)
+			if err != nil || info.IsDir() {
+				return fmt.Errorf("ambiguous Vitest discovery through symlink %q", abs)
+			}
 		}
 		rel, err := filepath.Rel(repo, abs)
 		if err != nil {
 			return err
 		}
-		if filepath.ToSlash(rel) != file {
+		rel = filepath.ToSlash(rel)
+		if rel != file && strings.Contains(strings.ToLower(rel), filename) {
 			if strings.ContainsAny(abs, `\!*?[]{}()`) {
 				return fmt.Errorf("ambiguous Vitest file filter: cannot exclude %q exactly", rel)
 			}

@@ -5,6 +5,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -84,7 +87,7 @@ var goCrash = regexp.MustCompile(`(?m)^(panic: |fatal error: )`)
 
 var goTestRoot = regexp.MustCompile(`^(?:Test|Example|Fuzz)[\pL\pN_]*$`)
 
-func goAssertionBatches(repo string, selection []AssertionCase) ([][]string, error) {
+func goAssertionBatches(repo string, selection []AssertionCase) ([]assertionBatch, error) {
 	body, err := os.ReadFile(filepath.Join(repo, "go.mod"))
 	if err != nil {
 		return nil, fmt.Errorf("cannot read the module for assertion tests: %w", err)
@@ -94,6 +97,7 @@ func goAssertionBatches(repo string, selection []AssertionCase) ([][]string, err
 		return nil, fmt.Errorf("cannot scope assertion tests without a Go module path")
 	}
 	patterns := map[string][]string{}
+	rootsByPackage := map[string]map[string]string{}
 	var packages []string
 	for _, ref := range selection {
 		folder := path.Dir(ref.File)
@@ -106,6 +110,7 @@ func goAssertionBatches(repo string, selection []AssertionCase) ([][]string, err
 		if !ok || !goTestRoot.MatchString(segments[0]) || strings.Contains(pkg, "...") {
 			return nil, fmt.Errorf("cannot map Go identity %q to package %q of %q", ref.JUnitName, class, ref.File)
 		}
+		root := segments[0]
 		for i, segment := range segments {
 			if segment == "" {
 				return nil, fmt.Errorf("empty Go test path segment in %q", ref.JUnitName)
@@ -114,14 +119,62 @@ func goAssertionBatches(repo string, selection []AssertionCase) ([][]string, err
 		}
 		if _, ok := patterns[pkg]; !ok {
 			packages = append(packages, pkg)
+			rootsByPackage[pkg] = map[string]string{}
 		}
+		if prior, ok := rootsByPackage[pkg][root]; ok && prior != ref.File {
+			return nil, fmt.Errorf("Go test root %s refers to both %q and %q", root, prior, ref.File)
+		}
+		rootsByPackage[pkg][root] = ref.File
 		patterns[pkg] = append(patterns[pkg], strings.Join(segments, "/"))
 	}
-	batches := make([][]string, 0, len(packages))
+	batches := make([]assertionBatch, 0, len(packages))
 	for _, pkg := range packages {
-		batches = append(batches, []string{"-run", strings.Join(patterns[pkg], "|"), pkg})
+		if err := verifyGoAssertionRoots(repo, pkg, rootsByPackage[pkg]); err != nil {
+			return nil, err
+		}
+		batches = append(batches, assertionBatch{args: []string{"-run", strings.Join(patterns[pkg], "|"), pkg}})
 	}
 	return batches, nil
+}
+
+func verifyGoAssertionRoots(repo, pkg string, roots map[string]string) error {
+	files, err := os.ReadDir(filepath.Join(repo, pkg))
+	if err != nil {
+		return fmt.Errorf("cannot list Go assertion package %q: %w", pkg, err)
+	}
+	found := map[string]string{}
+	for _, entry := range files {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, "_test.go") || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+			continue
+		}
+		file := path.Join(pkg, name)
+		source, err := parser.ParseFile(token.NewFileSet(), filepath.Join(repo, file), nil, parser.SkipObjectResolution)
+		if err != nil {
+			return fmt.Errorf("cannot inspect Go test roots in %q: %w", file, err)
+		}
+		for _, decl := range source.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil {
+				continue
+			}
+			root := fn.Name.Name
+			owner, wanted := roots[root]
+			if !wanted {
+				continue
+			}
+			if found[root] != "" || file != owner {
+				return fmt.Errorf("cannot scope Go test root %s: found in %q, expected uniquely in %q", root, file, owner)
+			}
+			found[root] = file
+		}
+	}
+	for root, owner := range roots {
+		if found[root] == "" {
+			return fmt.Errorf("Go test root %s is missing from %q", root, owner)
+		}
+	}
+	return nil
 }
 
 // gitRelativeBin writes a git wrapper that turns diff.relative on, into a folder under out, and returns the folder.

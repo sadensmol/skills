@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -55,4 +56,30 @@ func TestJUnitResults_GoSubtestOfAPanickedParentIsAnError(t *testing.T) {
 		assert.True(t, ok, id)
 		assert.Equal(t, want, got, id)
 	}
+}
+
+func TestJUnitResults_NodeFilesKeepTheirOwnOutcomes(t *testing.T) {
+	// a failure in one file must not prove a passing case in another file.
+	repo := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(repo, "package.json"), []byte("{}"), 0o644))
+	det, err := DetectProfile(repo, nil)
+	require.NoError(t, err)
+	var cases []junitCase
+	for file, body := range map[string]string{
+		"a.test.js": `<failure type="AssertionError"/>`,
+		"b.test.js": "",
+	} {
+		report := filepath.Join(t.TempDir(), "junit.xml")
+		xml := fmt.Sprintf(`<testsuite><testcase classname="math" name="adds" file="%s">%s</testcase></testsuite>`, file, body)
+		require.NoError(t, os.WriteFile(report, []byte(xml), 0o644))
+		batch, err := readJUnit(report)
+		require.NoError(t, err)
+		cases = append(cases, batch...)
+	}
+
+	results := newJUnitResults(cases, det.Profile, repo)
+
+	assert.Empty(t, notRed([]string{"a.test.js > math > adds"}, results))
+	assert.Equal(t, []string{"b.test.js > math > adds passes on the red base: it must fail by assertion"},
+		notRed([]string{"b.test.js > math > adds"}, results))
 }

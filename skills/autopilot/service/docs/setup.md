@@ -225,6 +225,7 @@ An unknown key is an error.
 Assertion-red runs on the base use the native runner to select only the owned cases named in the criteria.
 They collect no coverage. If the runner cannot select those cases exactly, the proof refuses the run.
 A custom `test` override cannot provide assertion-red evidence because it has no exact selection contract.
+Native `node:test` assertion proofs require static test declarations and refuse registration that they cannot check without executing test bodies.
 Retained, fixture, upstream, and head checks keep their existing test commands.
 
 ## 8a. Source-backed obligation-text corrections
