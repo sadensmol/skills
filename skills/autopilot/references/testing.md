@@ -65,6 +65,7 @@ QA then registers incoming tests and helpers and resolves files under that same 
 Every incoming whole-file or per-test entry must enter final ownership, even if unchanged.
 An incoming path that upstream left unchanged since the merge base, and that is absent at the recorded HEAD and in the merged tree, is exempt: the merge does not bring it back.
 The same holds for an incoming per-test entry (`tests`, `supplementary_tests`): when its test body is equal at the merge base and the incoming commit, and the test is absent at the recorded HEAD and in the merged tree, it is exempt. A test changed upstream, or present at HEAD or in the merged tree, still needs ownership.
+An incoming whole-file entry for a file that upstream left unchanged since the merge base is also satisfied by the run's own `supplementary_tests` entries in that file, when the receipt already held them at capture: keep those entries and add no whole-file entry. A file that upstream changed, or `supplementary_tests` entries added after capture, get no such exemption (red `tests` entries follow the rule below).
 New whole-file imports go under `supplementary_files` and new per-test imports go under
 `supplementary_tests`; existing entries cannot be dropped or moved between lists.
 An incoming whole-file path in which the receipt's own `tests` already hold per-test proof keeps that

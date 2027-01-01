@@ -4853,3 +4853,152 @@ func TestDetachedGate_TheStepStopsWhenNothingWillReadItsAnswer(t *testing.T) {
 		})
 	}
 }
+
+// fails when the step keeper hands the stored exit 76 of a stopped step to the next request after its pause ended (TECH-262)
+func TestDetachedGate_AStoppedStepThatAnsweredPausedRunsAgainForTheNextRequest(t *testing.T) {
+	for _, verb := range []string{socket.VerbGate, socket.VerbRed} {
+		t.Run(verb, func(t *testing.T) {
+			service := tests.NewAnsweredSteps()
+			step := tests.NewPausedOnceStep(socket.Response{Output: detachedVerdict})
+			handler := socket.NewDetached(service, &detachedRuns{}, time.Hour).Wrap(step.Handle)
+			req := socket.Request{Verb: verb, Key: string(gateKey), Repo: gateRepo, SHA: "abc1234"}
+			tests.StorePausedAnswer(t, service, handler, step, req)
+
+			resp := handler(context.Background(), req)
+
+			require.Equal(t, socket.CodeOK, resp.Code, resp.Error)
+			require.Equal(t, detachedVerdict, resp.Output)
+			require.Equal(t, int32(2), step.Starts())
+		})
+	}
+}
+
+func TestDetachedGate_ARerunRefusedAgainAnswersItsOwnRefusalNotTheStoredOne(t *testing.T) {
+	service := tests.NewAnsweredSteps()
+	step := tests.NewPausedOnceStep(socket.Response{Code: socket.CodePaused, Error: tests.FreshPausedAnswer})
+	handler := socket.NewDetached(service, &detachedRuns{}, time.Hour).Wrap(step.Handle)
+	tests.StorePausedAnswer(t, service, handler, step, detachedGateRequest("abc1234"))
+
+	resp := handler(context.Background(), detachedGateRequest("abc1234"))
+
+	require.Equal(t, socket.CodePaused, resp.Code)
+	require.Equal(t, tests.FreshPausedAnswer, resp.Error)
+	require.Equal(t, int32(2), step.Starts())
+}
+
+// fails when the step keeper starts the same gate a second time for a session that asks while it still runs
+func TestDetachedGate_ARequestWhileTheStepRunsJoinsItAndTakesItsFreshPausedAnswer(t *testing.T) {
+	var starts atomic.Int32
+	release := make(chan struct{})
+	handler := socket.NewDetached(context.Background(), &detachedRuns{}, time.Hour).Wrap(func(context.Context, socket.Request) socket.Response {
+		starts.Add(1)
+		<-release
+		return socket.Response{Code: socket.CodePaused, Error: tests.FreshPausedAnswer}
+	})
+	waiting := make(chan socket.Response, 1)
+	go func() { waiting <- handler(context.Background(), detachedGateRequest("abc1234")) }()
+	require.Eventually(t, func() bool { return starts.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+	restarted, leave := context.WithCancel(context.Background())
+	leave()
+
+	require.Equal(t, socket.CodeError, handler(restarted, detachedGateRequest("abc1234")).Code)
+	require.Never(t, func() bool { return starts.Load() != 1 }, 300*time.Millisecond, 10*time.Millisecond)
+	close(release)
+	resp := <-waiting
+
+	require.Equal(t, socket.CodePaused, resp.Code)
+	require.Equal(t, tests.FreshPausedAnswer, resp.Error)
+	require.Equal(t, int32(1), starts.Load())
+}
+
+func TestPausedAnswers_AnExit76AnswerIsNotedUntilTheNextAnswerOfItsRun(t *testing.T) {
+	const otherKey = domain.IssueKey("ACM-12")
+	for _, later := range []socket.Response{
+		{Output: detachedVerdict},
+		{Code: socket.CodeError, Error: "gate FAIL for acme-api at abc1234"},
+	} {
+		t.Run(fmt.Sprintf("code %d", later.Code), func(t *testing.T) {
+			steps := socket.NewSteps()
+			now := tests.PausedAnswerAt
+			answer := socket.Response{Code: socket.CodePaused, Error: tests.StalePausedAnswer}
+			record := socket.RecordPausedAnswers(steps, func() time.Time { return now }, func(context.Context, socket.Request) socket.Response {
+				return answer
+			})
+
+			require.Equal(t, answer, record(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(gateKey)}))
+			now = now.Add(time.Minute)
+			record(context.Background(), socket.Request{Verb: socket.VerbRed, Key: string(otherKey)})
+			require.Equal(t, map[domain.IssueKey]time.Time{gateKey: tests.PausedAnswerAt, otherKey: tests.PausedAnswerAt.Add(time.Minute)}, steps.PausedAnswers())
+			answer = later
+
+			require.Equal(t, later, record(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(gateKey)}))
+
+			require.Equal(t, map[domain.IssueKey]time.Time{otherKey: tests.PausedAnswerAt.Add(time.Minute)}, steps.PausedAnswers())
+		})
+	}
+}
+
+func TestPausedAnswers_ForgettingAnOlderRefusalKeepsANewerOne(t *testing.T) {
+	steps := socket.NewSteps()
+	now := tests.PausedAnswerAt
+	record := socket.RecordPausedAnswers(steps, func() time.Time { return now }, func(context.Context, socket.Request) socket.Response {
+		return socket.Response{Code: socket.CodePaused}
+	})
+	record(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(gateKey)})
+	now = now.Add(time.Minute)
+	record(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(gateKey)})
+
+	steps.ForgetPausedAnswer(gateKey, tests.PausedAnswerAt)
+	require.Equal(t, map[domain.IssueKey]time.Time{gateKey: now}, steps.PausedAnswers())
+
+	steps.ForgetPausedAnswer(gateKey, now)
+	require.Equal(t, map[domain.IssueKey]time.Time{}, steps.PausedAnswers())
+}
+
+func TestPausedAnswers_ARunWhoseStepRunsOrThatARestartRefusedIsLeftOut(t *testing.T) {
+	const strandedKey, otherKey = domain.IssueKey("ACM-21"), domain.IssueKey("ACM-22")
+	now := func() time.Time { return tests.PausedAnswerAt }
+	for _, tt := range []struct {
+		name string
+		hold func(t *testing.T, steps *socket.Steps, lane socket.HandlerFunc, started <-chan struct{}, release chan<- struct{})
+	}{
+		{"its step runs now", func(t *testing.T, _ *socket.Steps, lane socket.HandlerFunc, started <-chan struct{}, release chan<- struct{}) {
+			done := make(chan socket.Response, 1)
+			go func() { done <- lane(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(otherKey)}) }()
+			t.Cleanup(func() {
+				close(release)
+				<-done
+			})
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the step did not start")
+			}
+		}},
+		{"a restart refused its step", func(t *testing.T, steps *socket.Steps, lane socket.HandlerFunc, _ <-chan struct{}, _ chan<- struct{}) {
+			require.NoError(t, steps.Drain(context.Background()))
+			require.Equal(t, socket.CodePaused, lane(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(otherKey)}).Code)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			steps := socket.NewSteps()
+			started, release := make(chan struct{}, 1), make(chan struct{})
+			paused := socket.RecordPausedAnswers(steps, now, func(context.Context, socket.Request) socket.Response {
+				return socket.Response{Code: socket.CodePaused}
+			})
+			lane := socket.RecordPausedAnswers(steps, now, socket.QALane(&fixtureAcceptanceLane{}, steps, &detachedRuns{}, usecase.NewAsk(usecase.AskData{}), now,
+				func(context.Context, socket.Request) socket.Response {
+					started <- struct{}{}
+					<-release
+					return socket.Response{Output: detachedVerdict}
+				}))
+			for _, key := range []domain.IssueKey{strandedKey, otherKey} {
+				paused(context.Background(), socket.Request{Verb: socket.VerbGate, Key: string(key)})
+			}
+
+			tt.hold(t, steps, lane, started, release)
+
+			require.Equal(t, map[domain.IssueKey]time.Time{strandedKey: tests.PausedAnswerAt}, steps.PausedAnswers())
+		})
+	}
+}

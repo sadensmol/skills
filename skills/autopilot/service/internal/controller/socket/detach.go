@@ -60,12 +60,16 @@ func (d *Detached) Wrap(next HandlerFunc) HandlerFunc {
 }
 
 // job returns the running or answered step, or starts it. A request for another SHA of the same repo drops the
-// stored answer of the old SHA: that answer has no reader any more.
+// stored answer of the old SHA: that answer has no reader any more. A stored exit 76 is dropped too: the pause it
+// reported may have ended, so the step goes through admission again.
 func (d *Detached) job(ctx context.Context, id detachedID, req Request, next HandlerFunc) *detachedJob {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if job, ok := d.jobs[id]; ok {
-		return job
+		if !isDone(job) || job.resp.Code != CodePaused {
+			return job
+		}
+		delete(d.jobs, id)
 	}
 	for other, job := range d.jobs {
 		if other.verb == id.verb && other.key == id.key && other.repo == id.repo && isDone(job) {
