@@ -303,7 +303,6 @@ func runServe(ctx context.Context, settingsDir, agtermSocket string) error {
 		Guard:        asks,
 		Waker:        starter,
 		Verdicts:     repository.NewVerdict(db),
-		Review:       nativeActivity().VerifyReview,
 		Git:          git.New(),
 		Control:      controlQueue,
 		Voice:        speech,

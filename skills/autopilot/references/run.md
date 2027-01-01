@@ -610,9 +610,9 @@ of `origin/<default_branch>`):
    fails, use *Merge handoff: builder, then QA* to merge `origin/<default_branch>` into
    the branch (never a rebase), resolve conflicts under the two ownership checks, and
    commit the merge. Moving from `review` to `implementing` for this catch-up merge after
-   every changed repo has a verified `PASS` gate and verified `PASS` review at `HEAD` (while
-   at least one changed repo is behind `origin/<default_branch>`) does not consume the review
-   loop cap. Then follow *Conflict merge*: the light merge gate, no new review. A PR never
+   every changed repo has a verified `PASS` gate at `HEAD` and the newest review report says
+   `PASS` at `HEAD` with no blocking finding (while at least one changed repo is behind
+   `origin/<default_branch>`) does not consume the review loop cap. Then follow *Conflict merge*: the light merge gate, no new review. A PR never
    opens behind its base branch: the owner's **Merge** must work at once.
 1. **Stack on the open PR below (MUST FOLLOW).** Run `autopilot stack-base <KEY> --repo <repo>`.
    - `base: <branch> (<KEY-A> <url>)` → another run has an open PR in this repo. Merge
@@ -698,8 +698,17 @@ the mission stays short.
 The service counts the loops: `qa` → `implementing` is the gate loop, `review` →
 `implementing` or `qa` is the review loop, `pr` → `implementing` is the PR loop. Moving
 from `review` to `implementing` to catch up with `origin/<default_branch>` after every
-changed repo has a verified `PASS` gate and verified `PASS` review at `HEAD` (while at least
-one changed repo is behind `origin/<default_branch>`) does not consume the review loop cap.
+changed repo has a verified `PASS` gate at `HEAD` and the newest review report says `PASS` at
+`HEAD` with no blocking finding (while at least one changed repo is behind
+`origin/<default_branch>`) does not consume the review loop cap. The service reads the numbered
+`run/reviewer-<N>.md` reports, the highest `N` first. The newest report decides for every repo
+unless it is a clean `PASS` (`### Status` `done`, a first `### Verdict` line `PASS`, `### Blocking`
+`none`) that does not name the repo; only then does the next older report decide. A newer report
+that is not a clean `PASS` counts the loop, whatever its repo line looks like, and an older `PASS`
+never hides it. The deciding report needs `### Status` `done`, a `### Verdict` of `PASS` with the line
+`<repo> at <full SHA>` (a list dash or a trailing note is fine), and `### Blocking` `none`.
+Behind a light merge gate the SHA is the reviewed commit that the gate builds on. Anything
+else counts the loop.
 The first loop-back after the service delivers owner feedback (an owner message, or an annotated local or PR
 document review) is the owner's round and does not count either; reviewer and gate failures always count.
 When the gate or review loop passes the cap (`loop_cap`, default 3), the service moves the

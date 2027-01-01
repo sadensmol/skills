@@ -16,7 +16,6 @@ import (
 	"github.com/sadensmol/autopilot/internal/domain"
 	"github.com/sadensmol/autopilot/internal/engine"
 	"github.com/sadensmol/autopilot/internal/git"
-	"github.com/sadensmol/autopilot/internal/transcript"
 )
 
 const (
@@ -69,7 +68,6 @@ type StatusData struct {
 	// Waker wakes the run session on a resume.
 	Waker    IRunWaker
 	Verdicts IVerdictHistory
-	Review   func(context.Context, transcript.ReviewData) (domain.NativeAudit, error)
 	Git      *git.Git
 	Control  IControlRoom
 	// Voice, Audio and VoiceReplies speak the next post of a run that owes a voice answer.
@@ -216,7 +214,7 @@ func (s *Status) block(ctx context.Context, d blockData) error {
 }
 
 func (s *Status) isVerifiedCatchUpMerge(ctx context.Context, run domain.Run) bool {
-	if s.d.Verdicts == nil || s.d.Review == nil || s.d.Git == nil || run.WorktreeBase == "" {
+	if s.d.Verdicts == nil || s.d.Git == nil || run.WorktreeBase == "" {
 		return false
 	}
 	project, ok := s.d.Registry.Project(run.Product)
@@ -251,7 +249,16 @@ func (s *Status) isVerifiedCatchUpMerge(ctx context.Context, run domain.Run) boo
 			return false
 		}
 		reviewed, err := reviewedSHA(ctx, s.d.Verdicts, verdict)
-		if err != nil || !reviewPassed(ctx, s.d.Review, run, repo.Name, reviewed) {
+		if err != nil {
+			log.Debug().Ctx(ctx).Err(err).Msgf("move of run %s from review counts as a review loop: no reviewed commit of %s", run.IssueKey, repo.Name)
+			return false
+		}
+		passed, err := newestReviewPassed(engine.RunFolder(run.WorktreeBase), repo.Name, reviewed)
+		if err != nil {
+			log.Debug().Ctx(ctx).Err(err).Msgf("move of run %s from review counts as a review loop: cannot read its review reports", run.IssueKey)
+			return false
+		}
+		if !passed {
 			return false
 		}
 		if !state.BaseIsAncestor {

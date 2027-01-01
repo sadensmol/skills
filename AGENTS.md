@@ -208,3 +208,4 @@ hole otherwise reopens in the next session.
 - A gate or red proof refused with exit 76 always leaves a recorded pause that the service resumes, also across an owner test; the stall watch resumes a run whose last step got exit 76 with no pause.
 - Autopilot freezes stop only the affected run's verified execution processes, never harness daemons, agent programs, or another run's tools.
 - Autopilot records each process before stopping it; startup and health resume verified stops that no current freeze covers, without signaling a reused process ID.
+- Count only review loop-backs caused by blocking review findings; a catch-up merge after a review that passed at HEAD never consumes the review loop cap.

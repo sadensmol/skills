@@ -22,7 +22,6 @@ import (
 	"github.com/sadensmol/autopilot/internal/linear"
 	"github.com/sadensmol/autopilot/internal/repository"
 	"github.com/sadensmol/autopilot/internal/slackpost"
-	"github.com/sadensmol/autopilot/internal/transcript"
 	"github.com/sadensmol/autopilot/internal/usecase"
 )
 
@@ -47,6 +46,7 @@ type statusBase struct {
 
 type StatusTestSuite struct {
 	statusBase
+	catchUpRuns int
 }
 
 func TestStatusTestSuite(t *testing.T) {
@@ -326,6 +326,11 @@ func (s *StatusTestSuite) TestReviewerLoopsPastCapBlockTheRun() {
 	s.move(uc, "implementing")
 
 	s.Equal(domain.Phase("blocked"), s.phase())
+
+	phase, loops := s.moveThroughReviews(s.nextKey(), []bool{false, false, false, true, false})
+
+	s.Equal(domain.Phase("blocked"), phase)
+	s.Equal(catchUpCap+1, loops)
 }
 
 func (s *StatusTestSuite) TestPRLoopHasNoCap() {
@@ -511,159 +516,537 @@ func (s *statusBase) runGit(dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-func (s *StatusTestSuite) initCatchUpRepo(base, repoName string, originMoved bool) string {
-	origin := filepath.Join(s.T().TempDir(), repoName+".git")
-	s.Require().NoError(os.MkdirAll(origin, 0o755))
-	s.runGit(origin, "init", "--bare", "-b", "main")
+const (
+	catchUpRepoName = "acme-api"
+	catchUpWebRepo  = "acme-web"
+	catchUpCap      = 3
+	headMark        = "<HEAD>"
+	reviewedMark    = "<REVIEWED>"
+	olderMark       = "<OLDER>"
+	shortMark       = "<SHORT>"
+	blockingFinding = "- P1 the health handler drops the store error (cmd/api/health.go:41)"
+)
 
-	seed := filepath.Join(s.T().TempDir(), "seed")
-	s.Require().NoError(os.MkdirAll(seed, 0o755))
-	s.runGit(seed, "init", "-b", "main")
-	s.runGit(seed, "remote", "add", "origin", origin)
-	s.Require().NoError(os.WriteFile(filepath.Join(seed, "a.txt"), []byte("base\n"), 0o644))
-	s.runGit(seed, "add", "a.txt")
-	s.runGit(seed, "commit", "-m", "base")
-	s.runGit(seed, "push", "-u", "origin", "main")
-
-	worktree := filepath.Join(base, repoName)
-	s.runGit(s.T().TempDir(), "clone", "-b", "main", origin, worktree)
-	s.runGit(worktree, "checkout", "-b", "feat/acm-9")
-	s.Require().NoError(os.WriteFile(filepath.Join(worktree, "feat.txt"), []byte("feature\n"), 0o644))
-	s.runGit(worktree, "add", "feat.txt")
-	s.runGit(worktree, "commit", "-m", "feature")
-	headSHA := s.runGit(worktree, "rev-parse", "HEAD")
-
-	if originMoved {
-		s.Require().NoError(os.WriteFile(filepath.Join(seed, "main.txt"), []byte("upstream\n"), 0o644))
-		s.runGit(seed, "add", "main.txt")
-		s.runGit(seed, "commit", "-m", "upstream main")
-		s.runGit(seed, "push", "origin", "main")
-		s.runGit(worktree, "fetch", "origin", "main")
-	}
-	return headSHA
+type catchUpRepo struct {
+	seed string
+	dir  string
 }
 
-// fails when a verified catch-up merge after passing review still consumes the review loop cap, or when an unverified or up-to-date branch skips it.
-func (s *StatusTestSuite) TestCatchUpMergeAfterPassingReviewDoesNotCountAsReviewLoop() {
-	const repoName = "acme-api"
+type reviewReport struct {
+	status   string
+	verdict  string
+	repoLine string
+	blocking string
+}
 
-	cases := []struct {
-		name        string
-		key         domain.IssueKey
-		originMoved bool
-		reviewPass  bool
-		lightMerge  bool
-		wantPhase   domain.Phase
-		wantLoops   int
-	}{
-		{
-			name:        "light merge gate at HEAD with reviewer PASS at its gated parent skips review loop",
-			key:         "ACM-94",
-			originMoved: true,
-			reviewPass:  true,
-			lightMerge:  true,
-			wantPhase:   "implementing",
-			wantLoops:   1,
-		},
-		{
-			name:        "light merge gate at HEAD without reviewer PASS at its gated parent still counts and blocks",
-			key:         "ACM-95",
-			originMoved: true,
-			lightMerge:  true,
-			wantPhase:   "blocked",
-			wantLoops:   2,
-		},
-		{
-			name:        "verified PASS and behind origin/main skips review loop even at cap",
-			key:         "ACM-91",
-			originMoved: true,
-			reviewPass:  true,
-			wantPhase:   "implementing",
-			wantLoops:   1,
-		},
-		{
-			name:        "failed review while behind origin/main still counts and blocks",
-			key:         "ACM-92",
-			originMoved: true,
-			reviewPass:  false,
-			wantPhase:   "blocked",
-			wantLoops:   2,
-		},
-		{
-			name:        "verified PASS already up to date with origin/main still counts and blocks",
-			key:         "ACM-93",
-			originMoved: false,
-			reviewPass:  true,
-			wantPhase:   "blocked",
-			wantLoops:   2,
-		},
+func (r reviewReport) text() string {
+	return fmt.Sprintf(`### Status
+
+%s
+
+### Verdict
+
+%s
+%s
+
+### Summary
+
+The range adds a health endpoint and its tests. The gate passed at the reviewed commit.
+
+### Earlier findings
+
+first run
+
+### Blocking
+
+%s
+
+### Completion
+
+- AC1: PASS — the endpoint answers 200 with the store state.
+
+### Follow-ups
+
+- P2 the handler name repeats its package name.
+`, r.status, r.verdict, r.repoLine, r.blocking)
+}
+
+func passReport(repoLine string) reviewReport {
+	return reviewReport{status: "done", verdict: "PASS", repoLine: repoLine, blocking: "none"}
+}
+
+func failReport(repoLine string) reviewReport {
+	return reviewReport{status: "done", verdict: "FAIL", repoLine: repoLine, blocking: blockingFinding}
+}
+
+// catchUpCase describes the facts of one review → implementing move; its zero value is a passed gate at HEAD and a
+// repo behind its default branch. lightMerges catch-up merges with a light merge gate each lie between the reviewed
+// commit and HEAD.
+type catchUpCase struct {
+	name        string
+	upToDate    bool
+	noGate      bool
+	gateFailed  bool
+	gateAtOlder bool
+	lightMerges int
+	reports     map[string]reviewReport
+}
+
+var validCatchUp = catchUpCase{reports: map[string]reviewReport{
+	"reviewer-1.md": passReport(fmt.Sprintf("%s at %s", catchUpRepoName, headMark)),
+}}
+
+func (s *StatusTestSuite) nextKey() domain.IssueKey {
+	s.catchUpRuns++
+	return domain.IssueKey(fmt.Sprintf("ACM-%d", 100+s.catchUpRuns))
+}
+
+func (s *StatusTestSuite) commitFile(dir, name, text string) {
+	s.Require().NoError(os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644))
+	s.runGit(dir, "add", name)
+	s.runGit(dir, "commit", "-m", name)
+}
+
+func (s *StatusTestSuite) newCatchUpRepo(base, name string) catchUpRepo {
+	origin := filepath.Join(s.T().TempDir(), fmt.Sprintf("%s.git", name))
+	s.runGit(s.T().TempDir(), "init", "--bare", "-b", "main", origin)
+	seed := s.T().TempDir()
+	s.runGit(seed, "init", "-b", "main")
+	s.runGit(seed, "remote", "add", "origin", origin)
+	s.commitFile(seed, "a.txt", "base\n")
+	s.runGit(seed, "push", "-u", "origin", "main")
+
+	dir := filepath.Join(base, name)
+	s.runGit(s.T().TempDir(), "clone", "-b", "main", origin, dir)
+	s.runGit(dir, "checkout", "-b", "feat/acm-9")
+	s.commitFile(dir, "feat.txt", "feature\n")
+	return catchUpRepo{seed: seed, dir: dir}
+}
+
+func (s *StatusTestSuite) moveOrigin(repo catchUpRepo, name string) {
+	s.commitFile(repo.seed, name, "upstream\n")
+	s.runGit(repo.seed, "push", "origin", "main")
+	s.runGit(repo.dir, "fetch", "origin", "main")
+}
+
+func (s *StatusTestSuite) newReviewRun(key domain.IssueKey, loops int) string {
+	base := s.T().TempDir()
+	_, err := s.runs.Create(s.Ctx, domain.Run{
+		IssueKey: key, Product: "widgets", ChannelID: statusChannelID,
+		RequestTS: fmt.Sprintf("1700003000.%s", key), ThreadTS: statusThreadTS, Phase: "review",
+	}, s.Clock.Now())
+	s.Require().NoError(err)
+	s.Require().NoError(s.runs.SetSession(s.Ctx, key, "sess-catchup", base, s.Clock.Now()))
+	for range loops {
+		_, err := s.runs.IncLoop(s.Ctx, key, domain.LoopReview, s.Clock.Now())
+		s.Require().NoError(err)
 	}
+	s.Require().NoError(os.MkdirAll(filepath.Join(base, "run"), 0o755))
+	return base
+}
 
-	verdicts := repository.NewVerdict(s.DB)
+func (s *StatusTestSuite) newCatchUpStatus(registry config.Registry) *usecase.Status {
+	return usecase.NewStatus(usecase.StatusData{
+		Registry: registry,
+		LoopCap:  catchUpCap,
+		Linear:   linear.NewClient(s.linear.URL(), "k", nil),
+		Slack:    slackpost.NewPoster(s.slack.API()),
+		Runs:     s.runs,
+		Asks:     s.asks,
+		Guard:    s.newAsk(),
+		Waker:    s.newWaker(),
+		Verdicts: repository.NewVerdict(s.DB),
+		Git:      git.New(),
+		Now:      s.Clock.Now,
+	})
+}
+
+func (s *StatusTestSuite) saveGate(key domain.IssueKey, repo, sha string, status domain.CheckStatus) {
+	s.Require().NoError(repository.NewVerdict(s.DB).Save(s.Ctx, domain.Verdict{
+		IssueKey: key, Repo: repo, SHA: sha, Checks: []domain.CheckResult{{Name: "test", Status: status}},
+	}, s.Clock.Now()))
+}
+
+// saveMergeGate stores a passed gate of the catch-up repo at sha; a non-empty mergeParent makes it the light merge gate
+// of a catch-up merge onto that gated first parent.
+func (s *StatusTestSuite) saveMergeGate(key domain.IssueKey, sha, mergeParent string) {
+	s.Require().NoError(repository.NewVerdict(s.DB).Save(s.Ctx, domain.Verdict{
+		IssueKey: key, Repo: catchUpRepoName, SHA: sha, MergeParent: mergeParent,
+		Checks: []domain.CheckResult{{Name: "test", Status: domain.CheckPass}},
+	}, s.Clock.Now()))
+}
+
+func (s *StatusTestSuite) writeReport(base, name, text string) {
+	s.Require().NoError(os.WriteFile(filepath.Join(base, "run", name), []byte(text), 0o644))
+}
+
+func (s *StatusTestSuite) reviewState(key domain.IssueKey) (domain.Phase, int) {
+	run, err := s.runs.FindByKey(s.Ctx, key)
+	s.Require().NoError(err)
+	loops, err := s.runs.Loops(s.Ctx, key)
+	s.Require().NoError(err)
+	return run.Phase, loops[domain.LoopReview]
+}
+
+// moveAfterReview sets up a run at the review loop cap with the facts of c and moves it from review to implementing.
+func (s *StatusTestSuite) moveAfterReview(key domain.IssueKey, c catchUpCase) (domain.Phase, int) {
+	base := s.newReviewRun(key, catchUpCap)
+	repo := s.newCatchUpRepo(base, catchUpRepoName)
+	older := s.runGit(repo.dir, "rev-parse", "HEAD")
+	s.commitFile(repo.dir, "fix.txt", "fix\n")
+	head := s.runGit(repo.dir, "rev-parse", "HEAD")
+	reviewed := head
+	mergeParent := ""
+	for i := range c.lightMerges {
+		s.saveMergeGate(key, head, mergeParent)
+		s.moveOrigin(repo, fmt.Sprintf("catch-up-%d.txt", i))
+		s.runGit(repo.dir, "merge", "--no-edit", "origin/main")
+		mergeParent = head
+		head = s.runGit(repo.dir, "rev-parse", "HEAD")
+	}
+	if !c.upToDate {
+		s.moveOrigin(repo, "main.txt")
+	}
+	gateSHA := head
+	if c.gateAtOlder {
+		gateSHA = older
+	}
+	switch {
+	case c.noGate:
+	case c.gateFailed:
+		s.saveGate(key, catchUpRepoName, gateSHA, domain.CheckFail)
+	default:
+		s.saveMergeGate(key, gateSHA, mergeParent)
+	}
+	marks := strings.NewReplacer(headMark, head, reviewedMark, reviewed, olderMark, older, shortMark, head[:7])
+	for name, report := range c.reports {
+		s.writeReport(base, name, marks.Replace(report.text()))
+	}
+	s.Require().NoError(s.newCatchUpStatus(testRegistry()).Move(s.Ctx, key, "implementing"))
+	return s.reviewState(key)
+}
+
+func (s *StatusTestSuite) assertNotCounted(c catchUpCase) {
+	phase, loops := s.moveAfterReview(s.nextKey(), c)
+	s.Equal(domain.Phase("implementing"), phase)
+	s.Equal(catchUpCap, loops)
+}
+
+func (s *StatusTestSuite) assertCountedAndBlocked(c catchUpCase) {
+	phase, loops := s.moveAfterReview(s.nextKey(), c)
+	s.Equal(domain.Phase("blocked"), phase)
+	s.Equal(catchUpCap+1, loops)
+}
+
+// assertOnlyFactCounts proves that the one broken fact of each case, and nothing else, makes the move count.
+func (s *StatusTestSuite) assertOnlyFactCounts(cases []catchUpCase) {
 	for _, tc := range cases {
 		s.Run(tc.name, func() {
-			base := s.T().TempDir()
-			_, err := s.runs.Create(s.Ctx, domain.Run{
-				IssueKey: tc.key, Product: "widgets", ChannelID: statusChannelID,
-				RequestTS: fmt.Sprintf("1700003000.%s", tc.key), ThreadTS: statusThreadTS, Phase: "implementing",
-			}, s.Clock.Now())
-			s.Require().NoError(err)
-			s.Require().NoError(s.runs.SetSession(s.Ctx, tc.key, "sess-catchup", base, s.Clock.Now()))
-
-			headSHA := s.initCatchUpRepo(base, repoName, tc.originMoved)
-			reviewedSHA := headSHA
-			light := domain.Verdict{IssueKey: tc.key, Repo: repoName, SHA: headSHA, Checks: []domain.CheckResult{{Name: "test", Status: domain.CheckPass}}}
-			if tc.lightMerge {
-				reviewedSHA = strings.Repeat("a", 40)
-				light.MergeParent = reviewedSHA
-				s.Require().NoError(verdicts.Save(s.Ctx, domain.Verdict{
-					IssueKey: tc.key, Repo: repoName, SHA: reviewedSHA, Checks: []domain.CheckResult{{Name: "test", Status: domain.CheckPass}},
-				}, s.Clock.Now()))
-			}
-			s.Require().NoError(verdicts.Save(s.Ctx, light, s.Clock.Now()))
-
-			runDir := filepath.Join(base, "run")
-			s.Require().NoError(os.MkdirAll(runDir, 0o755))
-			reportPath := filepath.Join(runDir, "reviewer-1.md")
-			s.Require().NoError(os.WriteFile(reportPath, []byte("### Status\ndone\n"), 0o644))
-
-			reviewCheck := func(_ context.Context, d transcript.ReviewData) (domain.NativeAudit, error) {
-				if tc.reviewPass && d.Verdict == "PASS" && d.Repo == repoName && d.SHA == reviewedSHA && d.Report == reportPath {
-					return domain.NativeAudit{Report: d.Report}, nil
-				}
-				return domain.NativeAudit{}, errors.New("review did not pass")
-			}
-
-			uc := usecase.NewStatus(usecase.StatusData{
-				Registry: testRegistry(),
-				LoopCap:  1,
-				Linear:   linear.NewClient(s.linear.URL(), "k", nil),
-				Slack:    slackpost.NewPoster(s.slack.API()),
-				Runs:     s.runs,
-				Asks:     s.asks,
-				Guard:    s.newAsk(),
-				Waker:    s.newWaker(),
-				Verdicts: verdicts,
-				Review:   reviewCheck,
-				Git:      git.New(),
-				Now:      s.Clock.Now,
-			})
-
-			// first review loop reaches cap=1
-			s.Require().NoError(uc.Move(s.Ctx, tc.key, "review"))
-			_, err = s.runs.IncLoop(s.Ctx, tc.key, domain.LoopReview, s.Clock.Now())
-			s.Require().NoError(err)
-
-			s.Require().NoError(uc.Move(s.Ctx, tc.key, "implementing"))
-
-			run, err := s.runs.FindByKey(s.Ctx, tc.key)
-			s.Require().NoError(err)
-			s.Equal(tc.wantPhase, run.Phase)
-			loops, err := s.runs.Loops(s.Ctx, tc.key)
-			s.Require().NoError(err)
-			s.Equal(tc.wantLoops, loops[domain.LoopReview])
+			s.assertNotCounted(validCatchUp)
+			s.assertCountedAndBlocked(tc)
 		})
 	}
+}
+
+// a catch-up merge after a passed review once blocked a run at the review loop cap
+func (s *StatusTestSuite) TestCatchUpMergeAfterPassingReviewDoesNotCountAsReviewLoop() {
+	s.assertNotCounted(validCatchUp)
+}
+
+func (s *StatusTestSuite) TestCatchUpMergeWithTwoChangedReposNeedsOnlyOneBehind() {
+	registry := testRegistry()
+	registry.Projects[0].Repos = append(registry.Projects[0].Repos, config.Repo{Name: catchUpWebRepo, DefaultBranch: "main"})
+	cases := []struct {
+		name          string
+		webCheckedOut bool
+	}{
+		{name: "second repo changed, up to date and passed at its HEAD", webCheckedOut: true},
+		{name: "second repo never checked out"},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			key := s.nextKey()
+			base := s.newReviewRun(key, catchUpCap)
+			api := s.newCatchUpRepo(base, catchUpRepoName)
+			s.moveOrigin(api, "main.txt")
+			apiHead := s.runGit(api.dir, "rev-parse", "HEAD")
+			s.saveGate(key, catchUpRepoName, apiHead, domain.CheckPass)
+			lines := fmt.Sprintf("%s at %s", catchUpRepoName, apiHead)
+			if tc.webCheckedOut {
+				web := s.newCatchUpRepo(base, catchUpWebRepo)
+				webHead := s.runGit(web.dir, "rev-parse", "HEAD")
+				s.saveGate(key, catchUpWebRepo, webHead, domain.CheckPass)
+				lines = fmt.Sprintf("%s\n- %s at %s", lines, catchUpWebRepo, webHead)
+			}
+			s.writeReport(base, "reviewer-1.md", passReport(lines).text())
+
+			s.Require().NoError(s.newCatchUpStatus(registry).Move(s.Ctx, key, "implementing"))
+
+			phase, loops := s.reviewState(key)
+			s.Equal(domain.Phase("implementing"), phase)
+			s.Equal(catchUpCap, loops)
+		})
+	}
+}
+
+func (s *StatusTestSuite) TestReviewLoopCountsWhenNoRepoIsBehind() {
+	s.assertOnlyFactCounts([]catchUpCase{{
+		name:     "repo up to date with its default branch",
+		upToDate: true,
+		reports:  validCatchUp.reports,
+	}})
+}
+
+func (s *StatusTestSuite) TestCatchUpMergeAcceptsADashedVerdictLine() {
+	s.assertNotCounted(catchUpCase{reports: map[string]reviewReport{
+		"reviewer-1.md": passReport(fmt.Sprintf("- %s at %s", catchUpRepoName, headMark)),
+	}})
+}
+
+func (s *StatusTestSuite) TestCatchUpMergeAcceptsAVerdictLineWithATrailingNote() {
+	for _, line := range []string{
+		fmt.Sprintf("%s at %s: PASS", catchUpRepoName, headMark),
+		fmt.Sprintf("%s at %s (tree clean)", catchUpRepoName, headMark),
+		fmt.Sprintf("* %s at %s", catchUpRepoName, headMark),
+		fmt.Sprintf("- %s at %s: PASS (7 P2 in Follow-ups)", catchUpRepoName, headMark),
+	} {
+		s.Run(line, func() {
+			s.assertNotCounted(catchUpCase{reports: map[string]reviewReport{"reviewer-1.md": passReport(line)}})
+		})
+	}
+}
+
+func (s *StatusTestSuite) TestReviewLoopCountsWhenTheVerdictLineSHAIsNotExactlyHead() {
+	s.assertOnlyFactCounts([]catchUpCase{
+		{
+			name:    "short SHA",
+			reports: map[string]reviewReport{"reviewer-1.md": passReport(fmt.Sprintf("%s at %s", catchUpRepoName, shortMark))},
+		},
+		{
+			name:    "longer hex after the SHA",
+			reports: map[string]reviewReport{"reviewer-1.md": passReport(fmt.Sprintf("%s at %sf", catchUpRepoName, headMark))},
+		},
+	})
+}
+
+func (s *StatusTestSuite) TestReviewLoopCountsWhenTheNewestReportDoesNotPassAtHead() {
+	atHead := fmt.Sprintf("%s at %s", catchUpRepoName, headMark)
+	s.assertOnlyFactCounts([]catchUpCase{
+		{
+			name:    "newest report FAIL over an older PASS at HEAD",
+			reports: map[string]reviewReport{"reviewer-1.md": passReport(atHead), "reviewer-2.md": failReport(atHead)},
+		},
+		{
+			name:    "PASS at an older SHA",
+			reports: map[string]reviewReport{"reviewer-1.md": passReport(fmt.Sprintf("%s at %s", catchUpRepoName, olderMark))},
+		},
+		{
+			name: "PASS at HEAD with a blocking finding",
+			reports: map[string]reviewReport{"reviewer-1.md": {
+				status: "done", verdict: "PASS", repoLine: atHead, blocking: blockingFinding,
+			}},
+		},
+		{
+			name: "status is not done",
+			reports: map[string]reviewReport{"reviewer-1.md": {
+				status: "blocked: the gate report is missing", verdict: "PASS", repoLine: atHead, blocking: "none",
+			}},
+		},
+		{
+			name:    "PASS names only another repo",
+			reports: map[string]reviewReport{"reviewer-1.md": passReport(fmt.Sprintf("%s at %s", catchUpWebRepo, headMark))},
+		},
+		{
+			name: "no review report",
+		},
+	})
+}
+
+func (s *StatusTestSuite) TestReviewLoopCountsWhenTheNewestReportIsASymlinkOrRepeatsASection() {
+	cases := []struct {
+		name  string
+		write func(base, head string)
+	}{
+		{
+			name: "PASS report behind a symlink",
+			write: func(base, head string) {
+				target := filepath.Join(s.T().TempDir(), "reviewer-1.md")
+				report := passReport(fmt.Sprintf("%s at %s", catchUpRepoName, head))
+				s.Require().NoError(os.WriteFile(target, []byte(report.text()), 0o644))
+				s.Require().NoError(os.Symlink(target, filepath.Join(base, "run", "reviewer-1.md")))
+			},
+		},
+		{
+			name: "a second Blocking section says none after a blocking finding",
+			write: func(base, head string) {
+				report := reviewReport{
+					status: "done", verdict: "PASS", repoLine: fmt.Sprintf("%s at %s", catchUpRepoName, head), blocking: blockingFinding,
+				}
+				s.writeReport(base, "reviewer-1.md", fmt.Sprintf("%s\n### Blocking\n\nnone\n", report.text()))
+			},
+		},
+	}
+	for _, tc := range cases {
+		s.Run(tc.name, func() {
+			s.assertNotCounted(validCatchUp)
+			key := s.nextKey()
+			base := s.newReviewRun(key, catchUpCap)
+			repo := s.newCatchUpRepo(base, catchUpRepoName)
+			head := s.runGit(repo.dir, "rev-parse", "HEAD")
+			s.moveOrigin(repo, "main.txt")
+			s.saveGate(key, catchUpRepoName, head, domain.CheckPass)
+			tc.write(base, head)
+
+			s.Require().NoError(s.newCatchUpStatus(testRegistry()).Move(s.Ctx, key, "implementing"))
+
+			phase, loops := s.reviewState(key)
+			s.Equal(domain.Phase("blocked"), phase)
+			s.Equal(catchUpCap+1, loops)
+		})
+	}
+}
+
+func (s *StatusTestSuite) TestReviewLoopCountsWhenTheGateDidNotPassAtHead() {
+	s.assertOnlyFactCounts([]catchUpCase{
+		{name: "no gate verdict", noGate: true, reports: validCatchUp.reports},
+		{name: "gate failed at HEAD", gateFailed: true, reports: validCatchUp.reports},
+		{name: "gate passed at an older SHA", gateAtOlder: true, reports: validCatchUp.reports},
+	})
+}
+
+func (s *StatusTestSuite) TestCatchUpMergeBehindALightMergeGateNeedsAPassAtTheReviewedCommit() {
+	s.assertNotCounted(catchUpCase{lightMerges: 1, reports: map[string]reviewReport{
+		"reviewer-1.md": passReport(fmt.Sprintf("%s at %s", catchUpRepoName, reviewedMark)),
+	}})
+}
+
+func (s *StatusTestSuite) TestCatchUpMergeFollowsEarlierLightMergeGatesToTheReviewedCommit() {
+	s.assertNotCounted(catchUpCase{lightMerges: 2, reports: map[string]reviewReport{
+		"reviewer-1.md": passReport(fmt.Sprintf("- %s at %s: PASS", catchUpRepoName, reviewedMark)),
+	}})
+}
+
+func (s *StatusTestSuite) TestReviewLoopCountsWhenTheLightMergeGateHasNoPassAtTheReviewedCommit() {
+	valid := catchUpCase{lightMerges: 1, reports: map[string]reviewReport{
+		"reviewer-1.md": passReport(fmt.Sprintf("%s at %s", catchUpRepoName, reviewedMark)),
+	}}
+	for _, tc := range []catchUpCase{
+		{
+			name:        "PASS at the merge HEAD instead of the reviewed commit",
+			lightMerges: 1,
+			reports:     map[string]reviewReport{"reviewer-1.md": passReport(fmt.Sprintf("%s at %s", catchUpRepoName, headMark))},
+		},
+		{
+			name:        "FAIL at the reviewed commit",
+			lightMerges: 1,
+			reports:     map[string]reviewReport{"reviewer-1.md": failReport(fmt.Sprintf("%s at %s", catchUpRepoName, reviewedMark))},
+		},
+	} {
+		s.Run(tc.name, func() {
+			s.assertNotCounted(valid)
+			s.assertCountedAndBlocked(tc)
+		})
+	}
+}
+
+func (s *StatusTestSuite) TestNewestReviewReportIsChosenByNumber() {
+	atHead := fmt.Sprintf("%s at %s", catchUpRepoName, headMark)
+	s.assertNotCounted(catchUpCase{reports: map[string]reviewReport{
+		"reviewer-9.md":  failReport(atHead),
+		"reviewer-10.md": passReport(atHead),
+	}})
+}
+
+func (s *StatusTestSuite) TestOlderPassingReportDoesNotHideANewerFailure() {
+	atHead := fmt.Sprintf("%s at %s", catchUpRepoName, headMark)
+	s.assertOnlyFactCounts([]catchUpCase{{
+		name:    "report 10 FAIL over report 9 PASS",
+		reports: map[string]reviewReport{"reviewer-9.md": passReport(atHead), "reviewer-10.md": failReport(atHead)},
+	}})
+}
+
+// a newer report without an exact repo line once let an older PASS hide it
+func (s *StatusTestSuite) TestOlderPassingReportDoesNotHideANewerReportWithoutAnExactRepoLine() {
+	atHead := fmt.Sprintf("%s at %s", catchUpRepoName, headMark)
+	newer := func(report reviewReport) map[string]reviewReport {
+		return map[string]reviewReport{"reviewer-1.md": passReport(atHead), "reviewer-2.md": report}
+	}
+	s.assertOnlyFactCounts([]catchUpCase{
+		{
+			name:    "newer FAIL names the repo in backticks",
+			reports: newer(failReport(fmt.Sprintf("`%s` at %s", catchUpRepoName, headMark))),
+		},
+		{
+			name:    "newer FAIL names the repo in bold",
+			reports: newer(failReport(fmt.Sprintf("**%s** at %s", catchUpRepoName, headMark))),
+		},
+		{
+			name:    "newer FAIL names the repo after a prefix",
+			reports: newer(failReport(fmt.Sprintf("repo %s at %s", catchUpRepoName, headMark))),
+		},
+		{
+			name:    "newer FAIL has no repo line",
+			reports: newer(failReport("")),
+		},
+		{
+			name:    "newer blocked report has no verdict",
+			reports: newer(reviewReport{status: "blocked: the gate report is missing", blocking: "none"}),
+		},
+		{
+			name:    "newer PASS with a blocking finding has no repo line",
+			reports: newer(reviewReport{status: "done", verdict: "PASS", blocking: blockingFinding}),
+		},
+	})
+}
+
+func (s *StatusTestSuite) TestReviewReportWithoutANumberIsIgnored() {
+	atHead := fmt.Sprintf("%s at %s", catchUpRepoName, headMark)
+	s.assertOnlyFactCounts([]catchUpCase{{
+		name:    "PASS in reviewer-final.md over FAIL in reviewer-1.md",
+		reports: map[string]reviewReport{"reviewer-1.md": failReport(atHead), "reviewer-final.md": passReport(atHead)},
+	}})
+}
+
+// moveThroughReviews runs one review round per entry from a run with no review loop: a failed review leads to a fix
+// commit, a passed review is followed by an upstream commit, so the next round starts with a catch-up merge.
+func (s *StatusTestSuite) moveThroughReviews(key domain.IssueKey, passes []bool) (domain.Phase, int) {
+	base := s.newReviewRun(key, 0)
+	repo := s.newCatchUpRepo(base, catchUpRepoName)
+	uc := s.newCatchUpStatus(testRegistry())
+	for i, pass := range passes {
+		if i > 0 {
+			if passes[i-1] {
+				s.runGit(repo.dir, "merge", "--no-edit", "origin/main")
+			} else {
+				s.commitFile(repo.dir, fmt.Sprintf("fix-%d.txt", i), "fix\n")
+			}
+			s.Require().NoError(uc.Move(s.Ctx, key, "review"))
+		}
+		head := s.runGit(repo.dir, "rev-parse", "HEAD")
+		s.saveGate(key, catchUpRepoName, head, domain.CheckPass)
+		report := failReport(fmt.Sprintf("%s at %s: FAIL", catchUpRepoName, head))
+		if pass {
+			report = passReport(fmt.Sprintf("%s at %s: PASS", catchUpRepoName, head))
+			s.moveOrigin(repo, fmt.Sprintf("main-%d.txt", i))
+		}
+		s.writeReport(base, fmt.Sprintf("reviewer-%d.md", i+1), report.text())
+		s.Require().NoError(uc.Move(s.Ctx, key, "implementing"))
+	}
+	return s.reviewState(key)
+}
+
+func (s *StatusTestSuite) TestCatchUpMergesBetweenFailedReviewsDoNotReachTheCap() {
+	phase, loops := s.moveThroughReviews(s.nextKey(), []bool{false, true, false, true})
+
+	s.Equal(domain.Phase("implementing"), phase)
+	s.Equal(2, loops)
+}
+
+func (s *StatusTestSuite) TestFailedReviewsAfterCatchUpMergesStillReachTheCap() {
+	phase, loops := s.moveThroughReviews(s.nextKey(), []bool{false, true, false, true, false, false})
+
+	s.Equal(domain.Phase("blocked"), phase)
+	s.Equal(catchUpCap+1, loops)
 }
 
 // fails when blocking a run at loop_cap does not enqueue a control-room fault or undoes the block on control-room failure.
