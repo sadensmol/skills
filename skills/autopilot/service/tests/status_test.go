@@ -965,6 +965,40 @@ func (s *StatusTestSuite) TestOlderPassingReportDoesNotHideANewerFailure() {
 	}})
 }
 
+// a newer report without an exact repo line once let an older PASS hide it
+func (s *StatusTestSuite) TestOlderPassingReportDoesNotHideANewerReportWithoutAnExactRepoLine() {
+	atHead := fmt.Sprintf("%s at %s", catchUpRepoName, headMark)
+	newer := func(report reviewReport) map[string]reviewReport {
+		return map[string]reviewReport{"reviewer-1.md": passReport(atHead), "reviewer-2.md": report}
+	}
+	s.assertOnlyFactCounts([]catchUpCase{
+		{
+			name:    "newer FAIL names the repo in backticks",
+			reports: newer(failReport(fmt.Sprintf("`%s` at %s", catchUpRepoName, headMark))),
+		},
+		{
+			name:    "newer FAIL names the repo in bold",
+			reports: newer(failReport(fmt.Sprintf("**%s** at %s", catchUpRepoName, headMark))),
+		},
+		{
+			name:    "newer FAIL names the repo after a prefix",
+			reports: newer(failReport(fmt.Sprintf("repo %s at %s", catchUpRepoName, headMark))),
+		},
+		{
+			name:    "newer FAIL has no repo line",
+			reports: newer(failReport("")),
+		},
+		{
+			name:    "newer blocked report has no verdict",
+			reports: newer(reviewReport{status: "blocked: the gate report is missing", blocking: "none"}),
+		},
+		{
+			name:    "newer PASS with a blocking finding has no repo line",
+			reports: newer(reviewReport{status: "done", verdict: "PASS", blocking: blockingFinding}),
+		},
+	})
+}
+
 func (s *StatusTestSuite) TestReviewReportWithoutANumberIsIgnored() {
 	atHead := fmt.Sprintf("%s at %s", catchUpRepoName, headMark)
 	s.assertOnlyFactCounts([]catchUpCase{{
