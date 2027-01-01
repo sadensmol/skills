@@ -3226,6 +3226,146 @@ func TestRed_AssertionScopeRefusesAmbiguousSelections(t *testing.T) {
 	}
 }
 
+// fails when native discovery broadens a selected assertion case.
+func TestRed_AssertionDiscoveryKeepsExactScope(t *testing.T) {
+	node, err := exec.LookPath("node")
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name     string
+		baseline map[string]string
+		file     string
+		source   string
+		identity string
+		refusal  string
+	}{
+		{
+			name: "vitest_substring_in_decoy_directory",
+			baseline: map[string]string{
+				"package.json":                 `{"devDependencies":{"vitest":"5.1.0"}}`,
+				"fixtures/a.test.js/b.test.js": "decoy\n",
+			},
+			file: "a.test.js", source: "selected\n", identity: "a.test.js > math > adds",
+		},
+		{
+			name: "node_unselected_flat_name_collides",
+			baseline: map[string]string{"package.json": "{}"},
+			file: "a.test.js", identity: "a.test.js > math > adds",
+			source: `const { describe, it } = require('node:test');
+describe('math', () => { it('adds', () => {}); });
+it('math adds', () => {});
+`,
+			refusal: `ambiguous Node title "math adds"`,
+		},
+		{
+			name: "pytest_bare_function_collects_two_parameters",
+			baseline: map[string]string{"pyproject.toml": "[project]\nname = 'app'\nversion = '1.0'\n"},
+			file: "test_calc.py", source: "\n", identity: "test_calc.test_add",
+			refusal: "Cannot scope pytest assertions exactly",
+		},
+		{
+			name: "go_unowned_external_package_duplicates_root",
+			baseline: map[string]string{
+				"go.mod":        "module example.test/app\n",
+				"decoy_test.go": "package app_test\nimport \"testing\"\nfunc TestAdd(t *testing.T) { t.Error(\"decoy\") }\n",
+			},
+			file: "owned_test.go", identity: "example.test/app.TestAdd",
+			source:  "package app\nimport \"testing\"\nfunc TestAdd(t *testing.T) { t.Error(\"selected\") }\n",
+			refusal: `cannot scope Go test root TestAdd`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := new(GateTestSuite)
+			s.SetT(t)
+			s.SetupTest()
+			defer s.TearDownTest()
+			s.commit("native project and decoys", tc.baseline)
+			s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
+				{ID: "AC1", Text: "exact discovery", Tests: []engine.TestRef{
+					{ID: "T1", Level: engine.LevelIntegration, Kind: engine.KindHappy, File: tc.file, JUnitName: tc.identity},
+				}},
+			}})
+			s.writeQATests(tc.file)
+			head := s.commit("owned test", map[string]string{tc.file: tc.source})
+			bin, out := t.TempDir(), t.TempDir()
+			runner := fmt.Sprintf(`#!/usr/bin/env python3
+import importlib
+import os
+from pathlib import Path
+import sys
+from types import SimpleNamespace as NS
+import xml.etree.ElementTree as xml
+
+tool = Path(__file__).name
+args = sys.argv[1:]
+if tool == "npm":
+    sys.exit(0)
+if tool == "node" and "-e" in args:
+    os.execv(%[1]q, [%[1]q, *args])
+if tool == "uv" and "-p" in args:
+    # Model pytest's collection hook; run the guard delivered to the runner.
+    def refuse(message, returncode):
+        print(message)
+        sys.exit(returncode)
+    sys.modules["pytest"] = NS(exit=refuse, ExitCode=NS(USAGE_ERROR=3))
+    hook = importlib.import_module(args[args.index("-p") + 1])
+    request = args[args.index("--") + 1:]
+    hook.pytest_collection_finish(NS(config=NS(args=request), items=[
+        NS(nodeid="test_calc.py::test_add[x+1]"), NS(nodeid="test_calc.py::test_add[x+2]")
+    ]))
+with Path(__file__).with_name("executed").open("a") as trace:
+    if tool != "npx":
+        print(tool, file=trace)
+        sys.exit(99)
+    root = Path.cwd()
+    suffix = Path(args[-1]).resolve().relative_to(root).as_posix()
+    excludes = {arg.removeprefix("--exclude=") for arg in args if arg.startswith("--exclude=")}
+    suite = xml.Element("testsuite")
+    for file in sorted(root.rglob("*.test.js")):
+        rel = file.relative_to(root).as_posix()
+        if not file.is_file() or suffix not in rel or str(file) in excludes:
+            continue
+        print(rel, file=trace)
+        case = xml.SubElement(suite, "testcase", classname=rel, name="math > adds")
+        xml.SubElement(case, "failure", type="AssertionError")
+    junit = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--outputFile.junit="))
+    xml.ElementTree(suite).write(junit)
+sys.exit(1)
+`, node)
+			for _, tool := range []string{"npm", "npx", "node", "go", "uv"} {
+				require.NoError(t, os.WriteFile(filepath.Join(bin, tool), []byte(runner), 0o700))
+			}
+			t.Setenv("PATH", fmt.Sprintf("%s%c%s", bin, os.PathListSeparator, os.Getenv("PATH")))
+
+			result, err := gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: gateTimeout}).Red(s.Ctx, gate.RedData{
+				Checkout: s.checkout, SHA: head, RunBase: s.base, Out: out,
+			})
+
+			trace := filepath.Join(bin, "executed")
+			if tc.refusal == "" {
+				require.NoError(t, err)
+				require.Equal(t, []string{tc.identity}, result.Proof.TestIDs)
+				executed, err := os.ReadFile(trace)
+				require.NoError(t, err)
+				require.Equal(t, fmt.Sprintf("%s\n", tc.file), string(executed))
+				return
+			}
+			require.ErrorIs(t, err, profile.ErrCouldNotRun)
+			if tc.file == "test_calc.py" {
+				report, err := os.ReadFile(filepath.Join(out, "red", "test.log"))
+				require.NoError(t, err)
+				require.Contains(t, string(report), tc.refusal)
+			} else if tc.file == "a.test.js" {
+				report, err := os.ReadFile(filepath.Join(out, "red", "node-scope-1.log"))
+				require.NoError(t, err)
+				require.Contains(t, string(report), tc.refusal)
+			} else {
+				require.ErrorContains(t, err, tc.refusal)
+			}
+			require.NoFileExists(t, trace)
+		})
+	}
+}
+
 func (s *GateTestSuite) TestRed_AssertionFailuresProveRed() {
 	qa := s.commitQA(qaTestsAdded, nil)
 
