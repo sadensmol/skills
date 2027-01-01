@@ -3505,6 +3505,68 @@ sys.exit(1)
 	}
 }
 
+func TestRed_NodeSharedHookContextCannotRegisterCases(t *testing.T) {
+	const (
+		file = "owned.test.mjs"
+		id   = "owned.test.mjs > owned"
+	)
+	s := new(GateTestSuite)
+	s.SetT(t)
+	s.SetupTest()
+	defer s.TearDownTest()
+	s.commit("Node hook helper", map[string]string{
+		"package.json": "{}",
+		"helper.mjs": `import { before, beforeEach, afterEach, after } from 'node:test';
+before((context) => context.diagnostic('SHARED_BEFORE'));
+beforeEach(async function (context) {
+  if (typeof context.test !== 'undefined') throw Error('shared hook argument exposes case registration');
+  if (typeof this?.test !== 'undefined') throw Error('shared hook receiver exposes case registration');
+  if (this !== context || context.name !== 'owned' || !context.signal) throw Error('hook metadata unavailable');
+  await Promise.resolve();
+  context.diagnostic('SHARED_BEFORE_EACH');
+});
+afterEach(function (context, done) {
+  queueMicrotask(() => {
+    this.log('SHARED_AFTER_EACH');
+    done();
+  });
+});
+after((context) => context.diagnostic('SHARED_AFTER'));
+`,
+	})
+	s.writeQATests(file)
+	s.writeCriteria(engine.Criteria{Criteria: []engine.Criterion{
+		{ID: "AC1", Text: "shared hooks cannot register tests", Tests: []engine.TestRef{
+			{ID: "T1", Level: engine.LevelIntegration, Kind: engine.KindHappy, File: file, JUnitName: id},
+		}},
+	}})
+	head := s.commit("selected assertion", map[string]string{file: `import './helper.mjs';
+import { it } from 'node:test';
+import assert from 'node:assert/strict';
+it('owned', () => {
+  console.log('OWNED_ASSERTION_BODY');
+  assert.equal(1, 2);
+});
+`})
+	out := t.TempDir()
+
+	result, err := gate.New(gate.Data{Detect: gate.DetectProfile, Timeout: gateTimeout}).Red(s.Ctx, gate.RedData{
+		Checkout: s.checkout, SHA: head, RunBase: s.base, Out: out,
+	})
+
+	log, readErr := os.ReadFile(filepath.Join(out, "red", "test.log"))
+	require.NoError(t, readErr)
+	require.NoError(t, err, "%s", log)
+	require.Equal(t, []string{id}, result.Proof.TestIDs)
+	for _, marker := range []string{"SHARED_BEFORE", "SHARED_BEFORE_EACH", "SHARED_AFTER_EACH", "SHARED_AFTER", "OWNED_ASSERTION_BODY"} {
+		require.Regexp(t, fmt.Sprintf(`(?m)^(?:ℹ )?%s\r?$`, marker), string(log))
+	}
+	report, err := os.ReadFile(filepath.Join(out, "red", "junit.xml"))
+	require.NoError(t, err)
+	require.Equal(t, 1, strings.Count(string(report), "<testcase "))
+	require.Contains(t, string(report), "ERR_ASSERTION")
+}
+
 func (s *GateTestSuite) TestRed_AssertionFailuresProveRed() {
 	qa := s.commitQA(qaTestsAdded, nil)
 
